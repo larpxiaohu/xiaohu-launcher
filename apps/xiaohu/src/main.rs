@@ -1037,6 +1037,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_reuse_copy_bounce();
     xiaohu_gpu::init_defer_sampler_padding();
     xiaohu_gpu::init_block_layout_compare();
+    xiaohu_gpu::init_fence_wake_direct();
+    xiaohu_gpu::init_pipeline_ahead();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();

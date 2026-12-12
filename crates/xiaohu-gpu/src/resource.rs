@@ -2730,7 +2730,7 @@ fn host_texture(
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
-                let _hitch = crate::hitch::Kind::Allocation.enter();
+                let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexObj);
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
@@ -2767,7 +2767,7 @@ fn host_texture(
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
         let made = unsafe {
-            let _hitch = crate::hitch::Kind::Allocation.enter();
+            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexObj);
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,

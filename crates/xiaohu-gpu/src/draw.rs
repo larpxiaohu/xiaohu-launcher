@@ -3994,6 +3994,21 @@ struct Picks<T = crate::shadow::Shadow> {
     /// Cached partitioned batch of `Shadow` spans for `XIAOHU_HEAP_SPANS_BATCH_HOLD`,
     /// invalidated whenever `published` is invalidated.
     published_batch: Option<std::sync::Arc<crate::host::HeldSpanBatch>>,
+    /// Monotonic counter bumped by every foreground pass (`heap_buffers` /
+    /// `drain_mid_frame_heap_buffers`) so an in-flight background pre-resolve
+    /// chunk (`XIAOHU_HEAP_PASS_PRERESOLVE`) discards stale results.
+    pass_gen: u64,
+    /// Remaining slots queued by the background pre-resolve worker.
+    work_queue: Vec<u32>,
+    /// Slots currently popped by the background pre-resolve worker and being
+    /// resolved outside `HEAP_PICKS` (at most `PRERESOLVE_CHUNK` slots).
+    in_flight: Vec<u32>,
+    /// Slots deferred by the background pre-resolve worker (unbacked buffer,
+    /// open write lock, or un-mirrored non-buffer view); retried on `stage::seq`
+    /// changes and always drained by foreground `heap_buffers`.
+    deferred: Vec<u32>,
+    /// `stage::seq()` when `deferred` was last retried.
+    deferred_seq: u64,
 }
 
 impl<T> Default for Picks<T> {
@@ -4020,7 +4035,76 @@ impl<T> Picks<T> {
             views: 0,
             published: None,
             published_batch: None,
+            pass_gen: 0,
+            work_queue: Vec::new(),
+            in_flight: Vec::new(),
+            deferred: Vec::new(),
+            deferred_seq: 0,
         }
+    }
+
+    /// Pops up to `max_chunk` slots from `work_queue` into `in_flight` and
+    /// returns `(pass_gen, chunk)` for out-of-lock resolution.
+    fn pop_preresolve_chunk(&mut self, max_chunk: usize) -> Option<(u64, Vec<u32>)> {
+        if self.work_queue.is_empty() || max_chunk == 0 {
+            return None;
+        }
+        debug_assert!(self.in_flight.is_empty());
+        let split = self.work_queue.len().saturating_sub(max_chunk);
+        let chunk = self.work_queue.split_off(split);
+        self.in_flight.clear();
+        self.in_flight.extend_from_slice(&chunk);
+        Some((self.pass_gen, chunk))
+    }
+
+    /// Applies an out-of-lock pre-resolve chunk if no foreground pass ran
+    /// meanwhile (`self.pass_gen == chunk_gen`). Returns `true` if applied,
+    /// `false` if discarded as stale.
+    fn apply_preresolve_chunk(
+        &mut self,
+        chunk_gen: u64,
+        resolved: Vec<(u32, Option<Picked<T>>)>,
+        unprocessed: &[u32],
+        deferred_out: Vec<u32>,
+    ) -> bool {
+        if self.pass_gen != chunk_gen {
+            return false;
+        }
+        self.in_flight.clear();
+        if !unprocessed.is_empty() {
+            self.work_queue.extend_from_slice(unprocessed);
+        }
+        for (index, now) in resolved {
+            self.update(index, now);
+        }
+        if !deferred_out.is_empty() {
+            self.deferred.extend(deferred_out);
+            if self.deferred.len() > 4096 {
+                self.deferred.sort_unstable();
+                self.deferred.dedup();
+            }
+            self.deferred_seq = self.seq;
+        }
+        true
+    }
+
+    /// Called by a foreground pass under `HEAP_PICKS`: invalidates any
+    /// in-flight background worker chunk and appends all remaining queued,
+    /// in-flight, and deferred slots into `out`. Returns `(leftover, deferred)`.
+    fn drain_preresolve_pending(&mut self, out: &mut Vec<u32>) -> (usize, usize) {
+        self.pass_gen = self.pass_gen.wrapping_add(1);
+        let leftover = self.work_queue.len() + self.in_flight.len();
+        let deferred = self.deferred.len();
+        if !self.work_queue.is_empty() {
+            out.extend(self.work_queue.drain(..));
+        }
+        if !self.in_flight.is_empty() {
+            out.extend(self.in_flight.drain(..));
+        }
+        if !self.deferred.is_empty() {
+            out.extend(self.deferred.drain(..));
+        }
+        (leftover, deferred)
     }
 }
 
@@ -4114,7 +4198,9 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
-    forget_heap_at(std::ptr::from_ref(host) as usize);
+    let host_ptr = std::ptr::from_ref(host) as usize;
+    deregister_heap_for_preresolve(host_ptr);
+    forget_heap_at(host_ptr);
 }
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
@@ -4128,6 +4214,389 @@ fn forget_heap_at(host_ptr: usize) {
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+}
+
+/// Slots resolved per background pre-resolve chunk outside `HEAP_PICKS`
+/// (`XIAOHU_HEAP_PASS_PRERESOLVE`). Small enough that foreground passes
+/// never wait more than ~50 us for the worker to yield or drop `HEAP_PICKS`.
+const PRERESOLVE_CHUNK: usize = 256;
+
+struct PreResolveHeap {
+    host_ptr: usize,
+    layout: (u64, u64, u32),
+    dying: bool,
+    active: bool,
+}
+
+#[derive(Default)]
+struct PreResolveRegistry {
+    heaps: Vec<PreResolveHeap>,
+}
+
+impl PreResolveRegistry {
+    fn register(&mut self, host_ptr: usize, layout: (u64, u64, u32)) {
+        if let Some(entry) = self.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
+            entry.layout = layout;
+            entry.dying = false;
+        } else {
+            self.heaps.push(PreResolveHeap {
+                host_ptr,
+                layout,
+                dying: false,
+                active: false,
+            });
+        }
+    }
+
+    fn begin_next(&mut self, rr: &mut usize) -> Option<(usize, (u64, u64, u32))> {
+        let len = self.heaps.len();
+        for off in 0..len {
+            let idx = (*rr + off) % len;
+            if !self.heaps[idx].dying {
+                self.heaps[idx].active = true;
+                *rr = (idx + 1) % len;
+                return Some((self.heaps[idx].host_ptr, self.heaps[idx].layout));
+            }
+        }
+        None
+    }
+
+    fn end_active(&mut self, host_ptr: usize) -> bool {
+        if let Some(entry) = self.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
+            entry.active = false;
+            return entry.dying;
+        }
+        false
+    }
+}
+
+/// Strict leaf lock guarding registered view heaps for background pre-resolve.
+/// Nothing is ever locked while holding `PRERESOLVE_REGISTRY`.
+static PRERESOLVE_REGISTRY: std::sync::Mutex<PreResolveRegistry> =
+    std::sync::Mutex::new(PreResolveRegistry { heaps: Vec::new() });
+static PRERESOLVE_CV: std::sync::Condvar = std::sync::Condvar::new();
+static PRERESOLVE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRERESOLVE_NOTIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FRAME_PASS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cumulative diagnostics for `XIAOHU_HEAP_PASS_PRERESOLVE`:
+/// `[0] = resolved_slots`, `[1] = chunks`, `[2] = deferred`, `[3] = discarded`, `[4] = total_us`.
+static PRERESOLVE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+struct FramePassWaitingGuard;
+
+impl FramePassWaitingGuard {
+    fn enter() -> Self {
+        FRAME_PASS_WAITING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for FramePassWaitingGuard {
+    fn drop(&mut self) {
+        FRAME_PASS_WAITING.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Registers a newly created shader-visible view `HostHeap` with the
+/// background pre-resolve worker (`XIAOHU_HEAP_PASS_PRERESOLVE`).
+pub(crate) fn register_heap_for_preresolve(
+    host: &crate::descriptor::host::HostHeap,
+    layout: (u64, u64, u32),
+) {
+    static SPAWN: std::sync::Once = std::sync::Once::new();
+    SPAWN.call_once(|| {
+        PRERESOLVE_STARTED.store(true, Ordering::Release);
+        match std::thread::Builder::new()
+            .name("xiaohu-heap-preresolve".into())
+            .spawn(preresolve_worker_loop)
+        {
+            Ok(_) => {
+                tracing::info!(
+                    chunk = PRERESOLVE_CHUNK,
+                    "heap_buffers: background pre-resolve worker started (XIAOHU_HEAP_PASS_PRERESOLVE)"
+                );
+            }
+            Err(e) => {
+                PRERESOLVE_STARTED.store(false, Ordering::Release);
+                tracing::warn!(error = %e, "heap_buffers: failed to spawn background pre-resolve worker");
+            }
+        }
+    });
+    if !PRERESOLVE_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let host_ptr = std::ptr::from_ref(host) as usize;
+    let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.register(host_ptr, layout);
+    PRERESOLVE_NOTIFIED.store(true, Ordering::Release);
+    PRERESOLVE_CV.notify_one();
+}
+
+/// Deregisters `host_ptr` and waits until the background worker is not
+/// borrowing `&HostHeap` before `Heap::drop` releases its fields.
+fn deregister_heap_for_preresolve(host_ptr: usize) {
+    if !PRERESOLVE_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
+        entry.dying = true;
+    } else {
+        return;
+    }
+    while reg.heaps.iter().any(|e| e.host_ptr == host_ptr && e.active) {
+        reg = PRERESOLVE_CV.wait(reg).unwrap_or_else(|e| e.into_inner());
+    }
+    reg.heaps.retain(|e| e.host_ptr != host_ptr);
+}
+
+/// Lock-free wake of the background pre-resolve worker when a buffer view
+/// slot is written or returned to the view pool.
+#[inline]
+pub(crate) fn wake_heap_preresolve() {
+    if !PRERESOLVE_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    if !PRERESOLVE_NOTIFIED.load(Ordering::Acquire) && !PRERESOLVE_NOTIFIED.swap(true, Ordering::AcqRel) {
+        let _reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        PRERESOLVE_CV.notify_one();
+    }
+}
+
+fn preresolve_worker_loop() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: lowering our own background worker thread priority so it
+        // never preempts title render/update/submit threads.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    crate::shadow::set_preresolve_worker_thread();
+
+    let mut rr = 0usize;
+    let mut idle_streak = 0usize;
+    loop {
+        if FRAME_PASS_WAITING.load(Ordering::Acquire) > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            continue;
+        }
+        let target = {
+            let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            match reg.begin_next(&mut rr) {
+                Some(t) => t,
+                None => {
+                    PRERESOLVE_NOTIFIED.store(false, Ordering::Release);
+                    let _ = PRERESOLVE_CV.wait_timeout(reg, std::time::Duration::from_millis(8));
+                    idle_streak = 0;
+                    continue;
+                }
+            }
+        };
+
+        // SAFETY: `target.0` was registered by `Heap::host()` at its stable
+        // `OnceLock` address, and `entry.active == true` blocks `forget_heap`
+        // until we call `end_active(target.0)` below.
+        let host = unsafe { &*(target.0 as *const crate::descriptor::host::HostHeap) };
+        let did_work = preresolve_step(host, target.1);
+
+        let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.end_active(target.0) {
+            PRERESOLVE_CV.notify_all();
+        }
+        if did_work {
+            idle_streak = 0;
+        } else {
+            idle_streak += 1;
+            let live_heaps = reg.heaps.iter().filter(|e| !e.dying).count();
+            if live_heaps == 0 || idle_streak >= live_heaps {
+                idle_streak = 0;
+                PRERESOLVE_NOTIFIED.store(false, Ordering::Release);
+                let still_has_changes = reg.heaps.iter().any(|e| {
+                    if e.dying {
+                        return false;
+                    }
+                    // SAFETY: `PRERESOLVE_REGISTRY` is held so `forget_heap`
+                    // cannot destroy any listed heap until we drop the lock.
+                    let h = unsafe { &*(e.host_ptr as *const crate::descriptor::host::HostHeap) };
+                    h.has_buffer_changes()
+                });
+                if !still_has_changes && !PRERESOLVE_NOTIFIED.load(Ordering::Acquire) {
+                    let _ = PRERESOLVE_CV.wait_timeout(reg, std::time::Duration::from_millis(4));
+                }
+            }
+        }
+    }
+}
+
+/// Runs one incremental gather/resolve chunk (at most `PRERESOLVE_CHUNK`
+/// slots) for `host` on the background worker. Returns `true` if work was
+/// performed and the worker should immediately check for another chunk.
+fn preresolve_step(
+    host: &crate::descriptor::host::HostHeap,
+    layout: (u64, u64, u32),
+) -> bool {
+    if FRAME_PASS_WAITING.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let host_ptr = std::ptr::from_ref(host) as usize;
+    let opt_pass = crate::perf_flags::opt_heap_pass_opt();
+    let popped = {
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        if FRAME_PASS_WAITING.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let picks = kept
+            .get_or_insert_with(Default::default)
+            .entry(host_ptr)
+            .or_default();
+        if picks.work_queue.is_empty() {
+            let first = picks.passes == 0;
+            let has_buf = host.has_buffer_changes();
+            let seq = crate::descriptor::stage::seq();
+            let ended = crate::descriptor::ended_count();
+            let has_seq = seq != picks.seq;
+            let has_ended = ended != picks.ended;
+            let retry_deferred = !picks.deferred.is_empty()
+                && (seq != picks.deferred_seq
+                    || (crate::heapfeed::on() && crate::heapfeed::made() && picks.deferred_seq == 0));
+            if first {
+                if !has_buf {
+                    return false;
+                }
+            } else if !has_buf && !has_seq && !has_ended && !retry_deferred {
+                return false;
+            }
+            let bitmap = crate::perf_flags::heap_pass_slot_bitmap();
+            let (changes, entries) = if bitmap && first {
+                (None, None)
+            } else {
+                (
+                    crate::descriptor::stage::changes_in(picks.seq, seq),
+                    crate::descriptor::ended_in(picks.ended, ended),
+                )
+            };
+            let all = first || changes.is_none() || entries.is_none();
+            let mut slots = if all {
+                host.full_buffer_candidates().0
+            } else if has_buf {
+                host.buffer_changes().0
+            } else {
+                Vec::new()
+            };
+            let gathered = slots.len();
+            match (picks.passes, changes, entries) {
+                (1.., Some(changes), Some(entries)) => {
+                    for entry in entries {
+                        if let Some(at) = picks.by_entry.get(&entry) {
+                            at.extend_into(&mut slots);
+                        }
+                    }
+                    if !changes.is_empty() {
+                        let changes = joined(changes);
+                        if crate::perf_flags::opt_heap_pass_watch_index() && changes.len() <= 256 {
+                            picks.extend_meeting_watch(&changes, &mut slots);
+                        } else {
+                            for (watch, at) in &picks.by_watch {
+                                if meets(&changes, *watch) {
+                                    at.extend_into(&mut slots);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => picks.slots.extend_keys_into(&mut slots),
+            }
+            if retry_deferred {
+                slots.extend(picks.deferred.drain(..));
+                picks.deferred_seq = seq;
+            }
+            if !bitmap || slots.len() != gathered {
+                order_heap_pass_slots(&mut slots, crate::perf_flags::opt_heap_pass_fast());
+            }
+            picks.seq = seq;
+            picks.ended = ended;
+            picks.passes += 1;
+            if opt_pass && slots.len() > 256 {
+                picks.slots.reserve(slots.len().saturating_sub(picks.slots.len()));
+                picks.by_watch.reserve(slots.len().saturating_sub(picks.by_watch.len()));
+            }
+            picks.work_queue = slots;
+        }
+        picks.pop_preresolve_chunk(PRERESOLVE_CHUNK)
+    };
+    let Some((chunk_gen, chunk)) = popped else {
+        return false;
+    };
+
+    let (start, step, count) = layout;
+    let mut batch = crate::descriptor::host::HeapResolveBatch::default();
+    let mut resolved: Vec<(u32, Option<Picked>)> = Vec::with_capacity(chunk.len());
+    let mut deferred_out: Vec<u32> = Vec::new();
+    let mut processed = 0usize;
+    for (i, &index) in chunk.iter().enumerate() {
+        if i & 31 == 0 && i > 0 && FRAME_PASS_WAITING.load(Ordering::Acquire) > 0 {
+            break;
+        }
+        processed = i + 1;
+        let handle = (index < count).then(|| start + u64::from(index) * step);
+        match handle {
+            None => resolved.push((index, None)),
+            Some(h) => match host.mirror_heap_slot_preresolve(index, h, &mut batch) {
+                crate::descriptor::host::PreResolveSlot::Resolved(m) => {
+                    let now = m.watched.map(|(copy, watch)| Picked {
+                        copy,
+                        watch,
+                        entry: m.entry,
+                    });
+                    resolved.push((index, now));
+                }
+                crate::descriptor::host::PreResolveSlot::Deferred => {
+                    deferred_out.push(index);
+                }
+            },
+        }
+    }
+    batch.flush(host);
+    let unprocessed = &chunk[processed..];
+    let resolved_count = resolved.len() as u64;
+    let deferred_count = deferred_out.len() as u64;
+
+    let applied = {
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr)) else {
+            return false;
+        };
+        let ok = picks.apply_preresolve_chunk(chunk_gen, resolved, unprocessed, deferred_out);
+        if ok
+            && picks.work_queue.is_empty()
+            && opt_pass
+            && !cfg!(feature = "diagnostics")
+            && crate::perf_flags::heap_spans_batch_hold()
+            && FRAME_PASS_WAITING.load(Ordering::Acquire) == 0
+        {
+            // Warm the cached span batch on the worker so foreground
+            // `heap_buffers` can clone it in O(1).
+            let _ = picks.published_batch();
+        }
+        ok
+    };
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    PRERESOLVE_STATS[4].fetch_add(elapsed_us, Ordering::Relaxed);
+    if applied {
+        PRERESOLVE_STATS[0].fetch_add(resolved_count, Ordering::Relaxed);
+        PRERESOLVE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        PRERESOLVE_STATS[2].fetch_add(deferred_count, Ordering::Relaxed);
+        true
+    } else {
+        PRERESOLVE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 impl<T> Picks<T> {
@@ -6656,6 +7125,9 @@ impl State {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
         self.resolved_quad = (0, 0);
+        if mask != u64::MAX && self.pipeline != 0 && crate::perf_flags::pipeline_ahead() {
+            crate::pipeline::prefetch_quad(self.pipeline as This);
+        }
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -9034,16 +9506,23 @@ impl State {
         let _hitch = crate::hitch::Kind::HeapPass.enter();
         let _zone = xiaohu_tracy::zone_fine!("draw: heap buffer views mid-frame delta");
         let started = std::time::Instant::now();
+        let preresolve = crate::perf_flags::heap_pass_preresolve();
+        let _waiting = preresolve.then(FramePassWaitingGuard::enter);
         let mut kept = crate::lockzone::lock_zone!(&HEAP_PICKS, "wait: HEAP_PICKS", "hold: HEAP_PICKS");
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
         let (mut slots, _) = host.buffer_changes();
+        let mut drained_extra = false;
+        if preresolve {
+            let (leftover, deferred) = picks.drain_preresolve_pending(&mut slots);
+            drained_extra = leftover > 0 || deferred > 0;
+        }
         if slots.is_empty() {
             return;
         }
-        if !crate::perf_flags::heap_pass_slot_bitmap() {
+        if !crate::perf_flags::heap_pass_slot_bitmap() || drained_extra {
             slots.sort_unstable();
             slots.dedup();
         }
@@ -9070,6 +9549,7 @@ impl State {
             picks.update(index, now);
         }
         drop(kept);
+        drop(_waiting);
         let fresh_count = fresh.len();
         for (_, (shadow, from, to)) in fresh {
             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
@@ -9189,15 +9669,19 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        let preresolve = crate::perf_flags::heap_pass_preresolve();
         let trace_sources = crate::perf_flags::heap_pass_sources();
+        let hitch_explain = crate::hitch::enabled();
+        let measure_phases = trace_sources || hitch_explain;
+        let _waiting = preresolve.then(FramePassWaitingGuard::enter);
         let mut kept = crate::lockzone::lock_zone!(&HEAP_PICKS, "wait: HEAP_PICKS", "hold: HEAP_PICKS");
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
-        let locked_us = trace_sources.then(|| started.elapsed().as_micros() as u64);
+        let locked_us = measure_phases.then(|| started.elapsed().as_micros() as u64);
         #[allow(unused_mut)]
-        let (seq, ended, mut slots, why, all_why, all, sources) = {
+        let (seq, ended, mut slots, why, all_why, all, sources, preresolve_leftover, preresolve_deferred) = {
             let _z = xiaohu_tracy::zone!("heap_pass: gather slots");
             // The counts before anything is resolved: what this pass finds
             // shows every change and release up to them, and a later one names
@@ -9251,6 +9735,11 @@ impl State {
                 }
                 _ => picks.slots.extend_keys_into(&mut slots),
             }
+            let (preresolve_leftover, preresolve_deferred) = if preresolve {
+                picks.drain_preresolve_pending(&mut slots)
+            } else {
+                (0, 0)
+            };
             // Both bitmap drains are sorted and unique until a second
             // source (released, changed, or previously picked) appends slots.
             if !bitmap || slots.len() != gathered {
@@ -9259,9 +9748,9 @@ impl State {
             if all {
                 why[3] = slots.len() as u64;
             }
-            (seq, ended, slots, why, all_why, all, sources)
+            (seq, ended, slots, why, all_why, all, sources, preresolve_leftover, preresolve_deferred)
         };
-        let gathered_us = trace_sources.then(|| started.elapsed().as_micros() as u64);
+        let gathered_us = measure_phases.then(|| started.elapsed().as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         let mut why = why;
         picks.seq = seq;
@@ -9350,6 +9839,7 @@ impl State {
             let run_worker = |worker_id: usize| -> Vec<(u32, Option<Picked>)> {
                 let _zone = xiaohu_tracy::zone_fine!("draw: heap buffer views worker");
                 let mut out = Vec::with_capacity(parallel_slots.len() / workers + block_size);
+                let mut batch = crate::descriptor::host::HeapResolveBatch::default();
                 let _ = worker_id;
                 let mut seen = 0usize;
                 loop {
@@ -9364,7 +9854,14 @@ impl State {
                             (index < count).then(|| s + u64::from(index) * step)
                         });
                         let (is_alive, now) = if opt_pass {
-                            match handle.map(|h| host.mirror_heap_slot(index, h)) {
+                            let mirrored = handle.map(|h| {
+                                if preresolve {
+                                    host.mirror_heap_slot_batched(index, h, &mut batch)
+                                } else {
+                                    host.mirror_heap_slot(index, h)
+                                }
+                            });
+                            match mirrored {
                                 Some(m) => (
                                     m.alive,
                                     m.watched.map(|(copy, watch)| Picked { copy, watch, entry: m.entry }),
@@ -9400,6 +9897,9 @@ impl State {
                         out.push((index, now));
                     }
                 }
+                if preresolve {
+                    batch.flush(host);
+                }
                 out
             };
             let verify_min_par = min_par_mode.is_verify() && parallel_len < HEAP_PASS_PARALLEL_MIN_HIGH;
@@ -9413,6 +9913,7 @@ impl State {
                 (0, 0, 0)
             };
             let mut results: Vec<Vec<(u32, Option<Picked>)>> = Vec::with_capacity(workers);
+            let mut par_mirror_done_us = None;
             {
                 let _z = xiaohu_tracy::zone!("heap_pass: parallel mirror");
                 std::thread::scope(|scope| {
@@ -9427,6 +9928,9 @@ impl State {
                         }
                     }
                 });
+                if measure_phases {
+                    par_mirror_done_us = Some(started.elapsed().as_micros() as u64);
+                }
             }
             if verify_min_par {
                 // Side-by-side verify: run the sequential path on the same slots
@@ -9514,13 +10018,15 @@ impl State {
                     }
                 }
             }
-            parallel_len
+            (parallel_len, par_mirror_done_us)
         } else {
-            0
+            (0, None)
         };
+        let (seq_start, par_mirror_done_us) = seq_start;
         if seq_start < slots.len() {
             let _z = xiaohu_tracy::zone!("heap_pass: seq mirror");
             if opt_pass {
+            let mut seq_batch = crate::descriptor::host::HeapResolveBatch::default();
             for (n, &index) in slots.iter().enumerate().skip(seq_start) {
                 // For a slot of the sweep's share: whether the title wrote it
                 // since the pass began, and the counts now. Taken before the
@@ -9531,7 +10037,13 @@ impl State {
                 let handle = layout.and_then(|(start, step, count)| {
                     (index < count).then(|| start + u64::from(index) * step)
                 });
-                let mirrored = handle.map(|handle| host.mirror_heap_slot(index, handle));
+                let mirrored = handle.map(|handle| {
+                    if preresolve {
+                        host.mirror_heap_slot_batched(index, handle, &mut seq_batch)
+                    } else {
+                        host.mirror_heap_slot(index, handle)
+                    }
+                });
                 if let Some(m) = &mirrored
                     && m.alive
                     && n % 64 == 63
@@ -9587,6 +10099,9 @@ impl State {
                     m.watched.map(|(copy, watch)| Picked { copy, watch, entry: m.entry })
                 });
                 picks.update(index, now);
+            }
+            if preresolve {
+                seq_batch.flush(host);
             }
         } else {
             for (n, &index) in slots.iter().enumerate().skip(seq_start) {
@@ -9668,7 +10183,7 @@ impl State {
             }
         }
         }
-        let resolved_us = trace_sources.then(|| started.elapsed().as_micros() as u64);
+        let resolved_us = measure_phases.then(|| started.elapsed().as_micros() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let use_batch_hold = opt_pass && !cfg!(feature = "diagnostics") && crate::perf_flags::heap_spans_batch_hold();
         let (views, span_batch, spans, span_count) = {
@@ -9687,6 +10202,7 @@ impl State {
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
+        drop(_waiting);
         _full_zone.text(format_args!("slots={} copies={} workers={}", slots.len(), span_count, workers));
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -9722,7 +10238,7 @@ impl State {
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+        let pass_num = HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if mid_frame {
             self.heap_tables_epoch = crate::descriptor::host::buffer_changes_epoch();
@@ -9732,15 +10248,24 @@ impl State {
         // run at most, with what made it look at so many slots.
         {
             static SLOW: AtomicU64 = AtomicU64::new(0);
+            static EXPLAIN_DETAIL: AtomicU64 = AtomicU64::new(0);
             let took = started.elapsed();
+            let took_us = took.as_micros() as u64;
             if took.as_millis() >= 40 && SLOW.fetch_add(1, Ordering::Relaxed) < 60 {
-                if let (Some(lock_us), Some(gathered), Some(resolved)) = (locked_us, gathered_us, resolved_us) {
+                if trace_sources
+                    && let (Some(lock_us), Some(gathered), Some(resolved)) = (locked_us, gathered_us, resolved_us)
+                {
                     let [write, drain, draw, heap_pass, pool_free] = sources;
+                    let resolve_us = resolved.saturating_sub(gathered);
+                    let mirror_us = par_mirror_done_us.map_or(resolve_us, |m| m.saturating_sub(gathered));
+                    let picks_apply_us = par_mirror_done_us.map_or(0, |m| resolved.saturating_sub(m));
                     tracing::info!(
                         frame, write, drain, draw, heap_pass, pool_free, lock_us,
-                        gather_us = gathered - lock_us,
-                        resolve_us = resolved - gathered,
-                        publish_refresh_us = took.as_micros() as u64 - resolved,
+                        gather_us = gathered.saturating_sub(lock_us),
+                        resolve_us,
+                        mirror_us,
+                        picks_apply_us,
+                        publish_refresh_us = took_us.saturating_sub(resolved),
                         "slow heap pass: first source of each pending slot and recording phase times"
                     );
                 }
@@ -9755,6 +10280,37 @@ impl State {
                     changed = why[2],
                     frame = crate::frame::current(),
                     "buffer views picked by index: a slow pass over the heap's buffer views"
+                );
+            }
+            if hitch_explain
+                && (pass_num == 1 || (took.as_millis() >= 10 && EXPLAIN_DETAIL.fetch_add(1, Ordering::Relaxed) < 60))
+                && let (Some(lock_us), Some(gathered), Some(resolved)) = (locked_us, gathered_us, resolved_us)
+            {
+                let resolve_us = resolved.saturating_sub(gathered);
+                let mirror_us = par_mirror_done_us.map_or(resolve_us, |m| m.saturating_sub(gathered));
+                let picks_apply_us = par_mirror_done_us.map_or(0, |m| resolved.saturating_sub(m));
+                tracing::info!(
+                    frame,
+                    pass = pass_num,
+                    total_us = took_us,
+                    slots = slots.len(),
+                    copies = span_count,
+                    workers,
+                    all,
+                    lock_us,
+                    gather_us = gathered.saturating_sub(lock_us),
+                    resolve_us,
+                    mirror_us,
+                    picks_apply_us,
+                    publish_refresh_us = took_us.saturating_sub(resolved),
+                    preresolve_on = preresolve,
+                    preresolve_leftover,
+                    preresolve_deferred,
+                    preresolved_slots = PRERESOLVE_STATS[0].load(Ordering::Relaxed),
+                    preresolved_chunks = PRERESOLVE_STATS[1].load(Ordering::Relaxed),
+                    preresolved_discarded = PRERESOLVE_STATS[3].load(Ordering::Relaxed),
+                    preresolved_us = PRERESOLVE_STATS[4].load(Ordering::Relaxed),
+                    "hitch explainer: heap pass detail"
                 );
             }
         }
@@ -18411,6 +18967,236 @@ mod tests {
         assert_eq!(heap_pass_workers(40_000, 16, None), 6);
         assert_eq!(heap_pass_workers(40_000, 24, Some(6)), 5);
         assert_eq!(heap_pass_workers(40_000, 24, Some(1)), 1);
+    }
+
+    #[test]
+    fn heap_pass_preresolve_chunks_match_monolithic_pass_bit_exact() {
+        let copies: Vec<std::sync::Arc<u64>> = (0..16u64).map(std::sync::Arc::new).collect();
+        let state_for = |slot: u32, freed: bool| -> Option<Picked<u64>> {
+            if freed || slot % 11 == 0 {
+                return None;
+            }
+            let copy = copies[(slot as usize) % copies.len()].clone();
+            let base = u64::from(slot) * 0x400;
+            let len = 0x100 + u64::from(slot % 7) * 0x40;
+            Some(Picked {
+                copy: Some((copy, base, base + len)),
+                watch: (base, base + len),
+                entry: (slot % 3 != 0).then_some(slot + 100),
+            })
+        };
+
+        let mut mono = Picks::<u64>::with_dense(true);
+        let mut pre = Picks::<u64>::with_dense(true);
+
+        // Pass 1: 900 written slots, with every 13th slot initially deferred on
+        // the background worker and resolved during foreground catch-up.
+        let initial: Vec<u32> = (0..900).collect();
+        for &s in &initial {
+            mono.update(s, state_for(s, false));
+        }
+
+        pre.work_queue = initial.clone();
+        pre.seq = 1;
+        while let Some((chunk_gen, chunk)) = pre.pop_preresolve_chunk(PRERESOLVE_CHUNK) {
+            let mut resolved = Vec::new();
+            let mut deferred = Vec::new();
+            for &s in &chunk {
+                if s % 13 == 0 {
+                    deferred.push(s);
+                } else {
+                    resolved.push((s, state_for(s, false)));
+                }
+            }
+            assert!(pre.apply_preresolve_chunk(chunk_gen, resolved, &[], deferred));
+        }
+        assert!(pre.work_queue.is_empty());
+        assert!(!pre.deferred.is_empty());
+
+        let mut fg_slots = Vec::new();
+        let (leftover, deferred_n) = pre.drain_preresolve_pending(&mut fg_slots);
+        assert_eq!(leftover, 0);
+        assert!(deferred_n > 0);
+        for s in fg_slots {
+            pre.update(s, state_for(s, false));
+        }
+
+        // Pass 2: 300 pool_free slots + 100 new writes.
+        let mut second: Vec<u32> = (100..400).collect();
+        second.extend(900..1000);
+        for &s in &second {
+            let freed = (100..400).contains(&s);
+            mono.update(s, state_for(s, freed));
+        }
+        pre.work_queue = second;
+        while let Some((chunk_gen, chunk)) = pre.pop_preresolve_chunk(PRERESOLVE_CHUNK) {
+            let resolved: Vec<_> = chunk
+                .iter()
+                .map(|&s| (s, state_for(s, (100..400).contains(&s))))
+                .collect();
+            assert!(pre.apply_preresolve_chunk(chunk_gen, resolved, &[], Vec::new()));
+        }
+        let mut tail = Vec::new();
+        let _ = pre.drain_preresolve_pending(&mut tail);
+        assert!(tail.is_empty());
+
+        let norm = |p: &mut Picks<u64>| -> Vec<(u64, u64, u64)> {
+            let mut v: Vec<_> = p
+                .published_spans()
+                .iter()
+                .map(|(s, a, b)| (**s, *a, *b))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(pre.views, mono.views);
+        assert_eq!(pre.slots.len(), mono.slots.len());
+        assert_eq!(pre.by_entry.len(), mono.by_entry.len());
+        assert_eq!(pre.by_watch.len(), mono.by_watch.len());
+        assert_eq!(norm(&mut pre), norm(&mut mono));
+    }
+
+    #[test]
+    fn heap_pass_preresolve_foreground_interrupt_discards_stale_chunk() {
+        let old_copy = std::sync::Arc::new(1u64);
+        let new_copy = std::sync::Arc::new(2u64);
+        let mut picks = Picks::<u64>::with_dense(true);
+        picks.work_queue = (0..300u32).collect();
+
+        // Background worker pops one chunk into in_flight at pass_gen == 0.
+        let (chunk_gen, chunk) = picks.pop_preresolve_chunk(128).unwrap();
+        assert_eq!(chunk_gen, 0);
+        assert_eq!(chunk.len(), 128);
+        assert_eq!(picks.in_flight.len(), 128);
+        assert_eq!(picks.work_queue.len(), 172);
+
+        let stale_resolved: Vec<_> = chunk
+            .iter()
+            .map(|&s| {
+                (
+                    s,
+                    Some(Picked {
+                        copy: Some((old_copy.clone(), 0, 64)),
+                        watch: (0, 64),
+                        entry: Some(s),
+                    }),
+                )
+            })
+            .collect();
+
+        // Foreground pass interrupts before worker applies: drains both
+        // work_queue and in_flight, bumps pass_gen, and writes new_copy.
+        let mut fg = Vec::new();
+        let (leftover, deferred) = picks.drain_preresolve_pending(&mut fg);
+        assert_eq!(leftover, 300);
+        assert_eq!(deferred, 0);
+        assert_eq!(picks.pass_gen, 1);
+        assert!(picks.work_queue.is_empty());
+        assert!(picks.in_flight.is_empty());
+        for s in fg {
+            picks.update(
+                s,
+                Some(Picked {
+                    copy: Some((new_copy.clone(), 0x100, 0x200)),
+                    watch: (0x100, 0x200),
+                    entry: Some(s + 10_000),
+                }),
+            );
+        }
+
+        // Stale background chunk must be discarded and must not overwrite new_copy.
+        assert!(!picks.apply_preresolve_chunk(chunk_gen, stale_resolved, &[], Vec::new()));
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(*spans[0].0, 2u64);
+        assert_eq!((spans[0].1, spans[0].2), (0x100, 0x200));
+    }
+
+    #[test]
+    fn heap_pass_preresolve_partial_preemption_preserves_unprocessed_slots() {
+        let copy = std::sync::Arc::new(7u64);
+        let mut picks = Picks::<u64>::with_dense(true);
+        picks.work_queue = (0..256u32).collect();
+
+        let (chunk_gen, chunk) = picks.pop_preresolve_chunk(256).unwrap();
+        let processed = 32usize;
+        let resolved: Vec<_> = chunk[..processed]
+            .iter()
+            .map(|&s| {
+                (
+                    s,
+                    Some(Picked {
+                        copy: Some((copy.clone(), u64::from(s) * 16, u64::from(s) * 16 + 16)),
+                        watch: (u64::from(s) * 16, u64::from(s) * 16 + 16),
+                        entry: None,
+                    }),
+                )
+            })
+            .collect();
+        let unprocessed = &chunk[processed..];
+
+        assert!(picks.apply_preresolve_chunk(chunk_gen, resolved, unprocessed, Vec::new()));
+        assert!(picks.in_flight.is_empty());
+        assert_eq!(picks.work_queue.len(), 224);
+
+        // Drain the rest and confirm every one of the 256 slots is accounted for.
+        let mut remaining = Vec::new();
+        let (leftover, _) = picks.drain_preresolve_pending(&mut remaining);
+        assert_eq!(leftover, 224);
+        for s in remaining {
+            picks.update(
+                s,
+                Some(Picked {
+                    copy: Some((copy.clone(), u64::from(s) * 16, u64::from(s) * 16 + 16)),
+                    watch: (u64::from(s) * 16, u64::from(s) * 16 + 16),
+                    entry: None,
+                }),
+            );
+        }
+        assert_eq!(picks.views, 256);
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].1, spans[0].2), (0, 256 * 16));
+    }
+
+    #[test]
+    fn heap_pass_preresolve_registry_deregister_waits_for_active_worker() {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(PreResolveRegistry::default()),
+            std::sync::Condvar::new(),
+        ));
+        let host_ptr = 0xDEAD_BEEFusize;
+        {
+            let mut reg = state.0.lock().unwrap();
+            reg.register(host_ptr, (0x1000, 32, 64));
+            let mut rr = 0;
+            let got = reg.begin_next(&mut rr);
+            assert_eq!(got, Some((host_ptr, (0x1000, 32, 64))));
+        }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state_w = state.clone();
+        let done_w = done.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut reg = state_w.0.lock().unwrap();
+            if let Some(e) = reg.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
+                e.dying = true;
+            }
+            while reg.heaps.iter().any(|e| e.host_ptr == host_ptr && e.active) {
+                reg = state_w.1.wait(reg).unwrap();
+            }
+            reg.heaps.retain(|e| e.host_ptr != host_ptr);
+            done_w.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!done.load(Ordering::Acquire), "deregister must wait while active == true");
+        {
+            let mut reg = state.0.lock().unwrap();
+            assert!(reg.end_active(host_ptr));
+            state.1.notify_all();
+        }
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert!(state.0.lock().unwrap().heaps.is_empty());
     }
 
     #[test]

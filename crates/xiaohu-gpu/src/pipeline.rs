@@ -467,6 +467,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
+    let _hitch_translate = hitch_detail::enter_translate();
     let began = std::time::Instant::now();
     let mut made_here = false;
     let t = cell.get_or_init(|| {
@@ -779,6 +780,9 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    if crate::perf_flags::pipeline_ahead() && !p.skipped && !p.builder {
+        make::prefetch(&p.host);
+    }
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
@@ -830,6 +834,19 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<host::HostPipelineRef<'a>>
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// Non-blocking urgent prefetch of `this`'s quad mask variant when
+/// `XIAOHU_PIPELINE_AHEAD` is enabled and a non-whole quad mask is set.
+pub(crate) fn prefetch_quad(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.skipped || p.builder {
+        return;
+    }
+    make::prefetch_quad(&p.host, &p.quad);
 }
 
 /// Host pipelines queued and not made yet.
@@ -1228,6 +1245,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
 mod drive;
+pub(crate) mod hitch_detail;
 pub(crate) mod host;
 mod known;
 mod make;
@@ -1296,6 +1314,12 @@ pub fn input_given_at() -> Option<std::time::Instant> {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// Starts saved-manifest pipeline warmup before the title launches when
+/// `XIAOHU_PIPELINE_AHEAD` is enabled and a saved catalog exists on disk.
+pub fn start_listed_early() {
+    make::start_listed_early();
 }
 
 /// The detour that calls [`wait_until_all_made`] is placed

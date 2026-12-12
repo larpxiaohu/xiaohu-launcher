@@ -2,9 +2,10 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -65,7 +66,180 @@ pub(crate) extern "system" fn create(
         #[cfg(test)]
         blocked: std::sync::atomic::AtomicUsize::new(0),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    let hr = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
+    if hr == S_OK && crate::perf_flags::fence_wake_direct() {
+        // SAFETY: `hand_out` wrote the live `Fence` pointer to `out` on `S_OK`.
+        register_live_fence(unsafe { *out });
+    }
+    hr
+}
+
+/// Live `Fence` registry mapping `(&fence.value as usize) -> fence_ptr`, populated
+/// when `XIAOHU_FENCE_WAKE_DIRECT` is enabled so bottom-of-pipe GPU memory writes
+/// into a fence's GPU address wake `WaitOnAddress`, `Condvar`, and event waiters.
+static LIVE_FENCES: OnceLock<RwLock<HashMap<usize, usize>>> = OnceLock::new();
+static LIVE_FENCE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FENCE_ADDR_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static FENCE_ADDR_HI: AtomicUsize = AtomicUsize::new(0);
+static WRITE_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free table of aligned 8-byte addresses currently awaited in
+/// `fence_wait_detour` (`WaitOnAddress`), ensuring `Written::write` wakes
+/// active waiters even for addresses not backed by a registered `Fence`.
+const ACTIVE_WAITER_SLOTS: usize = 32;
+static ACTIVE_WAITERS: [AtomicUsize; ACTIVE_WAITER_SLOTS] =
+    [const { AtomicUsize::new(0) }; ACTIVE_WAITER_SLOTS];
+static ACTIVE_WAITER_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_WAITER_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+
+fn live_fences() -> &'static RwLock<HashMap<usize, usize>> {
+    LIVE_FENCES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_live_fence(this: This) {
+    let addr = (&raw const fence(this).value) as usize;
+    let mut map = live_fences().write().unwrap_or_else(|e| e.into_inner());
+    if map.insert(addr, this as usize).is_none() {
+        FENCE_ADDR_LO.fetch_min(addr, Ordering::Release);
+        FENCE_ADDR_HI.fetch_max(addr, Ordering::Release);
+        LIVE_FENCE_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn unregister_live_fence(this: This) -> Option<RwLockWriteGuard<'static, HashMap<usize, usize>>> {
+    if LIVE_FENCE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut map = live_fences().write().unwrap_or_else(|e| e.into_inner());
+    let addr = (&raw const fence(this).value) as usize;
+    if map.remove(&addr).is_some() {
+        LIVE_FENCE_COUNT.fetch_sub(1, Ordering::Release);
+    }
+    Some(map)
+}
+
+/// RAII guard registering an aligned address currently blocked in `WaitOnAddress`.
+pub struct AddressWaiterGuard {
+    slot: Option<usize>,
+}
+
+impl Drop for AddressWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            ACTIVE_WAITERS[slot].store(0, Ordering::Release);
+        } else {
+            ACTIVE_WAITER_OVERFLOW.fetch_sub(1, Ordering::Release);
+        }
+        ACTIVE_WAITER_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Registers `addr` as actively awaited in `WaitOnAddress` until the returned
+/// guard is dropped. Call with `SeqCst` ordering before re-reading `*addr`.
+pub fn register_address_waiter(addr: usize) -> AddressWaiterGuard {
+    ACTIVE_WAITER_COUNT.fetch_add(1, Ordering::SeqCst);
+    let mut claimed = None;
+    for (idx, entry) in ACTIVE_WAITERS.iter().enumerate() {
+        if entry
+            .compare_exchange(0, addr, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            claimed = Some(idx);
+            break;
+        }
+    }
+    if claimed.is_none() {
+        ACTIVE_WAITER_OVERFLOW.fetch_add(1, Ordering::SeqCst);
+    }
+    AddressWaiterGuard { slot: claimed }
+}
+
+/// Total bottom-of-pipe GPU memory writes that woke a registered live fence.
+pub fn write_wakes() -> u64 {
+    WRITE_WAKES.load(Ordering::Relaxed)
+}
+
+/// Whether both `WaitOnAddress` and `WakeByAddressAll` are resolved on this OS.
+pub fn has_wait_on_address() -> bool {
+    let api = address_wait();
+    api.wait.is_some() && api.wake.is_some()
+}
+
+/// Wakes any live `Fence` or active `WaitOnAddress` waiter overlapping `[at..at+bytes)`
+/// after a bottom-of-pipe memory write has stored its value with `SeqCst` visibility.
+pub(crate) fn notify_memory_write(at: usize, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let end = at.saturating_add(bytes);
+    if LIVE_FENCE_COUNT.load(Ordering::Acquire) != 0 {
+        let lo = FENCE_ADDR_LO.load(Ordering::Acquire);
+        let hi = FENCE_ADDR_HI.load(Ordering::Acquire).saturating_add(8);
+        if end > lo && at < hi {
+            let mut ready_events: Vec<usize> = Vec::new();
+            let mut reached_fences: Vec<(usize, u64)> = Vec::new();
+            {
+                let map = live_fences().read().unwrap_or_else(|e| e.into_inner());
+                let first = at & !7;
+                let last = end.saturating_sub(1) & !7;
+                let mut slot = first;
+                loop {
+                    if let Some(&ptr) = map.get(&slot) {
+                        let f = fence(ptr as This);
+                        let current = {
+                            let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                            let current = f.value.load(Ordering::SeqCst);
+                            wake_address((&raw const f.value).cast());
+                            waiters.retain(|&(wanted, event)| {
+                                let reached = wanted <= current;
+                                if reached {
+                                    ready_events.push(event);
+                                }
+                                !reached
+                            });
+                            current
+                        };
+                        f.changed.notify_all();
+                        reached_fences.push((ptr, current));
+                        WRITE_WAKES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if slot == last {
+                        break;
+                    }
+                    slot = slot.wrapping_add(8);
+                }
+            }
+            for event in ready_events {
+                set_event(event);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::fence_set(event);
+            }
+            for (ptr, current) in reached_fences {
+                crate::framewaits::reached(ptr, current);
+            }
+        }
+    }
+    if ACTIVE_WAITER_COUNT.load(Ordering::SeqCst) != 0 {
+        if ACTIVE_WAITER_OVERFLOW.load(Ordering::SeqCst) != 0 {
+            let first = at & !7;
+            let last = end.saturating_sub(1) & !7;
+            let mut slot = first;
+            loop {
+                wake_address(slot as *const c_void);
+                if slot == last {
+                    break;
+                }
+                slot = slot.wrapping_add(8);
+            }
+        } else {
+            for entry in &ACTIVE_WAITERS {
+                let w = entry.load(Ordering::SeqCst);
+                if w != 0 && at < w.saturating_add(8) && end > w {
+                    wake_address(w as *const c_void);
+                }
+            }
+        }
+    }
 }
 
 fn set_event(event: usize) {
@@ -141,7 +315,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    object::release_boxed_held::<Fence, _>(this, || unregister_live_fence(this))
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
@@ -176,6 +350,7 @@ impl Fence {
             return S_OK;
         }
         let _trace = crate::slowtrace::Kind::Fence.enter();
+        let _hitch = crate::hitch::Kind::FenceWait.enter();
         if settle() {
             return S_OK;
         }
@@ -211,10 +386,31 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let _zone = xiaohu_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
+        let direct = crate::perf_flags::fence_wake_direct();
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
+            if direct {
+                if !crate::host::late() {
+                    return false;
+                }
+                if targeted_wait()
+                    && crate::host::signal_pending_direct(
+                        this as usize,
+                        (&raw const fence.value) as usize,
+                        value,
+                    )
+                {
+                    return false;
+                }
+                if fence.value.load(Ordering::Acquire) >= value {
+                    return true;
+                }
+                return crate::host::settle_unless_fence_reached(|| {
+                    fence.value.load(Ordering::Acquire) >= value
+                });
+            }
             if crate::host::late() && !(targeted_wait() && crate::host::signal_pending(this as usize, value)) {
                 if fence_settle_recheck() {
                     return crate::host::settle_unless_fence_reached(|| fence.value.load(Ordering::Acquire) >= value);
@@ -240,7 +436,38 @@ pub(crate) fn set(this: This, value: u64) {
 }
 
 pub(crate) fn publish(this: This, value: u64, observed: Option<u64>) {
+    publish_with(this, value, observed, crate::perf_flags::fence_wake_direct());
+}
+
+fn publish_with(this: This, value: u64, observed: Option<u64>, direct: bool) {
     let fence = fence(this);
+    if direct {
+        let mut ready_events: Vec<usize> = Vec::new();
+        {
+            let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(publication) = &fence.diagnostic {
+                publication.publish_ordered(&fence.value, value, observed, Ordering::SeqCst);
+            } else {
+                fence.value.store(value, Ordering::SeqCst);
+            }
+            wake_address((&raw const fence.value).cast());
+            waiters.retain(|&(wanted, event)| {
+                let reached = wanted <= value;
+                if reached {
+                    ready_events.push(event);
+                }
+                !reached
+            });
+        }
+        fence.changed.notify_all();
+        for event in ready_events {
+            set_event(event);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::fence_set(event);
+        }
+        crate::framewaits::reached(this as usize, value);
+        return;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(publication) = &fence.diagnostic {
         publication.publish(&fence.value, value, observed);
@@ -551,6 +778,130 @@ mod tests {
                 }
                 // SAFETY: `addr` is `f`'s live aligned `AtomicU64`; `observed` is a local u64.
                 let _ = unsafe { wait_on_address(addr, (&raw const observed).cast(), 8, 5_000) };
+            }
+            signaller.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn fence_wake_direct_bottom_of_pipe_write_wakes_all_waiter_kinds() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = Arc::new(TestFence::new(0));
+        register_live_fence(f.ptr());
+        let addr = gpu_address(f.ptr()) as usize;
+        let before_writes = write_wakes();
+
+        // 1. Non-null Win32 event waiter
+        // SAFETY: creating an unnamed manual-reset Win32 event.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!ev.is_null());
+        assert_eq!(set_event_on_completion(f.ptr(), 7, ev), S_OK);
+
+        // 2. Null-event condvar waiter
+        let null_waiter = Waiter::spawn(&f, 7);
+        f.wait_until_blocked(1);
+
+        // 3. WaitOnAddress waiter (long timeout proves wake came from notify_memory_write, not timeout)
+        let f_addr = Arc::clone(&f);
+        let (wa_tx, wa_rx) = mpsc::channel();
+        let wa_thread = std::thread::spawn(move || {
+            let _guard = register_address_waiter(addr);
+            let mut observed = value(f_addr.ptr());
+            let mut woke_without_timeout = true;
+            while observed < 7 {
+                // SAFETY: `addr` is `f_addr`'s live aligned `AtomicU64`.
+                let woken = unsafe {
+                    wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 5_000)
+                };
+                if !woken {
+                    woke_without_timeout = false;
+                }
+                observed = value(f_addr.ptr());
+            }
+            let _ = wa_tx.send(woke_without_timeout);
+        });
+
+        // Give the WaitOnAddress thread a moment to enter the kernel wait.
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Simulate bottom-of-pipe 64-bit write into the fence's GPU address.
+        // SAFETY: `addr` is the aligned `AtomicU64` owned by live `TestFence` `f`.
+        unsafe {
+            (&*(addr as *const AtomicU64)).store(7, Ordering::SeqCst);
+        }
+        notify_memory_write(addr, 8);
+
+        assert!(
+            wa_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "WaitOnAddress must be woken directly by bottom-of-pipe write"
+        );
+        wa_thread.join().unwrap();
+        null_waiter.assert_returns_ok();
+        assert_eq!(unsafe { WaitForSingleObject(ev, 2_000) }, WAIT_OBJECT_0);
+        assert!(write_wakes() > before_writes);
+
+        unsafe {
+            CloseHandle(ev);
+        }
+        // Dedicated single-owner fence verifies `release` unregisters cleanly from `LIVE_FENCES`.
+        let unreg = TestFence::new(0);
+        register_live_fence(unreg.ptr());
+        let unreg_addr = gpu_address(unreg.ptr()) as usize;
+        assert!(live_fences().read().unwrap_or_else(|e| e.into_inner()).contains_key(&unreg_addr));
+        drop(unreg);
+        assert!(!live_fences().read().unwrap_or_else(|e| e.into_inner()).contains_key(&unreg_addr));
+    }
+
+    #[test]
+    fn fence_wake_direct_active_waiter_wakes_non_fence_address_on_write() {
+        let word = Arc::new(AtomicU64::new(0));
+        let addr = (&raw const *word) as usize;
+        let word_w = Arc::clone(&word);
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _guard = register_address_waiter(addr);
+            let mut observed = word_w.load(Ordering::SeqCst);
+            let mut all_woken = true;
+            while observed < 42 {
+                // SAFETY: `word_w` stays alive for the full duration of the wait.
+                let woken = unsafe {
+                    wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 5_000)
+                };
+                if !woken {
+                    all_woken = false;
+                }
+                observed = word_w.load(Ordering::Acquire);
+            }
+            let _ = tx.send(all_woken);
+        });
+
+        std::thread::sleep(Duration::from_millis(10));
+        word.store(42, Ordering::SeqCst);
+        notify_memory_write(addr, 8);
+
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn fence_wake_direct_publish_wakes_concurrent_waiters_without_timeout() {
+        let f = Arc::new(TestFence::new(0));
+        let addr = gpu_address(f.ptr()) as *const c_void;
+        for round in 1..=64u64 {
+            let f_s = Arc::clone(&f);
+            let signaller = std::thread::spawn(move || {
+                publish_with(f_s.ptr(), round, None, true);
+            });
+            loop {
+                let observed = value(f.ptr());
+                if observed >= round {
+                    break;
+                }
+                // SAFETY: `addr` is `f`'s live aligned `AtomicU64`.
+                let woken = unsafe { wait_on_address(addr, (&raw const observed).cast(), 8, 5_000) };
+                assert!(woken, "direct publish timed out on round {round}");
             }
             signaller.join().unwrap();
         }

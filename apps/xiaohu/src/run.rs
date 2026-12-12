@@ -349,6 +349,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::lighting_after_prepass::install(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    xiaohu_gpu::pipeline::start_listed_early();
     let _tick_ready = crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());

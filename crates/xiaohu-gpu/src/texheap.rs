@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn xiaohu_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn xiaohu_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn xiaohu_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32, grew: *mut i32) -> HRESULT;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -101,9 +102,30 @@ unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static POOL_BYTES_SINCE_CHECK: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[inline]
+fn pregrow_check_step(block_bytes: u64) -> u64 {
+    (block_bytes / 4).max(4 << 20)
+}
+
+#[inline]
+fn pool_index_for(how: u32, is_target: bool) -> Option<usize> {
+    if how & 3 == 2 {
+        return None;
+    }
+    if how & 4 != 0 {
+        Some(2)
+    } else if is_target {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
+    let alloc = ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
@@ -143,7 +165,41 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 }
             }
         })
-        .as_ref()
+        .as_ref()?;
+    if crate::perf_flags::alloc_off_frame() {
+        static PREWARM_ONCE: std::sync::Once = std::sync::Once::new();
+        PREWARM_ONCE.call_once(|| {
+            crate::heaps::prewarm(&host.device);
+            if alloc.block >= BLOCK {
+                crate::alloc_bg::enqueue_tex_pregrow(0);
+                crate::alloc_bg::enqueue_tex_pregrow(2);
+            }
+        });
+    }
+    Some(alloc)
+}
+
+/// Ensures D3D12MA pool `pool_index` has a ready empty spare block on the
+/// background allocation worker when VRAM headroom permits.
+pub(crate) fn pregrow_pool_from_bg(pool_index: usize) -> bool {
+    if pool_index >= 3 {
+        return false;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return false;
+    };
+    if !crate::cardmem::may_grow(allocator.block)
+        || !crate::alloc_bg::vram_headroom_allows(allocator.block)
+    {
+        return false;
+    }
+    let mut grew = 0i32;
+    // SAFETY: allocator is live for the process; `pool_index < 3`; `grew` is valid.
+    let hr = unsafe {
+        let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexHeap);
+        xiaohu_d3d12ma_pregrow(allocator.raw, pool_index as i32, &mut grew)
+    };
+    hr.is_ok() && grew != 0
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -163,7 +219,7 @@ pub(crate) fn texture(
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
-        let _hitch = crate::hitch::Kind::Allocation.enter();
+        let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexHeap);
         let _trace = crate::slowtrace::Kind::Allocator.enter();
         xiaohu_d3d12ma_texture(
             allocator.raw,
@@ -197,6 +253,23 @@ pub(crate) fn texture(
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    if crate::perf_flags::alloc_off_frame() {
+        // SAFETY: `desc` is a valid description pointer from the caller.
+        let flags = unsafe { (*desc).Flags.0 };
+        let is_target = (flags
+            & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+                | windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0))
+            != 0;
+        if let Some(pool_idx @ (0 | 2)) = pool_index_for(how, is_target) {
+            let step = pregrow_check_step(allocator.block);
+            let prev = POOL_BYTES_SINCE_CHECK[pool_idx]
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            if prev.saturating_add(bytes) >= step {
+                POOL_BYTES_SINCE_CHECK[pool_idx].store(0, std::sync::atomic::Ordering::Relaxed);
+                crate::alloc_bg::enqueue_tex_pregrow(pool_idx);
+            }
+        }
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
@@ -242,5 +315,20 @@ mod tests {
         assert_eq!(block_for(12 << 30), BLOCK);
         assert_eq!(block_for(0), BLOCK);
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn pregrow_pool_mapping_and_step_sizing() {
+        assert_eq!(pool_index_for(0, false), Some(0));
+        assert_eq!(pool_index_for(1, false), Some(0));
+        assert_eq!(pool_index_for(0, true), Some(1));
+        assert_eq!(pool_index_for(4, false), Some(2));
+        assert_eq!(pool_index_for(5, false), Some(2));
+        assert_eq!(pool_index_for(2, false), None);
+        assert_eq!(pool_index_for(2, true), None);
+
+        assert_eq!(pregrow_check_step(BLOCK), 16 << 20);
+        assert_eq!(pregrow_check_step(SMALL_CARD_BLOCK), 8 << 20);
+        assert_eq!(pregrow_check_step(1 << 20), 4 << 20);
     }
 }

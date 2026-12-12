@@ -1784,6 +1784,9 @@ impl HostPipeline {
         }
         let mut stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)> =
             Vec::with_capacity(stage_refs.len());
+        if !retry && !preload_drop {
+            pretranslate_pair_if_cold(&stage_refs);
+        }
         // Per stage, whether it runs its fallback (only filled on `retry`).
         let mut fallbacks: Vec<bool> = Vec::new();
         for (s, vis, q) in stage_refs {
@@ -2627,6 +2630,38 @@ pub(crate) fn log_pipeline_trace_startup(host: &crate::host::Host, view_heap: u3
     xiaohu_core::logging::flush_pipeline_breadcrumb();
 }
 
+fn shader_translation_cached(s: &Shader, quad: bool) -> bool {
+    if quad {
+        s.quad.get().is_some()
+    } else {
+        s.translated.get().is_some()
+    }
+}
+
+/// When `XIAOHU_PIPELINE_AHEAD` is on and a two-stage pipeline encounters two
+/// untranslated shaders on first use, translate both concurrently so the slower
+/// stage overlaps the faster one instead of running serially.
+fn pretranslate_pair_if_cold(stage_refs: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)]) {
+    if !crate::perf_flags::pipeline_ahead() || stage_refs.len() != 2 {
+        return;
+    }
+    let (s0, _, q0) = stage_refs[0];
+    let (s1, _, q1) = stage_refs[1];
+    if Arc::ptr_eq(s0, s1) && q0 == q1 {
+        return;
+    }
+    if shader_translation_cached(s0, q0) || shader_translation_cached(s1, q1) {
+        return;
+    }
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let _ = translation(s1, q1);
+        });
+        let _ = translation(s0, q0);
+        let _ = handle.join();
+    });
+}
+
 /// Records the active shaders in [`IN_FLIGHT`] right before a D3D12
 /// `Create*PipelineState` call and clears the slot right after. Logs the very
 /// first creation on this card before calling the driver, logs and flushes
@@ -2644,6 +2679,7 @@ fn track_pipeline_call<T>(
     let tid = crate::host::thread_id();
     let started = crate::host::now_us();
     let _hitch = crate::hitch::Kind::Pipeline.enter();
+    let _hitch_detail = super::hitch_detail::enter_pso(super::make::is_pipeline_worker(), !cached_blob);
     let _trace = crate::slowtrace::Kind::Pipeline.enter();
     if !FIRST_PIPELINE_LOGGED.load(std::sync::atomic::Ordering::Relaxed)
         && !FIRST_PIPELINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)

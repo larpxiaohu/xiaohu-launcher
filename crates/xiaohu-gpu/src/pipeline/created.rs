@@ -804,6 +804,12 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+pub(crate) fn has_saved_catalog() -> bool {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::metadata(dir.join(FILE)).ok())
+        .is_some_and(|m| m.len() > 0)
+}
+
 pub(crate) fn list_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()).unwrap_or_default()
 }

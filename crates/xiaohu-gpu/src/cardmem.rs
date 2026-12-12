@@ -42,8 +42,8 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -372,6 +372,7 @@ fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
 /// Latches the 12 GB Series X profile decision once right after the D3D12 host
 /// initializes, using the live DXGI local budget (capped by `--card-budget`).
 pub(crate) fn init_card12_profile(raw_system_budget: Option<u64>) -> bool {
+    crate::perf_flags::init_async_paging();
     latch_card12_profile(raw_system_budget)
 }
 
@@ -615,6 +616,162 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     pressure_checked: None,
 });
 
+/// Whether the last published VRAM look was at or over target (lock-free,
+/// safe to read from `sparse.rs` without taking `LOOK`).
+static OVER_TARGET_CACHED: AtomicBool = AtomicBool::new(false);
+
+fn over_target_from_figures(figures: Option<Figures>) -> bool {
+    figures.is_some_and(|f| f.used >= f.target())
+}
+
+/// Lock-free check of whether the last published VRAM look was at or over target.
+pub(crate) fn is_over_target_cached() -> bool {
+    OVER_TARGET_CACHED.load(Ordering::Acquire)
+}
+
+/// Subtracts `before` from `placed` saturating at zero so bytes placed while an
+/// async DXGI `QueryVideoMemoryInfo` was in flight are never lost.
+fn subtract_placed_since(placed: &AtomicU64, before: u64) {
+    let _ = placed.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(before)));
+}
+
+struct BudgetWake {
+    dirty: bool,
+    frame: u64,
+}
+
+struct BudgetWorker {
+    state: Mutex<BudgetWake>,
+    wake: Condvar,
+}
+
+static BUDGET_POKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn budget_worker() -> Option<&'static BudgetWorker> {
+    static WORKER: OnceLock<Option<&'static BudgetWorker>> = OnceLock::new();
+    *WORKER.get_or_init(|| {
+        let worker: &'static BudgetWorker = Box::leak(Box::new(BudgetWorker {
+            state: Mutex::new(BudgetWake { dirty: false, frame: 0 }),
+            wake: Condvar::new(),
+        }));
+        match std::thread::Builder::new()
+            .name("xiaohu-budget".to_owned())
+            .spawn(move || budget_worker_loop(worker))
+        {
+            Ok(_) => Some(worker),
+            Err(e) => {
+                tracing::warn!(error = %e, "card memory: failed to spawn async budget worker; using sync look");
+                None
+            }
+        }
+    })
+}
+
+fn poke_budget_worker(frame: u64) {
+    if BUDGET_POKE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(worker) = budget_worker() else {
+        BUDGET_POKE_PENDING.store(false, Ordering::Release);
+        return;
+    };
+    let mut s = worker.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    s.frame = frame;
+    s.dirty = true;
+    worker.wake.notify_one();
+}
+
+fn budget_worker_loop(worker: &'static BudgetWorker) {
+    loop {
+        let frame = {
+            let mut s = worker.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !s.dirty {
+                s = worker.wake.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            s.dirty = false;
+            s.frame
+        };
+        if let Some(host) = crate::host::host_if_initialized() {
+            refresh_look_unlocked(host, frame, true);
+        }
+        BUDGET_POKE_PENDING.store(false, Ordering::Release);
+    }
+}
+
+/// Runs DXGI `QueryVideoMemoryInfo`, low-cadence `GlobalMemoryStatusEx`, and
+/// `texheap::bytes()` completely OUTSIDE `LOOK` mutex, then publishes the result
+/// under a brief lock.
+fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool) -> (Option<Figures>, u64) {
+    let _zone = xiaohu_tracy::zone!("cardmem: look");
+    let now = Instant::now();
+    let placed_before = PLACED_SINCE.load(Relaxed);
+    let (need_commit_check, cached_avail) = {
+        let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let need = l
+            .pressure_checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= PRESSURE_CHECK_INTERVAL);
+        (need, l.avail_page_file)
+    };
+    let (avail_page_file, raw, heaps) = {
+        let _hitch = if background {
+            crate::hitch::PagingSub::BudgetBg.enter()
+        } else {
+            crate::hitch::PagingSub::Budget.enter()
+        };
+        let avail = if need_commit_check { query_avail_page_file() } else { cached_avail };
+        let raw = host.video_memory();
+        crate::pager::sample_local_budget(raw);
+        let heaps = crate::texheap::bytes().map_or(0, |[h, _]| h);
+        (avail, raw, heaps)
+    };
+    let asked = ASKED.load(Relaxed);
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if need_commit_check {
+        l.avail_page_file = avail_page_file;
+        l.pressure_checked = Some(now);
+    }
+    let (shared_budget, shared_used) = match raw {
+        Some([raw_system, used, sb, su]) => {
+            let system = l.smoother.push(raw_system);
+            l.figures = Some(Figures {
+                budget: if asked == 0 { system } else { system.min(asked) },
+                system,
+                used,
+            });
+            (sb, su)
+        }
+        None => {
+            l.figures = None;
+            (0, 0)
+        }
+    };
+    let tight = is_shared_or_commit_tight(shared_budget, shared_used, l.avail_page_file);
+    let was_tight = TIGHT.swap(tight, Relaxed);
+    if tight && !was_tight {
+        tracing::warn!(
+            shared_used_mb = shared_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            avail_commit_mb = l.avail_page_file.unwrap_or(0) >> 20,
+            "card memory: shared GPU or OS commit tight; tightening VRAM trims before 0x8007000E"
+        );
+    } else if !tight && was_tight {
+        tracing::info!(
+            shared_used_mb = shared_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            avail_commit_mb = l.avail_page_file.unwrap_or(0) >> 20,
+            "card memory: shared GPU and OS commit pressure cleared"
+        );
+    }
+    l.heaps = heaps;
+    OVER_TARGET_CACHED.store(over_target_from_figures(l.figures), Ordering::Release);
+    subtract_placed_since(&PLACED_SINCE, placed_before);
+    (l.frame, l.at) = (frame, Some(now));
+    add(LOOKS, 1);
+    if l.figures.is_some_and(|f| f.used > f.target()) {
+        add(LOOKS_OVER, 1);
+    }
+    (l.figures, l.heaps)
+}
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -626,11 +783,26 @@ fn look() -> (Option<Figures>, u64) {
         return (None, 0);
     };
     let frame = crate::frame::current();
+    if crate::perf_flags::async_paging() {
+        let cached = {
+            let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.at.map(|at| (l.figures, l.heaps, at.elapsed() >= HELD))
+        };
+        if let Some((figures, heaps, stale)) = cached {
+            if stale {
+                poke_budget_worker(frame);
+            }
+            return (figures, heaps);
+        }
+        // First look at startup: seed synchronously once so startup policies see live budget.
+        return refresh_look_unlocked(host, frame, false);
+    }
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let _zone = xiaohu_tracy::zone!("cardmem: look");
+    let _hitch = crate::hitch::PagingSub::Budget.enter();
     let asked = ASKED.load(Relaxed);
     let now = Instant::now();
     if l.pressure_checked
@@ -674,6 +846,7 @@ fn look() -> (Option<Figures>, u64) {
         );
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    OVER_TARGET_CACHED.store(over_target_from_figures(l.figures), Ordering::Release);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
@@ -930,11 +1103,34 @@ pub fn texture_drop_status() -> String {
     }
 }
 
+/// Margin below target above which [`may_grow`] skips querying live
+/// `D3D12MA::GetBudget` heap growth when `XIAOHU_ASYNC_PAGING=1`.
+const MAY_GROW_FAST_MARGIN: u64 = 512 << 20;
+
+/// Fast-path decision for [`may_grow`] without invoking `D3D12MA::GetBudget`
+/// (which triggers synchronous DXGI `QueryVideoMemoryInfo` every 30 allocations).
+/// Returns `None` when within [`MAY_GROW_FAST_MARGIN`] of `target` so exact
+/// heap growth is still checked when VRAM is tight.
+const fn may_grow_fast(used: u64, target: u64, bytes: u64) -> Option<bool> {
+    if used.saturating_add(bytes) > target {
+        return Some(false);
+    }
+    if used.saturating_add(bytes).saturating_add(MAY_GROW_FAST_MARGIN) <= target {
+        return Some(true);
+    }
+    None
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
+    if crate::perf_flags::async_paging()
+        && let Some(fast) = may_grow_fast(f.used, f.target(), bytes)
+    {
+        return fast;
+    }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
@@ -1444,5 +1640,49 @@ mod tests {
         assert!(!packs_on(true, gb(15)));
         assert!(!packs_on(false, gb(6)));
         assert!(!packs_on(false, gb(23)));
+    }
+    #[test]
+    fn subtract_placed_since_preserves_concurrent_placements_and_saturates() {
+        let placed = AtomicU64::new(100 * MIB);
+        // Simulate another 30 MiB placed while async QueryVideoMemoryInfo ran.
+        placed.fetch_add(30 * MIB, Relaxed);
+        subtract_placed_since(&placed, 100 * MIB);
+        assert_eq!(placed.load(Relaxed), 30 * MIB);
+        // Saturates cleanly if counter was already smaller.
+        subtract_placed_since(&placed, 50 * MIB);
+        assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn may_grow_fast_skips_d3d12ma_query_only_when_clearly_over_or_far_under_target() {
+        let target = 10_000 * MIB;
+        let block = 64 * MIB;
+        // Already past target -> fast false.
+        assert_eq!(may_grow_fast(target, target, block), Some(false));
+        assert_eq!(may_grow_fast(target - 32 * MIB, target, block), Some(false));
+        // More than 512 MiB headroom below target -> fast true.
+        assert_eq!(may_grow_fast(6_000 * MIB, target, block), Some(true));
+        assert_eq!(
+            may_grow_fast(target - block - MAY_GROW_FAST_MARGIN, target, block),
+            Some(true)
+        );
+        // Within 512 MiB of target -> None (must check exact texheap::bytes()).
+        assert_eq!(
+            may_grow_fast(target - block - MAY_GROW_FAST_MARGIN + 1, target, block),
+            None
+        );
+        assert_eq!(may_grow_fast(target - block, target, block), None);
+    }
+
+    #[test]
+    fn over_target_from_figures_tracks_target_threshold() {
+        assert!(!over_target_from_figures(None));
+        let budget = 10_000 * MIB;
+        let under = Figures { budget, system: budget, used: 5_000 * MIB };
+        assert!(!over_target_from_figures(Some(under)));
+        let at_target = Figures { budget, system: budget, used: under.target() };
+        assert!(over_target_from_figures(Some(at_target)));
+        let over = Figures { budget, system: budget, used: under.target() + MIB };
+        assert!(over_target_from_figures(Some(over)));
     }
 }

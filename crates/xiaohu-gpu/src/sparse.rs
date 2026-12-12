@@ -644,6 +644,12 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Defers idle tile unmaps (`SEND_TILES` + `UpdateTileMappings(NULL)`) off a
+/// submission that is already mapping new tiles, provided VRAM is under target.
+const fn should_defer_idle_unmaps(async_paging: bool, has_maps: bool, card_over: bool) -> bool {
+    async_paging && has_maps && !card_over
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`idle_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
@@ -682,7 +688,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         let mut idle_unmapped = 0usize;
-        while idle_unmapped < max_unmaps {
+        let defer_idle = should_defer_idle_unmaps(
+            crate::perf_flags::async_paging(),
+            !maps.is_empty(),
+            crate::cardmem::is_over_target_cached(),
+        );
+        while !defer_idle && idle_unmapped < max_unmaps {
             let Some(&(at, id, c)) = idle.front() else {
                 break;
             };
@@ -755,7 +766,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
-            let _hitch = crate::hitch::Kind::Paging.enter();
+            let _hitch = crate::hitch::PagingSub::Tiles.enter();
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,
@@ -855,7 +866,9 @@ mod tests {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, geometry_whole_fits_for_profile, round_up_to_chunk, span_chunks};
+    use super::{
+        geometry_whole_fits, geometry_whole_fits_for_profile, round_up_to_chunk, should_defer_idle_unmaps, span_chunks,
+    };
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
@@ -899,5 +912,13 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn idle_unmaps_defer_only_when_async_paging_has_maps_and_vram_has_room() {
+        assert!(!should_defer_idle_unmaps(false, true, false));
+        assert!(!should_defer_idle_unmaps(true, false, false));
+        assert!(!should_defer_idle_unmaps(true, true, true));
+        assert!(should_defer_idle_unmaps(true, true, false));
     }
 }

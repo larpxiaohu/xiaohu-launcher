@@ -1147,6 +1147,9 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Marked for ahead-of-first-use worker building and residency under
+    /// `XIAOHU_PIPELINE_AHEAD` (fits in existing trailing padding before `shaders`).
+    ahead: AtomicBool,
     // --- Cold fields (past cache line 0) ---
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
@@ -1214,6 +1217,7 @@ impl Pending {
             compiling: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             shaders,
             graphics,
             made: OnceLock::new(),
@@ -1246,6 +1250,7 @@ impl Pending {
             compiling: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             shaders: base.shaders.clone(),
             graphics: None,
             made: OnceLock::new(),
@@ -1395,19 +1400,23 @@ impl Pending {
         let keep_quad = !compute
             && keeps_quad_variant(self.base.is_some(), commit_low)
             && KEPT_WARM_QUAD.load(Ordering::Relaxed) < quad_warm_cap;
-        // One the title created during its world's load (`XIAOHU_KEEP_WORLD_LOAD`)
-        // is made and kept too, as if a draw had asked for it, under the same
-        // commit guard as the drawn ones and the quad mask variants.
+        // One the title created during its world's load (`XIAOHU_KEEP_WORLD_LOAD`
+        // or `XIAOHU_PIPELINE_AHEAD`) or ahead of first draw during play
+        // (`XIAOHU_PIPELINE_AHEAD`) is made and kept too, under the same commit
+        // guard as the drawn ones and the quad mask variants.
+        let ahead_on = crate::perf_flags::pipeline_ahead();
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
         let keep_warm = !compute
             && !keep_all_graphics
             && !keep_quad
             && !world
-            && (self.early || keep_drawn)
+            && !ahead
+            && (self.early || keep_drawn || (ahead_on && self.lasting()))
             && !commit_low
             && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
         let always_keep = keep_compute || keep_all_graphics;
-        let guarded = keep_quad || keep_warm || world;
+        let guarded = keep_quad || keep_warm || world || ahead;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         let warm_skipped = warming && super::blobs::warm_map_hit(&self.key);
@@ -1452,7 +1461,8 @@ impl Pending {
                 true
             };
         let keep_world_now = guarded_ok && world;
-        let keep_finished = always_keep || keep_quad_now || keep_warm_now || keep_world_now;
+        let keep_ahead_now = guarded_ok && ahead;
+        let keep_finished = always_keep || keep_quad_now || keep_warm_now || keep_world_now || keep_ahead_now;
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if let Some(ref host_pso) = made {
                 let on_worker = is_pipeline_worker();
@@ -1463,7 +1473,7 @@ impl Pending {
                         WORKER_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
                         host_pso.mark_first_mesh_pending();
                         if should_warm_mesh(
-                            crate::perf_flags::mesh_warm(),
+                            crate::perf_flags::mesh_warm() || ahead_on,
                             host_pso.mesh,
                             on_worker,
                             holding,
@@ -1478,6 +1488,9 @@ impl Pending {
             }
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+            if ahead && keep_finished && made.is_some() {
+                IN_PLAY_AHEAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -3077,6 +3090,7 @@ fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = xiaohu_tracy::zone!("pipeline: wait until made");
+    let _hitch_wait = super::hitch_detail::enter_draw_wait();
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3432,7 +3446,7 @@ fn with_frame_pso_priority<R>(enabled: bool, make: impl FnOnce() -> R) -> R {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    let boost = FRAME_PSO_BOOST.get() == Some(&true)
+    let boost = (FRAME_PSO_BOOST.get() == Some(&true) || crate::perf_flags::pipeline_ahead())
         && !holding_input()
         && !AT_PHASES.load(Ordering::Relaxed);
     super::blobs::in_play(|| with_frame_pso_priority(boost, || p.make()));
@@ -3467,6 +3481,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let _zone = xiaohu_tracy::zone!("pipeline: wait past the frame's budget");
+    let _hitch_wait = super::hitch_detail::enter_draw_wait();
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -3586,13 +3601,75 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// Ensures the saved-manifest listing runs at most once per process, whether
+/// kicked early under `XIAOHU_PIPELINE_AHEAD` or on the title's first creation.
+static LISTED: std::sync::Once = std::sync::Once::new();
+/// True when [`start_listed_early`] kicked [`listed`] before the title started.
+static LISTED_EARLY: AtomicBool = AtomicBool::new(false);
+/// True once the title has invoked [`created`] at least once.
+static TITLE_CREATED_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Starts saved-manifest pipeline warmup before the title launches when
+/// `XIAOHU_PIPELINE_AHEAD` is enabled and a saved catalog exists on disk.
+/// Gives manifest blob loading a head start across DLSS init and title boot
+/// without changing `HOLD` / `input_given_at` release semantics.
+pub(crate) fn start_listed_early() {
+    if !crate::perf_flags::pipeline_ahead()
+        || preload_env_enabled()
+        || !super::created::has_saved_catalog()
+    {
+        return;
+    }
+    crate::descriptor::host::probe_view_limit();
+    LISTED_EARLY.store(true, Ordering::Release);
+    LISTED.call_once(|| {
+        tracing::info!(
+            "pipelines (XIAOHU_PIPELINE_AHEAD): started saved-manifest warmup before title launch"
+        );
+        listed();
+    });
+}
+
+/// Non-blocking urgent prefetch of `p` on first bind (`SetPipelineState`) under
+/// `XIAOHU_PIPELINE_AHEAD`, starting shader translation and PSO creation on a
+/// NORMAL-priority urgent worker ahead of the first draw. Never waits or drops.
+pub(crate) fn prefetch(p: &Arc<Pending>) {
+    if !crate::perf_flags::pipeline_ahead() || p.is_resolved() {
+        return;
+    }
+    if !p.computes() && !p.world.load(Ordering::Relaxed) && in_play_ahead_admits(p) {
+        p.ahead.store(true, Ordering::Relaxed);
+    }
+    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+        start(p, REQUESTED);
+        notify_urgent();
+    }
+}
+
+/// Non-blocking urgent prefetch of `base`'s quad mask variant when a non-whole
+/// quad sample mask is set on a command list under `XIAOHU_PIPELINE_AHEAD`.
+pub(crate) fn prefetch_quad(base: &Arc<Pending>, slot: &OnceLock<Arc<Pending>>) {
+    if !crate::perf_flags::pipeline_ahead() {
+        return;
+    }
+    let q = slot.get_or_init(|| shared(Pending::quad_of(base)));
+    if !q.is_resolved() && super::skipped_shader(&q.shaders).is_none() && !q.shaders.is_empty() {
+        start(q, REQUESTED);
+        notify_urgent();
+    }
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`XIAOHU_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
-    // unless the title created it during its world's load: a blob on disk
-    // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    // unless the title created it during its world's load or marked it for
+    // ahead building: a blob on disk is not a live pipeline, so that one is
+    // made and kept now.
+    if queue_skips_warmed(
+        p.warmed.load(Ordering::Relaxed),
+        p.world.load(Ordering::Relaxed) || p.ahead.load(Ordering::Relaxed),
+    ) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -3611,17 +3688,18 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
 /// Tier-2 compiles lazily on first draw and auto-promotes via [`note_early`]).
 /// The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
+    TITLE_CREATED_FIRST.store(true, Ordering::Release);
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    let ahead_on = crate::perf_flags::pipeline_ahead();
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`XIAOHU_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
-    // are made and let go with nothing asking, and the world's first frames
-    // make them again at their draws (139 in the first second of one run, a
-    // 1.6 s frame).
+    // kept once made (`XIAOHU_KEEP_WORLD_LOAD=1` or `XIAOHU_PIPELINE_AHEAD=1`).
+    // Otherwise these are made and let go with nothing asking, and the world's
+    // first frames make them again at their draws (139 in the first second of
+    // one run, a 1.6 s frame).
     let mut marked_world = false;
-    if keep_world_load()
+    if (keep_world_load() || ahead_on)
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
@@ -3635,7 +3713,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         p.world.store(true, Ordering::Relaxed);
         marked_world = true;
     }
-    if marked_world || !two_tier() || p.is_tier1() {
+    // Under `XIAOHU_PIPELINE_AHEAD=1`, newly created in-play non-compute
+    // pipelines (typically tens during play) are queued immediately to
+    // background workers and retained under a bounded cap (`IN_PLAY_AHEAD_MAX`)
+    // and the 4 GiB commit guard so they are ready before first draw.
+    let mut marked_ahead = false;
+    if ahead_on
+        && !p.computes()
+        && !marked_world
+        && !p.is_resolved()
+        && PHASES_DONE.load(Ordering::Acquire)
+        && in_play_ahead_admits(&p)
+    {
+        p.ahead.store(true, Ordering::Relaxed);
+        marked_ahead = true;
+    }
+    if marked_world || marked_ahead || !two_tier() || p.is_tier1() {
         queue(&p);
     } else if !p.is_resolved() && super::blobs::warm_map_hit(p.key()) {
         p.warmed.store(true, Ordering::Release);
@@ -3698,6 +3791,30 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }
 
+/// Bounded extra resident PSO budget for in-play ahead-built pipelines under
+/// `XIAOHU_PIPELINE_AHEAD` (<= 512 PSOs, guarded by the 4 GiB commit floor).
+const IN_PLAY_AHEAD_MAX: u64 = 512;
+static IN_PLAY_AHEAD_MARKED: AtomicU64 = AtomicU64::new(0);
+static IN_PLAY_AHEAD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+fn in_play_ahead_may_mark(marked: u64, commit_low: bool) -> bool {
+    kept_under_commit_guard(marked < IN_PLAY_AHEAD_MAX, commit_low)
+}
+
+fn in_play_ahead_admits(p: &Pending) -> bool {
+    if p.ahead.load(Ordering::Relaxed) {
+        return true;
+    }
+    let marked = IN_PLAY_AHEAD_MARKED.load(Ordering::Relaxed);
+    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if !in_play_ahead_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+        return false;
+    }
+    IN_PLAY_AHEAD_MARKED.fetch_add(1, Ordering::Relaxed) < IN_PLAY_AHEAD_MAX
+}
+
 /// Whether `XIAOHU_KEEP_WORLD_LOAD` (or `VICTORY_KEEP_WORLD_LOAD`) keeps the
 /// pipelines made for the world's load: opt-in, only when it is `1`.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
@@ -3727,9 +3844,9 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `XIAOHU_KEEP_WORLD_LOAD=1`.
+/// The clock is read only with `XIAOHU_KEEP_WORLD_LOAD=1` or `XIAOHU_PIPELINE_AHEAD=1`.
 fn note_hold_ended() {
-    if keep_world_load() {
+    if keep_world_load() || crate::perf_flags::pipeline_ahead() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
@@ -3916,28 +4033,58 @@ fn pretranslate_unique_shaders_cancellable(
     (done.load(Ordering::Relaxed), count)
 }
 
+/// Manifest residency priority tier under `XIAOHU_PIPELINE_AHEAD`:
+/// compute (3) > previously drawn in prior runs (2) > other early/common graphics (1) > quad variants (0).
+fn manifest_warm_priority(is_compute: bool, is_drawn_before: bool, is_quad: bool) -> u8 {
+    if is_compute {
+        3
+    } else if is_quad {
+        0
+    } else if is_drawn_before {
+        2
+    } else {
+        1
+    }
+}
+
 /// Phase 2: groups pipelines by canonical shader tuple, sorts groups descending
-/// by `(is_compute, sum_dxil_len, group_len)` (LPT), and builds a chunk queue:
+/// by `(priority, sum_dxil_len, group_len)` (LPT), and builds a chunk queue:
 /// `group[..min(max_inline, len)]` as one inline chunk in LPT order, with any
 /// overflow `group[max_inline..]` appended as individual 1-item chunks at the tail.
 fn build_grouped_lpt_chunks(
     items: Vec<Arc<Pending>>,
     max_inline: usize,
 ) -> Vec<Vec<Arc<Pending>>> {
+    build_grouped_lpt_chunks_prioritized(items, max_inline, false)
+}
+
+fn build_grouped_lpt_chunks_prioritized(
+    items: Vec<Arc<Pending>>,
+    max_inline: usize,
+    prioritize_drawn: bool,
+) -> Vec<Vec<Arc<Pending>>> {
     let max_inline = max_inline.max(1);
     let mut groups: HashMap<ShaderTupleKey, Vec<Arc<Pending>>> = HashMap::new();
     for p in items {
         groups.entry(shader_tuple_key(&p)).or_default().push(p);
     }
-    let mut ranked: Vec<(bool, usize, usize, String, Vec<Arc<Pending>>)> = groups
+    let mut ranked: Vec<(u8, usize, usize, String, Vec<Arc<Pending>>)> = groups
         .into_values()
         .map(|g| {
             let rep = &g[0];
             let is_compute = rep.computes();
+            let priority = if prioritize_drawn {
+                let any_drawn = !is_compute
+                    && rep.base.is_none()
+                    && g.iter().any(|p| keep_drawn_pipeline(&p.key));
+                manifest_warm_priority(is_compute, any_drawn, rep.base.is_some())
+            } else {
+                u8::from(is_compute)
+            };
             let weight = pipeline_weight(rep);
             let len = g.len();
             let tie = rep.key.clone();
-            (is_compute, weight, len, tie, g)
+            (priority, weight, len, tie, g)
         })
         .collect();
     ranked.sort_unstable_by(|a, b| {
@@ -4497,7 +4644,11 @@ fn listed() {
         // size) and push into `QUEUE` IMMEDIATELY so `xiaohu-pipelines-*` and
         // urgent workers start compiling right away instead of sitting idle
         // behind a synchronous pretranslation stall.
-        let ordered: Vec<Arc<Pending>> = build_grouped_lpt_chunks(selected, LPT_GROUP_CHUNK_MAX)
+        let ordered: Vec<Arc<Pending>> = build_grouped_lpt_chunks_prioritized(
+            selected,
+            LPT_GROUP_CHUNK_MAX,
+            crate::perf_flags::pipeline_ahead(),
+        )
             .into_iter()
             .flatten()
             .collect();
@@ -4554,6 +4705,7 @@ fn listed() {
             } else {
                 warm_graphics_cap()
             };
+            let ahead_on = crate::perf_flags::pipeline_ahead();
             let lazy_compute = lazy_compute_pipelines();
             let mut early_budget = 0u64;
             let mut skip_pretranslate: HashSet<String> = HashSet::new();
@@ -4566,7 +4718,7 @@ fn listed() {
                     continue;
                 }
                 let keep_warm = if !p.computes()
-                    && (p.early || keep_drawn_pipeline(p.key()))
+                    && (p.early || keep_drawn_pipeline(p.key()) || (ahead_on && p.lasting()))
                     && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
                     && early_budget < cap
                 {
@@ -4733,11 +4885,11 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
-    if keep_world_load() {
+    if keep_world_load() || crate::perf_flags::pipeline_ahead() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (XIAOHU_KEEP_WORLD_LOAD): the world's load is over"
+            "pipelines (XIAOHU_KEEP_WORLD_LOAD / XIAOHU_PIPELINE_AHEAD): the world's load is over"
         );
     }
 }
@@ -4839,6 +4991,21 @@ impl WarmReport {
 /// say it at the first drain or at most every 30 s while a long rebuild runs.
 fn should_say_warm_start(hold: bool, made: u64, listed: bool, due: bool, drained: bool, said: bool) -> bool {
     hold && made > 0 && listed && (due || (drained && !said))
+}
+
+/// Whether the menu hold may end now. When [`start_listed_early`] kicked
+/// warmup before the title launched, wait until the title has also called
+/// [`created`] at least once so `input_given_at()` and scripted `i<t>s` inputs
+/// keep their menu-aligned timing.
+fn can_end_hold(
+    hold: bool,
+    listed_queued: bool,
+    started_early: bool,
+    title_created_first: bool,
+    empty_elapsed: Duration,
+    hold_empty: Duration,
+) -> bool {
+    hold && listed_queued && (!started_early || title_created_first) && empty_elapsed >= hold_empty
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -4961,7 +5128,14 @@ fn progress() {
                 } else {
                     HOLD_EMPTY
                 };
-                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= hold_empty {
+                if can_end_hold(
+                    hold,
+                    LISTED_QUEUED.load(Ordering::Acquire),
+                    LISTED_EARLY.load(Ordering::Acquire),
+                    TITLE_CREATED_FIRST.load(Ordering::Acquire),
+                    since.elapsed(),
+                    hold_empty,
+                ) {
                     end_hold();
                     {
                         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5148,6 +5322,7 @@ fn run_with_frame_budget(
 
 fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = xiaohu_tracy::zone!("pipeline: wait in the frame's budget");
+    let _hitch_wait = super::hitch_detail::enter_draw_wait();
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -5242,6 +5417,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
         }
     };
     let _zone = xiaohu_tracy::zone!("pipeline: budgeted worker wait");
+    let _hitch_wait = super::hitch_detail::enter_draw_wait();
     let started = Instant::now();
     until_made(p, left);
     let elapsed = started.elapsed();
@@ -6200,7 +6376,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn is_pipeline_worker() -> bool {
+pub(super) fn is_pipeline_worker() -> bool {
     IS_PIPELINE_WORKER.try_with(std::cell::Cell::get).unwrap_or(false)
 }
 
@@ -6338,6 +6514,7 @@ fn say_drained() {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_warm_graphics = KEPT_WARM_GRAPHICS.load(Ordering::Relaxed),
+            in_play_ahead_kept = IN_PLAY_AHEAD_KEPT.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -10726,5 +10903,68 @@ mod lru_tests {
             std::mem::offset_of!(Pending, made_ptr),
             std::mem::size_of::<Pending>(),
         );
+    }
+
+    #[test]
+    fn pipeline_ahead_hold_release_waits_for_title_first_create_only_when_early() {
+        let need = Duration::from_millis(500);
+        // Default (not early): releases as soon as listed and empty for `need`.
+        assert!(can_end_hold(true, true, false, false, need, need));
+        assert!(!can_end_hold(true, true, false, false, Duration::from_millis(499), need));
+        assert!(!can_end_hold(true, false, false, true, need, need));
+        assert!(!can_end_hold(false, true, false, true, need, need));
+
+        // Early manifest warmup: waits for the title's first pipeline creation
+        // so `input_given_at()` stays aligned with menu boot.
+        assert!(!can_end_hold(true, true, true, false, Duration::from_secs(5), need));
+        assert!(can_end_hold(true, true, true, true, need, need));
+        assert!(!can_end_hold(true, true, true, true, Duration::from_millis(100), need));
+    }
+
+    #[test]
+    fn pipeline_ahead_manifest_priority_orders_compute_then_drawn_then_common_then_quad() {
+        assert_eq!(manifest_warm_priority(true, false, false), 3);
+        assert_eq!(manifest_warm_priority(true, true, false), 3);
+        assert_eq!(manifest_warm_priority(false, true, false), 2);
+        assert_eq!(manifest_warm_priority(false, false, false), 1);
+        assert_eq!(manifest_warm_priority(false, false, true), 0);
+        assert_eq!(manifest_warm_priority(false, true, true), 0);
+
+        let cs = super::super::shader("compute", &vec![0x11u8; 64]);
+        let vs = super::super::shader("vertex", &vec![0x22u8; 128]);
+        let ps = super::super::shader("pixel", &vec![0x33u8; 256]);
+        let p_compute = Arc::new(Pending::new_described(vec![cs], None, ""));
+        let p_gfx = Arc::new(Pending::new_described(vec![vs, ps], None, "gfx"));
+        let p_quad = Arc::new(Pending::quad_of(&p_gfx));
+
+        let chunks = build_grouped_lpt_chunks_prioritized(
+            vec![p_quad.clone(), p_gfx.clone(), p_compute.clone()],
+            4,
+            true,
+        );
+        let keys: Vec<&str> = chunks.iter().flatten().map(|p| p.key()).collect();
+        assert_eq!(keys, vec![p_compute.key(), p_gfx.key(), p_quad.key()]);
+    }
+
+    #[test]
+    fn pipeline_ahead_in_play_budget_respects_cap_and_commit_guard() {
+        assert!(in_play_ahead_may_mark(0, false));
+        assert!(in_play_ahead_may_mark(IN_PLAY_AHEAD_MAX - 1, false));
+        assert!(!in_play_ahead_may_mark(IN_PLAY_AHEAD_MAX, false));
+        assert!(!in_play_ahead_may_mark(0, true));
+        // Ahead-marked pipelines re-enter the worker queue even if previously disk-warmed.
+        assert!(queue_skips_warmed(true, false));
+        assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn pipeline_ahead_pending_keeps_hot_cache_line_layout() {
+        assert!(std::mem::offset_of!(Pending, asked) < 64);
+        assert!(std::mem::offset_of!(Pending, made_ptr) < 64);
+        assert!(std::mem::offset_of!(Pending, last_used_frame) < 64);
+        let base = Arc::new(Pending::new_described(Vec::new(), None, "ahead-layout"));
+        assert!(!base.ahead.load(Ordering::Relaxed));
+        let quad = Pending::quad_of(&base);
+        assert!(!quad.ahead.load(Ordering::Relaxed));
     }
 }

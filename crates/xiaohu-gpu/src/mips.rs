@@ -1141,6 +1141,7 @@ pub fn landed(into: Destination, ok: bool) {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             if should_tex_ahead(crate::perf_flags::tex_ahead(), d.upload.is_some()) {
+                let _bg = crate::hitch::bg_alloc_scope();
                 let t0 = std::time::Instant::now();
                 let (_, created) = hosted.texture_making(Maker::Thread);
                 if created {
@@ -2370,10 +2371,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
+    let mut has_upload = false;
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            has_upload = d.upload.is_some();
             let layout = shape.layout();
             let slices = if layout.desc.dimension == xiaohu_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2429,6 +2432,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         handle
     });
     if handle != HANDLE {
+        if has_upload
+            && !crate::perf_flags::loaded_tex_ahead()
+            && crate::perf_flags::alloc_off_frame()
+            && let Some(hosted) = &hosted
+        {
+            crate::alloc_bg::enqueue_texture(Arc::downgrade(hosted));
+        }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle

@@ -89,7 +89,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -490,6 +490,7 @@ fn lower_budget() {
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
+    drain_decommits();
     let pages = (len / PAGE) as u32;
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
@@ -693,7 +694,159 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+/// Maximum bytes of freed arena blocks queued for background
+/// `VirtualFree(MEM_DECOMMIT)` when `XIAOHU_ASYNC_PAGING=1`, bounding extra
+/// temporary RAM commit strictly to 64 MiB.
+const MAX_PENDING_DECOMMIT_BYTES: u64 = 64 << 20;
+
+static NEXT_STATE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static PENDING_DECOMMIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct DecommitReq {
+    epoch: u64,
+    base: usize,
+    page: u32,
+    order: usize,
+    committed: u32,
+}
+
+struct DecommitQueue {
+    pending: Vec<DecommitReq>,
+    pending_bytes: u64,
+    in_flight: usize,
+}
+
+struct DecommitWorker {
+    queue: Mutex<DecommitQueue>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+static DECOMMIT_WORKER: OnceLock<Option<&'static DecommitWorker>> = OnceLock::new();
+
+#[inline]
+fn async_decommit_enabled() -> bool {
+    #[cfg(test)]
+    {
+        crate::perf_flags::async_paging() || tests::FORCE_ASYNC_DECOMMIT.get()
+    }
+    #[cfg(not(test))]
+    {
+        crate::perf_flags::async_paging()
+    }
+}
+
+#[inline]
+fn has_pending_decommits() -> bool {
+    PENDING_DECOMMIT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+fn decommit_worker() -> Option<&'static DecommitWorker> {
+    *DECOMMIT_WORKER.get_or_init(|| {
+        let worker: &'static DecommitWorker = Box::leak(Box::new(DecommitWorker {
+            queue: Mutex::new(DecommitQueue {
+                pending: Vec::new(),
+                pending_bytes: 0,
+                in_flight: 0,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+        }));
+        match std::thread::Builder::new()
+            .name("xiaohu-pager-decommit".to_owned())
+            .spawn(move || decommit_worker_loop(worker))
+        {
+            Ok(_) => Some(worker),
+            Err(e) => {
+                tracing::warn!(error = %e, "streamed memory: failed to spawn async decommit worker; using sync decommit");
+                None
+            }
+        }
+    })
+}
+
+fn try_enqueue_decommit(epoch: u64, base: usize, page: u32, order: usize, committed: u32) -> bool {
+    if !async_decommit_enabled() || committed == 0 {
+        return false;
+    }
+    let bytes = u64::from(committed) * PAGE as u64;
+    let Some(worker) = decommit_worker() else {
+        return false;
+    };
+    let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if q.pending_bytes.saturating_add(bytes) > MAX_PENDING_DECOMMIT_BYTES {
+        return false;
+    }
+    q.pending.push(DecommitReq { epoch, base, page, order, committed });
+    q.pending_bytes += bytes;
+    PENDING_DECOMMIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    worker.wake.notify_one();
+    true
+}
+
+/// Waits until all queued and in-flight background decommits have returned
+/// their blocks to `STATE.buddy`. Must NEVER be called while holding `STATE`.
+fn drain_decommits() {
+    if !has_pending_decommits() {
+        return;
+    }
+    let Some(Some(worker)) = DECOMMIT_WORKER.get() else {
+        return;
+    };
+    let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !q.pending.is_empty() || q.in_flight > 0 {
+        q = worker.done.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn decommit_worker_loop(worker: &'static DecommitWorker) {
+    let mut batch: Vec<DecommitReq> = Vec::new();
+    loop {
+        {
+            let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while q.pending.is_empty() {
+                q = worker.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            batch.clear();
+            std::mem::swap(&mut q.pending, &mut batch);
+            q.in_flight = batch.len();
+        }
+        let batch_len = batch.len();
+        let mut batch_bytes = 0u64;
+        for req in &batch {
+            batch_bytes += u64::from(req.committed) * PAGE as u64;
+            State::decommit_at(req.base, req.page, req.committed, true);
+        }
+        {
+            let mut g = state();
+            if let Some(st) = g.as_mut() {
+                for req in batch.drain(..) {
+                    if st.epoch == req.epoch && st.base == req.base {
+                        st.buddy.give(req.page, req.order);
+                    }
+                }
+            } else {
+                batch.clear();
+            }
+        }
+        {
+            let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.pending_bytes = q.pending_bytes.saturating_sub(batch_bytes);
+            q.in_flight = 0;
+            PENDING_DECOMMIT_COUNT.fetch_sub(batch_len, std::sync::atomic::Ordering::Release);
+            worker.done.notify_all();
+        }
+    }
+}
+
+enum TakeFail {
+    NeedDrain,
+    Refused,
+}
+
 struct State {
+    epoch: u64,
     base: usize,
     pages: u32,
     buddy: Buddy,
@@ -741,6 +894,7 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         State {
+            epoch: NEXT_STATE_EPOCH.fetch_add(1, Relaxed),
             base,
             pages,
             buddy: Buddy::new(pages),
@@ -787,7 +941,7 @@ impl State {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
-        } else {
+        } else if !try_enqueue_decommit(self.epoch, self.base, page, order, committed) {
             self.decommit(page, committed);
             self.buddy.give(page, order);
         }
@@ -796,13 +950,16 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
+        let epoch = self.epoch;
         let (resting, buddy) = (&mut self.resting, &mut self.buddy);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
+                if !try_enqueue_decommit(epoch, base, page, order, committed) {
+                    Self::decommit_at(base, page, committed, false);
+                    buddy.give(page, order);
+                }
             },
         );
     }
@@ -815,7 +972,7 @@ impl State {
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
-        let _hitch = crate::hitch::Kind::Paging.enter();
+        let _hitch = crate::hitch::PagingSub::Commit.enter();
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
@@ -837,17 +994,21 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
+        Self::decommit_at(self.base, page, pages, false);
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    fn decommit_at(base: usize, page: u32, pages: u32, background: bool) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = xiaohu_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
-        let _hitch = crate::hitch::Kind::Paging.enter();
+        let _hitch = if background {
+            crate::hitch::PagingSub::DecommitBg.enter()
+        } else {
+            crate::hitch::PagingSub::Decommit.enter()
+        };
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -865,22 +1026,25 @@ impl State {
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
     /// (a multiple of 64 KiB).
-    fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+    fn block_or_drain(&mut self, bytes: u64, kind: Kind, allow_drain: bool) -> Result<usize, TakeFail> {
         let order = order_for(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
+            if allow_drain && has_pending_decommits() {
+                return Err(TakeFail::NeedDrain);
+            }
             refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
+            return Err(TakeFail::Refused);
         };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
         if !self.commit(page, committed) {
             self.buddy.give(page, order);
             refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
+            return Err(TakeFail::Refused);
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
-        Some(self.address(page))
+        Ok(self.address(page))
     }
 
     /// Gives back the block at `address` that was handed out as `kind` for
@@ -937,7 +1101,14 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, budget: u64) -> Option<usize> {
+    fn slots_or_drain(
+        &mut self,
+        t: &Locked,
+        n: u32,
+        gpu: bool,
+        budget: u64,
+        allow_drain: bool,
+    ) -> Result<usize, TakeFail> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -947,29 +1118,32 @@ impl State {
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
+                return Ok(self.address(page) + slot as usize * SLOT);
             }
         }
         let asked = u64::from(n) * SLOT as u64;
         if t.used() >= budget {
             refuse(REFUSED_BUDGET, asked);
-            return None;
+            return Err(TakeFail::Refused);
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
+            if allow_drain && has_pending_decommits() {
+                return Err(TakeFail::NeedDrain);
+            }
             refuse(REFUSED_ROOM, asked);
-            return None;
+            return Err(TakeFail::Refused);
         };
         if !self.commit(page, 1) {
             self.buddy.give(page, 0);
             refuse(REFUSED_ROOM, asked);
-            return None;
+            return Err(TakeFail::Refused);
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
-        Some(self.address(page))
+        Ok(self.address(page))
     }
 
     /// Gives back `n` slots from `address` (the title's
@@ -1087,18 +1261,36 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     }
     let mut g = state();
-    let Some(st) = g.as_mut() else {
+    if g.is_none() {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
-    };
+    }
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
-        let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu, budget)
-        } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+        let at = {
+            let Some(st) = g.as_mut() else { break };
+            let res = if s < BIG {
+                st.slots_or_drain(&t, slots_for(s), gpu, budget, true)
+            } else {
+                st.block_or_drain(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu }, true)
+            };
+            match res {
+                Ok(at) => Some(at),
+                Err(TakeFail::NeedDrain) => {
+                    drop(g);
+                    drain_decommits();
+                    g = state();
+                    let Some(st) = g.as_mut() else { break };
+                    if s < BIG {
+                        st.slots_or_drain(&t, slots_for(s), gpu, budget, false).ok()
+                    } else {
+                        st.block_or_drain(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu }, false).ok()
+                    }
+                }
+                Err(TakeFail::Refused) => None,
+            }
         };
         let Some(at) = at else { break };
         // SAFETY: as above.
@@ -1108,15 +1300,17 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if done < count {
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
-        for i in (0..done).rev() {
-            let s = size(i);
-            // SAFETY: as above.
-            let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
-            if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
-            } else {
-                let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+        if let Some(st) = g.as_mut() {
+            for i in (0..done).rev() {
+                let s = size(i);
+                // SAFETY: as above.
+                let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
+                if s < BIG {
+                    st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                } else {
+                    let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
+                    let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                }
             }
         }
         add(REFUSED_MAPS, 1);
@@ -2094,5 +2288,92 @@ mod tests {
             g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
             Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
         );
+    }
+
+    thread_local! {
+        /// [sync_decommit_enabled] override for this test thread (default false).
+        pub(super) static FORCE_ASYNC_DECOMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    static T_USED: AtomicU64 = AtomicU64::new(0);
+    static T_BUDGET: AtomicU64 = AtomicU64::new(0);
+    static T_STARVED: AtomicU8 = AtomicU8::new(0);
+    static T_PEAK: AtomicU64 = AtomicU64::new(0);
+    static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn title_of_statics(used: u64, budget: u64) -> std::sync::MutexGuard<'static, ()> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        extern "system" fn nothing(_: usize) {}
+        let _ = TITLE.set(Title {
+            lock: 0,
+            lock_fn: nothing as *const () as usize,
+            unlock_fn: nothing as *const () as usize,
+            used: T_USED.as_ptr() as usize,
+            budget: T_BUDGET.as_ptr() as usize,
+            starved: T_STARVED.as_ptr() as usize,
+            peak: T_PEAK.as_ptr() as usize,
+            categories: T_CATEGORIES.as_ptr() as usize,
+        });
+        T_USED.store(used, Relaxed);
+        T_BUDGET.store(budget, Relaxed);
+        T_STARVED.store(0, Relaxed);
+        LOCAL_EXCESS.store(0, Relaxed);
+        FORCE_ASYNC_DECOMMIT.set(false);
+        serial
+    }
+
+    fn map_of(sizes: &[u64]) -> Vec<u8> {
+        map_of_kinds(sizes, &[])
+    }
+
+    fn map_of_kinds(virtuals: &[u64], physicals: &[u64]) -> Vec<u8> {
+        let sizes: Vec<u64> = virtuals.iter().chain(physicals).copied().collect();
+        let mut map = vec![0u8; 16 + 24 * sizes.len()];
+        map[0] = virtuals.len() as u8;
+        map[1] = physicals.len() as u8;
+        for (i, size) in sizes.iter().enumerate() {
+            map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        map
+    }
+
+    #[test]
+    fn async_decommit_returns_blocks_and_drains_on_full_arena() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let page = PAGE as u64;
+        let _serial = title_of_statics(0, 16 * page);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 4));
+        FORCE_ASYNC_DECOMMIT.set(true);
+
+        let committed_before = COMMITTED.load(Relaxed);
+        let decommits_before = FRAME[DECOMMITS].load(Relaxed);
+
+        // Fill the entire 4-page arena, free it asynchronously, then immediately
+        // re-allocate all 4 pages (exercising NeedDrain recovery without false refusal).
+        for _ in 0..8 {
+            let mut map = map_of_kinds(&[2 * page], &[2 * page]);
+            assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+            assert_eq!(T_USED.load(Relaxed), 4 * page);
+            unsafe { free_map(map.as_mut_ptr()) };
+            assert_eq!(T_USED.load(Relaxed), 0);
+        }
+
+        // Also test small-page async decommit + drain.
+        let mut small = map_of(&[4096]);
+        assert!(unsafe { alloc_map(small.as_mut_ptr()) });
+        unsafe { free_map(small.as_mut_ptr()) };
+
+        drain_decommits();
+        assert!(!has_pending_decommits());
+        assert_eq!(COMMITTED.load(Relaxed), committed_before);
+        assert!(FRAME[DECOMMITS].load(Relaxed) >= decommits_before + 17);
+        assert!(state().as_ref().is_some_and(|s| s.counted == 0 && s.blocks.is_empty() && s.small.is_empty()));
+
+        FORCE_ASYNC_DECOMMIT.set(false);
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }

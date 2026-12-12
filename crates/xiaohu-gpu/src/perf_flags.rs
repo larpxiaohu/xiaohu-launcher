@@ -119,6 +119,70 @@ pub(crate) fn block_layout_compare() -> bool {
     BLOCK_LAYOUT_COMPARE.get().copied().unwrap_or(false)
 }
 
+static ASYNC_PAGING: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ASYNC_PAGING` once at startup (default OFF).
+///
+/// When enabled, moves WDDM `SetResidencyPriority` hints to a batched
+/// background residency thread, moves streamed-arena `VirtualFree(MEM_DECOMMIT)`
+/// off the pager lock onto a bounded background decommit thread, and moves
+/// per-frame DXGI/commit budget polling (`cardmem::look`) off the frame path.
+pub fn init_async_paging() {
+    env_bool_default_off(
+        &ASYNC_PAGING,
+        "XIAOHU_ASYNC_PAGING",
+        "move residency priorities, arena decommits, and budget checks off the frame path",
+    );
+}
+
+#[inline]
+pub fn async_paging() -> bool {
+    ASYNC_PAGING.get().copied().unwrap_or(false)
+}
+static FENCE_WAKE_DIRECT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_FENCE_WAKE_DIRECT` on the startup thread (default OFF).
+///
+/// When enabled, every fence publication (including bottom-of-pipe writes into
+/// a fence's GPU address) wakes `WaitOnAddress`, `Condvar`, and event waiters
+/// directly with `SeqCst` ordering, the title fence wait hook stops relying on
+/// its 25 ms safety timeout and counts missed wakes, and targeted null-event
+/// fence waits see signals already in hand on the relay thread instead of
+/// draining unrelated flights.
+pub fn init_fence_wake_direct() {
+    env_bool_default_off(
+        &FENCE_WAKE_DIRECT,
+        "XIAOHU_FENCE_WAKE_DIRECT",
+        "direct fence signal wakes, in-hand targeted wait, and missed-wake counting",
+    );
+}
+
+#[inline]
+pub fn fence_wake_direct() -> bool {
+    FENCE_WAKE_DIRECT.get().copied().unwrap_or(false)
+}
+static PIPELINE_AHEAD: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_PIPELINE_AHEAD` on the startup thread (default OFF).
+///
+/// When enabled, starts saved-manifest warmup right after host device and
+/// render-phase hook setup (before DLSS init and title boot), prioritizes
+/// previously-drawn manifest entries for warm residency, builds world-load and
+/// newly created/bound in-play pipelines on worker threads ahead of first draw,
+/// warms worker-built mesh pipelines off the frame thread, and parallelizes
+/// cold two-stage shader translation. Never skips or alters any draw.
+pub fn init_pipeline_ahead() {
+    env_bool_default_off(
+        &PIPELINE_AHEAD,
+        "XIAOHU_PIPELINE_AHEAD",
+        "warm manifest pipelines early, build ahead on workers, and pre-warm mesh binds",
+    );
+}
+
+#[inline]
+pub fn pipeline_ahead() -> bool {
+    PIPELINE_AHEAD.get().copied().unwrap_or(false)
+}
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
 mod startup_test;
@@ -177,6 +241,22 @@ fn block_layout_compare_startup_thread() {
     );
 }
 
+#[test]
+fn async_paging_startup_thread() {
+    startup_test::check("XIAOHU_ASYNC_PAGING", init_async_paging, async_paging);
+}
+#[test]
+fn fence_wake_direct_startup_thread() {
+    startup_test::check(
+        "XIAOHU_FENCE_WAKE_DIRECT",
+        init_fence_wake_direct,
+        fence_wake_direct,
+    );
+}
+#[test]
+fn pipeline_ahead_startup_thread() {
+    startup_test::check("XIAOHU_PIPELINE_AHEAD", init_pipeline_ahead, pipeline_ahead);
+}
 /// Where a tri-state CPU fast-path switch got its effective value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuSwitchSource {
@@ -608,6 +688,16 @@ pub(crate) fn heap_pass_bound_watch() -> bool {
 pub(crate) fn heap_pass_sources() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool_default_off(&ON, "XIAOHU_HEAP_PASS_SOURCES", "report sources of slow heap passes")
+}
+
+#[inline]
+pub fn heap_pass_preresolve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_HEAP_PASS_PRERESOLVE",
+        "pre-resolve heap buffer views ahead on a background worker and batch freed-slot cleanup",
+    )
 }
 
 #[inline]
@@ -2451,6 +2541,18 @@ pub(crate) fn loaded_tex_ahead() -> bool {
     env_bool_default_off(&ON, "XIAOHU_LOADED_TEX_AHEAD", "prepare loaded textures at placement")
 }
 
+/// Move pool heap growth, loaded texture placement, and uploaded buffer-object
+/// creation onto background allocation workers ahead of the frame path
+/// (`XIAOHU_ALLOC_OFF_FRAME`, default off).
+pub fn alloc_off_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_ALLOC_OFF_FRAME",
+        "move heap growth, loaded textures, and buffer-object copies off the frame path",
+    )
+}
+
 /// Allocate the private streaming read buffer before locking the shared mip registry
 /// (`XIAOHU_MIP_READ_ALLOC_AHEAD`, default on; `0` turns it off).
 pub(crate) fn mip_read_alloc_ahead() -> bool {
@@ -2463,6 +2565,7 @@ pub(crate) fn log_warm_switches() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         loaded_tex_ahead();
+        alloc_off_frame();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(

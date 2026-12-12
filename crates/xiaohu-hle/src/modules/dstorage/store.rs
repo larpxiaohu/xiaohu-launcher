@@ -323,7 +323,7 @@ impl Room {
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
-    let _hitch = xiaohu_gpu::hitch_file_read();
+    let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::DstorageStore);
     while !out.is_empty() {
         match file.seek_read(out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -607,6 +607,10 @@ impl FileId {
             size: meta.file_size(),
             time: meta.last_write_time(),
         })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
     }
 }
 

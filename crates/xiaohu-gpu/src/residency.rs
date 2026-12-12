@@ -28,7 +28,7 @@
 //! Enabled by default; set `XIAOHU_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
 //! to disable for A/B testing.
 
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
@@ -163,20 +163,41 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 }
 
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+    if crate::perf_flags::async_paging() {
+        if enqueue_pageable(device, pageable, priority) {
+            return;
+        }
+    }
+    set_pageable_sync(device, pageable, priority);
+}
+
+fn set_pageable_sync(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
         return;
     };
-    let _hitch = crate::hitch::Kind::Paging.enter();
+    let _hitch = crate::hitch::PagingSub::Priority.enter();
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    record_result(result, &[priority]);
+}
+
+fn record_result(result: windows::core::Result<()>, tiers: &[Priority]) {
     match result {
         Ok(()) => {
-            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            let mut per_tier = [0u64; 3];
+            for &p in tiers {
+                per_tier[p.bucket()] += 1;
+            }
+            for (i, n) in per_tier.into_iter().enumerate() {
+                if n > 0 {
+                    COUNTS[i].fetch_add(n, Ordering::Relaxed);
+                }
+            }
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -184,12 +205,166 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
         Err(e) => {
-            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            COUNTS[3].fetch_add(tiers.len() as u64, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+                tracing::debug!(error = %e, count = tiers.len(), "residency: SetResidencyPriority failed (said once)");
             }
         }
+    }
+}
+
+/// Hard bound on queued async `SetResidencyPriority` hints so COM references
+/// and memory overhead stay strictly bounded even under extreme bursts.
+const MAX_PENDING_PRIORITIES: usize = 4096;
+
+/// Maximum objects submitted in a single batched `SetResidencyPriority` call so
+/// COM references are released promptly after each batch.
+const MAX_PRIORITY_BATCH: usize = 256;
+
+struct BoundedPriorityQueue<T> {
+    pending: Vec<(T, Priority)>,
+    cap: usize,
+    dropped: u64,
+}
+
+impl<T> BoundedPriorityQueue<T> {
+    fn new(cap: usize) -> Self {
+        Self { pending: Vec::new(), cap, dropped: 0 }
+    }
+
+    /// Pushes `(item, priority)` without blocking. When full, `Low` hints are
+    /// dropped and higher-tier hints displace a queued `Low` hint if present.
+    fn push(&mut self, item: T, priority: Priority) -> bool {
+        if self.pending.len() < self.cap {
+            self.pending.push((item, priority));
+            return true;
+        }
+        if priority != Priority::Low
+            && let Some(pos) = self.pending.iter().rposition(|(_, p)| *p == Priority::Low)
+        {
+            self.pending[pos] = (item, priority);
+            self.dropped += 1;
+            if self.dropped == 1 {
+                tracing::debug!(cap = self.cap, "residency: async priority queue full; displacing Low hints");
+            }
+            return true;
+        }
+        self.dropped += 1;
+        if self.dropped == 1 {
+            tracing::debug!(cap = self.cap, "residency: async priority queue full; dropping excess hints");
+        }
+        false
+    }
+
+    fn take_into(&mut self, dst: &mut Vec<(T, Priority)>) -> usize {
+        dst.clear();
+        std::mem::swap(&mut self.pending, dst);
+        dst.len()
+    }
+}
+
+struct PriorityReq {
+    device: ID3D12Device,
+    pageable: ID3D12Pageable,
+}
+
+// SAFETY: D3D12 COM device and pageable interfaces are free-threaded; the
+// worker holds live COM references across the batched `SetResidencyPriority`
+// call and drops them immediately afterward.
+unsafe impl Send for PriorityReq {}
+
+struct AsyncWorker {
+    queue: Mutex<BoundedPriorityQueue<PriorityReq>>,
+    wake: Condvar,
+}
+
+fn async_worker() -> Option<&'static AsyncWorker> {
+    static WORKER: OnceLock<Option<&'static AsyncWorker>> = OnceLock::new();
+    *WORKER.get_or_init(|| {
+        let worker: &'static AsyncWorker = Box::leak(Box::new(AsyncWorker {
+            queue: Mutex::new(BoundedPriorityQueue::new(MAX_PENDING_PRIORITIES)),
+            wake: Condvar::new(),
+        }));
+        match std::thread::Builder::new()
+            .name("xiaohu-residency".to_owned())
+            .spawn(move || residency_worker_loop(worker))
+        {
+            Ok(_) => Some(worker),
+            Err(e) => {
+                tracing::warn!(error = %e, "residency: failed to spawn async residency worker; falling back to sync");
+                None
+            }
+        }
+    })
+}
+
+fn enqueue_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
+    let Some(worker) = async_worker() else {
+        return false;
+    };
+    let req = PriorityReq { device: device.clone(), pageable: pageable.clone() };
+    let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if q.push(req, priority) {
+        worker.wake.notify_one();
+    }
+    true
+}
+
+fn residency_worker_loop(worker: &'static AsyncWorker) {
+    let mut batch: Vec<(PriorityReq, Priority)> = Vec::new();
+    let mut objects: Vec<Option<ID3D12Pageable>> = Vec::new();
+    let mut priorities: Vec<D3D12_RESIDENCY_PRIORITY> = Vec::new();
+    let mut tiers: Vec<Priority> = Vec::new();
+    loop {
+        {
+            let mut q = worker.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while q.pending.is_empty() {
+                q = worker.wake.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            q.take_into(&mut batch);
+        }
+        if !SUPPORTED.load(Ordering::Relaxed) {
+            batch.clear();
+            continue;
+        }
+        batch.sort_by_key(|(req, _)| req.device.as_raw() as usize);
+        for group in batch.chunk_by(|a, b| a.0.device.as_raw() == b.0.device.as_raw()) {
+            let Ok(device1) = group[0].0.device.cast::<ID3D12Device1>() else {
+                if SUPPORTED.swap(false, Ordering::Relaxed) {
+                    tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+                }
+                break;
+            };
+            for chunk in group.chunks(MAX_PRIORITY_BATCH) {
+                if !SUPPORTED.load(Ordering::Relaxed) {
+                    break;
+                }
+                objects.clear();
+                priorities.clear();
+                tiers.clear();
+                for (req, prio) in chunk {
+                    objects.push(Some(req.pageable.clone()));
+                    priorities.push(prio.raw());
+                    tiers.push(*prio);
+                }
+                let result = {
+                    let _hitch = crate::hitch::PagingSub::PriorityBg.enter();
+                    // SAFETY: `objects` and `priorities` have identical length `n` and hold live COM refs.
+                    unsafe {
+                        device1.SetResidencyPriority(
+                            objects.len() as u32,
+                            objects.as_ptr(),
+                            priorities.as_ptr(),
+                        )
+                    }
+                };
+                objects.clear();
+                record_result(result, &tiers);
+            }
+        }
+        // Drop all COM references immediately so no VRAM is kept pinned.
+        batch.clear();
     }
 }
 
@@ -219,7 +394,39 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{BoundedPriorityQueue, Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+
+    #[test]
+    fn bounded_priority_queue_drops_low_and_displaces_low_for_higher_tiers() {
+        let mut q = BoundedPriorityQueue::new(3);
+        assert!(q.push(1u32, Priority::Low));
+        assert!(q.push(2u32, Priority::Elevated));
+        assert!(q.push(3u32, Priority::Low));
+        // Full: another Low hint is dropped without displacing anything.
+        assert!(!q.push(4u32, Priority::Low));
+        assert_eq!(q.dropped, 1);
+        // Full: a Critical hint displaces the last queued Low hint.
+        assert!(q.push(5u32, Priority::Critical));
+        assert_eq!(q.dropped, 2);
+        // Full: an Elevated hint displaces the remaining Low hint.
+        assert!(q.push(6u32, Priority::Elevated));
+        assert_eq!(q.dropped, 3);
+        // Full with no Low hints left: new Critical hint does not grow past cap.
+        assert!(!q.push(7u32, Priority::Critical));
+        assert_eq!(q.dropped, 4);
+
+        let mut drained = Vec::new();
+        assert_eq!(q.take_into(&mut drained), 3);
+        assert!(q.pending.is_empty());
+        assert_eq!(
+            drained,
+            vec![
+                (6, Priority::Elevated),
+                (2, Priority::Elevated),
+                (5, Priority::Critical),
+            ]
+        );
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {

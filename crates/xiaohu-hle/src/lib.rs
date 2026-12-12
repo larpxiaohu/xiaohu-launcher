@@ -95,7 +95,14 @@ pub use xiaohu_gpu::descriptor::translate_as_host;
 pub use xiaohu_gpu::antilag2;
 pub use xiaohu_gpu::reflex;
 pub use xiaohu_gpu::xell;
-pub use xiaohu_gpu::{fence::wait_on_address, opt_fence_wait};
+pub use xiaohu_gpu::{
+    fence::{
+        AddressWaiterGuard, has_wait_on_address,
+        register_address_waiter as register_fence_address_waiter, wait_on_address,
+        write_wakes as fence_write_wakes,
+    },
+    fence_wake_direct, hitch_fence_wait, opt_fence_wait,
+};
 pub use modules::xmem::alias_pool_pages;
 pub use xiaohu_gpu::title_wc_heap;
 pub use xiaohu_gpu::wcdemand;
@@ -185,5 +192,75 @@ mod hook_return_lost_tests {
             "{text}"
         );
         assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
+    }
+}
+
+#[cfg(test)]
+mod hitch_all_switches_tests {
+    #[test]
+    fn hitch_switch_defaults() {
+        const CHILD: &str = "XIAOHU_TEST_HITCH_ALL_DEFAULTS";
+        const SWITCHES: [&str; 6] = [
+            "XIAOHU_ALLOC_OFF_FRAME",
+            "XIAOHU_HEAP_PASS_PRERESOLVE",
+            "XIAOHU_FILE_READ_FAST",
+            "XIAOHU_ASYNC_PAGING",
+            "XIAOHU_FENCE_WAKE_DIRECT",
+            "XIAOHU_PIPELINE_AHEAD",
+        ];
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test]).env(CHILD, "1");
+            for var in SWITCHES {
+                child.env_remove(var);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "child process verifying the hitch switch defaults failed"
+            );
+            return;
+        }
+
+        for var in SWITCHES {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} should be unset in default-off verification child"
+            );
+        }
+
+        // Fresh process: XIAOHU_FILE_READ_FAST is on by default, the other five stay off.
+        assert!(
+            !xiaohu_gpu::alloc_off_frame(),
+            "XIAOHU_ALLOC_OFF_FRAME must resolve off by default"
+        );
+        assert!(
+            !xiaohu_gpu::heap_pass_preresolve(),
+            "XIAOHU_HEAP_PASS_PRERESOLVE must resolve off by default"
+        );
+        assert!(
+            crate::modules::files::init_file_read_fast(),
+            "XIAOHU_FILE_READ_FAST must resolve ON by default (3.2.3)"
+        );
+        assert!(
+            crate::modules::files::file_read_fast(),
+            "XIAOHU_FILE_READ_FAST must stay ON by default (3.2.3)"
+        );
+        xiaohu_gpu::init_async_paging();
+        assert!(
+            !xiaohu_gpu::async_paging(),
+            "XIAOHU_ASYNC_PAGING must resolve off by default"
+        );
+        xiaohu_gpu::init_fence_wake_direct();
+        assert!(
+            !xiaohu_gpu::fence_wake_direct(),
+            "XIAOHU_FENCE_WAKE_DIRECT must resolve off by default"
+        );
+        xiaohu_gpu::init_pipeline_ahead();
+        assert!(
+            !xiaohu_gpu::pipeline_ahead(),
+            "XIAOHU_PIPELINE_AHEAD must resolve off by default"
+        );
     }
 }

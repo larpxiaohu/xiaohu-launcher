@@ -7829,6 +7829,11 @@ struct Line {
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// With [`late`]: the title fence signals currently being landed by
+    /// `relay_land` (taken out of `line`, not published yet), so
+    /// [`signal_pending_direct`] does not mistake an in-hand signal for an
+    /// absent one and drain unrelated flights.
+    in_hand_signals: Vec<(usize, u64)>,
 }
 
 // Bottom-of-pipe writes still in flight or being landed (labels, fence
@@ -7851,6 +7856,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    in_hand_signals: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -9033,6 +9039,33 @@ pub(crate) fn signal_pending(fence: usize, wanted: u64) -> bool {
     })
 }
 
+fn line_has_pending_signal(line: &Line, fence: usize, value_addr: usize, wanted: u64) -> bool {
+    line.in_hand_signals
+        .iter()
+        .any(|&(address, value)| address == fence && value >= wanted)
+        || line.in_hand.iter().any(|&(at, what, bytes)| {
+            at == value_addr
+                && bytes == 8
+                && matches!(what, crate::queue::Written::Value(value) if value >= wanted)
+        })
+        || line.line.iter().any(|item| match item {
+            Late::Signal(address, value) => *address == fence && *value >= wanted,
+            Late::Write(at, what, bytes, _) => {
+                *at == value_addr
+                    && *bytes == 8
+                    && matches!(what, crate::queue::Written::Value(value) if *value >= wanted)
+            }
+            Late::Run(_) => false,
+        })
+}
+
+/// Like [`signal_pending`], but also checks signals currently being landed in
+/// `relay_land` (`in_hand_signals`) and queued/in-hand 64-bit bottom-of-pipe
+/// writes targeting `value_addr` (`XIAOHU_FENCE_WAKE_DIRECT`).
+pub(crate) fn signal_pending_direct(fence: usize, value_addr: usize, wanted: u64) -> bool {
+    line_has_pending_signal(&line(), fence, value_addr, wanted)
+}
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -9278,6 +9311,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
+    let _hitch = crate::hitch::Kind::RelayWait.enter();
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -9373,6 +9407,11 @@ fn relay_worker() {
                         Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
                         _ => None,
                     }));
+                    line.in_hand_signals.clear();
+                    line.in_hand_signals.extend(items_buf.iter().filter_map(|l| match l {
+                        Late::Signal(fence, value) => Some((*fence, *value)),
+                        _ => None,
+                    }));
                     break Ok(observed);
                 } else {
                     let fences: Vec<Option<(usize, u64)>> = line
@@ -9400,6 +9439,13 @@ fn relay_worker() {
                             _ => None,
                         })
                         .collect();
+                    line.in_hand_signals = items_buf
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Signal(fence, value) => Some((*fence, *value)),
+                            _ => None,
+                        })
+                        .collect();
                     break Ok(observed);
                 }
             }
@@ -9408,7 +9454,7 @@ fn relay_worker() {
             Ok(observed) => host.relay_land(&mut items_buf, &mut fetch, observed),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                if recheck {
+                if recheck || crate::perf_flags::fence_wake_direct() {
                     // The head flight may finish after the scan releases the line lock.
                     // Preserve the existing error path on the device-removal sentinel.
                     let completed = unsafe { host.fences[queue].GetCompletedValue() };
@@ -12439,6 +12485,7 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                in_hand_signals,
                 ..
             } = &mut *line;
             if !landed.is_empty() {
@@ -12448,6 +12495,7 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
+            in_hand_signals.clear();
             // What is still in the air, from the flights that are.
             written.clear();
             by_copy.clear();
@@ -23918,7 +23966,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            let _hitch = crate::hitch::Kind::Allocation.enter();
+            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommit);
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -24063,7 +24111,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            let _hitch = crate::hitch::Kind::Allocation.enter();
+            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommit);
             let created = match kind {
                 Kind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
@@ -24208,7 +24256,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            let _hitch = crate::hitch::Kind::Allocation.enter();
+            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommit);
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -24384,7 +24432,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        let _hitch = crate::hitch::Kind::Allocation.enter();
+        let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommit);
         let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
         // SAFETY: plain creation in a live heap.
         let made =
@@ -28079,6 +28127,38 @@ mod fault_address_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fence_wake_direct_signal_pending_sees_in_hand_signals_and_writes() {
+        let mut line = Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            in_hand_signals: vec![(0x1000, 10)],
+        };
+        // Signal already drained from `line.line` into `in_hand_signals`:
+        // `line_has_pending_signal` must still report it pending so
+        // `SetEventOnCompletion(NULL)` does not drain unrelated flights.
+        assert!(line_has_pending_signal(&line, 0x1000, 0x1018, 10));
+        assert!(line_has_pending_signal(&line, 0x1000, 0x1018, 9));
+        assert!(!line_has_pending_signal(&line, 0x1000, 0x1018, 11));
+        assert!(!line_has_pending_signal(&line, 0x2000, 0x2018, 10));
+
+        // Queued and in-hand 64-bit bottom-of-pipe writes into fence value memory.
+        line.in_hand_signals.clear();
+        line.in_hand.push((0x3018, crate::queue::Written::Value(25), 8));
+        line.line
+            .push(Late::Write(0x4018, crate::queue::Written::Value(30), 8, 5));
+        assert!(line_has_pending_signal(&line, 0x3000, 0x3018, 25));
+        assert!(!line_has_pending_signal(&line, 0x3000, 0x3018, 26));
+        assert!(line_has_pending_signal(&line, 0x4000, 0x4018, 30));
+        assert!(!line_has_pending_signal(&line, 0x4000, 0x4018, 31));
     }
 
     #[test]

@@ -1185,11 +1185,31 @@ impl Written {
             Written::Own(_) | Written::Add(_) => return,
         };
         // SAFETY: the title names writable GPU memory (unified with ours).
-        unsafe {
-            if bytes == 4 {
-                at.cast::<u32>().write_unaligned(value as u32);
-            } else {
-                at.cast::<u64>().write_unaligned(value);
+        if crate::perf_flags::fence_wake_direct() {
+            unsafe {
+                if bytes == 8 && (at as usize) & 7 == 0 {
+                    (&*at.cast::<std::sync::atomic::AtomicU64>())
+                        .store(value, std::sync::atomic::Ordering::SeqCst);
+                } else if bytes == 4 && (at as usize) & 3 == 0 {
+                    (&*at.cast::<std::sync::atomic::AtomicU32>())
+                        .store(value as u32, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    if bytes == 4 {
+                        at.cast::<u32>().write_unaligned(value as u32);
+                    } else {
+                        at.cast::<u64>().write_unaligned(value);
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            crate::fence::notify_memory_write(at as usize, bytes);
+        } else {
+            unsafe {
+                if bytes == 4 {
+                    at.cast::<u32>().write_unaligned(value as u32);
+                } else {
+                    at.cast::<u64>().write_unaligned(value);
+                }
             }
         }
         // Into a live piece's system copy: the piece does not see it

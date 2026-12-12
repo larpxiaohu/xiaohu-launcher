@@ -146,12 +146,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return E_INVALIDARG;
     }
     let own_handles = own_handles_enabled();
+    let fast_read = super::files::file_read_fast();
     let flags = if own_handles {
         // Synchronous buffered handle: each worker reopens its own synchronous
         // file object (`ReOpenFile`) on drives without a seek penalty so cache
         // hits stay on NTFS Fast I/O with no `FILE_OBJECT` lock contention,
         // while drives that seek (or unknown) read one at a time.
         0
+    } else if fast_read {
+        // Opt-in (`XIAOHU_FILE_READ_FAST=1`): keep concurrent overlapped I/O
+        // while dropping `FILE_FLAG_RANDOM_ACCESS` so Windows Cache Manager
+        // read-ahead accelerates clustered archive streaming.
+        FILE_FLAG_OVERLAPPED
     } else {
         // Default path (`XIAOHU_DSTORAGE_OWN_HANDLES=0` / unset): single overlapped
         // handle shared across all worker threads.
@@ -180,7 +186,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let state = if own_handles {
+    // Opened with GENERIC_READ + FILE_SHARE_READ only (no write sharing), so
+    // the file length cannot change while this handle stays open.
+    let immutable_len = id
+        .as_ref()
+        .map(store::FileId::size)
+        .or_else(|| file.metadata().ok().map(|m| m.len()));
+    let mut state = if own_handles {
         let seeks = seek_penalty(&file);
         match seeks {
             Some(false) => log_own_handles_status_once(true, seeks, "no seek penalty"),
@@ -204,6 +216,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         );
         File::new_overlapped(file, id)
     };
+    state.immutable_len = immutable_len;
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
@@ -683,11 +696,227 @@ mod buffer_pool {
     }
 }
 
+/// Coalescing limits for `XIAOHU_FILE_READ_FAST=1`.
+const COALESCE_MAX_GAP: u64 = 32 << 10;
+const COALESCE_MAX_SPAN: usize = 1 << 20;
+const COALESCE_MAX_WASTE: u64 = 128 << 10;
+
+const GROUP_UNSTARTED: u8 = 0;
+const GROUP_READING: u8 = 1;
+const GROUP_READY: u8 = 2;
+const GROUP_FALLBACK: u8 = 3;
+
+/// Total bytes currently held by live coalesced batch read buffers.
+static COALESCED_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn coalesce_budget() -> u64 {
+    if is_low_ram_host() {
+        8 << 20
+    } else {
+        16 << 20
+    }
+}
+
+fn try_reserve_coalesced_bytes(bytes: u64, budget: u64) -> bool {
+    let mut cur = COALESCED_LIVE_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > budget {
+            return false;
+        }
+        match COALESCED_LIVE_BYTES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+struct CoalescedBuf {
+    buf: buffer_pool::PooledBuf,
+    budget_held: u64,
+}
+
+impl Drop for CoalescedBuf {
+    fn drop(&mut self) {
+        if self.budget_held > 0 {
+            COALESCED_LIVE_BYTES.fetch_sub(self.budget_held, Ordering::Relaxed);
+        }
+    }
+}
+
+struct CoalescedSlice {
+    buf: Arc<CoalescedBuf>,
+    start: usize,
+    end: usize,
+}
+
+impl Deref for CoalescedSlice {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf.buf[self.start..self.end]
+    }
+}
+
+/// Shared extent read across multiple nearby requests to the same file within
+/// a single submitted DirectStorage batch segment (`XIAOHU_FILE_READ_FAST=1`).
+struct CoalescedRead {
+    offset: u64,
+    len: usize,
+    sort_cost: u64,
+    sort_id: u32,
+    state: std::sync::atomic::AtomicU8,
+    remaining: AtomicUsize,
+    inner: Mutex<Option<Arc<CoalescedBuf>>>,
+    done: Condvar,
+}
+
+impl CoalescedRead {
+    fn new(offset: u64, len: usize, members: usize, sort_cost: u64, sort_id: u32) -> Self {
+        Self {
+            offset,
+            len,
+            sort_cost,
+            sort_id,
+            state: std::sync::atomic::AtomicU8::new(GROUP_UNSTARTED),
+            remaining: AtomicUsize::new(members),
+            inner: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_reading(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GROUP_READING
+    }
+
+    /// Releases one member's interest in this group; the last member drops the
+    /// group's reference to its pooled buffer immediately.
+    fn release_member(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let dropped = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(dropped);
+        }
+    }
+
+    /// Reads the coalesced extent once (on the first worker to arrive) or waits
+    /// for the leader to publish it, returning the caller's exact sub-slice.
+    /// Returns `None` on budget saturation, I/O error, or leader panic so the
+    /// caller falls back to its individual read path.
+    fn get_slice(&self, file: &File, req_offset: u64, req_size: usize) -> Option<CoalescedSlice> {
+        self.get_slice_with_budget(file, req_offset, req_size, coalesce_budget())
+    }
+
+    fn get_slice_with_budget(
+        &self,
+        file: &File,
+        req_offset: u64,
+        req_size: usize,
+        budget: u64,
+    ) -> Option<CoalescedSlice> {
+        let rel_start = usize::try_from(req_offset.checked_sub(self.offset)?).ok()?;
+        let rel_end = rel_start.checked_add(req_size)?;
+        if rel_end > self.len {
+            return None;
+        }
+        let mut state = self.state.load(Ordering::Acquire);
+        if state == GROUP_UNSTARTED {
+            match self.state.compare_exchange(
+                GROUP_UNSTARTED,
+                GROUP_READING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if !try_reserve_coalesced_bytes(self.len as u64, budget) {
+                        let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        self.state.store(GROUP_FALLBACK, Ordering::Release);
+                        self.done.notify_all();
+                        return None;
+                    }
+                    struct LeaderGuard<'a> {
+                        group: &'a CoalescedRead,
+                        budget_held: u64,
+                        armed: bool,
+                    }
+                    impl Drop for LeaderGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let _g = self.group.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                self.group.state.store(GROUP_FALLBACK, Ordering::Release);
+                                COALESCED_LIVE_BYTES.fetch_sub(self.budget_held, Ordering::Relaxed);
+                                self.group.done.notify_all();
+                            }
+                        }
+                    }
+                    let mut guard = LeaderGuard {
+                        group: self,
+                        budget_held: self.len as u64,
+                        armed: true,
+                    };
+                    let mut buf = buffer_pool::PooledBuf::take(self.len);
+                    let res = stats::timed(Phase::Read, || {
+                        read_file_range(file, self.offset, &mut buf)
+                    });
+                    if res.is_ok() {
+                        guard.armed = false;
+                        let arc = Arc::new(CoalescedBuf {
+                            buf,
+                            budget_held: self.len as u64,
+                        });
+                        {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            *inner = Some(Arc::clone(&arc));
+                            self.state.store(GROUP_READY, Ordering::Release);
+                            self.done.notify_all();
+                        }
+                        return Some(CoalescedSlice {
+                            buf: arc,
+                            start: rel_start,
+                            end: rel_end,
+                        });
+                    }
+                    drop(guard);
+                    return None;
+                }
+                Err(actual) => state = actual,
+            }
+        }
+        if state == GROUP_FALLBACK {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while self.state.load(Ordering::Acquire) == GROUP_READING {
+            inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.state.load(Ordering::Acquire) == GROUP_READY
+            && let Some(arc) = inner.as_ref().map(Arc::clone)
+        {
+            return Some(CoalescedSlice {
+                buf: arc,
+                start: rel_start,
+                end: rel_end,
+            });
+        }
+        None
+    }
+}
+
 /// Source data for a compressed request: either borrowed directly from title
-/// memory or held in a pooled scratch buffer.
+/// memory, held in a pooled scratch buffer, or sliced out of a coalesced batch
+/// read buffer.
 enum SourceBytes {
     Borrowed(&'static [u8]),
     Pooled(buffer_pool::PooledBuf),
+    Coalesced(CoalescedSlice),
 }
 
 impl Deref for SourceBytes {
@@ -698,6 +927,7 @@ impl Deref for SourceBytes {
         match self {
             Self::Borrowed(s) => s,
             Self::Pooled(p) => p,
+            Self::Coalesced(c) => c,
         }
     }
 }
@@ -1009,6 +1239,10 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// File length cached when `open_file` opens with `GENERIC_READ` +
+    /// `FILE_SHARE_READ` only (no write sharing, so length is immutable while
+    /// open). `None` for handles constructed directly in tests.
+    immutable_len: Option<u64>,
 }
 
 impl Drop for File {
@@ -1039,6 +1273,7 @@ impl File {
             live_readers: Arc::new(AtomicUsize::new(0)),
             no_readers: AtomicBool::new(seeks != Some(false) || max_readers == 0),
             id,
+            immutable_len: None,
         }
     }
 
@@ -1052,7 +1287,15 @@ impl File {
             live_readers: Arc::new(AtomicUsize::new(0)),
             no_readers: AtomicBool::new(true),
             id,
+            immutable_len: None,
         }
+    }
+
+    fn file_len(&self, use_cached: bool) -> std::io::Result<u64> {
+        if use_cached && let Some(len) = self.immutable_len {
+            return Ok(len);
+        }
+        Ok(self.file.metadata()?.len())
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1561,6 +1804,7 @@ pub fn prewarm() {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    let _ = super::files::init_file_read_fast();
     store::open(dir);
 }
 
@@ -1622,7 +1866,7 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
             continue;
         };
         drop(lanes);
-        lanes = run_job(scheduler, job, execute, xiaohu_gpu::mips::landed);
+        lanes = run_job_with(scheduler, job, execute, xiaohu_gpu::mips::landed);
     }
 }
 
@@ -1640,15 +1884,33 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
 ///
 /// Returns the lock `finish` left held, which `work` takes its next
 /// job under.
+#[cfg(test)]
 fn run_job<'a>(
     scheduler: &'a Scheduler,
-    mut job: Job,
+    job: Job,
     execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    run_job_with(
+        scheduler,
+        job,
+        |request, into, _| execute(request, into),
+        landed,
+    )
+}
+
+fn run_job_with<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: impl FnOnce(&Request, Option<&Destination>, Option<&Arc<CoalescedRead>>) -> Result<Served, HRESULT>,
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     let wake_fast = dstorage_wake_fast();
     stats::started(job.queued);
     let mut result = execute_guarded(&job, execute);
+    // Drop our interest in any coalesced batch read immediately after `execute`
+    // (before `mips::landed`) so the shared read buffer is recycled promptly.
+    job.request.release_coalesced();
     // Source buffers have been dropped by `execute()`. Release the staging
     // budget BEFORE the landing (`xiaohu_gpu::mips::landed`) so slow texture
     // detiling / GPU upload queuing never starves concurrent DirectStorage
@@ -1699,16 +1961,18 @@ fn run_job<'a>(
 
 /// `execute` with its panic caught: the request fails
 /// ([`WORKER_PANICKED`], said here) and this worker lives to its
-/// `finish` in [`run_job`]. The request runs without the scheduler
+/// `finish` in [`run_job_with`]. The request runs without the scheduler
 /// lock held and the job is only read, so unwinding out of it leaves
 /// nothing of the scheduler's locked or borrowed. It costs nothing
 /// when the request returns: `catch_unwind` consults the unwind
 /// table only on a panic.
 fn execute_guarded(
     job: &Job,
-    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    execute: impl FnOnce(&Request, Option<&Destination>, Option<&Arc<CoalescedRead>>) -> Result<Served, HRESULT>,
 ) -> Result<Served, HRESULT> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&job.request, job.into.as_ref(), job.request.coalesced.as_ref())
+    })) {
         Ok(result) => result,
         Err(payload) => {
             tracing::error!(
@@ -1839,7 +2103,29 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = if super::files::file_read_fast()
+            && lane
+                .reads
+                .front()
+                .is_some_and(|(_, r, _, _)| r.is_coalesced_reading())
+        {
+            let seg_limit = lane.statuses.front().map_or(u64::MAX, |&(s, _)| s);
+            let pick = lane
+                .reads
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(64)
+                .take_while(|(_, (s, ..))| *s < seg_limit)
+                .find(|(_, (_, r, _, _))| !r.is_coalesced_reading() && fits(staging_bytes(r)))
+                .map(|(i, _)| i);
+            match pick {
+                Some(i) => lane.reads.remove(i)?,
+                None => lane.reads.pop_front()?,
+            }
+        } else {
+            lane.reads.pop_front()?
+        };
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1910,13 +2196,7 @@ impl Lanes {
         }
         let now = Stamp::now();
         let lpt = self.lpt;
-        let sort_segment =
-            |reads: &mut VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>, from: usize| {
-                if lpt && reads.len() - from > 1 {
-                    let slice = reads.make_contiguous();
-                    slice[from..].sort_by_key(|(_, r, _, _)| std::cmp::Reverse(read_cost(r)));
-                }
-            };
+        let coalesce = super::files::file_read_fast();
         let next_seq = &mut self.next_seq;
         let before = lane.reads.len();
         let mut from = before;
@@ -1926,18 +2206,131 @@ impl Lanes {
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
-                    sort_segment(&mut lane.reads, from);
+                    coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce);
                     from = lane.reads.len();
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
-        sort_segment(&mut lane.reads, from);
+        coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce);
         let added = lane.reads.len() - before;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
         added
+    }
+}
+
+/// Groups nearby eligible file reads within `reads[from..]` into shared
+/// [`CoalescedRead`] extents (when `coalesce` is enabled) and sorts the segment
+/// by cost (when `lpt` is enabled) while keeping members of each coalesced
+/// group adjacent in ascending file-offset order so shared buffers release
+/// promptly.
+fn coalesce_and_sort_segment(
+    reads: &mut VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    from: usize,
+    lpt: bool,
+    coalesce: bool,
+) {
+    let count = reads.len().saturating_sub(from);
+    if count <= 1 {
+        return;
+    }
+    let slice = &mut reads.make_contiguous()[from..];
+    if !coalesce {
+        if lpt {
+            slice.sort_by_key(|(_, r, _, _)| std::cmp::Reverse(read_cost(r)));
+        }
+        return;
+    }
+    let mut eligible: Vec<(usize, u64, u64, usize)> = Vec::new();
+    for (idx, (_, req, _, _)) in slice.iter().enumerate() {
+        let r = &req.request;
+        if r.options & BCPACK != 0
+            || r.source_size == 0
+            || (r.source_size as usize) > COALESCE_MAX_SPAN
+        {
+            continue;
+        }
+        let Some(file_ptr) = r.file_source() else {
+            continue;
+        };
+        // SAFETY: `QueuedRequest` holds a reference on `file_ptr`.
+        let state = &unsafe { &*file_ptr }.state;
+        let Some(file_len) = state.immutable_len else {
+            continue;
+        };
+        let Some(end) = r.offset.checked_add(u64::from(r.source_size)) else {
+            continue;
+        };
+        if end > file_len {
+            continue;
+        }
+        eligible.push((file_ptr as usize, r.offset, end, idx));
+    }
+    if eligible.len() >= 2 {
+        if lpt {
+            eligible.sort_unstable_by_key(|&(file_ptr, off, end, _)| (file_ptr, off, end));
+        }
+        let mut next_group_id: u32 = 0;
+        let mut i = 0;
+        while i < eligible.len() {
+            let (run_file, run_start, mut run_end, first_idx) = eligible[i];
+            let mut run_waste: u64 = 0;
+            let mut j = i + 1;
+            while j < eligible.len() {
+                let (file_ptr, off, end, idx) = eligible[j];
+                // When FIFO order is requested (`!lpt`), only coalesce entries
+                // that are already adjacent in FIFO order so queue order stays
+                // exact.
+                if !lpt && (idx != eligible[j - 1].3 + 1 || off < run_start) {
+                    break;
+                }
+                if file_ptr != run_file {
+                    break;
+                }
+                let gap = off.saturating_sub(run_end);
+                let new_end = run_end.max(end);
+                let new_span = new_end - run_start;
+                let new_waste = run_waste.saturating_add(gap);
+                if gap > COALESCE_MAX_GAP
+                    || new_span > COALESCE_MAX_SPAN as u64
+                    || new_waste > COALESCE_MAX_WASTE
+                {
+                    break;
+                }
+                run_end = new_end;
+                run_waste = new_waste;
+                j += 1;
+            }
+            let members = j - i;
+            if members >= 2 {
+                let span = (run_end - run_start) as usize;
+                let max_cost = eligible[i..j]
+                    .iter()
+                    .map(|&(_, _, _, idx)| read_cost(&slice[idx].1))
+                    .max()
+                    .unwrap_or_else(|| read_cost(&slice[first_idx].1));
+                let group = Arc::new(CoalescedRead::new(
+                    run_start,
+                    span,
+                    members,
+                    max_cost,
+                    next_group_id,
+                ));
+                next_group_id = next_group_id.wrapping_add(1);
+                for &(_, _, _, idx) in &eligible[i..j] {
+                    slice[idx].1.coalesced = Some(Arc::clone(&group));
+                }
+            }
+            i = j;
+        }
+    }
+    if lpt {
+        slice.sort_by_key(|(_, r, _, _)| match &r.coalesced {
+            Some(g) => (std::cmp::Reverse(g.sort_cost), g.sort_id, r.offset),
+            None => (std::cmp::Reverse(read_cost(r)), u32::MAX, r.offset),
+        });
     }
 }
 
@@ -2101,6 +2494,7 @@ impl Request {
 /// request is still queued or running.
 struct QueuedRequest {
     request: Request,
+    coalesced: Option<Arc<CoalescedRead>>,
 }
 
 impl QueuedRequest {
@@ -2108,7 +2502,21 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self {
+            request,
+            coalesced: None,
+        }
+    }
+
+    #[inline]
+    fn is_coalesced_reading(&self) -> bool {
+        self.coalesced.as_deref().is_some_and(CoalescedRead::is_reading)
+    }
+
+    fn release_coalesced(&mut self) {
+        if let Some(group) = self.coalesced.take() {
+            group.release_member();
+        }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -2123,6 +2531,7 @@ impl QueuedRequest {
 
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
+        self.release_coalesced();
         self.release_file();
     }
 }
@@ -2349,7 +2758,11 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(
+    request: &Request,
+    into: Option<&Destination>,
+    coalesced: Option<&Arc<CoalescedRead>>,
+) -> Result<Served, HRESULT> {
     let _zone = xiaohu_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -2392,10 +2805,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
         if bounce {
-            // Read into our pooled bounce buffer BEFORE opening the title
-            // destination so title pages are not opened or marked dirty while
-            // waiting on disk I/O or on failed reads.
-            let data = read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?;
+            // Read into our pooled bounce buffer (or shared coalesced extent)
+            // BEFORE opening the title destination so title pages are not
+            // opened or marked dirty while waiting on disk I/O or on failed reads.
+            let data = read_source_with_group(request, coalesced)
+                .map_err(|hr| fail(hr, "reading the plain source"))?;
             return stats::timed(Phase::Write, || {
                 into_destination(request, into, size, |out| {
                     out.copy_from_slice(&data);
@@ -2432,7 +2846,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source(request, bc, None)
                 .and_then(|source| unpack(request, bc, tables, fast_tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -2446,7 +2860,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, coalesced)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -2503,8 +2917,13 @@ fn inflate_fast_enabled() -> bool {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source(
+    request: &Request,
+    bc: u8,
+    coalesced: Option<&Arc<CoalescedRead>>,
+) -> Result<SourceBytes, HRESULT> {
+    let source = read_source_with_group(request, coalesced)
+        .map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let needed = request.intermediate_size as usize;
         if inflate_fast_enabled() {
@@ -2742,7 +3161,9 @@ fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT>
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = state
+        .file_len(super::files::file_read_fast())
+        .map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -2757,13 +3178,28 @@ fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT>
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file into a pooled scratch buffer.
+#[cfg(test)]
 fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
+    read_source_with_group(request, None)
+}
+
+fn read_source_with_group(
+    request: &Request,
+    coalesced: Option<&Arc<CoalescedRead>>,
+) -> Result<SourceBytes, HRESULT> {
     let _zone = xiaohu_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
+    }
+    if size > 0 && let Some(group) = coalesced {
+        // SAFETY: a file object we created; `QueuedRequest` holds a reference on it.
+        let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        if let Some(slice) = group.get_slice(state, request.offset, size) {
+            return Ok(SourceBytes::Coalesced(slice));
+        }
     }
     Ok(SourceBytes::Pooled(read_file_bytes(request)?))
 }
@@ -2876,16 +3312,8 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
     Ok(transferred as usize)
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
-        return Ok(());
-    }
-    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
-    // it until the request finishes.
-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let _hitch = xiaohu_gpu::hitch_file_read();
+fn read_file_range(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
+    let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::Dstorage);
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
     let file = reader.as_ref().map_or(&state.file, |r| &r.file);
@@ -2895,9 +3323,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             break Ok(());
         }
         let res = if use_overlapped {
-            read_overlapped(file, &mut out[done..], request.offset + done as u64)
+            read_overlapped(file, &mut out[done..], offset + done as u64)
         } else {
-            file.seek_read(&mut out[done..], request.offset + done as u64)
+            file.seek_read(&mut out[done..], offset + done as u64)
         };
         match res {
             Ok(0) => break Err(END_OF_FILE),
@@ -2909,6 +3337,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         state.return_reader(reader);
     }
     read
+}
+
+fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `out.len()` bytes until completion.
+        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        return Ok(());
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    read_file_range(state, request.offset, out)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -4604,6 +5044,181 @@ mod queue_tests {
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
         assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn coalesced_segment_groups_nearby_reads_and_respects_bounds() {
+        let path_a = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-coal-a-{}.bin",
+            std::process::id()
+        ));
+        let path_b = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-coal-b-{}.bin",
+            std::process::id()
+        ));
+        let size = 128usize << 10;
+        std::fs::write(&path_a, vec![0x11u8; size]).unwrap();
+        std::fs::write(&path_b, vec![0x22u8; size]).unwrap();
+
+        let mut sa = File::new_overlapped(std::fs::File::open(&path_a).unwrap(), None);
+        sa.immutable_len = Some(size as u64);
+        let file_a = Instance::create(Object::new("dstorage file", &FILE_VTABLE), sa);
+
+        let mut sb = File::new_overlapped(std::fs::File::open(&path_b).unwrap(), None);
+        sb.immutable_len = Some(size as u64);
+        let file_b = Instance::create(Object::new("dstorage file", &FILE_VTABLE), sb);
+
+        let make = |source: *const c_void, options: u64, offset: u64, source_size: u32, tag: u64| {
+            QueuedRequest::new(Request {
+                options,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: source_size,
+                source,
+                offset,
+                source_size,
+                intermediate_size: 0,
+                tag,
+                name: std::ptr::null(),
+            })
+        };
+
+        let now = Stamp::now();
+        // When coalesce=false, no groups are formed.
+        let mut off_reads = VecDeque::new();
+        off_reads.push_back((1, make(file_a.cast_const(), 0, 0, 4096, 1), now, None));
+        off_reads.push_back((2, make(file_a.cast_const(), 0, 4096, 4096, 2), now, None));
+        coalesce_and_sort_segment(&mut off_reads, 0, true, false);
+        assert!(off_reads.iter().all(|(_, r, _, _)| r.coalesced.is_none()));
+        drop(off_reads);
+
+        // When coalesce=true:
+        // - tag 1 (0..4K) and tag 2 (8K..12K, gap 4K <= 32K) merge into one group [0..12K]
+        // - tag 3 (96K..100K, gap 84K > 32K) stays ungrouped on file_a
+        // - tag 4 (file_b 0..4K) never merges with file_a
+        // - tag 5 (BCPACK on file_a 4K..8K) is excluded from coalescing
+        // - tag 6 (past EOF on file_a) is excluded from coalescing
+        let mut reads = VecDeque::new();
+        reads.push_back((1, make(file_a.cast_const(), 0, 8192, 4096, 2), now, None));
+        reads.push_back((2, make(file_b.cast_const(), 0, 0, 4096, 4), now, None));
+        reads.push_back((3, make(file_a.cast_const(), 0, 98304, 4096, 3), now, None));
+        reads.push_back((4, make(file_a.cast_const(), 0, 0, 4096, 1), now, None));
+        reads.push_back((5, make(file_a.cast_const(), 2, 4096, 4096, 5), now, None));
+        reads.push_back((
+            6,
+            make(file_a.cast_const(), 0, size as u64, 4096, 6),
+            now,
+            None,
+        ));
+
+        coalesce_and_sort_segment(&mut reads, 0, true, true);
+
+        let find = |tag: u64| reads.iter().position(|(_, r, _, _)| r.tag == tag).unwrap();
+        let p1 = find(1);
+        let p2 = find(2);
+        // Group members stay adjacent after LPT sort and share one CoalescedRead [0..12K].
+        assert_eq!(p1.abs_diff(p2), 1, "coalesced members must be adjacent");
+        let g1 = reads[p1].1.coalesced.as_ref().expect("tag 1 grouped");
+        let g2 = reads[p2].1.coalesced.as_ref().expect("tag 2 grouped");
+        assert!(Arc::ptr_eq(g1, g2));
+        assert_eq!(g1.offset, 0);
+        assert_eq!(g1.len, 12288);
+        assert_eq!(g1.remaining.load(Ordering::Acquire), 2);
+        assert!(reads[find(3)].1.coalesced.is_none());
+        assert!(reads[find(4)].1.coalesced.is_none());
+        assert!(reads[find(5)].1.coalesced.is_none());
+        assert!(reads[find(6)].1.coalesced.is_none());
+
+        drop(reads);
+        release::<File>(file_a.cast());
+        release::<File>(file_b.cast());
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+    }
+
+    #[test]
+    fn coalesced_read_serves_exact_bytes_concurrently_and_releases_budget() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-coal-exec-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..16384usize).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let raw_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        let mut state = File::new_overlapped(raw_file, None);
+        state.immutable_len = Some(payload.len() as u64);
+        assert_eq!(state.file_len(true).unwrap(), payload.len() as u64);
+        assert_eq!(state.file_len(false).unwrap(), payload.len() as u64);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+
+        // Four non-contiguous ranges within [0..16 KiB] coalesced into one group.
+        let ranges: [(u64, usize); 4] = [(0, 1024), (2048, 2048), (6144, 3072), (12288, 4096)];
+        let group = Arc::new(CoalescedRead::new(0, 16384, ranges.len(), 100, 0));
+        let before_live = COALESCED_LIVE_BYTES.load(Ordering::Relaxed);
+
+        let file_addr = file as usize;
+        let outputs: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(off, len)| {
+                    let g = Arc::clone(&group);
+                    s.spawn(move || {
+                        let mut dst = vec![0u8; len];
+                        let req = Request {
+                            options: 0,
+                            destination: dst.as_mut_ptr().cast(),
+                            _page_offset: 0,
+                            destination_size: len as u32,
+                            source: (file_addr as *const c_void),
+                            offset: off,
+                            source_size: len as u32,
+                            intermediate_size: 0,
+                            tag: 0,
+                            name: std::ptr::null(),
+                        };
+                        let res = execute(
+                            &req,
+                            Some(&Destination::Title),
+                            Some(&g),
+                        );
+                        g.release_member();
+                        assert!(matches!(res, Ok(Served::Plain)));
+                        dst
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for ((off, len), out) in ranges.iter().zip(outputs.iter()) {
+            let start = *off as usize;
+            assert_eq!(&out[..], &payload[start..start + *len]);
+        }
+        assert_eq!(group.state.load(Ordering::Acquire), GROUP_READY);
+        assert_eq!(
+            COALESCED_LIVE_BYTES.load(Ordering::Relaxed),
+            before_live,
+            "coalesced buffer budget must be fully released after last member finishes"
+        );
+
+        // Over-budget group cleanly transitions to fallback without leaking budget.
+        let tiny_group = CoalescedRead::new(0, 4096, 1, 10, 1);
+        // SAFETY: `file` is still live.
+        let file_state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        assert!(tiny_group.get_slice_with_budget(file_state, 0, 1024, 0).is_none());
+        assert_eq!(tiny_group.state.load(Ordering::Acquire), GROUP_FALLBACK);
+        assert_eq!(COALESCED_LIVE_BYTES.load(Ordering::Relaxed), before_live);
+
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }

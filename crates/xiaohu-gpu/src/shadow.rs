@@ -5007,6 +5007,199 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
 }
 
+/// Maximum unconsumed VRAM held by background-prepared `Shadow::uploaded_copy`
+/// buffers (`XIAOHU_ALLOC_OFF_FRAME=1`).
+const PREPARED_BUDGET_BYTES: u64 = 64 << 20;
+
+/// Largest individual buffer object eligible for background preparation
+/// (matches `heaps::MOST`, so every prepared buffer comes from pooled card heaps).
+const PREPARED_MAX_OBJECT_BYTES: u64 = 32 << 20;
+
+/// Bounded side table holding background-allocated `Shadow::uploaded_copy`
+/// buffers until their first use in `lookup()`. Keeping them out of
+/// `Entry::shadow` guarantees exact first-use `FirstSend::Upload` semantics
+/// (title memory is still read at first bind/use, not at registration).
+struct PreparedStore<O, S> {
+    entries: std::collections::HashMap<usize, (std::sync::Weak<O>, S, u64)>,
+    bytes: u64,
+    cap: u64,
+}
+
+impl<O, S> PreparedStore<O, S> {
+    fn new(cap: u64) -> Self {
+        Self { entries: std::collections::HashMap::new(), bytes: 0, cap }
+    }
+
+    fn can_accept(&self, key: usize, bytes: u64) -> bool {
+        !self.entries.contains_key(&key) && self.bytes.saturating_add(bytes) <= self.cap
+    }
+
+    fn insert(&mut self, key: usize, owner: std::sync::Weak<O>, value: S, bytes: u64) -> Result<(), S> {
+        if !self.can_accept(key, bytes) {
+            return Err(value);
+        }
+        self.entries.insert(key, (owner, value, bytes));
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Removes and returns the prepared value matching `owner`, plus any stale
+    /// value found at a colliding pointer so the caller can drop it unlocked.
+    fn take(&mut self, key: usize, owner: &Arc<O>) -> (Option<S>, Option<S>) {
+        let Some((weak, value, bytes)) = self.entries.remove(&key) else {
+            return (None, None);
+        };
+        self.bytes = self.bytes.saturating_sub(bytes);
+        if weak.upgrade().is_some_and(|o| Arc::ptr_eq(&o, owner)) {
+            (Some(value), None)
+        } else {
+            (None, Some(value))
+        }
+    }
+
+    /// Removes a prepared value if it belongs to `owner` (or its owner is dead),
+    /// returning it for unlocked drop.
+    fn remove(&mut self, key: usize, owner: &Arc<O>) -> Option<S> {
+        let matches_or_dead = match self.entries.get(&key) {
+            Some((weak, _, _)) => weak.upgrade().is_none_or(|o| Arc::ptr_eq(&o, owner)),
+            None => return None,
+        };
+        if !matches_or_dead {
+            return None;
+        }
+        let (_, value, bytes) = self.entries.remove(&key)?;
+        self.bytes = self.bytes.saturating_sub(bytes);
+        Some(value)
+    }
+
+    /// Evicts entries whose owner has dropped or no longer passes `keep`,
+    /// returning them so the caller can drop them unlocked.
+    fn sweep_dead(&mut self, mut keep: impl FnMut(&Arc<O>) -> bool) -> Vec<S> {
+        let dead: Vec<usize> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, (weak, _, _))| {
+                let alive = weak.upgrade().is_some_and(|o| keep(&o));
+                (!alive).then_some(k)
+            })
+            .collect();
+        let mut dropped = Vec::with_capacity(dead.len());
+        for k in dead {
+            if let Some((_, value, bytes)) = self.entries.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(bytes);
+                dropped.push(value);
+            }
+        }
+        dropped
+    }
+}
+
+static PREPARED_UPLOADED: Mutex<Option<PreparedStore<crate::bufobj::Object, Arc<Shadow>>>> = Mutex::new(None);
+
+#[inline]
+fn prepared_key(object: &Arc<crate::bufobj::Object>) -> usize {
+    Arc::as_ptr(object) as usize
+}
+
+fn take_prepared(object: &Arc<crate::bufobj::Object>) -> Option<Arc<Shadow>> {
+    if !crate::perf_flags::alloc_off_frame() {
+        return None;
+    }
+    let key = prepared_key(object);
+    let (matched, stale) = {
+        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(store) => store.take(key, object),
+            None => (None, None),
+        }
+    };
+    drop(stale);
+    matched
+}
+
+fn drop_prepared(object: &Arc<crate::bufobj::Object>) {
+    if !crate::perf_flags::alloc_off_frame() {
+        return;
+    }
+    let key = prepared_key(object);
+    let dropped = {
+        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(|store| store.remove(key, object))
+    };
+    drop(dropped);
+}
+
+/// Drops any prepared `Shadow` whose `bufobj::Object` has been freed or left
+/// its uploaded class. Called periodically on the background allocation worker.
+pub(crate) fn sweep_dead_prepared() {
+    let dropped = {
+        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(store) => store.sweep_dead(|o| o.in_class()),
+            None => Vec::new(),
+        }
+    };
+    drop(dropped);
+}
+
+/// Pre-allocates `Shadow::uploaded_copy` for a newly registered buffer object
+/// on the background allocation worker (`XIAOHU_ALLOC_OFF_FRAME=1`), storing
+/// it in [`PREPARED_UPLOADED`] without publishing `Entry::shadow` or triggering
+/// `FirstSend::Upload` early.
+pub(crate) fn prepare_uploaded_copy(key: (u64, usize), object: Arc<crate::bufobj::Object>) -> bool {
+    if !object.in_class() {
+        return false;
+    }
+    let aligned = (object.len as u64).max(1).next_multiple_of(1 << 16);
+    if aligned > PREPARED_MAX_OBJECT_BYTES || !crate::alloc_bg::vram_headroom_allows(aligned) {
+        return false;
+    }
+    let obj_key = prepared_key(&object);
+    {
+        let map = buffers();
+        let live_unmade = map.get(&key).is_some_and(|e| {
+            e.shadow.is_none() && e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, &object))
+        });
+        if !live_unmade {
+            return false;
+        }
+    }
+    {
+        let guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = guard.as_ref()
+            && !store.can_accept(obj_key, aligned)
+        {
+            return false;
+        }
+    }
+    let Some(copy) = Shadow::uploaded_copy(object.clone()) else {
+        return false;
+    };
+    let copy = Arc::new(copy);
+    // Re-check liveness before parking in `PREPARED_UPLOADED` so we don't retain
+    // a copy for an entry that was used or released while we allocated.
+    let still_needed = object.in_class() && {
+        let map = buffers();
+        map.get(&key).is_some_and(|e| {
+            e.shadow.is_none() && e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, &object))
+        })
+    };
+    if !still_needed {
+        drop(copy);
+        return false;
+    }
+    let rejected = {
+        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        let store = guard.get_or_insert_with(|| PreparedStore::new(PREPARED_BUDGET_BYTES));
+        store.insert(obj_key, Arc::downgrade(&object), copy, aligned).err()
+    };
+    if let Some(copy) = rejected {
+        drop(copy);
+        return false;
+    }
+    true
+}
+
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
@@ -5014,7 +5207,16 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         _ => None,
     };
     let uploaded = matches!(class, Registered::Uploaded(_));
+    let prep_object = if crate::perf_flags::alloc_off_frame() {
+        match &class {
+            Registered::Uploaded(object) => Some(Arc::downgrade(object)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut stale: Vec<Arc<Shadow>> = Vec::new();
+    let mut removed_objects: Vec<Arc<crate::bufobj::Object>> = Vec::new();
     // The end of an entry this one replaces under the same key, if longer:
     // its range is told changed too.
     let mut told = end;
@@ -5042,6 +5244,9 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
                     crate::descriptor::stage::changed(key.0, entry.end);
+                    if let Some(obj) = &entry.object {
+                        removed_objects.push(obj.clone());
+                    }
                 }
                 let gone = gone.and_then(|e| e.shadow);
                 if take.is_some() {
@@ -5067,8 +5272,14 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
+    for obj in &removed_objects {
+        drop_prepared(obj);
+    }
     for shadow in stale {
         crate::host::retire(shadow);
+    }
+    if let Some(weak) = prep_object {
+        crate::alloc_bg::enqueue_bufobj((start, resource), weak);
     }
     if take.is_some() {
         let evicted: Vec<Arc<Shadow>> = {
@@ -5129,6 +5340,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     for shadow in gone {
         crate::host::retire(shadow);
     }
+    drop_prepared(object);
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
@@ -6390,6 +6602,24 @@ impl Seen {
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Set on the `xiaohu-heap-preresolve` background worker thread
+    /// (`XIAOHU_HEAP_PASS_PRERESOLVE`): prevents `lookup` from allocating
+    /// loose windows outside registered buffers, snapshotting a buffer object
+    /// with an open write lock, or racing initial fed-heap creation.
+    static IS_PRERESOLVE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as the background heap-pass pre-resolve worker.
+pub(crate) fn set_preresolve_worker_thread() {
+    IS_PRERESOLVE_WORKER.with(|flag| flag.set(true));
+}
+
+#[inline]
+fn is_preresolve_worker() -> bool {
+    IS_PRERESOLVE_WORKER.with(std::cell::Cell::get)
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy
@@ -6421,6 +6651,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 let Some((key, entry_end, from, until, has_object, shadow_opt)) =
                     map.aug.find_span_direct(address, end)
                 else {
+                    if is_preresolve_worker() {
+                        return None;
+                    }
                     return missed(map, address, end, len);
                 };
                 if let Some(shadow) = shadow_opt {
@@ -6458,6 +6691,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 key
             } else {
                 let Some((key, from, until)) = holding_span(&map, address, end) else {
+                    if is_preresolve_worker() {
+                        return None;
+                    }
                     return missed(map, address, end, len);
                 };
                 let entry = &map.map[&key];
@@ -6523,7 +6759,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // submission. Once it has left the class: its copy goes (the
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
-                Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
+                Some(object) if object.in_class() => {
+                    if is_preresolve_worker() && object.lock_open() {
+                        return None;
+                    }
+                    Plan::Uploaded(object.clone())
+                }
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -6533,6 +6774,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 _ if crate::regions::in_graphics_heap(key.0 as usize, (key.0 + bytes) as usize)
                     && crate::heapfeed::feeding(key.0, bytes) =>
                 {
+                    if is_preresolve_worker() && crate::heapfeed::on() && !crate::heapfeed::made() {
+                        return None;
+                    }
                     let heap = if crate::heapfeed::on() && !crate::heapfeed::made() { heap_buffer(&map, key) } else { None };
                     let (from, to) = heap.unwrap_or((key.0, key.0 + bytes));
                     Plan::Fed(from, to)
@@ -6544,7 +6788,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+            Plan::Uploaded(object) => match take_prepared(&object) {
+                Some(prepared) => prepared,
+                None => Arc::new(Shadow::uploaded_copy(object)?),
+            },
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -8588,5 +8835,71 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+    #[test]
+    fn prepared_store_enforces_cap_matches_owner_and_sweeps_dead_entries() {
+        let mut store = super::PreparedStore::<u32, String>::new(128 << 10);
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let c = Arc::new(3u32);
+        let ka = Arc::as_ptr(&a) as usize;
+        let kb = Arc::as_ptr(&b) as usize;
+        let kc = Arc::as_ptr(&c) as usize;
+
+        assert!(store.insert(ka, Arc::downgrade(&a), "copy-a".into(), 64 << 10).is_ok());
+        assert_eq!(store.bytes, 64 << 10);
+        // Duplicate key rejected, returning the value for unlocked drop.
+        assert_eq!(
+            store.insert(ka, Arc::downgrade(&a), "dup-a".into(), 64 << 10),
+            Err("dup-a".to_string())
+        );
+        // Over-cap insert rejected.
+        assert_eq!(
+            store.insert(kb, Arc::downgrade(&b), "big-b".into(), 128 << 10),
+            Err("big-b".to_string())
+        );
+        // Exact-cap insert succeeds.
+        assert!(store.insert(kb, Arc::downgrade(&b), "copy-b".into(), 64 << 10).is_ok());
+        assert_eq!(store.bytes, 128 << 10);
+
+        // Wrong owner at key `ka` does not receive `a`'s copy, returns it as stale.
+        assert_eq!(store.take(ka, &c), (None, Some("copy-a".to_string())));
+        assert_eq!(store.bytes, 64 << 10);
+
+        // Matching owner receives its prepared copy and frees budget.
+        assert_eq!(store.take(kb, &b), (Some("copy-b".to_string()), None));
+        assert_eq!(store.bytes, 0);
+
+        // Dead owners and owners failing predicate are swept cleanly.
+        assert!(store.insert(ka, Arc::downgrade(&a), "live-a".into(), 64 << 10).is_ok());
+        assert!(store.insert(kc, Arc::downgrade(&c), "dead-c".into(), 64 << 10).is_ok());
+        drop(c);
+        let swept = store.sweep_dead(|o| **o == 1);
+        assert_eq!(swept, vec!["dead-c".to_string()]);
+        assert_eq!(store.bytes, 64 << 10);
+
+        // Remove returns the entry for unlocked drop.
+        assert_eq!(store.remove(ka, &a), Some("live-a".to_string()));
+        assert_eq!(store.bytes, 0);
+        assert_eq!(store.remove(ka, &a), None);
+    }
+
+    #[test]
+    fn heap_pass_preresolve_worker_thread_flag_is_isolated_and_skips_unregistered_lookup() {
+        assert!(!super::is_preresolve_worker());
+        let ok = std::thread::spawn(|| {
+            assert!(!super::is_preresolve_worker());
+            super::set_preresolve_worker_thread();
+            assert!(super::is_preresolve_worker());
+            // An unregistered address must return None on the pre-resolve
+            // worker without calling `missed()` / creating a loose window.
+            let unbacked = 0x7FFF_1234_0000u64;
+            assert!(super::lookup(unbacked, 64, unbacked + 64).is_none());
+            true
+        })
+        .join()
+        .unwrap();
+        assert!(ok);
+        assert!(!super::is_preresolve_worker());
     }
 }

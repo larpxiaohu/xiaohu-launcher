@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` when
 /// `XIAOHU_FENCE_WAIT_LONG` is enabled (the default). `fence::set()` wakes
@@ -14,16 +14,24 @@ const FENCE_WAIT_TIMEOUT_LONG_MS: u32 = 25;
 /// Legacy `WaitOnAddress` timeout in `fence_wait_detour` when
 /// `XIAOHU_FENCE_WAIT_LONG=0` (or `VICTORY_FENCE_WAIT_LONG=0`).
 const FENCE_WAIT_TIMEOUT_SHORT_MS: u32 = 1;
+/// Watchdog timeout when `XIAOHU_FENCE_WAKE_DIRECT=1` and `WaitOnAddress` is
+/// available: normal wakes arrive immediately via `WakeByAddressAll` from every
+/// fence signal and bottom-of-pipe write without relying on the 25 ms timeout,
+/// while a 1000 ms watchdog still prevents freezes and detects/counts any
+/// unexpected missed wake.
+const FENCE_WAIT_WATCHDOG_MS: u32 = 1_000;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static FENCE_WAIT_TIMEOUT_MS: AtomicU32 = AtomicU32::new(FENCE_WAIT_TIMEOUT_LONG_MS);
+static FENCE_WAKE_DIRECT: AtomicBool = AtomicBool::new(false);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static FAST_HITS: AtomicU64 = AtomicU64::new(0);
 static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
 static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static MISSED_WAKES: AtomicU64 = AtomicU64::new(0);
 
 fn parse_fence_wait_long(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
     let raw = xiaohu
@@ -64,7 +72,18 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: fence wait is unavailable for this build");
         return;
     };
-    let (long, timeout_ms) = fence_wait_timeout_ms_from_env();
+    let direct = xiaohu_hle::fence_wake_direct();
+    FENCE_WAKE_DIRECT.store(direct, Ordering::Relaxed);
+    let (long, timeout_ms) = if direct {
+        let ms = if xiaohu_hle::has_wait_on_address() {
+            FENCE_WAIT_WATCHDOG_MS
+        } else {
+            FENCE_WAIT_TIMEOUT_SHORT_MS
+        };
+        (true, ms)
+    } else {
+        fence_wait_timeout_ms_from_env()
+    };
     FENCE_WAIT_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
     DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
     let f = hook.wait;
@@ -75,6 +94,12 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
+        Ok(()) if direct => tracing::info!(
+            timeout_ms,
+            fence_wake_direct = true,
+            "hook: installed title fence wait (XIAOHU_FENCE_WAKE_DIRECT=on, direct wakes, watchdog {} ms)",
+            timeout_ms,
+        ),
         Ok(()) => tracing::info!(
             timeout_ms,
             fence_wait_long = long,
@@ -94,6 +119,45 @@ struct FenceDesc {
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectWaitOutcome {
+    Reached { woken: bool },
+    Fallback,
+}
+
+/// Pure blocking wait loop used under `XIAOHU_FENCE_WAKE_DIRECT=1`: distinguishes
+/// genuine missed wakes (`!woken && observed != prev_observed`, where the value
+/// changed while `WaitOnAddress` timed out) from unchanged-value timeouts.
+/// Returns `(outcome, timeouts_before_reach, missed_wakes)`.
+fn run_direct_wait_loop(
+    mut observed: u64,
+    expected: u64,
+    mut wait_fn: impl FnMut(u64) -> bool,
+    mut load_fn: impl FnMut() -> u64,
+    mut on_missed: impl FnMut(u64, u64),
+) -> (DirectWaitOutcome, u64, u64) {
+    let mut timeouts = 0u64;
+    let mut missed_wakes = 0u64;
+    loop {
+        let prev = observed;
+        let woken = wait_fn(prev);
+        observed = load_fn();
+        if observed == u64::MAX {
+            return (DirectWaitOutcome::Fallback, timeouts, missed_wakes);
+        }
+        if !woken && observed != prev {
+            missed_wakes += 1;
+            on_missed(prev, observed);
+        }
+        if fence_reached(observed, expected) {
+            return (DirectWaitOutcome::Reached { woken }, timeouts, missed_wakes);
+        }
+        if !woken {
+            timeouts += 1;
+        }
+    }
 }
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
@@ -143,7 +207,66 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let _hitch = xiaohu_hle::hitch_fence_wait();
     let timeout_ms = FENCE_WAIT_TIMEOUT_MS.load(Ordering::Relaxed);
+    if FENCE_WAKE_DIRECT.load(Ordering::Relaxed) {
+        let _waiter = xiaohu_hle::register_fence_address_waiter(addr as usize);
+        observed = value.load(Ordering::SeqCst);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (outcome, local_timeouts, _) = run_direct_wait_loop(
+            observed,
+            expected,
+            |prev| unsafe {
+                // SAFETY: `addr` is an aligned live fence qword and `prev` is a local u64.
+                xiaohu_hle::wait_on_address(addr as *const c_void, (&raw const prev).cast(), 8, timeout_ms)
+            },
+            || value.load(Ordering::Acquire),
+            |prev, cur| {
+                let n = MISSED_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        missed_wakes = n,
+                        addr = format_args!("{addr:#x}"),
+                        prev_observed = prev,
+                        observed = cur,
+                        expected,
+                        timeout_ms,
+                        "hook: title fence wait missed wake (value changed during WaitOnAddress timeout)"
+                    );
+                }
+            },
+        );
+        if local_timeouts != 0 {
+            TIMEOUTS.fetch_add(local_timeouts, Ordering::Relaxed);
+        }
+        match outcome {
+            DirectWaitOutcome::Fallback => return fallback(),
+            DirectWaitOutcome::Reached { woken } => {
+                let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+                let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+                if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                    tracing::info!(
+                        fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                        spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                        wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                        timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                        timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                        missed_wakes = MISSED_WAKES.load(Ordering::Relaxed),
+                        write_wakes = xiaohu_hle::fence_write_wakes(),
+                        fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                        "hook: title fence wait counters"
+                    );
+                }
+                return;
+            }
+        }
+    }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -3431,8 +3554,9 @@ mod audio_lock_fix_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        FENCE_WAIT_TIMEOUT_LONG_MS, FENCE_WAIT_TIMEOUT_SHORT_MS, fence_reached, map_upscaler_mode,
-        parse_fence_wait_long,
+        DirectWaitOutcome, FENCE_WAIT_TIMEOUT_LONG_MS, FENCE_WAIT_TIMEOUT_SHORT_MS,
+        FENCE_WAIT_WATCHDOG_MS, fence_reached, map_upscaler_mode, parse_fence_wait_long,
+        run_direct_wait_loop,
     };
 
     #[test]
@@ -3465,6 +3589,68 @@ mod tests {
         assert!(!parse_fence_wait_long(None, Some("0")));
         assert!(parse_fence_wait_long(Some("1"), Some("0")));
         assert!(!parse_fence_wait_long(Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn fence_wake_direct_loop_counts_missed_wakes_separately_from_unchanged_timeouts() {
+        use std::cell::Cell;
+        const {
+            assert!(FENCE_WAIT_WATCHDOG_MS >= 250);
+        }
+        // Step 1: timeout while value is unchanged (long GPU wait, NOT a missed wake).
+        // Step 2: timeout while value advanced to an intermediate value (missed wake!).
+        // Step 3: normal wake reaching expected (no missed wake).
+        let steps = [(false, 10u64), (false, 11u64), (true, 12u64)];
+        let idx = Cell::new(0usize);
+        let current = Cell::new(10u64);
+        let mut missed_log = Vec::new();
+        let (outcome, timeouts, missed) = run_direct_wait_loop(
+            current.get(),
+            12,
+            |_prev| {
+                let i = idx.get();
+                let (woken, next_val) = steps[i];
+                idx.set(i + 1);
+                current.set(next_val);
+                woken
+            },
+            || current.get(),
+            |prev, cur| missed_log.push((prev, cur)),
+        );
+        assert_eq!(outcome, DirectWaitOutcome::Reached { woken: true });
+        assert_eq!(timeouts, 2);
+        assert_eq!(missed, 1);
+        assert_eq!(missed_log, vec![(10, 11)]);
+
+        // Timeout where value reached expected without being woken: counts missed wake + !woken.
+        let cur2 = Cell::new(20u64);
+        let mut missed2 = Vec::new();
+        let (outcome2, timeouts2, missed_count2) = run_direct_wait_loop(
+            cur2.get(),
+            25,
+            |_prev| {
+                cur2.set(25);
+                false
+            },
+            || cur2.get(),
+            |prev, cur| missed2.push((prev, cur)),
+        );
+        assert_eq!(outcome2, DirectWaitOutcome::Reached { woken: false });
+        assert_eq!(timeouts2, 0);
+        assert_eq!(missed_count2, 1);
+        assert_eq!(missed2, vec![(20, 25)]);
+
+        // u64::MAX sentinel triggers fallback immediately.
+        let (outcome3, timeouts3, missed_count3) = run_direct_wait_loop(
+            0,
+            1,
+            |_| true,
+            || u64::MAX,
+            |_, _| panic!("sentinel must not count as missed wake"),
+        );
+        assert_eq!(outcome3, DirectWaitOutcome::Fallback);
+        assert_eq!(timeouts3, 0);
+        assert_eq!(missed_count3, 0);
     }
 
     #[test]

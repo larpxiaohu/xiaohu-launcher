@@ -87,10 +87,41 @@ pub fn mount(root: &Path) -> Option<char> {
     Some(letter.into())
 }
 
+static FILE_READ_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Resolves `XIAOHU_FILE_READ_FAST` once at startup (default ON since 3.2.3;
+/// `XIAOHU_FILE_READ_FAST=0` restores the 3.2.2 reads) and logs its
+/// state once. When ON:
+/// - `dstorage` coalesces nearby file reads within a submitted batch, caches
+///   immutable read-only archive lengths, and enables OS read-ahead on archives;
+/// - `files` enables host caching on read-only non-overlapped opens (unless
+///   explicitly disabled via `XIAOHU_FILE_BUFFERED=0`) and bounces synchronous
+///   `ReadFile` through a 4 KiB-aligned buffer so disk I/O never holds
+///   `title_memory_reading` or trips GPU write-guard retries.
+pub(crate) fn init_file_read_fast() -> bool {
+    *FILE_READ_FAST.get_or_init(|| {
+        let on = match std::env::var_os("XIAOHU_FILE_READ_FAST") {
+            None => true,
+            Some(_) => xiaohu_core::switch::on("XIAOHU_FILE_READ_FAST"),
+        };
+        tracing::info!(
+            on,
+            "perf: coalesce DirectStorage reads, cache archive sizes, enable read-ahead, and bounce synchronous ReadFile (XIAOHU_FILE_READ_FAST)"
+        );
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn file_read_fast() -> bool {
+    init_file_read_fast()
+}
+
 /// Gives the host folder `root` a drive letter the console fixes (titles
 /// open their package as `G:\..` and temporary files as `T:\..`). A host
 /// drive of that letter is hidden from the title.
 pub fn mount_at(letter: char, root: &Path) {
+    let _ = init_file_read_fast();
     let letter = letter.to_ascii_uppercase();
     let Some(index) = u32::from(letter)
         .checked_sub(u32::from('A'))
@@ -315,16 +346,43 @@ mod title_io {
     /// GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
     const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0000_0002 | 0x0000_0004;
 
+    pub(super) fn resolve_buffered(
+        explicit_victory: Option<&str>,
+        explicit_xiaohu: Option<&str>,
+        file_read_fast: bool,
+    ) -> bool {
+        let explicit = explicit_victory.or(explicit_xiaohu).map(str::trim).filter(|s| !s.is_empty());
+        if !file_read_fast {
+            return explicit == Some("1");
+        }
+        match explicit {
+            Some(v)
+                if v.eq_ignore_ascii_case("0")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("no") =>
+            {
+                false
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn buffered() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORY_FILE_BUFFERED")
-                .or_else(|_| std::env::var("XIAOHU_FILE_BUFFERED"))
-                .ok()
-                .is_some_and(|v| v.trim() == "1");
+            let v = std::env::var("VICTORY_FILE_BUFFERED").ok();
+            let x = std::env::var("XIAOHU_FILE_BUFFERED").ok();
+            let fast = super::file_read_fast();
+            let on = resolve_buffered(v.as_deref(), x.as_deref(), fast);
             if on {
+                let via = if fast && v.is_none() && x.is_none() {
+                    "XIAOHU_FILE_READ_FAST=1"
+                } else {
+                    "VICTORY_FILE_BUFFERED=1"
+                };
                 tracing::info!(
-                    "title files: read-only non-overlapped opens use host file cache (VICTORY_FILE_BUFFERED=1)"
+                    "title files: read-only non-overlapped opens use host file cache ({via})"
                 );
             }
             on
@@ -645,6 +703,130 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
 
+const READFILE_BOUNCE_MAX: usize = 4 << 20;
+const READFILE_BOUNCE_RETAIN: usize = 1 << 20;
+const READFILE_BOUNCE_ALIGN: usize = 4096;
+
+/// A reusable 4 KiB-aligned scratch buffer for bouncing synchronous `ReadFile`
+/// calls so disk I/O neither holds `title_memory_reading` (which can stall
+/// `XMemMapPhysicalPages`) nor fails/retries on GPU write-guard re-arming,
+/// while preserving 4 KiB alignment for handles that still carry
+/// `FILE_FLAG_NO_BUFFERING`.
+struct AlignedBounce {
+    ptr: std::ptr::NonNull<u8>,
+    cap: usize,
+}
+
+impl AlignedBounce {
+    const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, min_len: usize) -> Option<*mut u8> {
+        let needed = min_len.checked_next_multiple_of(READFILE_BOUNCE_ALIGN)?;
+        if needed == 0 {
+            return None;
+        }
+        if self.cap >= needed {
+            return Some(self.ptr.as_ptr());
+        }
+        let layout = std::alloc::Layout::from_size_align(needed, READFILE_BOUNCE_ALIGN).ok()?;
+        // SAFETY: `needed > 0` and alignment is a power of two (4096).
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        self.clear();
+        self.ptr = ptr;
+        self.cap = needed;
+        Some(self.ptr.as_ptr())
+    }
+
+    fn trim(&mut self) {
+        if self.cap > READFILE_BOUNCE_RETAIN {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.cap > 0 {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, READFILE_BOUNCE_ALIGN) {
+                // SAFETY: `self.ptr` was allocated with this exact `layout`.
+                unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+            }
+            self.ptr = std::ptr::NonNull::dangling();
+            self.cap = 0;
+        }
+    }
+}
+
+impl Drop for AlignedBounce {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+type HostReadFileFn =
+    extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+
+fn read_file_bounced_with(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    bounce: &mut AlignedBounce,
+    host_read: HostReadFileFn,
+) -> Option<i32> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let scratch = bounce.ensure(len as usize)?;
+    let mut got: u32 = 0;
+    let (done, error) = {
+        let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::ReadFile);
+        let done = host_read(file, scratch, len, &mut got, std::ptr::null_mut());
+        // SAFETY: plain call.
+        (done, unsafe { GetLastError() })
+    };
+    // SAFETY: caller passed a non-null `read` pointer for synchronous `ReadFile`.
+    unsafe { *read = got };
+    let copy_len = (got as usize).min(len as usize);
+    if copy_len > 0 {
+        xiaohu_gpu::kernel_write_begins(buffer as usize, copy_len);
+        // SAFETY: `scratch` holds at least `len` bytes and `buffer` holds `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(scratch, buffer, copy_len) };
+        xiaohu_gpu::kernel_wrote(buffer as usize, copy_len);
+    }
+    bounce.trim();
+    // SAFETY: plain call.
+    unsafe { SetLastError(error) };
+    Some(done)
+}
+
+fn try_read_file_bounced(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    host_read: HostReadFileFn,
+) -> Option<i32> {
+    thread_local! {
+        static BOUNCE: std::cell::RefCell<AlignedBounce> =
+            const { std::cell::RefCell::new(AlignedBounce::empty()) };
+    }
+    BOUNCE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut bounce) => read_file_bounced_with(file, buffer, len, read, &mut bounce, host_read),
+            Err(_) => {
+                let mut temp = AlignedBounce::empty();
+                read_file_bounced_with(file, buffer, len, read, &mut temp, host_read)
+            }
+        })
+        .unwrap_or_else(|_| {
+            let mut temp = AlignedBounce::empty();
+            read_file_bounced_with(file, buffer, len, read, &mut temp, host_read)
+        })
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -653,6 +835,17 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    let host_read = host!("kernel32.dll", "ReadFile": HostReadFileFn);
+    if file_read_fast()
+        && overlapped.is_null()
+        && !buffer.is_null()
+        && !read.is_null()
+        && len > 0
+        && (len as usize) <= READFILE_BOUNCE_MAX
+        && let Some(done) = try_read_file_bounced(file, buffer, len, read, host_read)
+    {
+        return done;
+    }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     xiaohu_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -663,10 +856,8 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = xiaohu_gpu::title_memory_reading(buffer as usize, len as usize);
-        let _hitch = xiaohu_gpu::hitch_file_read();
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::ReadFile);
+        let done = host_read(file, buffer, len, read, overlapped);
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
@@ -709,7 +900,7 @@ fn fread_total(size: usize, count: usize) -> Option<usize> {
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let crt_read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
     let read = |buffer, size, count, stream| {
-        let _hitch = xiaohu_gpu::hitch_file_read();
+        let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::Fread);
         crt_read(buffer, size, count, stream)
     };
     // An overflowing request goes to the CRT as-is, like the null-buffer
@@ -1278,5 +1469,148 @@ mod tests {
         assert_eq!(super::fread_total(0, usize::MAX), Some(0));
         assert_eq!(super::fread_total(usize::MAX, 2), None);
         assert_eq!(super::fread_total(usize::MAX / 2 + 1, 2), None);
+    }
+
+    #[test]
+    fn file_read_fast_controls_buffered_open_resolution() {
+        // Default off: exact legacy behavior.
+        assert!(!title_io::resolve_buffered(None, None, false));
+        assert!(title_io::resolve_buffered(Some("1"), None, false));
+        assert!(title_io::resolve_buffered(None, Some("1"), false));
+        assert!(!title_io::resolve_buffered(Some("0"), None, false));
+
+        // XIAOHU_FILE_READ_FAST=1 enables buffered read-only opens unless explicitly turned off.
+        assert!(title_io::resolve_buffered(None, None, true));
+        assert!(title_io::resolve_buffered(Some("1"), None, true));
+        assert!(!title_io::resolve_buffered(Some("0"), None, true));
+        assert!(!title_io::resolve_buffered(None, Some("off"), true));
+        assert!(!title_io::resolve_buffered(None, Some("false"), true));
+
+        // Read-only non-overlapped strips NO_BUFFERING | RANDOM_ACCESS; writable and overlapped stay untouched.
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const NO_BUFFERING: u32 = 0x2000_0000;
+        const RANDOM_ACCESS: u32 = 0x1000_0000;
+        const OVERLAPPED: u32 = 0x4000_0000;
+        assert_eq!(
+            title_io::sent(GENERIC_READ, NO_BUFFERING | RANDOM_ACCESS, true),
+            0
+        );
+        assert_eq!(
+            title_io::sent(GENERIC_READ, NO_BUFFERING | RANDOM_ACCESS, false),
+            NO_BUFFERING | RANDOM_ACCESS
+        );
+        assert_eq!(
+            title_io::sent(GENERIC_READ | GENERIC_WRITE, NO_BUFFERING, true),
+            NO_BUFFERING
+        );
+        assert_eq!(
+            title_io::sent(GENERIC_READ, OVERLAPPED | NO_BUFFERING, true),
+            OVERLAPPED | NO_BUFFERING
+        );
+    }
+
+    #[test]
+    fn aligned_bounce_preserves_page_alignment_and_trims_oversized() {
+        let mut bounce = AlignedBounce::empty();
+        let p1 = bounce.ensure(123).expect("alloc 4 KiB");
+        assert_eq!((p1 as usize) % READFILE_BOUNCE_ALIGN, 0);
+        assert_eq!(bounce.cap, READFILE_BOUNCE_ALIGN);
+        // Reuse within capacity keeps same buffer.
+        let p2 = bounce.ensure(4096).expect("reuse 4 KiB");
+        assert_eq!(p1, p2);
+        bounce.trim();
+        assert_eq!(bounce.cap, READFILE_BOUNCE_ALIGN);
+        // Oversized allocation (> READFILE_BOUNCE_RETAIN) is trimmed after use.
+        let p3 = bounce
+            .ensure(READFILE_BOUNCE_RETAIN + 1)
+            .expect("alloc > retain");
+        assert_eq!((p3 as usize) % READFILE_BOUNCE_ALIGN, 0);
+        assert!(bounce.cap > READFILE_BOUNCE_RETAIN);
+        bounce.trim();
+        assert_eq!(bounce.cap, 0);
+    }
+
+    #[test]
+    fn bounced_readfile_copies_exact_bytes_and_preserves_errors() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-files-bounce-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..8192usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(&path)
+            .unwrap();
+        let host_read = host!("kernel32.dll", "ReadFile": HostReadFileFn);
+        let mut bounce = AlignedBounce::empty();
+
+        // Destination deliberately misaligned (+1 byte) to prove 4 KiB-aligned
+        // bounce satisfies FILE_FLAG_NO_BUFFERING while delivering exact bytes.
+        let mut backing = vec![0xCCu8; 4097];
+        let mut got = 0u32;
+        let ok = read_file_bounced_with(
+            file.as_raw_handle(),
+            unsafe { backing.as_mut_ptr().add(1) },
+            4096,
+            &mut got,
+            &mut bounce,
+            host_read,
+        );
+        assert_eq!(ok, Some(1));
+        assert_eq!(got, 4096);
+        assert_eq!(&backing[1..4097], &payload[..4096]);
+        assert_eq!(backing[0], 0xCC);
+
+        // Read second 4 KiB block, then EOF returns 0 bytes.
+        let ok2 = read_file_bounced_with(
+            file.as_raw_handle(),
+            unsafe { backing.as_mut_ptr().add(1) },
+            4096,
+            &mut got,
+            &mut bounce,
+            host_read,
+        );
+        assert_eq!(ok2, Some(1));
+        assert_eq!(got, 4096);
+        assert_eq!(&backing[1..4097], &payload[4096..8192]);
+
+        let ok3 = read_file_bounced_with(
+            file.as_raw_handle(),
+            unsafe { backing.as_mut_ptr().add(1) },
+            4096,
+            &mut got,
+            &mut bounce,
+            host_read,
+        );
+        assert_eq!(ok3, Some(1));
+        assert_eq!(got, 0);
+
+        // Invalid handle preserves Win32 error and writes 0 bytes.
+        let mut err_buf = [0xAAu8; 64];
+        let mut err_got = 99u32;
+        let bad = read_file_bounced_with(
+            INVALID_HANDLE_VALUE,
+            err_buf.as_mut_ptr(),
+            64,
+            &mut err_got,
+            &mut bounce,
+            host_read,
+        );
+        assert_eq!(bad, Some(0));
+        assert_eq!(err_got, 0);
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+        assert!(err_buf.iter().all(|&b| b == 0xAA));
+
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -23,9 +23,19 @@ pub(super) struct Publication {
 
 impl Publication {
     pub(super) fn publish(&self, slot: &AtomicU64, value: u64, observed: Option<u64>) {
+        self.publish_ordered(slot, value, observed, Ordering::Release);
+    }
+
+    pub(super) fn publish_ordered(
+        &self,
+        slot: &AtomicU64,
+        value: u64,
+        observed: Option<u64>,
+        order: Ordering,
+    ) {
         let next = (self.generation.load(Ordering::Relaxed) & !1).wrapping_add(2);
         self.generation.store(next, Ordering::Release);
-        slot.store(value, Ordering::Release);
+        slot.store(value, order);
         if let Some(observed) = observed {
             self.start_ns.store(observed, Ordering::Relaxed);
             self.expected.store(value, Ordering::Relaxed);

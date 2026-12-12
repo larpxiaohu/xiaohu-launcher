@@ -195,3 +195,31 @@ extern "C" void xiaohu_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes
         *bytes += s.BlockBytes;
     }
 }
+
+// Ensures `heaps->pools[pool_index]` holds at least one full empty block of `heaps->block` bytes
+// ready for future allocations: if a full empty block already exists, returns S_OK with `*grew = 0`.
+// Otherwise allocates one block-sized piece (triggering CreateBlock) and immediately releases it so
+// D3D12MA retains the new empty block as its single empty-block spare (`m_HasEmptyBlock`).
+extern "C" HRESULT xiaohu_d3d12ma_pregrow(Heaps* heaps, int pool_index, int* grew) {
+    *grew = 0;
+    if (!heaps || pool_index < 0 || pool_index >= 3) return E_INVALIDARG;
+    D3D12MA::Pool* pool = heaps->pools[pool_index];
+    D3D12MA::DetailedStatistics ds = {};
+    pool->CalculateStatistics(&ds);
+    if (ds.UnusedRangeSizeMax >= heaps->block) {
+        return S_OK;
+    }
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = pool;
+    in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    info.SizeInBytes = heaps->block;
+    info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    if (SUCCEEDED(hr) && piece) {
+        piece->Release();
+        *grew = 1;
+    }
+    return hr;
+}

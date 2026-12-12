@@ -41,6 +41,7 @@ pub mod framewaits;
 pub mod mainwake;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod alloc_bg;
 mod allocators;
 mod ambient;
 pub(crate) mod amdgen;
@@ -107,9 +108,12 @@ mod drawpairs;
 mod latency;
 mod slowtrace;
 mod hitch;
-pub use hitch::file_read as hitch_file_read;
+pub use hitch::{
+    FileReadSource, fence_wait as hitch_fence_wait, file_read as hitch_file_read,
+    file_read_of as hitch_file_read_of,
+};
 mod perf_flags;
-pub use perf_flags::{critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, hybrid_workers_requested, init_ambient_gather_tile128, init_block_layout_compare, init_defer_sampler_padding, init_fg_skip_unused_clock, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, opt_fence_wait, prewarm_xma_codebooks};
+pub use perf_flags::{alloc_off_frame, async_paging, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, fence_wake_direct, heap_pass_preresolve, hybrid_workers_requested, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_defer_sampler_padding, init_fence_wake_direct, init_fg_skip_unused_clock, init_pipeline_ahead, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, opt_fence_wait, pipeline_ahead, prewarm_xma_codebooks};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
