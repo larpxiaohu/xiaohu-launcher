@@ -230,7 +230,7 @@ mod hitch_all_switches_tests {
             );
         }
 
-        // Fresh process: XIAOHU_FILE_READ_FAST is on by default, the other five stay off.
+        // Fresh process: XIAOHU_FILE_READ_FAST (3.2.3) and XIAOHU_ASYNC_PAGING (3.2.4) are on by default, the other four stay off.
         assert!(
             !xiaohu_gpu::alloc_off_frame(),
             "XIAOHU_ALLOC_OFF_FRAME must resolve off by default"
@@ -249,8 +249,8 @@ mod hitch_all_switches_tests {
         );
         xiaohu_gpu::init_async_paging();
         assert!(
-            !xiaohu_gpu::async_paging(),
-            "XIAOHU_ASYNC_PAGING must resolve off by default"
+            xiaohu_gpu::async_paging(),
+            "XIAOHU_ASYNC_PAGING must resolve ON by default (3.2.4)"
         );
         xiaohu_gpu::init_fence_wake_direct();
         assert!(

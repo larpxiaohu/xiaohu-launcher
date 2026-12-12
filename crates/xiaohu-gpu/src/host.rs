@@ -18478,7 +18478,7 @@ fn cover_fits_vram_budget(
 }
 
 /// Monitor-covering borderless pillarbox mode (`XIAOHU_FLIP_COVER` /
-/// `VICTORY_FLIP_COVER`, automatic default when frame generation is on in
+/// `VICTORY_FLIP_COVER`, automatic default (since 3.2.4 with or without frame generation) in
 /// default windowed mode and the output picture is smaller than its monitor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FlipCoverMode {
@@ -18564,7 +18564,7 @@ impl CoverDecision {
     const fn describe(self) -> &'static str {
         match self.reason {
             CoverReason::DefaultFrameGenSmallerThanMonitor => {
-                "on (default: frame generation, window smaller than the monitor)"
+                "on (default: window smaller than the monitor)"
             }
             CoverReason::ExplicitCoverOn => "on (XIAOHU_FLIP_COVER=1)",
             CoverReason::ExplicitCoverScalingNone => "on (XIAOHU_FLIP_COVER=none)",
@@ -18798,12 +18798,10 @@ fn decide_flip_cover_with(
             reason: CoverReason::ExplicitFlipWindowed,
         };
     }
-    if !frame_gen_on {
-        return CoverDecision {
-            mode: FlipCoverMode::Off,
-            reason: CoverReason::FrameGenOff,
-        };
-    }
+    // 3.2.4: cover (Independent Flip) is the default in default windowed mode whether or not frame
+    // generation is on; composed flip held frames on screen for 2-3 refreshes (bench 12 Dec: 70 vs 1
+    // displayed frames over 50 ms per 90 s). XIAOHU_FLIP_COVER=0 restores the old behaviour.
+    let _ = frame_gen_on;
     if streamline_active {
         return CoverDecision {
             mode: FlipCoverMode::Off,
@@ -19407,7 +19405,7 @@ mod oversized_generation_tests {
         assert_eq!(d_default.reason, CoverReason::DefaultFrameGenSmallerThanMonitor);
         assert_eq!(
             d_default.describe(),
-            "on (default: frame generation, window smaller than the monitor)"
+            "on (default: window smaller than the monitor)"
         );
 
         // Smaller on both axes (1080p on ultrawide 1440p) or height only (1080p on 1920x1200) -> default ON.
@@ -19436,7 +19434,7 @@ mod oversized_generation_tests {
             FlipCoverMode::On
         );
 
-        // Frame generation off -> default OFF.
+        // Frame generation off -> default ON as well since 3.2.4.
         let d_nofg = decide_flip_cover(
             false,
             StartupWindowMode::DefaultWindowed,
@@ -19445,8 +19443,8 @@ mod oversized_generation_tests {
             FlipCoverEnv::Unset,
             FlipWindowedEnv::Unset,
         );
-        assert_eq!(d_nofg.mode, FlipCoverMode::Off);
-        assert_eq!(d_nofg.reason, CoverReason::FrameGenOff);
+        assert_eq!(d_nofg.mode, FlipCoverMode::On);
+        assert_eq!(d_nofg.reason, CoverReason::DefaultFrameGenSmallerThanMonitor);
 
         // Non-default window modes -> default OFF.
         for wm in [

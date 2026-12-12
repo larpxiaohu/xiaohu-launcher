@@ -121,14 +121,15 @@ pub(crate) fn block_layout_compare() -> bool {
 
 static ASYNC_PAGING: OnceLock<bool> = OnceLock::new();
 
-/// Resolve `XIAOHU_ASYNC_PAGING` once at startup (default OFF).
+/// Resolve `XIAOHU_ASYNC_PAGING` once at startup (default ON since 3.2.4;
+/// `XIAOHU_ASYNC_PAGING=0` restores the 3.2.3 frame-path residency work).
 ///
 /// When enabled, moves WDDM `SetResidencyPriority` hints to a batched
 /// background residency thread, moves streamed-arena `VirtualFree(MEM_DECOMMIT)`
 /// off the pager lock onto a bounded background decommit thread, and moves
 /// per-frame DXGI/commit budget polling (`cardmem::look`) off the frame path.
 pub fn init_async_paging() {
-    env_bool_default_off(
+    env_bool(
         &ASYNC_PAGING,
         "XIAOHU_ASYNC_PAGING",
         "move residency priorities, arena decommits, and budget checks off the frame path",
