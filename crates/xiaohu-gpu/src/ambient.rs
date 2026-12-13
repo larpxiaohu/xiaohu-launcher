@@ -64,6 +64,11 @@
 //!     `hw_rt()` is true). Uses the title's own pre-raise diffuse screen-probe
 //!     sky visibility to replace leaked outdoor sky/sun radiance in `CS_RayMiss`
 //!     indoors while leaving outdoor daylight and night reflections intact.
+//! - `XIAOHU_AMBIENT_ROOM_FIX` / `VICTORY_AMBIENT_ROOM_FIX`:
+//!   - default ON when `!hw_rt()` (`=0` / `off` / `false` restores the previous
+//!     behaviour exactly; strictly off when `hw_rt()` is true). Prevents indoor
+//!     diffuse GI, indoor reflections, and volumetric fog inscattering from
+//!     collapsing when lamps or windows rotate off-screen.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -350,6 +355,12 @@ pub fn picture_switches() -> Vec<PictureSwitch> {
             forced_by_rt: hw_rt,
         },
         PictureSwitch {
+            name: "ambient_room_fix",
+            value: on_off(room_fix()),
+            env_keys: ("XIAOHU_AMBIENT_ROOM_FIX", "VICTORY_AMBIENT_ROOM_FIX"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
             name: "raymiss_keep",
             value: on_off(raymiss_keep()),
             env_keys: ("XIAOHU_RAYMISS_KEEP", "VICTORY_RAYMISS_KEEP"),
@@ -407,6 +418,33 @@ pub(crate) fn indoor_light() -> bool {
 }
 
 fn indoor_light_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
+    !hw_rt && opt_bool(raw, true)
+}
+
+/// `XIAOHU_AMBIENT_ROOM_FIX` / `VICTORY_AMBIENT_ROOM_FIX`: keeps indoor room
+/// diffuse light, reflections, and volumetric fog scattering from collapsing
+/// when lamps or windows rotate off-screen (default ON when `!hw_rt()`,
+/// `=0` / `off` / `false` restores the previous behaviour exactly; strictly
+/// OFF whenever `hw_rt()` is true).
+pub(crate) fn room_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let on = room_fix_from(
+            env_os("XIAOHU_AMBIENT_ROOM_FIX", "VICTORY_AMBIENT_ROOM_FIX").as_deref(),
+            hw_rt,
+        );
+        if !hw_rt {
+            tracing::info!(
+                on,
+                "indoor ambient room-memory, fog inscattering, and far-weight fix (XIAOHU_AMBIENT_ROOM_FIX)"
+            );
+        }
+        on
+    })
+}
+
+fn room_fix_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
     !hw_rt && opt_bool(raw, true)
 }
 
@@ -926,7 +964,13 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-#ifdef HOLD
+#ifdef AMBIENT_ROOM_FIX
+    float was_luma = dot(max(was.rgb, 0.0), LUMA);
+    float now_luma = dot(max(now, 0.0), LUMA);
+    bool hard_cut = was.a > 0.0 && was_luma > 1.5 && now_luma < 0.35 && was_luma > now_luma * 8.0;
+    float rate = now_luma < was_luma ? follow * 0.20 : follow;
+    cells[CELLS] = float4((was.a > 0.0 && !hard_cut) ? lerp(was.rgb, now, rate) : now, 1.0);
+#elif defined(HOLD)
     float rate = dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 #else
@@ -944,7 +988,12 @@ void mean() {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+#ifdef AMBIENT_ROOM_FIX
+    float w = min(p.z * p.z, 64.0);
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, w);
+#else
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#endif
 }
 #endif
 
@@ -1074,7 +1123,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
         seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     }
     float far = float(at.z) / float(d);
-#ifdef AMBIENT_AIR_ROOM
+#ifdef AMBIENT_ROOM_FIX
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room_luma = max(dot(room.rgb, LUMA), 0.0);
+    float near_luma = max(room_luma, 0.15);
+    float far_luma = max(near_luma, seen_luma);
+    float cap = max(air * lerp(near_luma, far_luma, far), 0.25);
+#elif defined(AMBIENT_AIR_ROOM)
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
     float room_luma = min(max(dot(room.rgb, LUMA), 0.0), seen_luma);
     float cap = air * lerp(room_luma, seen_luma, far);
@@ -1086,7 +1141,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-#ifdef AMBIENT_AIR_ROOM
+#ifdef AMBIENT_ROOM_FIX
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float near_luma = max(room_luma, 0.15);
+    float far_luma = max(near_luma, seen_luma);
+    float cap = max(air * lerp(near_luma, far_luma, far), 0.25);
+#elif defined(AMBIENT_AIR_ROOM)
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
     float room_luma = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
     float cap = air * lerp(room_luma, seen_luma, far);
@@ -1378,7 +1439,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #else
     found = clamp(found, 0.2 * all, 2.5 * all);
 #endif
+#ifdef AMBIENT_ROOM_FIX
+    float3 room_mem = max(cells[CELLS].rgb, 0.0);
+    float local_l = dot(max(found, 0.0), LUMA);
+    float mem_l = dot(room_mem, LUMA);
+    float dark_share = max(MEAN_SHARE, 0.65);
+    float share = lerp(MEAN_SHARE, dark_share, smoothstep(0.15, 0.85, 1.0 - local_l / max(mem_l, 1e-4)));
+    found = lerp(found, room_mem, share) * level * open;
+#else
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
+#endif
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
 #ifdef INDOOR_BLOOM_CAP
     float room_luma = dot(max(cells[CELLS].rgb, 0.0), LUMA);
@@ -1401,7 +1471,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+#ifdef AMBIENT_ROOM_FIX
+    float top = max(max(dot(found, LUMA), mem_l * level) * most, 1e-6);
+#else
     float top = max(dot(found, LUMA) * most, 1e-6);
+#endif
 #ifdef INDOOR_BLOOM_CAP
     float sky_cap = max(room_luma * level * 3.0, 0.25);
     top = min(top, sky_cap);
@@ -1409,6 +1483,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
+#ifdef AMBIENT_ROOM_FIX
+    float out_top = max(top, dot(found, LUMA));
+    float now_luma = dot(now, LUMA);
+    if (now_luma > out_top) {
+        now *= out_top / now_luma;
+    }
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
@@ -1575,10 +1656,25 @@ void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg_v.w, sb.w) / sum;
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg_v.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+#ifdef AMBIENT_ROOM_FIX
+    if (cells_now > 1e-5 && room_luma > 1.5 && cells_now < 0.4 && room_luma > cells_now * 1.5) {
+        room_rgb *= (cells_now * 1.5) / room_luma;
+    }
+    float refl_local_l = dot(max(found, 0.0), LUMA);
+    float refl_mem_l = dot(room_rgb, LUMA);
+    float refl_dark_share = max(MEAN_SHARE, 0.65);
+    float refl_share = lerp(
+        MEAN_SHARE,
+        refl_dark_share,
+        smoothstep(0.15, 0.85, 1.0 - refl_local_l / max(refl_mem_l, 1e-4))
+    );
+    found = lerp(found, room_rgb, refl_share) * level;
+#else
     if (cells_now > 1e-5 && room_luma > cells_now * 1.5) {
         room_rgb *= (cells_now * 1.5) / room_luma;
     }
     found = lerp(found, room_rgb, MEAN_SHARE) * level;
+#endif
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float frame_miss_ratio = points[POINTS_READY].y;
     float daylight_indoor = smoothstep(10.0, 22.0, frame_miss_ratio);
@@ -1624,6 +1720,7 @@ struct ShaderOpts {
     indoor_cap: bool,
     clamp_reflect: bool,
     indoor_light: bool,
+    room_fix: bool,
 }
 
 impl ShaderOpts {
@@ -1638,6 +1735,7 @@ impl ShaderOpts {
             indoor_cap: indoor_bloom_fix(),
             clamp_reflect: reflect_cap() > 0.0,
             indoor_light: indoor_light(),
+            room_fix: room_fix(),
         }
     }
 }
@@ -1667,6 +1765,9 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     }
     if opts.indoor_light {
         src.push_str("#define INDOOR_LIGHT 1\n");
+    }
+    if opts.room_fix {
+        src.push_str("#define AMBIENT_ROOM_FIX 1\n");
     }
     src.push_str(SOURCE);
     src
@@ -2426,6 +2527,17 @@ mod tests {
         assert_eq!(point_bytes_for(true, true), POINT_BYTES_INDOOR);
         assert_eq!(point_bytes_for(false, true), POINT_BYTES_INDOOR);
 
+        // Indoor room-memory, fog inscattering, and far-weight fix: default ON when RT is off,
+        // =0 restores old behaviour exactly, strictly OFF when HW RT is on.
+        assert!(room_fix_from(None, false));
+        assert!(room_fix_from(Some(s("1")), false));
+        assert!(room_fix_from(Some(s("on")), false));
+        assert!(!room_fix_from(Some(s("0")), false));
+        assert!(!room_fix_from(Some(s("off")), false));
+        assert!(!room_fix_from(Some(s("false")), false));
+        assert!(!room_fix_from(None, true));
+        assert!(!room_fix_from(Some(s("1")), true));
+
         assert!(!rt_shadow_skip_from(None, false));
         assert!(!rt_shadow_skip_from(Some(s("0")), false));
         assert!(rt_shadow_skip_from(Some(s("1")), false));
@@ -2528,8 +2640,11 @@ mod tests {
         }
     }
 
+    static FXC_WARP_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn all_hlsl_passes_compile_in_legacy_and_bloom_fix_variants() {
+        let _lock = FXC_WARP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
@@ -2555,6 +2670,7 @@ mod tests {
             indoor_cap: false,
             clamp_reflect: true,
             indoor_light: false,
+            room_fix: false,
         };
         let bloom_fix = ShaderOpts {
             fast: true,
@@ -2566,17 +2682,1066 @@ mod tests {
             indoor_cap: true,
             clamp_reflect: true,
             indoor_light: true,
+            room_fix: false,
         };
-        for opts in [legacy, bloom_fix] {
+        let launcher_room_fix = ShaderOpts {
+            fast: true,
+            gather_tile128: false,
+            guard: true,
+            air_room: true,
+            hold: 0.0,
+            sky_cap: false,
+            indoor_cap: false,
+            clamp_reflect: true,
+            indoor_light: true,
+            room_fix: true,
+        };
+        let legacy_room_fix = ShaderOpts { room_fix: true, ..legacy };
+        let bloom_room_fix = ShaderOpts { room_fix: true, ..bloom_fix };
+        assert!(!shader_source_for("AIR", legacy).contains("#define AMBIENT_ROOM_FIX"));
+        assert!(shader_source_for("AIR", launcher_room_fix).contains("#define AMBIENT_ROOM_FIX 1"));
+        for opts in [legacy, bloom_fix, launcher_room_fix, legacy_room_fix, bloom_room_fix] {
             for (part, entry) in passes {
                 let src = shader_source_for(part, opts);
                 let code = crate::host::compile(&src, entry, s!("cs_5_1"));
                 assert!(code.is_ok(), "part={part} opts={opts:?}: {:?}", code.err());
             }
         }
-        let wide = ShaderOpts { gather_tile128: true, ..bloom_fix };
+        let wide = ShaderOpts { gather_tile128: true, ..bloom_room_fix };
         let src = shader_source_for("GATHER", wide);
         assert!(crate::host::compile(&src, s!("gather"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
+    }
+
+    fn test_luma(c: [f32; 3]) -> f32 {
+        c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+    }
+
+    fn unpack_rgb9e5(v: u32) -> [f32; 3] {
+        let scale = ((v >> 27) as f32 - 24.0).exp2();
+        [
+            (v & 511) as f32 * scale,
+            ((v >> 9) & 511) as f32 * scale,
+            ((v >> 18) & 511) as f32 * scale,
+        ]
+    }
+
+    fn pack_rgb9e5(c: [f32; 3]) -> u32 {
+        let c = c.map(|v| v.clamp(0.0, 65408.0));
+        let top = c[0].max(c[1]).max(c[2]);
+        let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+        let mut scale = ((24 - e) as f32).exp2();
+        if top * scale >= 511.5 {
+            e = (e + 1).min(31);
+            scale = ((24 - e) as f32).exp2();
+        }
+        let m = c.map(|v| ((v * scale + 0.5) as u32).min(511));
+        m[0] | (m[1] << 9) | (m[2] << 18) | ((e as u32) << 27)
+    }
+
+    struct WarpHarness {
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        allocator: ID3D12CommandAllocator,
+        fence: ID3D12Fence,
+        fence_val: u64,
+        heap: ID3D12DescriptorHeap,
+        step: u32,
+        cpu0: usize,
+        gpu0: u64,
+        // Drop last so all WARP COM objects are released before another test enters FXC/WARP.
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl WarpHarness {
+        fn new() -> Self {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+            };
+            let _lock = FXC_WARP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: WARP creates a real software D3D12 device for unit tests.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("CreateDXGIFactory2");
+                let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
+                let mut device = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+                    .expect("D3D12CreateDevice(WARP)");
+                let device: ID3D12Device = device.expect("WARP device");
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .expect("CreateCommandQueue");
+                let allocator: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("CreateCommandAllocator");
+                let fence: ID3D12Fence =
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 8,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .expect("CreateDescriptorHeap");
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                Self { device, queue, allocator, fence, fence_val: 0, heap, step, cpu0, gpu0, _lock }
+            }
+        }
+
+        fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu0 + (slot * self.step) as usize }
+        }
+
+        fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu0 + u64::from(slot * self.step) }
+        }
+
+        fn make_buffer(
+            &self,
+            heap_type: D3D12_HEAP_TYPE,
+            bytes: u64,
+            flags: D3D12_RESOURCE_FLAGS,
+            state: D3D12_RESOURCE_STATES,
+        ) -> ID3D12Resource {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+            let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: standard committed buffer creation on WARP device.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                    .expect("CreateCommittedResource(buffer)");
+            }
+            res.expect("buffer")
+        }
+
+        fn make_pass(&self, opts: ShaderOpts) -> Pass {
+            make_with(
+                &self.device,
+                |bytes| {
+                    Some(self.make_buffer(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        bytes,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ))
+                },
+                opts,
+            )
+            .expect("ambient make_with")
+        }
+
+        fn make_tex2d(
+            &self,
+            w: u32,
+            h: u32,
+            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+            flags: D3D12_RESOURCE_FLAGS,
+            state: D3D12_RESOURCE_STATES,
+        ) -> (ID3D12Resource, D3D12_RESOURCE_DESC) {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: standard 2D texture creation on WARP device.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                    .expect("CreateCommittedResource(tex2d)");
+            }
+            (res.expect("tex2d"), desc)
+        }
+
+        fn make_tex3d(
+            &self,
+            w: u32,
+            h: u32,
+            d: u16,
+            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+            state: D3D12_RESOURCE_STATES,
+        ) -> (ID3D12Resource, D3D12_RESOURCE_DESC) {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: d,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: standard 3D texture creation on WARP device.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                    .expect("CreateCommittedResource(tex3d)");
+            }
+            (res.expect("tex3d"), desc)
+        }
+
+        fn run_list(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+            use windows::core::Interface;
+            // SAFETY: single-threaded synchronous submission on WARP.
+            unsafe {
+                self.allocator.Reset().expect("allocator Reset");
+                let list: ID3D12GraphicsCommandList = self
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &self.allocator, None)
+                    .expect("CreateCommandList");
+                record(&list);
+                list.Close().expect("list Close");
+                self.queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
+                self.fence_val += 1;
+                self.queue.Signal(&self.fence, self.fence_val).expect("Signal");
+                let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+                self.fence.SetEventOnCompletion(self.fence_val, event).expect("SetEventOnCompletion");
+                let wait = WaitForSingleObject(event, 30_000);
+                CloseHandle(event).expect("CloseHandle");
+                assert_eq!(wait, WAIT_OBJECT_0, "WARP fence wait");
+                self.device.GetDeviceRemovedReason().expect("WARP device removed");
+            }
+        }
+
+        fn uav_barrier(list: &ID3D12GraphicsCommandList) {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()),
+                },
+            };
+            // SAFETY: global UAV barrier with null resource pointer.
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+
+        fn upload_buffer_f32x4(&mut self, dst: &ID3D12Resource, dst_offset_elems: u64, data: &[[f32; 4]]) {
+            let bytes = std::mem::size_of_val(data) as u64;
+            let upload = self.make_buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            // SAFETY: mapping freshly created upload buffer of exact byte length.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+                std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), ptr.cast::<u8>(), bytes as usize);
+                upload.Unmap(0, None);
+            }
+            self.run_list(|list| {
+                // SAFETY: `dst` starts in COMMON (buffer decay), auto-promotes to COPY_DEST.
+                unsafe { list.CopyBufferRegion(dst, dst_offset_elems * 16, &upload, 0, bytes) };
+            });
+        }
+
+        fn read_buffer_f32x4(&mut self, src: &ID3D12Resource, src_offset_elems: u64, count: usize) -> Vec<[f32; 4]> {
+            let bytes = (count * 16) as u64;
+            let rb = self.make_buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            self.run_list(|list| {
+                // SAFETY: `src` starts in COMMON (buffer decay), auto-promotes to COPY_SOURCE.
+                unsafe { list.CopyBufferRegion(&rb, 0, src, src_offset_elems * 16, bytes) };
+            });
+            let mut out = vec![[0.0f32; 4]; count];
+            // SAFETY: reading back after fence wait.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), bytes as usize);
+                rb.Unmap(0, None);
+            }
+            out
+        }
+
+        fn upload_tex<T: Copy>(
+            &mut self,
+            tex: &ID3D12Resource,
+            desc: &D3D12_RESOURCE_DESC,
+            data: &[T],
+            before: D3D12_RESOURCE_STATES,
+            after: D3D12_RESOURCE_STATES,
+        ) {
+            use std::mem::ManuallyDrop;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total_bytes = 0u64;
+            // SAFETY: querying copyable footprint for subresource 0.
+            unsafe {
+                self.device.GetCopyableFootprints(
+                    desc,
+                    0,
+                    1,
+                    0,
+                    Some(&mut footprint),
+                    None,
+                    None,
+                    Some(&mut total_bytes),
+                );
+            }
+            let upload = self.make_buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                total_bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let w = desc.Width as usize;
+            let h = desc.Height as usize;
+            let d = usize::from(desc.DepthOrArraySize);
+            let row_pitch = footprint.Footprint.RowPitch as usize;
+            let slice_pitch = row_pitch * h;
+            assert_eq!(data.len(), w * h * d);
+            // SAFETY: copying tightly packed slice/row data into pitched upload buffer.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut ptr)).expect("map tex upload");
+                let base = ptr.cast::<u8>().add(footprint.Offset as usize);
+                for z in 0..d {
+                    for y in 0..h {
+                        let dst = base.add(z * slice_pitch + y * row_pitch).cast::<T>();
+                        let src = data.as_ptr().add((z * h + y) * w);
+                        std::ptr::copy_nonoverlapping(src, dst, w);
+                    }
+                }
+                upload.Unmap(0, None);
+            }
+            self.run_list(|list| {
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(upload.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: valid states and copy locations kept alive through Close.
+                unsafe {
+                    if before != D3D12_RESOURCE_STATE_COPY_DEST {
+                        list.ResourceBarrier(&[crate::host::transition(tex, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    }
+                    list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                    if after != D3D12_RESOURCE_STATE_COPY_DEST {
+                        list.ResourceBarrier(&[crate::host::transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
+                    }
+                }
+                drop(ManuallyDrop::into_inner(src_loc.pResource));
+                drop(ManuallyDrop::into_inner(dst_loc.pResource));
+            });
+        }
+
+        fn read_tex<T: Copy + Default>(
+            &mut self,
+            tex: &ID3D12Resource,
+            desc: &D3D12_RESOURCE_DESC,
+            cur_state: D3D12_RESOURCE_STATES,
+        ) -> Vec<T> {
+            use std::mem::ManuallyDrop;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total_bytes = 0u64;
+            // SAFETY: querying copyable footprint for subresource 0.
+            unsafe {
+                self.device.GetCopyableFootprints(
+                    desc,
+                    0,
+                    1,
+                    0,
+                    Some(&mut footprint),
+                    None,
+                    None,
+                    Some(&mut total_bytes),
+                );
+            }
+            let rb = self.make_buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                total_bytes,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            self.run_list(|list| {
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(rb.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                // SAFETY: valid states and copy locations.
+                unsafe {
+                    list.ResourceBarrier(&[crate::host::transition(
+                        tex,
+                        cur_state,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                    list.ResourceBarrier(&[crate::host::transition(
+                        tex,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        cur_state,
+                    )]);
+                }
+                drop(ManuallyDrop::into_inner(src_loc.pResource));
+                drop(ManuallyDrop::into_inner(dst_loc.pResource));
+            });
+            let w = desc.Width as usize;
+            let h = desc.Height as usize;
+            let d = usize::from(desc.DepthOrArraySize);
+            let row_pitch = footprint.Footprint.RowPitch as usize;
+            let slice_pitch = row_pitch * h;
+            let mut out = vec![T::default(); w * h * d];
+            // SAFETY: reading back mapped readback buffer after fence wait.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).expect("map tex readback");
+                let base = ptr.cast::<u8>().add(footprint.Offset as usize);
+                for z in 0..d {
+                    for y in 0..h {
+                        let src = base.add(z * slice_pitch + y * row_pitch).cast::<T>();
+                        let dst = out.as_mut_ptr().add((z * h + y) * w);
+                        std::ptr::copy_nonoverlapping(src, dst, w);
+                    }
+                }
+                rb.Unmap(0, None);
+            }
+            out
+        }
+
+        fn set_srv_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+            // SAFETY: valid SRV descriptor creation into our shader-visible heap.
+            unsafe {
+                self.device.CreateShaderResourceView(
+                    tex,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                        },
+                    }),
+                    self.cpu(slot),
+                );
+            }
+        }
+
+        fn set_uav_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+            // SAFETY: valid 2D UAV descriptor creation into our shader-visible heap.
+            unsafe {
+                self.device.CreateUnorderedAccessView(
+                    tex,
+                    None::<&ID3D12Resource>,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                        },
+                    }),
+                    self.cpu(slot),
+                );
+            }
+        }
+
+        fn set_uav_3d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+            // SAFETY: valid 3D UAV descriptor creation into our shader-visible heap.
+            unsafe {
+                self.device.CreateUnorderedAccessView(
+                    tex,
+                    None::<&ID3D12Resource>,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_UAV { WSize: u32::MAX, ..Default::default() },
+                        },
+                    }),
+                    self.cpu(slot),
+                );
+            }
+        }
+    }
+
+    fn default_words(width: u32, height: u32, level: f32) -> [u32; 13] {
+        [
+            level.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.6f32.to_bits(),
+            0.1f32.to_bits(),
+            0.45f32.to_bits(),
+            width,
+            height,
+            0.04f32.to_bits(),
+            4.0f32.to_bits(),
+            1.5f32.to_bits(),
+            0.0f32.to_bits(),
+            probe_filter_flags(false, 0),
+        ]
+    }
+
+    fn launcher_opts(room_fix: bool) -> ShaderOpts {
+        ShaderOpts {
+            fast: true,
+            gather_tile128: false,
+            guard: true,
+            air_room: true,
+            hold: 0.0,
+            sky_cap: false,
+            indoor_cap: false,
+            clamp_reflect: false,
+            indoor_light: true,
+            room_fix,
+        }
+    }
+
+    #[test]
+    fn light_source_offscreen_room_diffuse_and_title_gi_preserved() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        const W: u32 = 64;
+        const H: u32 = 36;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // z = near / d = 0.1 / 0.05 = 2.0 m across the indoor room.
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &vec![0.05f32; (W * H) as usize],
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let (radiance, rad_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let (light, light_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &radiance, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        warp.set_uav_2d(2, &light, DXGI_FORMAT_R32_UINT);
+
+        let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
+        let run_scenario = |warp: &mut WarpHarness, room_fix: bool| -> (f32, f32, f32, f32) {
+            let pass = warp.make_pass(launcher_opts(room_fix));
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let rad_gpu = warp.gpu(1);
+            let light_gpu = warp.gpu(2);
+            // Phase 1: looking at the lit side of the room (40 frames).
+            warp.upload_tex(
+                &radiance,
+                &rad_desc,
+                &vec![[0.50f32, 0.45, 0.40, 1.0]; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, rad_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                for _ in 0..40 {
+                    list.SetPipelineState(&pass.keep);
+                    list.Dispatch(8, 9, 1);
+                    WarpHarness::uav_barrier(list);
+                    list.SetPipelineState(&pass.mean);
+                    list.Dispatch(1, 1, 1);
+                    WarpHarness::uav_barrier(list);
+                }
+            });
+            // Phase 2: lamp/window rotates off-screen; facing dark wall for 60 frames (~1 s).
+            warp.upload_tex(
+                &radiance,
+                &rad_desc,
+                &vec![[0.01f32, 0.01, 0.01, 1.0]; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, rad_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                for _ in 0..60 {
+                    list.SetPipelineState(&pass.keep);
+                    list.Dispatch(8, 9, 1);
+                    WarpHarness::uav_barrier(list);
+                    list.SetPipelineState(&pass.mean);
+                    list.Dispatch(1, 1, 1);
+                    WarpHarness::uav_barrier(list);
+                }
+                list.SetPipelineState(&pass.place);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+                let (gx, gy, gz) = gather_dispatch(pass.fast);
+                list.SetPipelineState(&pass.gather);
+                list.Dispatch(gx, gy, gz);
+                WarpHarness::uav_barrier(list);
+            });
+            let mem = warp.read_buffer_f32x4(&pass.cells, CELLS, 1)[0];
+            let mem_luma = test_luma([mem[0], mem[1], mem[2]]);
+
+            let run_raise = |warp: &mut WarpHarness, init_rgb: [f32; 3]| -> f32 {
+                let packed = pack_rgb9e5(init_rgb);
+                warp.upload_tex(
+                    &light,
+                    &light_desc,
+                    &vec![packed; (W * H) as usize],
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                warp.run_list(|list| unsafe {
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                    list.SetComputeRootDescriptorTable(1, depth_gpu);
+                    list.SetComputeRootDescriptorTable(2, light_gpu);
+                    list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    list.SetPipelineState(&pass.raise);
+                    list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+                    WarpHarness::uav_barrier(list);
+                });
+                let pixels: Vec<u32> = warp.read_tex(&light, &light_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let center = unpack_rgb9e5(pixels[((H / 2) * W + (W / 2)) as usize]);
+                test_luma(center)
+            };
+
+            let dark_angle_luma = run_raise(warp, [0.0, 0.0, 0.0]);
+            let kept_title_gi = run_raise(warp, [0.30, 0.28, 0.25]);
+            let clamped_spike = run_raise(warp, [10.0, 10.0, 10.0]);
+            (mem_luma, dark_angle_luma, kept_title_gi, clamped_spike)
+        };
+
+        // Old code (XIAOHU_AMBIENT_ROOM_FIX=0): reproduces the dark-room collapse and crushed title GI.
+        let (old_mem, old_dark, old_gi, _) = run_scenario(&mut warp, false);
+        assert!(old_mem < 0.06, "old room memory should collapse when facing away: {old_mem}");
+        assert!(old_dark < 0.03, "old diffuse fill should collapse to dark: {old_dark}");
+        assert!(old_gi < 0.08, "old raise should crush valid title GI (0.28) down to 4*found: {old_gi}");
+
+        // New code (XIAOHU_AMBIENT_ROOM_FIX=1): holds room diffuse light, preserves title GI, clamps spikes to top.
+        let (new_mem, new_dark, new_gi, new_spike) = run_scenario(&mut warp, true);
+        assert!(new_mem > 0.22, "new room memory must hold across dark angle: {new_mem}");
+        assert!(new_dark > 0.12, "new diffuse fill must stay well-lit when lamp is off-screen: {new_dark}");
+        assert!(new_gi >= 0.26, "new raise must preserve valid title GI (0.28): {new_gi}");
+        let expected_top = new_mem * DEFAULT_AMBIENT_LEVEL * 4.0;
+        assert!(
+            new_spike <= expected_top + 0.03,
+            "new raise must still clamp extreme probe spikes to top ({expected_top}): {new_spike}"
+        );
+
+        // Outdoor->indoor hard cut: bright outdoor memory (3.0) snaps cleanly to indoor (0.15) on cut.
+        let cut_pass = warp.make_pass(launcher_opts(true));
+        warp.upload_buffer_f32x4(&cut_pass.cells, CELLS, &[[3.0, 3.0, 3.0, 1.0]]);
+        warp.upload_tex(
+            &radiance,
+            &rad_desc,
+            &vec![[0.15f32, 0.15, 0.15, 1.0]; (W * H) as usize],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let heap = warp.heap.clone();
+        let depth_gpu = warp.gpu(0);
+        let rad_gpu = warp.gpu(1);
+        let light_gpu = warp.gpu(2);
+        warp.run_list(|list| unsafe {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&cut_pass.root);
+            list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, depth_gpu);
+            list.SetComputeRootDescriptorTable(2, rad_gpu);
+            list.SetComputeRootUnorderedAccessView(3, cut_pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, cut_pass.points.GetGPUVirtualAddress());
+            list.SetPipelineState(&cut_pass.keep);
+            list.Dispatch(8, 9, 1);
+            WarpHarness::uav_barrier(list);
+            list.SetPipelineState(&cut_pass.mean);
+            list.Dispatch(1, 1, 1);
+            WarpHarness::uav_barrier(list);
+        });
+        let after_cut = warp.read_buffer_f32x4(&cut_pass.cells, CELLS, 1)[0];
+        let after_cut_luma = test_luma([after_cut[0], after_cut[1], after_cut[2]]);
+        assert!(after_cut_luma < 0.20, "outdoor->indoor cut must reset cells[CELLS]: {after_cut_luma}");
+
+        // Night exterior stays dark (no artificial ambient floor brightening).
+        let night_pass = warp.make_pass(launcher_opts(true));
+        warp.upload_tex(
+            &radiance,
+            &rad_desc,
+            &vec![[0.01f32, 0.01, 0.01, 1.0]; (W * H) as usize],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.upload_tex(
+            &light,
+            &light_desc,
+            &vec![0u32; (W * H) as usize],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.run_list(|list| unsafe {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&night_pass.root);
+            list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, depth_gpu);
+            list.SetComputeRootDescriptorTable(2, rad_gpu);
+            list.SetComputeRootUnorderedAccessView(3, night_pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, night_pass.points.GetGPUVirtualAddress());
+            list.SetPipelineState(&night_pass.keep);
+            list.Dispatch(8, 9, 1);
+            WarpHarness::uav_barrier(list);
+            list.SetPipelineState(&night_pass.mean);
+            list.Dispatch(1, 1, 1);
+            WarpHarness::uav_barrier(list);
+            list.SetPipelineState(&night_pass.place);
+            list.Dispatch(8, 9, 1);
+            WarpHarness::uav_barrier(list);
+            let (gx, gy, gz) = gather_dispatch(night_pass.fast);
+            list.SetPipelineState(&night_pass.gather);
+            list.Dispatch(gx, gy, gz);
+            WarpHarness::uav_barrier(list);
+            list.SetComputeRootDescriptorTable(2, light_gpu);
+            list.SetPipelineState(&night_pass.raise);
+            list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+            WarpHarness::uav_barrier(list);
+        });
+        let night_px: Vec<u32> = warp.read_tex(&light, &light_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let night_luma = test_luma(unpack_rgb9e5(night_px[((H / 2) * W + (W / 2)) as usize]));
+        assert!(night_luma < 0.015, "night scenes must stay dark: {night_luma}");
+    }
+
+    #[test]
+    fn clear_air_preserves_indoor_fog_when_facing_dark_wall() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+        const W: u32 = 16;
+        const H: u32 = 8;
+        const D: u16 = 8;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            64,
+            36,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &vec![0.05f32; 64 * 36],
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let (scattered, air_desc) =
+            warp.make_tex3d(W, H, D, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_3d(1, &scattered, DXGI_FORMAT_R32G32B32A32_FLOAT);
+
+        let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1];
+        for py in 0..90usize {
+            for px in 0..160usize {
+                let seen_val = if px < 80 { 0.005f32 } else { 4.0f32 };
+                let at0 = (py * 160 + px) * 3;
+                pts[at0] = [0.0, 0.0, 0.0, seen_val];
+                pts[at0 + 1] = [0.0, 0.0, 0.0, seen_val];
+                pts[at0 + 2] = [0.0, 0.0, 0.0, seen_val];
+            }
+        }
+        pts[160 * 90 * 3] = [1.0, 0.0, 0.005, 1.0];
+
+        let mut init_fog = vec![[0.20f32, 0.18, 0.16, 0.0]; (W * H * u32::from(D)) as usize];
+        let idx = |x: u32, y: u32, z: u32| ((z * H + y) * W + x) as usize;
+        // Sky-leak white bloom froxel on the dark-wall side.
+        init_fog[idx(4, 4, 1)] = [8.0, 8.0, 8.0, 0.0];
+        // Bright outdoor air seen through a window at the far slice.
+        init_fog[idx(12, 4, 7)] = [3.0, 3.0, 3.0, 0.0];
+
+        let words = default_words(64, 36, DEFAULT_AMBIENT_LEVEL);
+        let run_air = |warp: &mut WarpHarness, room_fix: bool| -> Vec<[f32; 4]> {
+            let pass = warp.make_pass(launcher_opts(room_fix));
+            warp.upload_buffer_f32x4(&pass.cells, CELLS, &[[0.35, 0.32, 0.28, 1.0]]);
+            warp.upload_buffer_f32x4(&pass.points, 0, &pts);
+            warp.upload_tex(
+                &scattered,
+                &air_desc,
+                &init_fog,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let air_gpu = warp.gpu(1);
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, air_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(&pass.air);
+                list.Dispatch(W.div_ceil(8), H.div_ceil(8), u32::from(D).div_ceil(2));
+                WarpHarness::uav_barrier(list);
+            });
+            warp.read_tex(&scattered, &air_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        };
+
+        let luma_at = |vol: &[[f32; 4]], x: u32, y: u32, z: u32| {
+            let v = vol[idx(x, y, z)];
+            test_luma([v[0], v[1], v[2]])
+        };
+
+        // Old code (XIAOHU_AMBIENT_ROOM_FIX=0): crushes indoor fog to near-black when facing a dark wall.
+        let old_vol = run_air(&mut warp, false);
+        assert!(luma_at(&old_vol, 2, 4, 1) < 0.01, "old near indoor fog should collapse to black");
+        assert!(luma_at(&old_vol, 2, 4, 6) < 0.01, "old far indoor fog should collapse to black");
+
+        // New code (XIAOHU_AMBIENT_ROOM_FIX=1): preserves indoor fog inscattering while still clamping sky bloom.
+        let new_vol = run_air(&mut warp, true);
+        assert!(
+            luma_at(&new_vol, 2, 4, 1) >= 0.18,
+            "new near indoor fog must stay lit: {}",
+            luma_at(&new_vol, 2, 4, 1)
+        );
+        assert!(
+            luma_at(&new_vol, 2, 4, 6) >= 0.18,
+            "new far indoor fog must stay lit: {}",
+            luma_at(&new_vol, 2, 4, 6)
+        );
+        assert!(
+            luma_at(&new_vol, 4, 4, 1) <= 0.55,
+            "new clear_air must still clamp indoor white-bloom sky leaks: {}",
+            luma_at(&new_vol, 4, 4, 1)
+        );
+        assert!(
+            luma_at(&new_vol, 12, 4, 7) >= 2.95,
+            "new clear_air must keep bright far window escape: {}",
+            luma_at(&new_vol, 12, 4, 7)
+        );
+    }
+
+    #[test]
+    fn place_caps_far_z_squared_weight() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+        const W: u32 = 64;
+        const H: u32 = 36;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (dummy_uav, _) = warp.make_tex2d(
+            4,
+            4,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let mut d_data = vec![0.05f32; (W * H) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                d_data[(y * W + x) as usize] = if x < 20 {
+                    0.05 // z = 2 m
+                } else if x < 44 {
+                    0.002 // z = 50 m
+                } else {
+                    0.0 // z = 1000 m (sky)
+                };
+            }
+        }
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &d_data,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &dummy_uav, DXGI_FORMAT_R32_UINT);
+        let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
+
+        let run_place = |warp: &mut WarpHarness, room_fix: bool| -> Vec<[f32; 4]> {
+            let pass = warp.make_pass(launcher_opts(room_fix));
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let uav_gpu = warp.gpu(1);
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, uav_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(&pass.place);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+            });
+            warp.read_buffer_f32x4(&pass.cells, CELLS + 1, CELLS as usize)
+        };
+
+        let cell_w = |pos: &[[f32; 4]], x: usize, y: usize| pos[y * 64 + x][3];
+        let old_pos = run_place(&mut warp, false);
+        assert!((cell_w(&old_pos, 10, 18) - 4.0).abs() < 0.05);
+        assert!(cell_w(&old_pos, 32, 18) > 2400.0, "old 50 m cell weight should be ~2500");
+        assert!(cell_w(&old_pos, 56, 18) > 999_000.0, "old sky cell weight should be ~1e6");
+
+        let new_pos = run_place(&mut warp, true);
+        assert!((cell_w(&new_pos, 10, 18) - 4.0).abs() < 0.05);
+        assert!((cell_w(&new_pos, 32, 18) - 64.0).abs() < 1e-3, "new 50 m cell weight must cap at 64");
+        assert!((cell_w(&new_pos, 56, 18) - 64.0).abs() < 1e-3, "new sky cell weight must cap at 64");
+    }
+
+    #[test]
+    fn reflect_light_indoor_preserves_room_memory_at_dark_angle() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+        const W: u32 = 64;
+        const H: u32 = 36;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &vec![0.05f32; (W * H) as usize],
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let (reflected, refl_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &reflected, DXGI_FORMAT_R32G32B32A32_FLOAT);
+
+        let words = default_words(W, H, 0.75);
+        let run_refl = |warp: &mut WarpHarness, room_fix: bool, room_rgb: [f32; 4], cells_now: f32| -> f32 {
+            let pass = warp.make_pass(launcher_opts(room_fix));
+            warp.upload_buffer_f32x4(&pass.cells, CELLS, &[room_rgb]);
+            let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1 + CELLS as usize];
+            for px in 0..(160 * 90) {
+                let at0 = px * 3;
+                pts[at0] = [0.0, 0.0, 0.0, 0.01];
+                pts[at0 + 1] = [0.0, 0.0, 0.0, 0.01];
+                pts[at0 + 2] = [0.0, 0.0, 0.0, 0.01];
+            }
+            pts[160 * 90 * 3] = [1.0, 25.0, cells_now, 1.0];
+            for s in 0..CELLS as usize {
+                pts[160 * 90 * 3 + 1 + s] = [0.05, 0.01, 0.01, 1.0];
+            }
+            warp.upload_buffer_f32x4(&pass.points, 0, &pts);
+            warp.upload_tex(
+                &reflected,
+                &refl_desc,
+                &vec![[10.0f32, 10.0, 10.0, 1.0]; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let refl_gpu = warp.gpu(1);
+            let pso = pass.reflect_indoor.as_ref().expect("reflect_indoor pso");
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, refl_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(pso);
+                list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+                WarpHarness::uav_barrier(list);
+            });
+            let out: Vec<[f32; 4]> = warp.read_tex(&reflected, &refl_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let c = out[((H / 2) * W + (W / 2)) as usize];
+            test_luma([c[0], c[1], c[2]])
+        };
+
+        // Old code: clamps indoor room_rgb down to 1.5 * cells_now (0.015), killing specular room fill.
+        let old_refl = run_refl(&mut warp, false, [0.40, 0.38, 0.35, 1.0], 0.01);
+        assert!(old_refl < 0.02, "old reflect_light_indoor should collapse at dark angle: {old_refl}");
+
+        // New code: preserves indoor room memory at dark viewing angles.
+        let new_refl = run_refl(&mut warp, true, [0.40, 0.38, 0.35, 1.0], 0.01);
+        assert!(new_refl > 0.15, "new reflect_light_indoor must preserve room memory: {new_refl}");
+
+        // New code still clamps outdoor-to-indoor cut (room_luma=3.0 > 1.5, cells_now=0.15 < 0.4).
+        let cut_refl = run_refl(&mut warp, true, [3.0, 3.0, 3.0, 1.0], 0.15);
+        assert!(cut_refl < 0.25, "outdoor->indoor reflection cut must still clamp bright room_rgb: {cut_refl}");
     }
 }

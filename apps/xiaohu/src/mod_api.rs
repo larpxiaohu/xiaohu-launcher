@@ -1,4 +1,5 @@
 //! Native process-lifetime mod API. The callbacks stay dormant until a mod registers.
+mod title_camera;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -59,12 +60,14 @@ static API_V2: ApiV2 = ApiV2 {
     unregister,
 };
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct ApiV3 {
     prefix: ApiV2,
     on_game_update: extern "C" fn(Option<UpdateFn>) -> i32,
     on_pre_view: Option<extern "C" fn(Option<PreViewFn>) -> i32>,
     view_capabilities: u32,
+    present_without_title_ui: extern "C" fn(),
 }
 static API_V3: ApiV3 = ApiV3 {
     prefix: ApiV2 {
@@ -73,9 +76,11 @@ static API_V3: ApiV3 = ApiV3 {
     },
     on_game_update: game_update,
     on_pre_view: Some(pre_view),
-    view_capabilities: 2, // XIAOHU_VIEW_DRAW_CONSTANTS
+    view_capabilities: 2 | 4,
+    present_without_title_ui,
 
 };
+static TITLE_API_V3: ApiV3 = ApiV3 { view_capabilities: 2 | 4 | 8, ..API_V3 };
 extern "C" fn pre_view(f: Option<PreViewFn>) -> i32 {
     let _ = VIEW_EPOCH.set(view_epoch);
     PRE_VIEW.register(f)
@@ -98,6 +103,7 @@ extern "C" fn game_update(f: Option<UpdateFn>) -> i32 {
 pub extern "C" fn xiaohu_get_mod_api(version: u32) -> *const Api {
     match (*ENABLED, version) {
         (true, 1) => &API,
+        (true, 3) if TITLE_CAMERA.load(Ordering::Acquire) => &TITLE_API_V3.prefix.prefix,
         (true, 3) => &API_V3.prefix.prefix,
         (true, 2) => &API_V2.prefix,
         _ => std::ptr::null(),
@@ -105,7 +111,7 @@ pub extern "C" fn xiaohu_get_mod_api(version: u32) -> *const Api {
 }
 
 extern "C" fn retired(f: Option<RetiredFn>) -> i32 {
-    RETIRED.register(f)
+    RETIRED.register_between_frames(f)
 }
 
 #[unsafe(no_mangle)]
@@ -140,12 +146,10 @@ pub extern "C" fn xiaohu_report_mod_callback_panic() {
 }
 
 extern "C" fn submitted(f: Option<SubmittedFn>) -> i32 {
-    SUBMITTED.register(f)
+    SUBMITTED.register_between_frames(f)
 }
 extern "C" fn present(f: Option<PresentFn>) -> i32 {
-    if in_mod_callback() { return 0; }
-    let _present = PRESENT_REGISTRATION.write().unwrap();
-    PRESENT.register(f)
+    PRESENT.register_between_frames(f)
 }
 extern "C" fn input(f: Option<InputFn>) -> i32 {
     INPUT.register(f)
@@ -191,6 +195,7 @@ pub struct Attached;
 impl Drop for Attached {
     fn drop(&mut self) {
         let _lifecycle = LIFECYCLE.lock().unwrap();
+        TITLE_CAMERA.store(false, Ordering::Release);
         *IMAGE.write().unwrap() = None;
         // A title thread winding down can still pass through the installed timer call.
         reset_mod_clock();
@@ -218,6 +223,7 @@ pub fn attach(hash: &str, base: usize, size: usize, tick_ready: bool) -> Option<
             Ok(()) => {
                 ORIGINAL.store(base + 0x2226040, Ordering::Release);
                 clock_ready = true;
+                title_camera::install(base, size);
             }
             Err(err) => tracing::warn!("mod clock unavailable: {err}"),
         }
@@ -328,7 +334,7 @@ extern "C" fn write(rva: u32, src: *const c_void, n: usize) -> i32 {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<ApiV3>() == 136 && std::mem::offset_of!(ApiV3, view_capabilities) == 128 && std::mem::offset_of!(ApiV3, on_game_update) == 112);
+    assert!(size_of::<ApiV3>() == 144 && std::mem::offset_of!(ApiV3, present_without_title_ui) == 136 && std::mem::offset_of!(ApiV3, view_capabilities) == 128 && std::mem::offset_of!(ApiV3, on_game_update) == 112);
     assert!(size_of::<ApiV2>() == 112);
     assert!(std::mem::offset_of!(ApiV2, local_epoch) == 80);
     assert!(size_of::<PresentV2>() == 80);
@@ -393,7 +399,7 @@ mod tests {
         assert_eq!(xiaohu_get_mod_api(2), std::ptr::addr_of!(API_V2.prefix));
         assert_eq!(xiaohu_get_mod_api(3), std::ptr::addr_of!(API_V3.prefix.prefix));
         assert!(API_V3.on_pre_view.is_some());
-        assert_eq!(API_V3.view_capabilities, 2);
+        assert_eq!(API_V3.view_capabilities, 2 | 4);
         assert!(xiaohu_get_mod_api(4).is_null());
         assert_eq!(xiaohu_local_recording_epoch_v1(), 0);
         let first = attach("fixture", 0, 0, false).unwrap();

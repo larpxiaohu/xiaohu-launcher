@@ -445,10 +445,20 @@ pub struct SelectedAdapterInfo {
 
 impl SelectedAdapterInfo {
     pub fn from_parts(name: String, dedicated_bytes: u64, luid: LUID) -> Self {
-        let tier = VramTier::from_dedicated_bytes(dedicated_bytes);
+        Self::from_parts_with_sim(name, dedicated_bytes, luid, simulated_vram_mb())
+    }
+
+    pub fn from_parts_with_sim(
+        name: String,
+        dedicated_bytes: u64,
+        luid: LUID,
+        sim_vram_mb: Option<u64>,
+    ) -> Self {
+        let effective_bytes = cap_dedicated_bytes_with(dedicated_bytes, sim_vram_mb);
+        let tier = VramTier::from_dedicated_bytes(effective_bytes);
         Self {
             name,
-            dedicated_bytes,
+            dedicated_bytes: effective_bytes,
             luid_low: luid.LowPart,
             luid_high: luid.HighPart,
             tier,
@@ -540,6 +550,169 @@ impl VramTier {
     }
 }
 
+/// Minimum accepted value (in MiB) for `XIAOHU_SIMULATE_VRAM_MB` /
+/// `VICTORY_SIMULATE_VRAM_MB` so accidental boolean values like `1` are
+/// ignored with a warning rather than simulating a 1 MiB card.
+pub const SIMULATE_VRAM_MIN_MB: u64 = 1_024;
+
+/// Maximum accepted value (in MiB) for `XIAOHU_SIMULATE_VRAM_MB` /
+/// `VICTORY_SIMULATE_VRAM_MB`.
+pub const SIMULATE_VRAM_MAX_MB: u64 = 1_048_576;
+
+/// Fraction of dedicated VRAM exposed as Windows WDDM DXGI local budget
+/// (~84%: e.g. 6,144 MiB -> 5,160 MiB, matching a real 6 GB card's ~5,152 MiB
+/// WDDM budget; 8,192 MiB -> 6,881 MiB; 10,240 MiB -> 8,601 MiB).
+pub const SIMULATE_DXGI_BUDGET_NUM: u64 = 84;
+pub const SIMULATE_DXGI_BUDGET_DEN: u64 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimulateVramState {
+    vram_mb: Option<u64>,
+    invalid: Option<(&'static str, String)>,
+}
+
+/// Pure parser for `XIAOHU_SIMULATE_VRAM_MB` (primary) and
+/// `VICTORY_SIMULATE_VRAM_MB` (alias).
+///
+/// Unset, empty, `0`, `off`, `false`, `no`, or `default` leaves simulation off.
+/// Integers in `SIMULATE_VRAM_MIN_MB..=SIMULATE_VRAM_MAX_MB` enable simulation
+/// at that MiB ceiling; anything else leaves simulation off and records the
+/// rejected raw value for a single startup warning.
+pub fn parse_simulate_vram_mb(
+    primary: Option<&str>,
+    alias: Option<&str>,
+) -> (Option<u64>, Option<(&'static str, String)>) {
+    let chosen = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ("XIAOHU_SIMULATE_VRAM_MB", s))
+        .or_else(|| {
+            alias
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| ("VICTORY_SIMULATE_VRAM_MB", s))
+        });
+    let Some((name, raw)) = chosen else {
+        return (None, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("default")
+    {
+        return (None, None);
+    }
+    match raw.parse::<u64>() {
+        Ok(mb) if (SIMULATE_VRAM_MIN_MB..=SIMULATE_VRAM_MAX_MB).contains(&mb) => (Some(mb), None),
+        _ => (None, Some((name, raw.to_owned()))),
+    }
+}
+
+/// Simulated Windows WDDM DXGI local budget (in MiB) corresponding to a card
+/// with `sim_vram_mb` MiB of dedicated VRAM (`84%`).
+pub const fn simulated_dxgi_budget_mb_for(sim_vram_mb: u64) -> u64 {
+    sim_vram_mb.saturating_mul(SIMULATE_DXGI_BUDGET_NUM) / SIMULATE_DXGI_BUDGET_DEN
+}
+
+/// Caps `real_bytes` of dedicated VRAM by `sim_vram_mb` (only ever lowers a
+/// non-zero reading; never invents VRAM when `real_bytes == 0`).
+pub const fn cap_dedicated_bytes_with(real_bytes: u64, sim_vram_mb: Option<u64>) -> u64 {
+    match sim_vram_mb {
+        Some(mb) if real_bytes > 0 => {
+            let cap = mb.saturating_mul(1 << 20);
+            if cap < real_bytes { cap } else { real_bytes }
+        }
+        _ => real_bytes,
+    }
+}
+
+/// Caps `real_mb` of dedicated VRAM in MiB by `sim_vram_mb`.
+pub const fn cap_dedicated_mb_with(real_mb: u64, sim_vram_mb: Option<u64>) -> u64 {
+    match sim_vram_mb {
+        Some(mb) if real_mb > 0 => {
+            if mb < real_mb { mb } else { real_mb }
+        }
+        _ => real_mb,
+    }
+}
+
+/// Caps `real_budget_bytes` (DXGI `LOCAL` budget) by the simulated card's
+/// WDDM budget (`simulated_dxgi_budget_mb_for(sim_vram_mb) << 20`).
+pub const fn cap_dxgi_budget_bytes_with(real_budget_bytes: u64, sim_vram_mb: Option<u64>) -> u64 {
+    match sim_vram_mb {
+        Some(mb) if real_budget_bytes > 0 => {
+            let cap = simulated_dxgi_budget_mb_for(mb).saturating_mul(1 << 20);
+            if cap < real_budget_bytes { cap } else { real_budget_bytes }
+        }
+        _ => real_budget_bytes,
+    }
+}
+
+static SIMULATE_VRAM_STATE: OnceLock<SimulateVramState> = OnceLock::new();
+
+fn simulate_vram_state() -> &'static SimulateVramState {
+    SIMULATE_VRAM_STATE.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SIMULATE_VRAM_MB").ok();
+        let alias = std::env::var("VICTORY_SIMULATE_VRAM_MB").ok();
+        let (vram_mb, invalid) = parse_simulate_vram_mb(primary.as_deref(), alias.as_deref());
+        SimulateVramState { vram_mb, invalid }
+    })
+}
+
+/// Latched `XIAOHU_SIMULATE_VRAM_MB` / `VICTORY_SIMULATE_VRAM_MB` ceiling in
+/// MiB (`None` when off). Safe to call before logging is initialized.
+pub fn simulated_vram_mb() -> Option<u64> {
+    simulate_vram_state().vram_mb
+}
+
+/// Latched simulated DXGI local budget cap in MiB (`None` when simulation is off).
+pub fn simulated_dxgi_budget_mb() -> Option<u64> {
+    simulated_vram_mb().map(simulated_dxgi_budget_mb_for)
+}
+
+/// Resolves `XIAOHU_SIMULATE_VRAM_MB` / `VICTORY_SIMULATE_VRAM_MB` once at
+/// startup and logs its state once (including `simulated card <n> MiB` when on).
+pub fn init_simulate_vram() {
+    let state = simulate_vram_state();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if let Some(mb) = state.vram_mb {
+            let budget_mb = simulated_dxgi_budget_mb_for(mb);
+            tracing::info!(
+                simulated_vram_mb = mb,
+                simulated_budget_mb = budget_mb,
+                "simulated card {mb} MiB (XIAOHU_SIMULATE_VRAM_MB; DXGI budget cap {budget_mb} MiB)"
+            );
+        } else if let Some((var, ref bad)) = state.invalid {
+            tracing::warn!(
+                var,
+                value = %bad,
+                min_mb = SIMULATE_VRAM_MIN_MB,
+                max_mb = SIMULATE_VRAM_MAX_MB,
+                "invalid {var} (expected {SIMULATE_VRAM_MIN_MB}..={SIMULATE_VRAM_MAX_MB} MiB or 0/off): ignored"
+            );
+        } else {
+            tracing::info!(on = false, "simulated card: off (XIAOHU_SIMULATE_VRAM_MB)");
+        }
+    });
+}
+
+/// Caps a physical dedicated-VRAM byte count by `XIAOHU_SIMULATE_VRAM_MB` when active.
+pub fn cap_dedicated_bytes(real_bytes: u64) -> u64 {
+    cap_dedicated_bytes_with(real_bytes, simulated_vram_mb())
+}
+
+/// Caps a physical dedicated-VRAM MiB count by `XIAOHU_SIMULATE_VRAM_MB` when active.
+pub fn cap_dedicated_mb(real_mb: u64) -> u64 {
+    cap_dedicated_mb_with(real_mb, simulated_vram_mb())
+}
+
+/// Caps a DXGI `LOCAL` budget byte count by the simulated card's WDDM budget when active.
+pub fn cap_dxgi_budget_bytes(real_budget_bytes: u64) -> u64 {
+    cap_dxgi_budget_bytes_with(real_budget_bytes, simulated_vram_mb())
+}
+
 /// Optional VRAM budget cap in MiB from `VICTORY_VRAM_BUDGET_MB` / `XIAOHU_VRAM_BUDGET_MB`
 /// (values below 2048 MiB are ignored).
 pub fn vram_budget_override_mb() -> Option<u64> {
@@ -559,12 +732,14 @@ pub fn vram_budget_override_mb() -> Option<u64> {
 }
 
 /// Detects the selected host GPU's [`VramTier`] and dedicated VRAM in MiB
-/// (respecting `VICTORY_VRAM_BUDGET_MB` / `XIAOHU_VRAM_BUDGET_MB` when set to a lower cap).
+/// (respecting `XIAOHU_SIMULATE_VRAM_MB` and `VICTORY_VRAM_BUDGET_MB` /
+/// `XIAOHU_VRAM_BUDGET_MB` when set to a lower cap).
 pub fn detected_vram_tier() -> Option<(VramTier, u64)> {
     static TIER: OnceLock<Option<(VramTier, u64)>> = OnceLock::new();
     *TIER.get_or_init(|| {
         let (name, raw_mb) = selected_card()?;
-        let effective_mb = vram_budget_override_mb().map_or(raw_mb, |cap| raw_mb.min(cap));
+        let sim_mb = cap_dedicated_mb(raw_mb);
+        let effective_mb = vram_budget_override_mb().map_or(sim_mb, |cap| sim_mb.min(cap));
         let tier = VramTier::from_dedicated_mb(effective_mb);
         tracing::info!(
             adapter = %name,
@@ -897,7 +1072,7 @@ pub fn selected_adapter() -> Option<&'static SelectedCardInfo> {
             let (adapter, name, bytes, _) = hardware_adapter_with_luid()?;
             // SAFETY: plain descriptor query on a live DXGI adapter.
             let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            let dedicated_vram_mb = bytes >> 20;
+            let dedicated_vram_mb = cap_dedicated_mb(bytes >> 20);
             let effective_vram_mb =
                 vram_budget_override_mb().map_or(dedicated_vram_mb, |cap| dedicated_vram_mb.min(cap));
             Some(SelectedCardInfo {
@@ -1190,6 +1365,7 @@ pub fn handle_present_result(
 /// indicates GPU device removal / hang / reset / driver internal error.
 pub fn check_present_hr_or_fail(hr: windows::core::HRESULT, frame: u64) {
     if is_device_removed_hr(hr) {
+        crate::dred_after_hang::note_device_removed(Some(hr.0 as u32));
         crate::host::fail(format_args!(
             "host GPU device removed at Present ({:#010x}: {}) on frame {frame}",
             hr.0 as u32,
@@ -1220,6 +1396,7 @@ pub fn present_checked(swap_chain: &IDXGISwapChain3, frame: u64, allow_tearing: 
         }
         PresentOutcome::Ok | PresentOutcome::Occluded | PresentOutcome::OtherError(_) => {}
     }
+    crate::hitch_more::present_stats(swap_chain);
 }
 
 // ============================================================================
@@ -1667,5 +1844,224 @@ mod tests {
             vsync_status_line(false),
             "V-Sync: off (frames shown at once; tearing possible on a fixed-refresh screen)"
         );
+    }
+
+    #[test]
+    fn simulate_vram_parser_handles_off_valid_invalid_and_precedence() {
+        assert_eq!(parse_simulate_vram_mb(None, None), (None, None));
+        assert_eq!(parse_simulate_vram_mb(Some(""), None), (None, None));
+        assert_eq!(parse_simulate_vram_mb(Some("   "), Some("")), (None, None));
+        for off in ["0", "off", "OFF", "false", "no", "default", " off "] {
+            assert_eq!(parse_simulate_vram_mb(Some(off), None), (None, None), "{off}");
+            assert_eq!(parse_simulate_vram_mb(None, Some(off)), (None, None), "alias {off}");
+        }
+        // Valid primary & alias values.
+        assert_eq!(parse_simulate_vram_mb(Some("6144"), None), (Some(6_144), None));
+        assert_eq!(parse_simulate_vram_mb(Some(" 8192 "), None), (Some(8_192), None));
+        assert_eq!(parse_simulate_vram_mb(None, Some("6144")), (Some(6_144), None));
+        assert_eq!(parse_simulate_vram_mb(Some("1024"), None), (Some(1_024), None));
+        assert_eq!(parse_simulate_vram_mb(Some("1048576"), None), (Some(1_048_576), None));
+        // Primary XIAOHU_ wins over VICTORY_ alias, including explicit off.
+        assert_eq!(parse_simulate_vram_mb(Some("6144"), Some("8192")), (Some(6_144), None));
+        assert_eq!(parse_simulate_vram_mb(Some("0"), Some("6144")), (None, None));
+        assert_eq!(parse_simulate_vram_mb(Some("off"), Some("6144")), (None, None));
+        // Invalid values return None + warning payload (never crash or simulate 1 MiB).
+        for bad in ["1", "512", "1023", "1048577", "-6144", "6gb", "abc"] {
+            let (mb, warn) = parse_simulate_vram_mb(Some(bad), None);
+            assert_eq!(mb, None, "bad={bad}");
+            assert_eq!(warn, Some(("XIAOHU_SIMULATE_VRAM_MB", bad.to_owned())), "bad={bad}");
+        }
+        let (mb, warn) = parse_simulate_vram_mb(None, Some("512"));
+        assert_eq!(mb, None);
+        assert_eq!(warn, Some(("VICTORY_SIMULATE_VRAM_MB", "512".to_owned())));
+    }
+
+    #[test]
+    fn simulate_vram_caps_dedicated_budget_and_downstream_decisions() {
+        const MIB: u64 = 1 << 20;
+        let real_vram_mb = 12_288u64;
+        let real_vram_bytes = real_vram_mb * MIB;
+        let real_budget_bytes = 11_242 * MIB;
+
+        // Off: exact physical values untouched.
+        assert_eq!(cap_dedicated_mb_with(real_vram_mb, None), real_vram_mb);
+        assert_eq!(cap_dedicated_bytes_with(real_vram_bytes, None), real_vram_bytes);
+        assert_eq!(cap_dxgi_budget_bytes_with(real_budget_bytes, None), real_budget_bytes);
+
+        // Unknown / zero values are never inflated.
+        assert_eq!(cap_dedicated_mb_with(0, Some(6_144)), 0);
+        assert_eq!(cap_dedicated_bytes_with(0, Some(6_144)), 0);
+        assert_eq!(cap_dxgi_budget_bytes_with(0, Some(6_144)), 0);
+
+        // Simulating a larger card than physical never inflates a smaller physical card.
+        assert_eq!(cap_dedicated_mb_with(6_144, Some(12_288)), 6_144);
+        assert_eq!(cap_dxgi_budget_bytes_with(5_152 * MIB, Some(6_144)), 5_152 * MIB);
+
+        // 6 GB simulation on a 12 GB 4070:
+        let sim6_mb = cap_dedicated_mb_with(real_vram_mb, Some(6_144));
+        let sim6_bytes = cap_dedicated_bytes_with(real_vram_bytes, Some(6_144));
+        let sim6_budget = cap_dxgi_budget_bytes_with(real_budget_bytes, Some(6_144));
+        assert_eq!(sim6_mb, 6_144);
+        assert_eq!(sim6_bytes, 6_144 * MIB);
+        assert_eq!(simulated_dxgi_budget_mb_for(6_144), 5_160);
+        assert_eq!(sim6_budget, 5_160 * MIB);
+
+        // SelectedAdapterInfo classifies the 12 GB card as Tight8Gb (2x FG cap).
+        let sel6 = SelectedAdapterInfo::from_parts_with_sim(
+            "Test 12GB".to_owned(),
+            real_vram_bytes,
+            LUID { LowPart: 1, HighPart: 0 },
+            Some(6_144),
+        );
+        assert_eq!(sel6.dedicated_mb(), 6_144);
+        assert_eq!(sel6.tier, VramTier::Tight8Gb);
+        assert_eq!(sel6.tier.recommended_fg_cap(), 2);
+
+        // Texture heap allocator selects 32 MiB small-card blocks instead of 64 MiB.
+        assert_eq!(crate::texheap::block_for(real_vram_bytes), crate::texheap::BLOCK);
+        assert_eq!(crate::texheap::block_for(sim6_bytes), crate::texheap::SMALL_CARD_BLOCK);
+
+        // Strict alias-pool sharing defaults OFF for simulated 6 GB and ON for simulated 8 GB.
+        assert_eq!(
+            crate::perf_flags::decide_alias_share_strict(None, Some(sim6_mb)),
+            (false, crate::perf_flags::AliasShareStrictReason::CardVramUnder8Gb)
+        );
+        let sim8_mb = cap_dedicated_mb_with(real_vram_mb, Some(8_192));
+        assert_eq!(
+            crate::perf_flags::decide_alias_share_strict(None, Some(sim8_mb)),
+            (true, crate::perf_flags::AliasShareStrictReason::CardVramAtLeast8Gb)
+        );
+
+        // 12 GB Series X profile turns OFF under simulated 6 GB (budget 5,160 < 9,500 MiB).
+        assert!(crate::cardmem::decide_card12_profile(
+            None,
+            crate::console::Console::SeriesX,
+            Some(real_budget_bytes),
+        ));
+        assert!(!crate::cardmem::decide_card12_profile(
+            None,
+            crate::console::Console::SeriesX,
+            Some(sim6_budget),
+        ));
+
+        // cardmem small-card target applies (< 7.5 GiB budget -> 5,160 - 512 = 4,648 MiB).
+        let figs = crate::cardmem::Figures {
+            budget: sim6_budget,
+            system: sim6_budget,
+            used: 0,
+        };
+        assert_eq!(figs.target(), (5_160 - 512) * MIB);
+    }
+
+    #[test]
+    fn simulate_vram_startup_init_logs_once_and_caps_helpers() {
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        const CHILD: &str = "XIAOHU_TEST_SIM_VRAM_CHILD";
+        const EXPECT_MB: &str = "XIAOHU_TEST_SIM_VRAM_EXPECT_MB";
+        const EXPECT_WARN: &str = "XIAOHU_TEST_SIM_VRAM_EXPECT_WARN";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let current = std::thread::current();
+            let test = current.name().unwrap();
+            let cases: &[(Option<&str>, Option<&str>, u64, bool)] = &[
+                (None, None, 0, false),
+                (Some("0"), None, 0, false),
+                (Some("off"), None, 0, false),
+                (Some("6144"), None, 6_144, false),
+                (None, Some("6144"), 6_144, false),
+                (Some("8192"), Some("6144"), 8_192, false),
+                (Some("512"), None, 0, true),
+            ];
+            for &(primary, alias, expect_mb, expect_warn) in cases {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", test])
+                    .env(CHILD, "1")
+                    .env(EXPECT_MB, expect_mb.to_string())
+                    .env(EXPECT_WARN, if expect_warn { "1" } else { "0" })
+                    .env_remove("XIAOHU_SIMULATE_VRAM_MB")
+                    .env_remove("VICTORY_SIMULATE_VRAM_MB");
+                if let Some(v) = primary {
+                    child.env("XIAOHU_SIMULATE_VRAM_MB", v);
+                }
+                if let Some(v) = alias {
+                    child.env("VICTORY_SIMULATE_VRAM_MB", v);
+                }
+                assert!(
+                    child.status().unwrap().success(),
+                    "child failed for primary={primary:?} alias={alias:?} expect_mb={expect_mb} expect_warn={expect_warn}"
+                );
+            }
+            return;
+        }
+
+        let expect_mb: u64 = std::env::var(EXPECT_MB).unwrap().parse().unwrap();
+        let expect_warn = std::env::var(EXPECT_WARN).as_deref() == Ok("1");
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cap_bytes = bytes.clone();
+        let cap_writes = writes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || {
+                cap_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Capture(cap_bytes.clone())
+            })
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        // Reading simulated_vram_mb before init_simulate_vram (as prepare_hardware_profile does)
+        // latches silently without emitting any log line.
+        let expected = (expect_mb > 0).then_some(expect_mb);
+        assert_eq!(simulated_vram_mb(), expected);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // init_simulate_vram logs exactly once even when called repeatedly.
+        init_simulate_vram();
+        init_simulate_vram();
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        if let Some(mb) = expected {
+            let expected_msg = format!("simulated card {mb} MiB");
+            assert!(
+                logged.contains(&expected_msg),
+                "expected `{expected_msg}` in log: {logged}"
+            );
+            assert_eq!(cap_dedicated_mb(12_288), mb);
+            assert_eq!(cap_dedicated_bytes(12_288 << 20), mb << 20);
+            assert_eq!(
+                cap_dxgi_budget_bytes(11_242 << 20),
+                simulated_dxgi_budget_mb_for(mb) << 20
+            );
+        } else {
+            assert_eq!(cap_dedicated_mb(12_288), 12_288);
+            assert_eq!(cap_dedicated_bytes(12_288 << 20), 12_288 << 20);
+            assert_eq!(cap_dxgi_budget_bytes(11_242 << 20), 11_242 << 20);
+            if expect_warn {
+                assert!(logged.contains("WARN"), "expected WARN in log: {logged}");
+            } else {
+                assert!(
+                    logged.contains("simulated card: off"),
+                    "expected off line in log: {logged}"
+                );
+            }
+        }
     }
 }

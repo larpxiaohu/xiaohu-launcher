@@ -759,7 +759,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    // The backing memory is private until its entry is inserted into buffers.
+    // Made (and zeroed) before the lock by default: every way through below
+    // keeps it, and zeroing megabytes under `MIPS` held up the other threads.
     let prepared = crate::perf_flags::mip_read_alloc_ahead().then(|| Memory::zeroed(len as usize));
     with_mips(|m| {
         let mut check = None;
@@ -1914,6 +1915,9 @@ impl Store {
         };
         let (cap, override_env) = effective_kept_bytes_cap_info();
         self.limit = kept_limit_for_budget(true, cap, override_env);
+        if let Some(gov_limit) = crate::vram_governor::kept_limit_override() {
+            self.limit = self.limit.min(gov_limit);
+        }
         let critical = f.used.saturating_add(CRITICAL_BUDGET_HEADROOM) >= f.budget;
         let cap = if critical {
             emergency_trim_cap_for(f.budget)
@@ -2143,6 +2147,29 @@ fn trim_store_inner(submission: Option<&AtomicU64>) {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Proactively evicts cold kept textures (oldest first) until `kept_bytes <= target_bytes`
+/// or `max_evict` textures have been evicted (called by `vram_governor` under
+/// memory pressure). Drops the evicted [`Hosted`] textures OUTSIDE `MIPS`.
+pub(crate) fn evict_cold_kept(target_bytes: u64, max_evict: usize) -> (usize, u64) {
+    if max_evict == 0 {
+        return (0, 0);
+    }
+    let frame = crate::frame::current();
+    let (evicted, bytes) = with_mips(|m| {
+        let mut evicted = Vec::new();
+        let mut bytes = 0u64;
+        while m.store.kept_bytes > target_bytes && evicted.len() < max_evict {
+            let Some((s, b)) = m.store.drop_oldest(frame) else { break };
+            bytes = bytes.saturating_add(b);
+            evicted.push(s);
+        }
+        (evicted, bytes)
+    });
+    let count = evicted.len();
+    drop(evicted);
+    (count, bytes)
 }
 
 /// The latest title frame checked by a submission, plus one. Zero means

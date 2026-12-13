@@ -141,6 +141,11 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
+/// Last live `(max_render_w << 32) | max_upscale_w` reported by the title's
+/// FidelityFX context (`create_context`); cleared on frame reset until the new
+/// context arrives.
+static LAST_RENDER_OUTPUT_W: AtomicU64 = AtomicU64::new(0);
+
 /// Why DLSS, FSR, and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
@@ -354,7 +359,8 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -385,10 +391,227 @@ pub(crate) fn on() -> bool {
     is_on_with(wanted(), NOT_USED.get().is_some(), upscaler())
 }
 
+/// Whether live upscaler / render-size changes settle in-flight host flights,
+/// reset frame generation, and force a one-shot upscaler history reset.
+/// Default ON (`XIAOHU_UPSCALER_RESET=0` or `VICTORY_UPSCALER_RESET=0` disables).
+static UPSCALER_RESET: OnceLock<bool> = OnceLock::new();
+
+/// Parses `XIAOHU_UPSCALER_RESET` (alias `VICTORY_UPSCALER_RESET`, default ON).
+fn parse_upscaler_reset(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    fn non_empty<'a>(v: Option<&'a std::ffi::OsStr>) -> Option<&'a std::ffi::OsStr> {
+        v.filter(|raw| raw.to_str().is_none_or(|s| !s.trim().is_empty()))
+    }
+    let Some(raw) = non_empty(primary).or_else(|| non_empty(alias)) else {
+        return true;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!(
+            "XIAOHU_UPSCALER_RESET: {raw:?} is not Unicode text, read as off; use 1 or 0"
+        );
+        return false;
+    };
+    let trimmed = text.trim();
+    let word = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if word.is_empty()
+        || word == "1"
+        || word.eq_ignore_ascii_case("on")
+        || word.eq_ignore_ascii_case("true")
+        || word.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else if word == "0"
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("false")
+        || word.eq_ignore_ascii_case("no")
+    {
+        false
+    } else {
+        tracing::warn!(
+            "XIAOHU_UPSCALER_RESET: {raw:?} is not a switch word, read as on; use 1 or 0"
+        );
+        true
+    }
+}
+
+/// Reads and logs `XIAOHU_UPSCALER_RESET` (alias `VICTORY_UPSCALER_RESET`) once
+/// at startup.
+pub fn init_upscaler_reset() -> bool {
+    *UPSCALER_RESET.get_or_init(|| {
+        let on = parse_upscaler_reset(
+            std::env::var_os("XIAOHU_UPSCALER_RESET").as_deref(),
+            std::env::var_os("VICTORY_UPSCALER_RESET").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "upscaler: live renderer and history reset on upscaler or render-size change (XIAOHU_UPSCALER_RESET)"
+        );
+        on
+    })
+}
+
+/// Whether live upscaler / render-size resets are enabled (`XIAOHU_UPSCALER_RESET`).
+#[inline]
+pub(crate) fn upscaler_reset_enabled() -> bool {
+    init_upscaler_reset()
+}
+
+fn pack_render_size(width: i32, height: i32) -> Option<u64> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((u64::from(width as u32) << 32) | u64::from(height as u32))
+}
+
+fn unpack_render_size(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
+/// Whether a title frame reset actually changed the active upscaler or its
+/// scale compared to what the title was previously running with.
+fn frame_reset_changed(was: u64, asked: u64, own_was: u64, own_now: u64) -> bool {
+    was != NOT_TAKEN && (was != asked || (upscaler_of(asked) == OWN && own_was != own_now))
+}
+
+/// Tracks the last render sizes handed to the title and whether the next
+/// upscaler dispatch must force a one-shot temporal history reset after a live
+/// upscaler, mode, or resolution change.
+struct LiveResetState {
+    last_fsr_size: AtomicU64,
+    last_own_size: AtomicU64,
+    history_reset_pending: AtomicBool,
+}
+
+impl LiveResetState {
+    const fn new() -> Self {
+        Self {
+            last_fsr_size: AtomicU64::new(0),
+            last_own_size: AtomicU64::new(0),
+            history_reset_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn on_frame_reset(
+        &self,
+        enabled: bool,
+        changed: bool,
+        scope: &std::cell::Cell<u8>,
+        reset_renderer: impl FnOnce(),
+    ) -> bool {
+        if !enabled || !changed {
+            return false;
+        }
+        self.history_reset_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        if scope.get() == 2 {
+            return false;
+        }
+        if scope.get() == 1 {
+            scope.set(2);
+        }
+        reset_renderer();
+        true
+    }
+
+    fn on_render_size(
+        &self,
+        slot: &AtomicU64,
+        enabled: bool,
+        width: i32,
+        height: i32,
+        scope: &std::cell::Cell<u8>,
+        reset_renderer: impl FnOnce(),
+    ) -> Option<((i32, i32), (i32, i32))> {
+        if !enabled {
+            return None;
+        }
+        let packed = pack_render_size(width, height)?;
+        if slot.load(Relaxed) == packed {
+            return None;
+        }
+        let prev = slot.swap(packed, Relaxed);
+        if prev == 0 || prev == packed {
+            return None;
+        }
+        self.history_reset_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        if scope.get() == 2 {
+            return None;
+        }
+        if scope.get() == 1 {
+            scope.set(2);
+        }
+        reset_renderer();
+        Some((unpack_render_size(prev), (width, height)))
+    }
+
+    fn take_history_reset(&self, enabled: bool) -> bool {
+        if !enabled {
+            return false;
+        }
+        self.history_reset_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn rearm_history_reset(&self, enabled: bool) {
+        if enabled {
+            self.history_reset_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+static LIVE_RESET: LiveResetState = LiveResetState::new();
+
+thread_local! {
+    /// Coalesces `reset_sizes()` and the `fsr_render_size()` / `own_render_size()`
+    /// calls made inside it so a single live settings change settles flights and
+    /// resets frame generation once:
+    /// - `0`: outside `reset_sizes()`
+    /// - `1`: inside `reset_sizes()`, not yet settled
+    /// - `2`: inside `reset_sizes()`, already settled
+    static RESET_SCOPE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII scope for the title's `frame_reset_cb_output_render_size` callback so
+/// [`resetting`] and any render-size queries inside it settle the renderer at
+/// most once.
+pub struct ResetScope {
+    prev: u8,
+}
+
+impl Drop for ResetScope {
+    fn drop(&mut self) {
+        RESET_SCOPE.with(|s| s.set(self.prev));
+    }
+}
+
+/// Enters a [`ResetScope`] and runs [`resetting`].
+pub fn resetting_scope() -> ResetScope {
+    let prev = RESET_SCOPE.with(|s| {
+        let prev = s.get();
+        if prev == 0 {
+            s.set(1);
+        }
+        prev
+    });
+    resetting();
+    ResetScope { prev }
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    LAST_RENDER_OUTPUT_W.store(0, Relaxed);
+    let own_now = OWN_SCALE.load(Relaxed);
+    let own_was = OWN_TAKEN.swap(own_now, Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -398,6 +621,71 @@ pub fn resetting() {
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
+    let changed = frame_reset_changed(was, asked, own_was, own_now);
+    let settled = RESET_SCOPE.with(|s| {
+        LIVE_RESET.on_frame_reset(upscaler_reset_enabled(), changed, s, crate::host::renderer_resetting)
+    });
+    if settled {
+        tracing::info!(
+            upscaler = name(upscaler_of(asked)),
+            scale = f32::from_bits(asked as u32),
+            "upscaler: live upscaler/mode change; settled flights, reset frame generation, and armed history reset"
+        );
+    }
+}
+
+/// Records the FidelityFX render size handed to the title; when it changes
+/// mid-run (live quality or resolution change), settles in-flight host work,
+/// resets frame generation, and arms a one-shot upscaler history reset.
+pub fn note_fsr_render_size(width: i32, height: i32) {
+    let changed = RESET_SCOPE.with(|s| {
+        LIVE_RESET.on_render_size(
+            &LIVE_RESET.last_fsr_size,
+            upscaler_reset_enabled(),
+            width,
+            height,
+            s,
+            crate::host::renderer_resetting,
+        )
+    });
+    if let Some((from, to)) = changed {
+        tracing::info!(
+            from = format_args!("{}x{}", from.0, from.1),
+            to = format_args!("{}x{}", to.0, to.1),
+            "upscaler: render size changed live; settled flights, reset frame generation, and armed history reset"
+        );
+    }
+}
+
+/// Records the title's own upscaler (TAA2) render size; when it changes
+/// mid-run (live render-scale or resolution change), settles in-flight host
+/// work and resets frame generation.
+pub fn note_own_render_size(width: i32, height: i32) {
+    let changed = RESET_SCOPE.with(|s| {
+        LIVE_RESET.on_render_size(
+            &LIVE_RESET.last_own_size,
+            upscaler_reset_enabled(),
+            width,
+            height,
+            s,
+            crate::host::renderer_resetting,
+        )
+    });
+    if let Some((from, to)) = changed {
+        tracing::info!(
+            from = format_args!("{}x{}", from.0, from.1),
+            to = format_args!("{}x{}", to.0, to.1),
+            "upscaler: title upscaler render size changed live; settled flights and reset frame generation"
+        );
+    }
+}
+
+fn take_pending_history_reset() -> bool {
+    LIVE_RESET.take_history_reset(upscaler_reset_enabled())
+}
+
+fn rearm_pending_history_reset() {
+    LIVE_RESET.rearm_history_reset(upscaler_reset_enabled());
 }
 
 /// DLSS or FSR answers in place of the title's own upscaler (for the
@@ -416,6 +704,95 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The title's render scale as the settings set it, for its own temporal
+/// upscaler (TAA2): the numerator in the high half, the denominator in the
+/// low; 0 while the settings leave it at the title's, which is two thirds
+/// of the output whatever the scale says.
+static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
+/// [`OWN_SCALE`] as the title's last frame reset took it.
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's own upscaler, answering, still has its sizes from
+/// another render scale than the settings ask: its frame reset is then
+/// asked for ([`render_frame_begins`]). The title's settings manager asks
+/// for one only when the value in its block changes, and the console
+/// default leaves the block as it was (1/1 to the console default changes
+/// nothing there).
+fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
+    upscaler == OWN && scale != taken
+}
+
+/// Asks for a render size of `numerator / denominator` of the output size
+/// on the title's own upscaler, or (`None`) for the title's own two thirds.
+/// From any thread, taken at the title's next frame reset.
+pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
+    let packed = match ratio {
+        Some((n, d)) if n > 0 && d > 0 && n <= d => u64::from(n) << 32 | u64::from(d),
+        _ => 0,
+    };
+    OWN_SCALE.store(packed, Relaxed);
+}
+
+/// The render size and the size it resolves to for an output of `width` x
+/// `height` on the title's own upscaler, if the settings set its render
+/// scale: each render side the output's times the scale as the title works
+/// it out (`numerator * side / denominator`, rounding down), resolved to
+/// the whole output as FidelityFX's is.
+pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+}
+
+fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if packed == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
+    Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod own_scale_tests {
+    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
+
+    #[test]
+    fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
+        // 1/1 to the console default: the title's block holds 1/1 both ways.
+        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        // DLSS or FSR answering: the own upscaler's scale is not used.
+        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+    }
+
+    fn packed(n: u64, d: u64) -> u64 {
+        n << 32 | d
+    }
+
+    #[test]
+    fn the_titles_own_two_thirds_is_kept_while_nothing_is_set() {
+        assert_eq!(own_sizes_at(0, 2560, 1440), None);
+    }
+
+    #[test]
+    fn one_to_one_renders_the_whole_output() {
+        assert_eq!(own_sizes_at(packed(1, 1), 2560, 1440), Some(((2560, 1440), (2560, 1440))));
+    }
+
+    #[test]
+    fn a_part_is_of_the_output_not_of_two_thirds_of_it() {
+        // 2/3 of 1440p, not 2/3 of the title's 1706x960.
+        assert_eq!(own_sizes_at(packed(2, 3), 2560, 1440), Some(((1706, 960), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(1, 2), 2560, 1440), Some(((1280, 720), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(29, 30), 3840, 2160), Some(((3712, 2088), (3840, 2160))));
+    }
+
+    #[test]
+    fn no_output_size_is_left_to_the_title() {
+        assert_eq!(own_sizes_at(packed(1, 1), 0, 1440), None);
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -593,6 +970,117 @@ pub fn preset_label(p: u32) -> &'static str {
 /// Currently configured upscaler render scale (`0.33..=1.0`).
 pub fn current_scale() -> f64 {
     f64::from(f32::from_bits(ASKED_SCALE.load(Relaxed)))
+}
+
+fn own_ratio_of(packed: u64) -> f32 {
+    let num = (packed >> 32) as u32;
+    let den = packed as u32;
+    if num > 0 && den > 0 {
+        (num as f32 / den as f32).clamp(1.0 / 16.0, 1.0)
+    } else {
+        // Console default TAA2 render scale is 2/3.
+        2.0 / 3.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ratio_from(
+    packed_sizes: u64,
+    taken: u64,
+    own_taken: u64,
+    asked_upscaler: u32,
+    asked_scale: u32,
+    own_scale: u64,
+    is_wanted: bool,
+    is_not_used: bool,
+) -> f32 {
+    if packed_sizes != 0 {
+        let rw = (packed_sizes >> 32) as u32;
+        let ow = packed_sizes as u32;
+        if rw > 0 && ow > 0 {
+            return (rw as f32 / ow as f32).clamp(1.0 / 16.0, 1.0);
+        }
+    }
+    if taken != NOT_TAKEN {
+        if upscaler_of(taken) == OWN {
+            return own_ratio_of(own_taken);
+        }
+        let scale = f32::from_bits(taken as u32);
+        if scale.is_finite() && scale > 0.0 {
+            return scale.clamp(1.0 / 16.0, 1.0);
+        }
+    }
+    if asked_upscaler == OWN || !is_wanted || is_not_used {
+        return own_ratio_of(own_scale);
+    }
+    let scale = f32::from_bits(asked_scale);
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(1.0 / 16.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Active `render_w / output_w` ratio in `(0.0, 1.0]` for upscaler-guided
+/// sampler LOD bias (`crate::sampler`).
+pub(crate) fn active_render_ratio() -> f32 {
+    render_ratio_from(
+        LAST_RENDER_OUTPUT_W.load(Relaxed),
+        TAKEN.load(Relaxed),
+        OWN_TAKEN.load(Relaxed),
+        ASKED_UPSCALER.load(Relaxed),
+        ASKED_SCALE.load(Relaxed),
+        OWN_SCALE.load(Relaxed),
+        wanted(),
+        NOT_USED.get().is_some(),
+    )
+}
+
+#[cfg(test)]
+mod render_ratio_tests {
+    use super::{DLSS, NOT_TAKEN, OWN, UPSCALER_SHIFT, render_ratio_from};
+
+    #[test]
+    fn live_context_widths_take_precedence_over_nominal_scale() {
+        let packed = u64::from(2224u32) << 32 | u64::from(3840u32);
+        let taken = u64::from(0.5f32.to_bits()) | u64::from(DLSS) << UPSCALER_SHIFT;
+        let got = render_ratio_from(packed, taken, 0, DLSS, 0.5f32.to_bits(), 0, true, false);
+        assert!((got - (2224.0 / 3840.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn falls_back_to_taken_and_asked_scale_and_own_ratio() {
+        let taken_perf = u64::from(0.5f32.to_bits()) | u64::from(DLSS) << UPSCALER_SHIFT;
+        assert_eq!(
+            render_ratio_from(0, taken_perf, 0, DLSS, 0.667f32.to_bits(), 0, true, false),
+            0.5
+        );
+        // Before first reset: uses ASKED_SCALE.
+        assert_eq!(
+            render_ratio_from(0, NOT_TAKEN, 0, DLSS, 1.0f32.to_bits(), 0, true, false),
+            1.0
+        );
+        // Title's own upscaler: explicit 1/1 ratio or default 2/3.
+        let taken_own = u64::from(0.5f32.to_bits()) | u64::from(OWN) << UPSCALER_SHIFT;
+        let one_to_one = u64::from(1u32) << 32 | u64::from(1u32);
+        assert_eq!(
+            render_ratio_from(0, taken_own, one_to_one, OWN, 0.5f32.to_bits(), 0, true, false),
+            1.0
+        );
+        assert!(
+            (render_ratio_from(0, taken_own, 0, OWN, 0.5f32.to_bits(), 0, true, false)
+                - (2.0 / 3.0))
+                .abs()
+                < 1e-6
+        );
+        // Upscaler disabled at startup: uses OWN_SCALE (default 2/3).
+        assert!(
+            (render_ratio_from(0, NOT_TAKEN, 0, DLSS, 0.5f32.to_bits(), 0, false, false)
+                - (2.0 / 3.0))
+                .abs()
+                < 1e-6
+        );
+    }
 }
 
 /// `VICTORY_DLSS_FAST_RECORD=1` (or `XIAOHU_DLSS_FAST_RECORD=1`): opt-in steady-state
@@ -1891,10 +2379,18 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         },
         _ => (None, None, FFX_OK),
     };
+    let max_render = [read(desc, 0x14), read(desc, 0x18)];
+    let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
+    if max_render[0] > 0 && max_upscale[0] > 0 {
+        LAST_RENDER_OUTPUT_W.store(
+            u64::from(max_render[0]) << 32 | u64::from(max_upscale[0]),
+            Relaxed,
+        );
+    }
     let ctx = Context {
         flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        max_render,
+        max_upscale,
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
@@ -2048,6 +2544,7 @@ fn once_failed(what: &str, result: u32) {
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
+        r if r >= 0.74 => 4,  // UltraQuality (0.77)
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
@@ -2075,7 +2572,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let mut quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -2122,7 +2619,22 @@ fn make_feature(
     };
     memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let mut result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    if quality == 4 && (!succeeded(result) || handle.is_null()) {
+        // Older or stricter nvngx_dlss.dll builds can reject PerfQualityValue=4 (UltraQuality);
+        // retry with MaxQuality (2) while keeping the 0.77 Ultra Quality render size.
+        map.set_i32(c"PerfQualityValue", 2);
+        handle = std::ptr::null_mut();
+        // SAFETY: same open host list and allocated parameter map.
+        let retry = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+        if succeeded(retry) && !handle.is_null() {
+            quality = 2;
+            result = retry;
+            tracing::info!(
+                "DLSS: PerfQualityValue=4 (UltraQuality) refused by DLL; fell back to MaxQuality (2) at Ultra Quality render size"
+            );
+        }
+    }
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -2198,6 +2710,47 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+static EDITOR_CUT: AtomicU64 = AtomicU64::new(0);
+// Last frame on which the opt-in title-camera path confirmed the title
+// actually rendered with the editor's active camera (`title_pose_received`).
+// Cleared to 0 as soon as the editor edit ends.
+static EDITOR_TITLE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+pub fn editor_camera_cut(frame: u64) {
+    EDITOR_CUT.fetch_max(frame, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn editor_title_active(frame: u64) {
+    EDITOR_TITLE_ACTIVE.store(frame, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn clear_editor_title_active() {
+    EDITOR_TITLE_ACTIVE.store(0, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn editor_cut_frame(frame: u64) -> bool {
+    frame != 0 && EDITOR_CUT.load(std::sync::atomic::Ordering::Acquire) == frame
+}
+
+fn editor_title_reset_matches(title_camera: bool, active: u64, frame: u64) -> bool {
+    title_camera
+        && frame != 0
+        && active != 0
+        && (active == frame || active.checked_add(1) == Some(frame))
+}
+
+fn editor_title_reset_frame(frame: u64) -> bool {
+    editor_title_reset_matches(
+        xiaohu_core::mod_api::TITLE_CAMERA.load(std::sync::atomic::Ordering::Acquire),
+        EDITOR_TITLE_ACTIVE.load(std::sync::atomic::Ordering::Acquire),
+        frame,
+    )
+}
+
+fn editor_upscaler_reset(frame: u64) -> bool {
+    editor_cut_frame(frame) || editor_title_reset_frame(frame)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -2240,7 +2793,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    let editor_reset =
+        *xiaohu_core::mod_api::ENABLED && editor_upscaler_reset(crate::editor_view_frame());
+    let pending_reset = take_pending_history_reset();
+    let force_reset = editor_reset || pending_reset;
+    let reset = read::<u8>(desc, 0x198) != 0 || force_reset;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && is_dlss {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2294,12 +2851,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, force_reset);
+        if pending_reset && code != FFX_OK {
+            rearm_pending_history_reset();
+        }
+        return code;
     }
     if let Some(xess) = &ctx.xess {
-        return crate::xess::dispatch(xess, ctx.flags, desc, title_list);
+        let code = crate::xess::dispatch(xess, ctx.flags, desc, title_list, force_reset);
+        if pending_reset && code != FFX_OK {
+            rearm_pending_history_reset();
+        }
+        return code;
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = NGX.get() else {
+        if pending_reset {
+            rearm_pending_history_reset();
+        }
+        return FFX_ERROR;
+    };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -2556,6 +3126,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                  what it had (said once; counted)"
             );
         }
+    }
+    if pending_reset && code != FFX_OK {
+        rearm_pending_history_reset();
     }
     code
 }
@@ -2954,5 +3527,266 @@ mod tests {
         assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| matches!(u, DLSS | FSR)), DLSS);
         assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| u == FSR), FSR);
         assert_eq!(resolve_upscaler(XESS, INTEL, |_| false), OWN);
+    }
+
+    #[test]
+    fn editor_title_upscaler_reset_requires_title_camera_and_covers_pipelined_next_frame() {
+        // Off path / constants fallback (title_camera = false): never resets.
+        assert!(!editor_title_reset_matches(false, 7500, 7500));
+        assert!(!editor_title_reset_matches(false, 7500, 7501));
+        // Cleared / frame 0: never resets.
+        assert!(!editor_title_reset_matches(true, 0, 7500));
+        assert!(!editor_title_reset_matches(true, 7500, 0));
+        // Active on title-camera path: resets on the recorded frame and the
+        // pipelined +1 frame if Present ticked before upscaler dispatch.
+        assert!(editor_title_reset_matches(true, 7500, 7500));
+        assert!(editor_title_reset_matches(true, 7500, 7501));
+        // Stale or future frames do not match.
+        assert!(!editor_title_reset_matches(true, 7500, 7499));
+        assert!(!editor_title_reset_matches(true, 7500, 7502));
+    }
+
+    #[test]
+    fn perf_quality_maps_every_upscaler_mode_including_ultra_quality_and_dlaa() {
+        assert_eq!(perf_quality(1.0), 5); // DLAA
+        assert_eq!(perf_quality(0.98), 5); // DLAA
+        assert_eq!(perf_quality(0.77), 4); // UltraQuality
+        assert_eq!(perf_quality(1472.0 / 1920.0), 4); // 1080p grid-rounded 0.77
+        assert_eq!(perf_quality(1968.0 / 2560.0), 4); // 1440p grid-rounded 0.77
+        assert_eq!(perf_quality(2960.0 / 3840.0), 4); // 4K grid-rounded 0.77
+        assert_eq!(perf_quality(2.0 / 3.0), 2); // MaxQuality
+        assert_eq!(perf_quality(0.58), 1); // Balanced
+        assert_eq!(perf_quality(0.5), 0); // MaxPerf
+        assert_eq!(perf_quality(1.0 / 3.0), 3); // UltraPerformance
+    }
+}
+
+#[cfg(test)]
+mod upscaler_reset_tests {
+    use std::cell::Cell;
+    use std::ffi::OsStr;
+
+    use super::{
+        DLSS, FSR, LiveResetState, NOT_TAKEN, OWN, UPSCALER_SHIFT, XESS, frame_reset_changed,
+        pack_render_size, parse_upscaler_reset, unpack_render_size,
+    };
+
+    fn packed(upscaler: u32, scale: f32) -> u64 {
+        u64::from(scale.to_bits()) | (u64::from(upscaler) << UPSCALER_SHIFT)
+    }
+
+    #[test]
+    fn switch_defaults_on_and_respects_primary_over_alias() {
+        assert!(parse_upscaler_reset(None, None));
+        assert!(parse_upscaler_reset(Some(OsStr::new("   ")), None));
+        for off in ["0", " 0 ", "\"0\"", "off", "OFF", "false", "no", "\"off\""] {
+            assert!(!parse_upscaler_reset(Some(OsStr::new(off)), None), "{off:?}");
+            assert!(!parse_upscaler_reset(None, Some(OsStr::new(off))), "alias {off:?}");
+        }
+        for on in ["1", " 1 ", "\"1\"", "on", "ON", "true", "yes", "bogus"] {
+            assert!(parse_upscaler_reset(Some(OsStr::new(on)), None), "{on:?}");
+        }
+        // Primary XIAOHU_UPSCALER_RESET wins over VICTORY_UPSCALER_RESET when non-empty.
+        assert!(!parse_upscaler_reset(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+        assert!(parse_upscaler_reset(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        // Whitespace-only primary falls back to alias.
+        assert!(!parse_upscaler_reset(Some(OsStr::new("  ")), Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn render_size_packing_rejects_non_positive_and_round_trips() {
+        assert_eq!(pack_render_size(0, 720), None);
+        assert_eq!(pack_render_size(1280, 0), None);
+        assert_eq!(pack_render_size(-1280, 720), None);
+        assert_eq!(pack_render_size(1280, -720), None);
+        let p = pack_render_size(2560, 1440).unwrap();
+        assert_eq!(unpack_render_size(p), (2560, 1440));
+    }
+
+    #[test]
+    fn frame_reset_change_detection_covers_upscaler_mode_and_own_scale() {
+        // Initial boot (NOT_TAKEN) is never treated as a live mid-run change.
+        assert!(!frame_reset_changed(NOT_TAKEN, packed(DLSS, 0.5), 0, 0));
+        // Unchanged upscaler and scale.
+        assert!(!frame_reset_changed(packed(DLSS, 0.5), packed(DLSS, 0.5), 0, 0));
+        // Live quality/scale change on the same upscaler.
+        assert!(frame_reset_changed(packed(DLSS, 0.5), packed(DLSS, 0.667), 0, 0));
+        // Live upscaler backend switch at the same scale.
+        assert!(frame_reset_changed(packed(DLSS, 0.667), packed(FSR, 0.667), 0, 0));
+        assert!(frame_reset_changed(packed(FSR, 0.667), packed(XESS, 0.667), 0, 0));
+        assert!(frame_reset_changed(packed(DLSS, 0.667), packed(OWN, 0.667), 0, 0));
+        // Own-upscaler scale change counts only when OWN is active.
+        assert!(frame_reset_changed(packed(OWN, 0.5), packed(OWN, 0.5), 0, (1u64 << 32) | 1));
+        assert!(!frame_reset_changed(packed(DLSS, 0.5), packed(DLSS, 0.5), 0, (1u64 << 32) | 1));
+    }
+
+    #[test]
+    fn live_render_size_change_settles_once_and_arms_one_shot_history_reset() {
+        let state = LiveResetState::new();
+        let scope = Cell::new(0u8);
+        let mut resets = 0u32;
+
+        // First boot size query records the size without settling or resetting history.
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 1280, 720, &scope, || resets += 1),
+            None
+        );
+        assert_eq!(resets, 0);
+        assert!(!state.take_history_reset(true));
+
+        // Repeated steady-state queries do nothing.
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 1280, 720, &scope, || resets += 1),
+            None
+        );
+        assert_eq!(resets, 0);
+        assert!(!state.take_history_reset(true));
+
+        // Live increase (e.g., Performance -> Quality) settles once and arms history reset.
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 1712, 960, &scope, || resets += 1),
+            Some(((1280, 720), (1712, 960)))
+        );
+        assert_eq!(resets, 1);
+        assert!(state.take_history_reset(true));
+        // One-shot: subsequent frame does not force reset.
+        assert!(!state.take_history_reset(true));
+
+        // Rearming after a skipped/failed dispatch preserves the reset for the next frame.
+        state.rearm_history_reset(true);
+        assert!(state.take_history_reset(true));
+        assert!(!state.take_history_reset(true));
+    }
+
+    #[test]
+    fn reset_scope_coalesces_frame_reset_and_render_size_into_one_settle() {
+        let state = LiveResetState::new();
+        let scope = Cell::new(0u8);
+        let mut resets = 0u32;
+
+        // Establish initial render size at boot.
+        state.on_render_size(&state.last_fsr_size, true, 1280, 720, &scope, || resets += 1);
+        assert_eq!(resets, 0);
+
+        // Live DLSS Performance -> Quality inside reset_sizes(): both upscaler
+        // scale and render size change, yet renderer_resetting() fires once.
+        scope.set(1);
+        assert!(state.on_frame_reset(true, true, &scope, || resets += 1));
+        assert_eq!(scope.get(), 2);
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 1712, 960, &scope, || resets += 1),
+            None
+        );
+        scope.set(0);
+        assert_eq!(resets, 1);
+        assert!(state.take_history_reset(true));
+
+        // Live resolution change (1440p -> 4K) with same upscaler/scale:
+        // on_frame_reset sees no upscaler/scale change, so on_render_size settles once.
+        scope.set(1);
+        assert!(!state.on_frame_reset(true, false, &scope, || resets += 1));
+        assert_eq!(scope.get(), 1);
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 2560, 1440, &scope, || resets += 1),
+            Some(((1712, 960), (2560, 1440)))
+        );
+        assert_eq!(scope.get(), 2);
+        // A second query inside the same reset callback does not settle again.
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 2560, 1440, &scope, || resets += 1),
+            None
+        );
+        scope.set(0);
+        assert_eq!(resets, 2);
+        assert!(state.take_history_reset(true));
+    }
+
+    #[test]
+    fn fsr_and_own_size_trackers_do_not_cross_trigger_on_boot() {
+        let state = LiveResetState::new();
+        let scope = Cell::new(0u8);
+        let mut resets = 0u32;
+
+        assert_eq!(
+            state.on_render_size(&state.last_own_size, true, 1706, 960, &scope, || resets += 1),
+            None
+        );
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, true, 1280, 720, &scope, || resets += 1),
+            None
+        );
+        assert_eq!(resets, 0);
+        assert!(!state.take_history_reset(true));
+    }
+
+    #[test]
+    fn disabled_switch_restores_exact_old_behaviour() {
+        let state = LiveResetState::new();
+        let scope = Cell::new(1u8);
+        let mut resets = 0u32;
+
+        assert!(!state.on_frame_reset(false, true, &scope, || resets += 1));
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, false, 1280, 720, &scope, || resets += 1),
+            None
+        );
+        assert_eq!(
+            state.on_render_size(&state.last_fsr_size, false, 2560, 1440, &scope, || resets += 1),
+            None
+        );
+        state.rearm_history_reset(false);
+        assert_eq!(resets, 0);
+        assert!(!state.take_history_reset(false));
+    }
+
+    #[test]
+    fn startup_switch_reads_and_logs_once_with_alias() {
+        const CHILD: &str = "XIAOHU_TEST_UPSCALER_RESET_CHILD";
+        const EXPECT: &str = "XIAOHU_TEST_UPSCALER_RESET_EXPECT";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let test = std::thread::current().name().unwrap().to_owned();
+            for (primary, alias, expect) in [
+                (None, None, true),
+                (Some("0"), None, false),
+                (None, Some("0"), false),
+                (Some("1"), Some("0"), true),
+            ] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", &test])
+                    .env(CHILD, "1")
+                    .env(EXPECT, if expect { "1" } else { "0" })
+                    .env_remove("XIAOHU_UPSCALER_RESET")
+                    .env_remove("VICTORY_UPSCALER_RESET");
+                if let Some(v) = primary {
+                    child.env("XIAOHU_UPSCALER_RESET", v);
+                }
+                if let Some(v) = alias {
+                    child.env("VICTORY_UPSCALER_RESET", v);
+                }
+                assert!(
+                    child.status().unwrap().success(),
+                    "startup child failed for primary={primary:?} alias={alias:?}"
+                );
+            }
+            return;
+        }
+
+        let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = writes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::io::sink()
+            })
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        assert_eq!(super::init_upscaler_reset(), expect);
+        assert_eq!(super::upscaler_reset_enabled(), expect);
+        assert_eq!(super::init_upscaler_reset(), expect);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

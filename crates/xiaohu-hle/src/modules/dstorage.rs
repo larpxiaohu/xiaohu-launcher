@@ -186,13 +186,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    // Opened with GENERIC_READ + FILE_SHARE_READ only (no write sharing), so
-    // the file length cannot change while this handle stays open.
-    let immutable_len = id
-        .as_ref()
-        .map(store::FileId::size)
-        .or_else(|| file.metadata().ok().map(|m| m.len()));
-    let mut state = if own_handles {
+    let state = if own_handles {
         let seeks = seek_penalty(&file);
         match seeks {
             Some(false) => log_own_handles_status_once(true, seeks, "no seek penalty"),
@@ -216,7 +210,6 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         );
         File::new_overlapped(file, id)
     };
-    state.immutable_len = immutable_len;
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
@@ -947,6 +940,23 @@ fn bcpack_fast_enabled() -> bool {
     })
 }
 
+/// Opt-in `fast-bcpack` crate decoder (`XIAOHU_BCPACK_CRATE=1` / `VICTORY_BCPACK_CRATE=1`,
+/// default OFF). When enabled, BC1/3/4/5/6/7 requests decode through `fast-bcpack` instead
+/// of the in-tree fast decoder (BC2 still uses the in-tree fast decoder).
+pub(super) fn bcpack_crate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_BCPACK_CRATE")
+            .or_else(|_| std::env::var("VICTORY_BCPACK_CRATE"))
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+        if on {
+            tracing::info!("dstorage: opt-in fast-bcpack crate decoder enabled (XIAOHU_BCPACK_CRATE=1)");
+        }
+        on
+    })
+}
+
 /// Optional 2-stage parallel strip handoff for large BCPack textures (`>= 2,048` blocks)
 /// under `VICTORY_DSTORAGE_MT=1` (off by default).
 fn bcpack_mt_pipeline_enabled() -> bool {
@@ -1239,10 +1249,11 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
-    /// File length cached when `open_file` opens with `GENERIC_READ` +
-    /// `FILE_SHARE_READ` only (no write sharing, so length is immutable while
-    /// open). `None` for handles constructed directly in tests.
-    immutable_len: Option<u64>,
+    /// The file's length, seeded from `FileId::size` on open when available or
+    /// asked of the host once at the first read ([`File::len`]). Opened with
+    /// `GENERIC_READ` + `FILE_SHARE_READ` only (no write sharing), so the
+    /// length stays fixed while open.
+    len: std::sync::OnceLock<u64>,
 }
 
 impl Drop for File {
@@ -1265,6 +1276,10 @@ impl File {
         max_readers: usize,
     ) -> Self {
         OPEN_FILES_LIVE.fetch_add(1, Ordering::Relaxed);
+        let len = std::sync::OnceLock::new();
+        if let Some(size) = id.as_ref().map(store::FileId::size) {
+            let _ = len.set(size);
+        }
         File {
             file,
             overlapped: false,
@@ -1273,12 +1288,16 @@ impl File {
             live_readers: Arc::new(AtomicUsize::new(0)),
             no_readers: AtomicBool::new(seeks != Some(false) || max_readers == 0),
             id,
-            immutable_len: None,
+            len,
         }
     }
 
     fn new_overlapped(file: std::fs::File, id: Option<store::FileId>) -> Self {
         OPEN_FILES_LIVE.fetch_add(1, Ordering::Relaxed);
+        let len = std::sync::OnceLock::new();
+        if let Some(size) = id.as_ref().map(store::FileId::size) {
+            let _ = len.set(size);
+        }
         File {
             file,
             overlapped: true,
@@ -1287,15 +1306,20 @@ impl File {
             live_readers: Arc::new(AtomicUsize::new(0)),
             no_readers: AtomicBool::new(true),
             id,
-            immutable_len: None,
+            len,
         }
     }
 
-    fn file_len(&self, use_cached: bool) -> std::io::Result<u64> {
-        if use_cached && let Some(len) = self.immutable_len {
+    /// The file's length: seeded from `FileId` or asked of the host at the
+    /// first read and kept. The title's files are read-only archives, the same
+    /// length while open; under Wine each metadata call is a wineserver round
+    /// trip that storage workers queue on.
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
             return Ok(len);
         }
-        Ok(self.file.metadata()?.len())
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -2257,7 +2281,7 @@ fn coalesce_and_sort_segment(
         };
         // SAFETY: `QueuedRequest` holds a reference on `file_ptr`.
         let state = &unsafe { &*file_ptr }.state;
-        let Some(file_len) = state.immutable_len else {
+        let Ok(file_len) = state.len() else {
             continue;
         };
         let Some(end) = r.offset.checked_add(u64::from(r.source_size)) else {
@@ -2739,20 +2763,61 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
     }
 }
 
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
-    tracing::warn!(
-        options = format_args!("{:#x}", request.options),
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
-        hr = format_args!("{:#010x}", hr as u32),
-        hint = ?failure_hint(hr),
-        "dstorage: request failed: {why}"
-    );
+/// A file's name for a log line: its last path component, with both `/` and
+/// `\` taken as separators, trailing separators dropped and a drive-relative
+/// `X:` prefix removed. Only a directory prefix is dropped: the component
+/// itself is title-supplied data and may be anything. It is logged with `?`,
+/// which escapes control characters instead of letting them break the line.
+fn file_name(path: &str) -> &str {
+    // A drive-relative `X:name` has no separator before its colon, and the
+    // drive is not part of the name. Strip it before the last component is
+    // taken: a colon later in the path can belong to that component
+    // (`C:\dir\a:stream`).
+    let path = match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() => {
+            rest
+        }
+        _ => path,
+    };
+    let path = path.trim_end_matches(['\\', '/']);
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Says why a request failed; its result. `file` is the identity of the file
+/// the request reads, when its source is one of ours and has already been
+/// used as a file (the title keeps it open until the request completes): the
+/// line then names the file and its size, never a directory. A memory source,
+/// a plain copy and an early validation error have no identity and get no
+/// such fields.
+fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str) -> HRESULT {
+    match file {
+        Some(file) => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            file = ?file_name(file.path()),
+            file_size = file.size(),
+            hr = format_args!("{:#010x}", hr as u32),
+            hint = ?failure_hint(hr),
+            "dstorage: request failed: {why}"
+        ),
+        None => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            hr = format_args!("{:#010x}", hr as u32),
+            hint = ?failure_hint(hr),
+            "dstorage: request failed: {why}"
+        ),
+    }
     hr
 }
 
@@ -2765,7 +2830,7 @@ fn execute(
 ) -> Result<Served, HRESULT> {
     let _zone = xiaohu_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
+    let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
     if options & PAGE_DESTINATION != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -2827,8 +2892,14 @@ fn execute(
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    let use_fast_bcpack = bc != 0 && bcpack_fast_enabled();
-    let tables = if bc != 0 && !use_fast_bcpack {
+    let use_crate_bcpack = bc != 0 && bc != 2 && bcpack_crate_enabled();
+    let use_fast_bcpack = bc != 0 && !use_crate_bcpack && bcpack_fast_enabled();
+    let crate_tables = if use_crate_bcpack {
+        Some(crate_bcpack_tables()?)
+    } else {
+        None
+    };
+    let tables = if bc != 0 && !use_fast_bcpack && !use_crate_bcpack {
         Some(bcpack_tables()?)
     } else {
         None
@@ -2840,14 +2911,15 @@ fn execute(
     };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let file = file_id(request);
+    let wanted = store::wanted(request, file);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc, None)
-                .and_then(|source| unpack(request, bc, tables, fast_tables, &source, &mut decoded))
+            let n = unpacked_source(request, bc, None, file)
+                .and_then(|source| unpack(request, bc, tables, fast_tables, crate_tables, &source, &mut decoded, file))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -2860,11 +2932,11 @@ fn execute(
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, coalesced)?;
+    let source = unpacked_source(request, bc, coalesced, file)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, fast_tables, &source, out)?;
+            let n = unpack(request, bc, tables, fast_tables, crate_tables, &source, out, file)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -2921,21 +2993,22 @@ fn unpacked_source(
     request: &Request,
     bc: u8,
     coalesced: Option<&Arc<CoalescedRead>>,
+    file: Option<&store::FileId>,
 ) -> Result<SourceBytes, HRESULT> {
     let source = read_source_with_group(request, coalesced)
-        .map_err(|hr| fail(request, hr, "reading the source"))?;
+        .map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let needed = request.intermediate_size as usize;
         if inflate_fast_enabled() {
             let mut packed = buffer_pool::PooledBuf::take_uninit(needed);
             let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
-                .map_err(|hr| fail(request, hr, "zlib"))?;
+                .map_err(|hr| fail(request, file, hr, "zlib"))?;
             // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
             unsafe { packed.assume_init(n) };
             return Ok(SourceBytes::Pooled(packed));
         }
         let mut packed = buffer_pool::PooledBuf::take(needed);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(SourceBytes::Pooled(packed));
     }
@@ -2943,15 +3016,25 @@ fn unpacked_source(
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
-/// `tables`/`fast_tables`, else zlib. Returns the bytes it produced.
+/// `tables`/`fast_tables`/`crate_tables`, else zlib. Returns the bytes it produced.
 fn unpack(
     request: &Request,
     bc: u8,
     tables: Option<&Tables>,
     fast_tables: Option<&bcpack::fast::Tables>,
+    crate_tables: Option<&xiaohu_formats::bcpack_crate::Tables>,
     source: &[u8],
     out: &mut [u8],
+    file: Option<&store::FileId>,
 ) -> Result<usize, HRESULT> {
+    if let Some(ct) = crate_tables {
+        let _zone = xiaohu_tracy::zone!("dstorage: bcpack");
+        return stats::timed(Phase::Unpack, || {
+            xiaohu_formats::bcpack_crate::decode(bc, source, out, ct)
+        })
+        .map(|()| out.len())
+        .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string()));
+    }
     if let Some(ft) = fast_tables {
         let _zone = xiaohu_tracy::zone!("dstorage: bcpack");
         let block_bytes = if matches!(bc, 1 | 4) { 8 } else { 16 };
@@ -2973,16 +3056,16 @@ fn unpack(
         });
         return res
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string()));
+            .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string()));
     }
     match tables {
         Some(tables) => {
             let _zone = xiaohu_tracy::zone!("dstorage: bcpack");
             stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
                 .map(|()| out.len())
-                .map_err(|e| fail(request, INVALID_DATA, &e.to_string()))
+                .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string()))
         }
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| fail(request, file, hr, "zlib")),
     }
 }
 
@@ -3148,6 +3231,26 @@ fn fast_bcpack_tables() -> Result<&'static bcpack::fast::Tables, HRESULT> {
     }
 }
 
+/// Opt-in `fast-bcpack` crate tables, parsed once for the process.
+fn crate_bcpack_tables() -> Result<&'static xiaohu_formats::bcpack_crate::Tables, HRESULT> {
+    static TABLES: OnceLock<Result<xiaohu_formats::bcpack_crate::Tables, String>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match TABLES.get_or_init(|| {
+        xiaohu_formats::bcpack_crate::Tables::builtin()
+            .map_err(|e| format!("the built-in fast-bcpack tables: {e}"))
+    }) {
+        Ok(tables) => Ok(tables),
+        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
+            tracing::warn!("dstorage: fast-bcpack requests fail: {why}");
+            Err(E_NOTIMPL)
+        }
+        Err(_) => {
+            tracing::trace!("dstorage: fast-bcpack request failed: no tables");
+            Err(E_NOTIMPL)
+        }
+    }
+}
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
@@ -3161,9 +3264,7 @@ fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT>
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state
-        .file_len(super::files::file_read_fast())
-        .map_err(|error| from_win32(&error))?;
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -5044,6 +5145,9 @@ mod queue_tests {
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
         assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
+        // The length was asked once and kept for the reads after.
+        // SAFETY: the file object made above, still alive.
+        assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -5062,12 +5166,12 @@ mod queue_tests {
         std::fs::write(&path_a, vec![0x11u8; size]).unwrap();
         std::fs::write(&path_b, vec![0x22u8; size]).unwrap();
 
-        let mut sa = File::new_overlapped(std::fs::File::open(&path_a).unwrap(), None);
-        sa.immutable_len = Some(size as u64);
+        let sa = File::new_overlapped(std::fs::File::open(&path_a).unwrap(), None);
+        let _ = sa.len.set(size as u64);
         let file_a = Instance::create(Object::new("dstorage file", &FILE_VTABLE), sa);
 
-        let mut sb = File::new_overlapped(std::fs::File::open(&path_b).unwrap(), None);
-        sb.immutable_len = Some(size as u64);
+        let sb = File::new_overlapped(std::fs::File::open(&path_b).unwrap(), None);
+        let _ = sb.len.set(size as u64);
         let file_b = Instance::create(Object::new("dstorage file", &FILE_VTABLE), sb);
 
         let make = |source: *const c_void, options: u64, offset: u64, source_size: u32, tag: u64| {
@@ -5155,10 +5259,10 @@ mod queue_tests {
             .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(&path)
             .unwrap();
-        let mut state = File::new_overlapped(raw_file, None);
-        state.immutable_len = Some(payload.len() as u64);
-        assert_eq!(state.file_len(true).unwrap(), payload.len() as u64);
-        assert_eq!(state.file_len(false).unwrap(), payload.len() as u64);
+        let state = File::new_overlapped(raw_file, None);
+        assert!(state.len.get().is_none());
+        assert_eq!(state.len().unwrap(), payload.len() as u64);
+        assert_eq!(state.len.get(), Some(&(payload.len() as u64)));
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
 
         // Four non-contiguous ranges within [0..16 KiB] coalesced into one group.
@@ -5221,5 +5325,358 @@ mod queue_tests {
 
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    use super::*;
+
+    /// Every WARN (and above) event, with its fields formatted.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<(tracing::Level, Vec<(String, String)>)>>>);
+
+    impl Subscriber for Lines {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(Vec<(String, String)>);
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    self.0.push((field.name().to_owned(), format!("{value:?}")));
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    impl Lines {
+        fn events(&self) -> Vec<(tracing::Level, Vec<(String, String)>)> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn field(&self, event: usize, name: &str) -> Option<String> {
+            self.events()[event]
+                .1
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// Runs one request with `lines` as the subscriber.
+    fn run(lines: &Lines, request: &Request) -> Result<Served, HRESULT> {
+        tracing::subscriber::with_default(lines.clone(), || {
+            execute(request, Some(&Destination::Title), None)
+        })
+    }
+
+    /// A dstorage file over a temp file of `bytes`, known as `path`.
+    fn file_at(bytes: &[u8], path: &str) -> (*mut c_void, std::path::PathBuf) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let at = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-diag-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            bytes.len()
+        ));
+        std::fs::write(&at, bytes).unwrap();
+        let file = std::fs::File::open(&at).unwrap();
+        let id = store::FileId::of(path, &file);
+        let state = File::new(file, Some(false), id);
+        (
+            Instance::create(Object::new("dstorage file", &FILE_VTABLE), state),
+            at,
+        )
+    }
+
+    fn read_request(
+        source: *const c_void,
+        options: u64,
+        offset: u64,
+        source_size: u32,
+        destination: *mut c_void,
+        destination_size: u32,
+    ) -> Request {
+        Request {
+            options,
+            destination,
+            _page_offset: 0,
+            destination_size,
+            source,
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// A zlib stream of `b"hello world "` x20, from CPython's zlib (zlib-ng),
+    /// not from zlib-rs.
+    const HELLO: &[u8] = &[
+        0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0xc8,
+        0x18, 0x01, 0x6c, 0x00, 0x55, 0x76, 0x59, 0xb1,
+    ];
+    /// A valid empty stream.
+    const EMPTY: &[u8] = &[0x78, 0xda, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    #[test]
+    fn reference_streams_still_decode() {
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        assert_eq!(inflate_into(HELLO, &mut out), Ok(hello.len()));
+        assert_eq!(out, hello);
+        let mut none = [];
+        assert_eq!(inflate_into(EMPTY, &mut none), Ok(0));
+        // A destination one byte short is refused, as before.
+        let mut short = vec![0u8; hello.len() - 1];
+        assert_eq!(inflate_into(HELLO, &mut short), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn a_failed_inflate_names_the_file_and_its_size_without_directories() {
+        let (file, at) = file_at(&[0u8; 4096], r"C:\Users\alice\games\anim.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(
+            file.cast_const(),
+            ZLIB,
+            1234,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let events = lines.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert_eq!(lines.field(0, "file").as_deref(), Some("\"anim.rpf\""));
+        assert_eq!(lines.field(0, "file_size").as_deref(), Some("4096"));
+        assert_eq!(lines.field(0, "offset").as_deref(), Some("1234"));
+        assert_eq!(lines.field(0, "source_size").as_deref(), Some("64"));
+        assert_eq!(lines.field(0, "destination_size").as_deref(), Some("64"));
+        assert_eq!(lines.field(0, "options").as_deref(), Some("0x1"));
+        assert_eq!(lines.field(0, "hr").as_deref(), Some("0x8007000d"));
+        assert!(
+            lines
+                .field(0, "hint")
+                .unwrap()
+                .contains("verify its game files")
+        );
+        for (_, value) in &events[0].1 {
+            assert!(!value.contains("alice"), "{value}");
+            assert!(!value.contains("Users"), "{value}");
+            assert!(!value.contains('\\') && !value.contains('/'), "{value}");
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_failure_names_the_requests_file_not_another_open_one() {
+        let (first, at_first) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
+        let (second, at_second) = file_at(&[0u8; 2048], "g:\\data\\levels.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(
+            second.cast_const(),
+            ZLIB,
+            0,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        assert_eq!(lines.field(0, "file").as_deref(), Some("\"levels.rpf\""));
+        assert_eq!(lines.field(0, "file_size").as_deref(), Some("2048"));
+        release::<File>(first.cast());
+        release::<File>(second.cast());
+        std::fs::remove_file(&at_first).unwrap();
+        std::fs::remove_file(&at_second).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_failure_has_no_file_fields() {
+        let source = [0u8; 64];
+        let mut out = [0u8; 64];
+        let r = read_request(
+            source.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let events = lines.events();
+        assert_eq!(events.len(), 1);
+        let fields: Vec<&str> = events[0].1.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(!fields.contains(&"file"), "{fields:?}");
+        assert!(!fields.contains(&"file_size"), "{fields:?}");
+        // #4668's hint stays on a line that has no file identity.
+        assert!(
+            lines
+                .field(0, "hint")
+                .unwrap()
+                .contains("verify its game files")
+        );
+    }
+
+    #[test]
+    fn each_failed_request_logs_exactly_once() {
+        let (file, at) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
+        let lines = Lines::default();
+        for _ in 0..3 {
+            let mut out = [0u8; 64];
+            let r = read_request(file.cast_const(), ZLIB, 0, 64, out.as_mut_ptr().cast(), 64);
+            let result = run(&lines, &r);
+            assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        }
+        assert_eq!(lines.events().len(), 3);
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_successful_request_logs_nothing() {
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        let r = read_request(
+            HELLO.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            HELLO.len() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(result.is_ok());
+        assert_eq!(out, hello);
+        assert!(lines.events().is_empty());
+    }
+
+    #[test]
+    fn a_failed_inflate_fails_its_status_entry_with_invalid_data() {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut raw
+            ),
+            S_OK
+        );
+        let array: Array = raw.cast();
+        let source = [0u8; 64]; // not a zlib stream
+        let mut dest = [0u8; 64];
+        let r = read_request(
+            source.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            64,
+            dest.as_mut_ptr().cast(),
+            64,
+        );
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: 32 << 20,
+            starved: false,
+            finished_waiters: 0,
+            idle_workers: 0,
+            blocked: None,
+            clock: [0; PRIORITY_CLASSES],
+            now: 0,
+            lane_now: [0; PRIORITY_CLASSES],
+            lpt: false,
+        };
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        add_ref_instance(array);
+        // SAFETY: an array created above, held by this test and the status.
+        unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        lane.unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        lanes.submit(1);
+        let job = lanes.start().expect("the submitted read");
+        let result = execute(&job.request, Some(&Destination::Title), None);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        lanes.finish(&job, result.map(drop));
+        assert_eq!(status_result(array, 0), INVALID_DATA);
+        release(array);
+    }
+
+    #[test]
+    fn a_file_name_drops_every_directory_form() {
+        for (path, name) in [
+            ("anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice\anim.rpf", "anim.rpf"),
+            ("C:/Users/alice/anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice/sub\anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice\", "alice"),
+            ("X:name.rpf", "name.rpf"),
+            ("C:anim.rpf", "anim.rpf"),
+            ("x:", ""),
+            // A colon in the last component is not a drive prefix.
+            (r"C:\dir\a:stream", "a:stream"),
+            (r"C:\dir\a:b\c.rpf", "c.rpf"),
+            (r"\\?\C:\dir\file.rpf", "file.rpf"),
+            // Only a one-letter drive prefix is a drive: this keeps its text.
+            ("data:file.rpf", "data:file.rpf"),
+            ("", ""),
+            ("动画.rpf", "动画.rpf"),
+        ] {
+            assert_eq!(file_name(path), name, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_a_name_cannot_add_a_log_line() {
+        let (file, at) = file_at(&[0u8; 4096], "g:\\tmp\\bad\nna\"me.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(file.cast_const(), ZLIB, 0, 64, out.as_mut_ptr().cast(), 64);
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let value = lines.field(0, "file").unwrap();
+        assert!(!value.contains('\n'), "{value}");
+        assert!(value.contains("\\n"), "{value}");
+        assert!(value.contains("\\\""), "{value}");
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
     }
 }

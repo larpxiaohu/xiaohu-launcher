@@ -89,6 +89,7 @@ static DETAIL: Mutex<DetailWindow> = Mutex::new(DetailWindow::new());
 pub(crate) struct SubGuard {
     primary: SubKind,
     secondary: Option<SubKind>,
+    started: Instant,
 }
 
 impl Drop for SubGuard {
@@ -98,6 +99,12 @@ impl Drop for SubGuard {
         w.leave(self.primary, now);
         if let Some(sec) = self.secondary {
             w.leave(sec, now);
+        }
+        drop(w);
+        // A title thread waited for a pipeline or made one itself: flagged
+        // when near a hitch frame (`crate::hitch_more`).
+        if matches!(self.primary, SubKind::DrawWait | SubKind::FramePso) {
+            crate::hitch_more::event_since(crate::hitch_more::Event::PipelineWait, self.started);
         }
     }
 }
@@ -113,7 +120,7 @@ fn enter_pair(primary: SubKind, secondary: Option<SubKind>) -> Option<SubGuard> 
     if let Some(sec) = secondary {
         w.enter(sec, now);
     }
-    Some(SubGuard { primary, secondary })
+    Some(SubGuard { primary, secondary, started: now })
 }
 
 #[inline]

@@ -991,6 +991,770 @@ mod range_allocator_tests {
     }
 }
 
+// Budget the verified pusher's 0x20 argument plus the 0x10 record header.
+// This assumes a payload length. If it already includes the header, the
+// guard triggers 16 bytes early. The walker uses each stored size instead.
+const RECORD_SET_PUSH_BYTES: u32 = 0x20 + 0x10;
+const RECORD_SET_NEAR: u32 = 0xFF00;
+const RECORD_SET_KEEP: u32 = 0x8000;
+const RECORD_SET_LOG_LIMIT: u64 = 16;
+
+static RECORD_SET_KILL: AtomicUsize = AtomicUsize::new(0);
+static RECORD_SET_COMPACT: AtomicUsize = AtomicUsize::new(0);
+static RECORD_SET_INTERVENTIONS: AtomicU64 = AtomicU64::new(0);
+static RECORD_SET_BROKEN_SETS: AtomicU64 = AtomicU64::new(0);
+static RECORD_SET_AFTER_BAD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn record_set_guard_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+// A helper visiting A can push B. Serialize all visits so that recursive
+// entry already holds the only callback lock and cannot race a visit to B.
+// This does not lock the original push or other accesses by the title.
+static RECORD_SET_VISIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Never evict an address, even on reuse. None in an occupied slot means shared
+// for the rest of the process. If all 64 candidate slots are occupied, the
+// address stays ineligible because no slot can ever become vacant again.
+fn record_set_owned(set: u64) -> bool {
+    use std::{sync::Mutex, thread};
+
+    type Slot = Option<(u64, Option<thread::ThreadId>)>;
+    const CAPACITY: usize = 4096;
+    static OWNERS: Mutex<[Slot; CAPACITY]> = Mutex::new([None; CAPACITY]);
+
+    let current = Some(thread::current().id());
+    let Ok(mut slots) = OWNERS.lock() else { return false };
+    let start = (set >> 3) as usize % CAPACITY;
+    let (left, right) = slots.split_at_mut(start);
+    for slot in right.iter_mut().chain(left).take(64) {
+        match slot {
+            None => {
+                *slot = Some((set, current));
+                return true;
+            }
+            Some((address, owner)) if *address == set => {
+                if *owner != current {
+                    *owner = None;
+                }
+                return owner.is_some();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
+    // Even a recursive push can reveal a second producer. Never hold the
+    // ownership table across a callback lock or a call into the title.
+    let owned = record_set_owned(set);
+    match RECORD_SET_BUSY.try_with(|b| b.replace(true)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(_) => {
+            // Without TLS we cannot visit, but must still drain any active visit.
+            drop(RECORD_SET_VISIT.lock());
+            return;
+        }
+    }
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            let _ = RECORD_SET_BUSY.try_with(|b| b.set(false));
+        }
+    }
+    let _busy = BusyGuard;
+    if let Ok(_guard) = RECORD_SET_VISIT.lock() {
+        // A shared set must still wait for an in-flight callback before
+        // returning to the original push. Recheck after waiting.
+        if owned && record_set_owned(set) {
+            visit();
+        }
+    }
+}
+
+// Assumed Windows x64 signatures are kill(record) and compact(set), with
+// the single address in RCX. Prologue checks identify sites, not their ABI.
+type RecordSetFn = unsafe extern "system" fn(u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RecordSetHead {
+    base: u64,
+    count: u16,
+    used: u16,
+    cap: u16,
+    flags: u16,
+}
+
+fn record_set_head_from(b: &[u8; 0x30]) -> RecordSetHead {
+    RecordSetHead {
+        base: u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8])),
+        count: u16::from_le_bytes([b[0x24], b[0x25]]),
+        used: u16::from_le_bytes([b[0x26], b[0x27]]),
+        cap: u16::from_le_bytes([b[0x28], b[0x29]]),
+        flags: u16::from_le_bytes([b[0x2A], b[0x2B]]),
+    }
+}
+
+/// Walks the records of `h` from newest (`base + cap - used`) to oldest:
+/// `(address, size, type)`; `None` if the header or chain is inconsistent.
+fn walk_record_set(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Option<Vec<(u64, u8, u8)>> {
+    if h.cap == 0
+        || h.used > h.cap
+        || h.base < (1 << 16)
+        || h.base >= (1 << 47)
+        || u32::from(h.count) * 0x10 > u32::from(h.used)
+    {
+        return None;
+    }
+    let end = h.base + u64::from(h.cap);
+    let mut pos = end - u64::from(h.used);
+    let mut recs = Vec::with_capacity(usize::from(h.count));
+    for _ in 0..h.count {
+        if pos + 0x10 > end {
+            return None;
+        }
+        let r = rd(pos);
+        let (size, ty) = (r[0xE], r[0xF]);
+        if size < 0x10 || ty > 0x24 || pos + u64::from(size) > end {
+            return None;
+        }
+        recs.push((pos, size, ty));
+        pos += u64::from(size);
+    }
+    (pos == end).then_some(recs)
+}
+
+/// The type of record the hooked pusher writes: the only type the guard kills.
+const RECORD_SET_OWN_TYPE: u8 = 0x1a;
+
+/// Chooses the oldest live type-`0x1a` records to kill so remaining live bytes
+/// are at most `keep`. Live records of other types belong to other systems:
+/// they are counted as kept and never killed. Returns the kill list and the
+/// live bytes left after it.
+fn oldest_live_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
+    let mut live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
+    let mut kill = Vec::new();
+    for &(at, size, ty) in recs.iter().rev() {
+        if live <= keep {
+            break;
+        }
+        if ty == RECORD_SET_OWN_TYPE {
+            kill.push(at);
+            live -= u32::from(size);
+        }
+    }
+    (kill, live)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecordSetTrimPlan {
+    Broken,
+    /// Kill these records (possibly none), then compact the set.
+    Trim(Vec<u64>),
+}
+
+/// What to do with a set whose `used` is near the 16-bit limit. Dead records
+/// still count in `used` until the set is compacted, so the set is always
+/// compacted; records are killed only when the live bytes alone would not
+/// leave room for the push.
+fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> RecordSetTrimPlan {
+    let Some(recs) = walk_record_set(h, rd) else {
+        return RecordSetTrimPlan::Broken;
+    };
+    let live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
+    if live + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+        return RecordSetTrimPlan::Trim(Vec::new());
+    }
+    // If other owners alone exceed the low-water mark, make just enough
+    // room for the push. When even the safety margin is unreachable, keep
+    // all eligible records that still fit under the last aligned capacity.
+    let other: u32 = recs.iter()
+        .filter(|r| r.2 != 0 && r.2 != RECORD_SET_OWN_TYPE)
+        .map(|r| u32::from(r.1))
+        .sum();
+    let target = if other <= RECORD_SET_KEEP {
+        RECORD_SET_KEEP
+    } else if other + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+        RECORD_SET_NEAR - RECORD_SET_PUSH_BYTES
+    } else {
+        0xFFE0 - RECORD_SET_PUSH_BYTES
+    };
+    RecordSetTrimPlan::Trim(oldest_live_to_kill(&recs, target).0)
+}
+
+/// Compares every expected instruction sequence against the mapped image at `base`
+/// (`image_size` bytes), returning descriptions of any out-of-bounds or mismatched sites.
+///
+/// # Safety
+/// `base..base + image_size` must be readable mapped image memory.
+unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for &(rva, want, label) in checks {
+        if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {
+            mismatches.push(format!("{rva:#x} ({label}): outside image ({image_size:#x} bytes)"));
+            continue;
+        }
+        let Some(addr) = base.checked_add(rva) else {
+            mismatches.push(format!("{rva:#x} ({label}): address overflow"));
+            continue;
+        };
+        // SAFETY: bounds checked above against `image_size`; caller guarantees mapped image.
+        let got = unsafe { std::slice::from_raw_parts(addr as *const u8, want.len()) };
+        if got != want {
+            mismatches.push(format!("{rva:#x} ({label}): got {got:02x?}, expected {want:02x?}"));
+        }
+    }
+    mismatches
+}
+
+/// Cold path when a push would cross the safety margin. An entry hook
+/// cannot cancel the push. If other types alone fill the set, even compacting
+/// and dropping every eligible record may leave the capacity at risk of wrap.
+///
+/// # Safety
+/// `c` must be a valid record-set header currently being pushed into on this thread.
+#[cold]
+#[inline(never)]
+unsafe fn handle_near_record_set_overflow(c: u64) {
+    let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees `c` is a valid record-set header on this thread.
+        let before = record_set_head_from(&unsafe { std::ptr::read_volatile(c as *const [u8; 0x30]) });
+        if u32::from(before.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+            return None;
+        }
+        // SAFETY: `walk_record_set` bounds every read inside `[before.base, before.base + before.cap)`.
+        match plan_record_set_trim(&before, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }) {
+            RecordSetTrimPlan::Broken => {
+                let n = RECORD_SET_BROKEN_SETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= RECORD_SET_LOG_LIMIT {
+                    tracing::warn!(
+                        set = format_args!("{c:#x}"),
+                        count = before.count,
+                        used = format_args!("{:#x}", before.used),
+                        cap = format_args!("{:#x}", before.cap),
+                        flags = format_args!("{:#x}", before.flags),
+                        "record-set guard: set near 16-bit limit has an inconsistent walk; skipping trim ({n})"
+                    );
+                }
+                None
+            }
+            RecordSetTrimPlan::Trim(kill) => Some((kill, before)),
+        }
+    }));
+
+    let Some((kill, before)) = (match planned {
+        Ok(plan) => plan,
+        Err(_) => {
+            tracing::error!(
+                set = format_args!("{c:#x}"),
+                "record-set guard: panic while inspecting set; skipping intervention"
+            );
+            return;
+        }
+    }) else {
+        return;
+    };
+
+    let (kill_addr, compact_addr) = (
+        RECORD_SET_KILL.load(Ordering::Acquire),
+        RECORD_SET_COMPACT.load(Ordering::Acquire),
+    );
+    if kill_addr == 0 || compact_addr == 0 {
+        return;
+    }
+
+    // SAFETY: `kill_addr` and `compact_addr` were verified against the known image before installing.
+    let (kill_fn, compact_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, RecordSetFn>(kill_addr),
+            std::mem::transmute::<usize, RecordSetFn>(compact_addr),
+        )
+    };
+    // Call the title's own kill/compact helpers outside `catch_unwind` so no unwind crosses title frames.
+    for &at in &kill {
+        // SAFETY: `at` is a live record address inside this set validated by `walk_record_set`.
+        unsafe { kill_fn(at) };
+    }
+    // SAFETY: `c` is the set being pushed on this thread.
+    unsafe { compact_fn(c) };
+
+    let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `c` remains valid on this thread after compaction.
+        let after = record_set_head_from(&unsafe { std::ptr::read_volatile(c as *const [u8; 0x30]) });
+        // SAFETY: `walk_record_set` bounds every read inside `[after.base, after.base + after.cap)`.
+        let ok = walk_record_set(&after, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }).is_some()
+            && u32::from(after.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR;
+        if !ok {
+            RECORD_SET_AFTER_BAD.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = RECORD_SET_INTERVENTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= RECORD_SET_LOG_LIMIT || n.is_power_of_two() || !ok {
+            tracing::warn!(
+                set = format_args!("{c:#x}"),
+                dropped = kill.len(),
+                before_count = before.count,
+                before_used = format_args!("{:#x}", before.used),
+                before_cap = format_args!("{:#x}", before.cap),
+                before_flags = format_args!("{:#x}", before.flags),
+                after_count = after.count,
+                after_used = format_args!("{:#x}", after.used),
+                after_cap = format_args!("{:#x}", after.cap),
+                ok,
+                interventions = n,
+                "record-set guard: compacted before push; {}", if ok {
+                    "safety margin restored"
+                } else {
+                    "verification failed or margin exhausted; push proceeds and capacity may wrap"
+                }
+            );
+        }
+    }));
+    if verified.is_err() {
+        tracing::error!(
+            set = format_args!("{c:#x}"),
+            "record-set guard: panic while verifying set after compact"
+        );
+    }
+}
+
+/// Entry hook on the title's type-`0x1a` record pusher (`rcx` = record set).
+unsafe extern "C" fn record_set_pusher_entry(regs: *mut xiaohu_loader::callhook::Regs) {
+    // SAFETY: `xiaohu_loader::callhook` passes a valid pointer to the saved registers.
+    let c = unsafe { (*regs).rcx };
+    if c == 0 || c & 7 != 0 || c >= 1 << 47 {
+        return;
+    }
+    with_record_set_lock(c, || {
+        // SAFETY: the supported pusher must supply a live set with u16 used at +0x26.
+        let used = unsafe { ((c + 0x26) as *const u16).read_volatile() };
+        if u32::from(used) + RECORD_SET_PUSH_BYTES > RECORD_SET_NEAR {
+            // SAFETY: the same set must remain valid throughout the callback.
+            unsafe { handle_near_record_set_overflow(c) };
+        }
+    });
+}
+
+/// Installs the 16-bit record-set overflow guard for known builds
+/// (`xiaohu_game::hooks::RecordSetGuard`).
+///
+/// The title's `reserve/grow` computes the new capacity in 32 bits but
+/// truncates it into a 16-bit `cap` field (`+0x4DA2EB0`), so once live
+/// records pass `0xFFE0` bytes the capacity wraps and pushes corrupt memory
+/// below the buffer. Type-`0x1a` records are never deduplicated by compaction,
+/// so long sessions accumulate them until wrap. After verifying all relied-on
+/// instruction sites against `base..base + image_size`, this places an entry
+/// hook on the type-`0x1a` pusher that drops the oldest live records and
+/// compacts the set whenever a push would cross `0xFF00` live bytes.
+///
+/// Call before the title runs.
+pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "long-session type-0x1a record-set 16-bit capacity wrap is not guarded";
+    let Some(r) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.record_set_guard.as_ref()) else {
+        tracing::warn!("hook: none for this build (record-set guard): {WITHOUT}");
+        return;
+    };
+    // SAFETY: `base` is the mapped title image of `image_size` bytes from `LoadedImage`.
+    let mismatches = unsafe { verify_image_bytes(base, image_size, r.checks) };
+    if !mismatches.is_empty() {
+        tracing::warn!(
+            mismatches = %mismatches.join("; "),
+            "hook: record-set guard byte checks failed; nothing placed ({WITHOUT})"
+        );
+        return;
+    }
+    RECORD_SET_KILL.store(base + r.kill, Ordering::Release);
+    RECORD_SET_COMPACT.store(base + r.compact, Ordering::Release);
+    let f = &r.pusher;
+    // SAFETY: `base` is the verified mapped image matching `blake3_hex`, all relied-on
+    // instruction sites matched above, `f.entry` is whole position-independent instructions
+    // (9 bytes), and no title thread runs yet.
+    match unsafe { xiaohu_loader::callhook::hook_entry(base + f.rva, f.entry, record_set_pusher_entry) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            checks = r.checks.len(),
+            kill = format_args!("{:#x}", r.kill),
+            compact = format_args!("{:#x}", r.compact),
+            "hook: type-0x1a record-set 16-bit overflow guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: type-0x1a record-set guard at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod record_set_guard_tests {
+    #[test]
+    fn requires_explicit_opt_in() {
+        assert!(!super::record_set_guard_enabled(None));
+        for value in ["", "0", "true", " 1", "2"] {
+            assert!(!super::record_set_guard_enabled(Some(value.as_ref())));
+        }
+        assert!(super::record_set_guard_enabled(Some("1".as_ref())));
+    }
+
+    #[test]
+    fn second_thread_permanently_disables_intervention_for_only_that_set() {
+        use super::{RECORD_SET_VISIT, with_record_set_lock};
+        use std::sync::{TryLockError, mpsc};
+
+        const SET: u64 = 0x1238;
+        const COLLISION: u64 = SET + 4096 * 8;
+        let mut visits = 0;
+        with_record_set_lock(SET, || visits += 1);
+        let (ready, waiting) = mpsc::channel();
+        let mut worker = None;
+        with_record_set_lock(SET, || {
+            visits += 1;
+            with_record_set_lock(SET, || panic!("recursive entry"));
+            worker = Some(std::thread::spawn(move || {
+                assert!(matches!(RECORD_SET_VISIT.try_lock(), Err(TryLockError::WouldBlock)));
+                ready.send(()).unwrap();
+                let mut entered = false;
+                with_record_set_lock(SET, || entered = true);
+                assert!(!entered);
+                with_record_set_lock(SET, || panic!("second thread regained access"));
+            }));
+            waiting.recv().unwrap();
+        });
+        worker.unwrap().join().unwrap();
+        assert_eq!(visits, 2);
+        with_record_set_lock(SET, || panic!("original owner regained access"));
+        with_record_set_lock(COLLISION, || visits += 1);
+        assert_eq!(visits, 3);
+    }
+
+    #[test]
+    fn nested_cross_set_push_waits_for_the_other_threads_visit() {
+        use super::with_record_set_lock;
+        use std::{sync::mpsc, time::Duration};
+
+        // Distinct buckets under the old (set >> 3) % 64 scheme.
+        const A: u64 = 0x3210;
+        const B: u64 = 0x3218;
+        let (ready, started) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            with_record_set_lock(B, || {
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    with_record_set_lock(A, || {
+                        with_record_set_lock(A, || panic!("same-set recursion"));
+                        with_record_set_lock(B, || panic!("nested intervention"));
+                        // The original B push would resume here.
+                        resume.send(()).unwrap();
+                    });
+                });
+                started.recv().unwrap();
+                assert_eq!(
+                    resumed.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            });
+            resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        with_record_set_lock(B, || panic!("shared B regained access"));
+    }
+
+    #[test]
+    fn saturated_owner_slots_never_evict_or_admit_untracked_sets() {
+        use super::record_set_owned;
+
+        let address = |i: u64| 0x6000 + i * 4096 * 8;
+        for i in 0..64 {
+            assert!(record_set_owned(address(i)));
+        }
+        assert!(!record_set_owned(address(64)));
+        assert!(record_set_owned(address(0)));
+        assert!(!record_set_owned(address(64)));
+    }
+
+    #[test]
+    fn recursive_push_also_observes_ownership() {
+        use super::with_record_set_lock;
+
+        std::thread::spawn(|| {
+            with_record_set_lock(0x4560, || {
+                with_record_set_lock(0x4568, || panic!("recursive entry"));
+            });
+        })
+        .join()
+        .unwrap();
+        with_record_set_lock(0x4568, || panic!("missed recursive producer"));
+    }
+
+    use super::{
+        RECORD_SET_KEEP, RECORD_SET_PUSH_BYTES, RETAIL_BUILD, RecordSetHead, RecordSetTrimPlan,
+        oldest_live_to_kill, plan_record_set_trim, record_set_head_from, verify_image_bytes,
+        walk_record_set,
+    };
+
+    fn record_set_guard() -> xiaohu_game::hooks::RecordSetGuard {
+        xiaohu_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.record_set_guard)
+            .expect("the build's entry")
+    }
+
+    fn build_set(specs: &[(u8, u8)], cap: u16) -> (Vec<u8>, RecordSetHead) {
+        let mut buf = vec![0u8; usize::from(cap)];
+        let used: usize = specs.iter().map(|&(sz, _)| usize::from(sz)).sum();
+        let start = usize::from(cap) - used;
+        let mut pos = start;
+        for &(sz, ty) in specs {
+            buf[pos + 0xE] = sz;
+            buf[pos + 0xF] = ty;
+            pos += usize::from(sz);
+        }
+        let base = 0x10_0000u64;
+        let head = RecordSetHead {
+            base,
+            count: specs.len() as u16,
+            used: used as u16,
+            cap,
+            flags: 0x5000,
+        };
+        (buf, head)
+    }
+
+    fn reader(buf: &[u8], base: u64) -> impl Fn(u64) -> [u8; 16] + '_ {
+        move |at| {
+            let offset = (at - base) as usize;
+            buf[offset..offset + 16].try_into().unwrap()
+        }
+    }
+
+    #[test]
+    fn retail_table_is_consistent() {
+        let r = record_set_guard();
+        assert_eq!(r.pusher.entry.len(), 9);
+        assert!(r.pusher.rip_relative.is_empty());
+        assert_eq!(r.checks.len(), 7);
+        assert_eq!(r.checks[0].0, r.pusher.rva);
+        assert!(r.checks[0].1.starts_with(r.pusher.entry));
+        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.kill));
+        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.compact));
+    }
+
+    #[test]
+    fn head_from_decodes_layout_offsets() {
+        let mut raw = [0u8; 0x30];
+        raw[8..16].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
+        raw[0x24..0x26].copy_from_slice(&0x0554u16.to_le_bytes());
+        raw[0x26..0x28].copy_from_slice(&0xFFD0u16.to_le_bytes());
+        raw[0x28..0x2A].copy_from_slice(&0xFFE0u16.to_le_bytes());
+        raw[0x2A..0x2C].copy_from_slice(&0x5000u16.to_le_bytes());
+        assert_eq!(
+            record_set_head_from(&raw),
+            RecordSetHead {
+                base: 0x1234_5678_9ABC,
+                count: 0x0554,
+                used: 0xFFD0,
+                cap: 0xFFE0,
+                flags: 0x5000,
+            }
+        );
+    }
+
+    #[test]
+    fn walk_and_trim_drops_oldest_live_records_at_brink() {
+        let specs = vec![(0x30u8, 0x1Au8); 1364];
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        assert_eq!(recs.len(), 1364);
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+            panic!("expected trim plan at brink");
+        };
+        let remaining_live = u32::from(head.used) - (kill.len() as u32) * RECORD_SET_PUSH_BYTES;
+        assert!(remaining_live <= RECORD_SET_KEEP);
+        assert!(remaining_live + RECORD_SET_PUSH_BYTES > RECORD_SET_KEEP);
+        assert_eq!(kill[0], recs.last().unwrap().0);
+        assert_eq!(kill.len() + (remaining_live / RECORD_SET_PUSH_BYTES) as usize, 1364);
+        // Oldest records are removed first, leaving newest entries untouched.
+        assert!(kill.windows(2).all(|w| w[0] > w[1]));
+        assert!(!kill.contains(&recs[0].0));
+    }
+
+    #[test]
+    fn dead_records_prevent_unnecessary_kills_and_are_skipped() {
+        // Enough dead records so live bytes + 0x30 stay <= 0xFF00: compact only, kill nothing.
+        let mut mostly_dead = vec![(0x30u8, 0x00u8); 100];
+        mostly_dead.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 1264));
+        let (buf, head) = build_set(&mostly_dead, 0xFFE0);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+
+        // Mixed live/dead still over 0xFF00 live bytes: dead records are never killed.
+        let mut mixed = vec![(0x30u8, 0x1Au8); 1362];
+        mixed.push((0x30u8, 0x00u8));
+        mixed.push((0x30u8, 0x00u8));
+        let (buf, head) = build_set(&mixed, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        let (kill, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
+        assert!(remaining <= RECORD_SET_KEEP);
+        let dead_oldest = recs[1363].0;
+        let dead_second_oldest = recs[1362].0;
+        assert!(!kill.contains(&dead_oldest));
+        assert!(!kill.contains(&dead_second_oldest));
+        assert_eq!(kill[0], recs[1361].0);
+    }
+
+    #[test]
+    fn a_dead_heavy_set_near_capacity_is_still_compacted() {
+        // `used` is at the brink but nearly every record is dead: the old
+        // plan returned "dead enough" and skipped compaction, so `used`
+        // stayed at the brink. The set must be compacted (with no kills).
+        let mut specs = vec![(0x30u8, 0x00u8); 1360];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 4));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        assert!(u32::from(head.used) + RECORD_SET_PUSH_BYTES > 0xFF00);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+    }
+
+    #[test]
+    fn dominant_foreign_records_leave_newer_owned_records_intact() {
+        let mut specs = vec![(0x30, 0x1a); 64];
+        specs.extend(std::iter::repeat_n((0x30, 0x05), 1300));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        // 1364 records plus one push minus 1360 slots below the margin.
+        let expected = recs[59..64].iter().rev().map(|r| r.0).collect();
+        assert_eq!(plan_record_set_trim(&head, reader(&buf, head.base)), RecordSetTrimPlan::Trim(expected));
+    }
+
+    #[test]
+    fn unreachable_margin_still_leaves_space_for_a_push() {
+        let mut specs = vec![(0x30, 0x05); 1360];
+        specs.extend(std::iter::repeat_n((0x30, 0x1a), 4));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(vec![recs[1363].0])
+        );
+    }
+
+    #[test]
+    fn a_full_foreign_set_cannot_be_made_safe_by_killing_other_types() {
+        let specs = vec![(0x30, 0x05); 1364];
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+        assert!(u32::from(head.used) + RECORD_SET_PUSH_BYTES > 0xFFE0);
+    }
+
+    #[test]
+    fn only_type_0x1a_records_are_killed_in_a_mixed_set() {
+        // Oldest half is another system's type 0x05, newest half type 0x1a.
+        let mut specs = vec![(0x30u8, 0x1Au8); 682];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x05u8), 682));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+            panic!("expected a trim plan");
+        };
+        assert!(!kill.is_empty());
+        for at in &kill {
+            let ty = recs.iter().find(|r| r.0 == *at).unwrap().2;
+            assert_eq!(ty, 0x1A, "killed a record of type {ty:#x}");
+        }
+        // Type 0x05 bytes count as kept, so the kill stops once the total fits.
+        let (_, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
+        assert!(remaining <= RECORD_SET_KEEP);
+    }
+
+    #[test]
+    fn malformed_sets_are_rejected() {
+        let specs = vec![(0x30u8, 0x1Au8); 10];
+        let (buf, head) = build_set(&specs, 0x200);
+        assert!(walk_record_set(&head, reader(&buf, head.base)).is_some());
+
+        let mut bad = head;
+        bad.cap = 0;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.used = bad.cap + 1;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.base = 0x1000;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.base = 1u64 << 47;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.count = 0x30;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.count = 9;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        let mut bad_size = buf.clone();
+        let start = usize::from(head.cap) - usize::from(head.used);
+        bad_size[start + 0x30 + 0xE] = 0x08;
+        assert!(walk_record_set(&head, reader(&bad_size, head.base)).is_none());
+
+        let mut bad_ty = buf.clone();
+        bad_ty[start + 0x30 + 0xF] = 0x25;
+        assert!(walk_record_set(&head, reader(&bad_ty, head.base)).is_none());
+
+        let mut overrun = buf;
+        overrun[start + 9 * 0x30 + 0xE] = 0x40;
+        assert!(walk_record_set(&head, reader(&overrun, head.base)).is_none());
+    }
+
+    #[test]
+    fn verify_image_bytes_checks_bounds_and_content() {
+        let image = [0x41u8, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+        let base = image.as_ptr() as usize;
+
+        // SAFETY: `base..base + image.len()` is our local slice above.
+        let ok = unsafe {
+            verify_image_bytes(
+                base,
+                image.len(),
+                &[(0, &image[..4], "head"), (4, &image[4..], "tail")],
+            )
+        };
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // SAFETY: `verify_image_bytes` rejects out-of-bounds and overflow RVAs before reading.
+        let errs = unsafe {
+            verify_image_bytes(
+                base,
+                image.len(),
+                &[
+                    (7, &[0xEC, 0x28, 0x00], "oob"),
+                    (usize::MAX, &[0x00], "overflow"),
+                    (1, &[0x90, 0x56], "mismatch"),
+                ],
+            )
+        };
+        assert_eq!(errs.len(), 3);
+        assert!(errs[0].contains("outside image"));
+        assert!(errs[1].contains("outside image"));
+        assert!(errs[2].contains("got [56, 56]"));
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
@@ -1441,6 +2205,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            pause: base + p.pause,
         },
         xiaohu_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -1870,6 +2635,142 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
         }
+    }
+}
+
+/// Original `frame_linear_pools_init` (`+0x0cc8170`) and
+/// `loading_screen_overlay_flush` (`+0x0122190`) when `XIAOHU_BOOT_POOL_GUARD=1`.
+static BOOT_POOLS_INIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BOOT_OVERLAY_FLUSH_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BOOT_POOLS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BOOT_POOL_GUARD_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn parse_boot_pool_guard(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn boot_pool_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var_os("XIAOHU_BOOT_POOL_GUARD")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("VICTORY_BOOT_POOL_GUARD").filter(|v| !v.is_empty()));
+        let on = parse_boot_pool_guard(raw.as_deref());
+        tracing::info!(
+            on,
+            "stability: defer loading-screen overlay flush until frame linear pools initialize (XIAOHU_BOOT_POOL_GUARD)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn boot_overlay_flush_dispatch(
+    bind_gfx: u8,
+    ready: &std::sync::atomic::AtomicBool,
+    deferred: &std::sync::atomic::AtomicU64,
+    run_original: impl FnOnce() -> u64,
+) -> u64 {
+    if (bind_gfx & 1) != 0 && !ready.load(Ordering::Acquire) {
+        let count = deferred.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 {
+            tracing::info!(
+                "boot pool guard: deferred loading-screen overlay flush before frame linear pools initialized"
+            );
+        }
+        return 0;
+    }
+    run_original()
+}
+
+extern "system" fn boot_pools_init_hook(params: u64, arg2: u64, arg3: u64) -> u64 {
+    // SAFETY: original `frame_linear_pools_init(params, arg2, arg3)`, three integer arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(BOOT_POOLS_INIT_ORIG.load(Ordering::Acquire)) };
+    let result = original(params, arg2, arg3);
+    BOOT_POOLS_READY.store(true, Ordering::Release);
+    let deferred = BOOT_POOL_GUARD_DEFERRED.load(Ordering::Relaxed);
+    if deferred > 0 {
+        tracing::info!(
+            deferred,
+            "boot pool guard: frame linear pools initialized; loading-screen overlay flush unblocked"
+        );
+    }
+    result
+}
+
+extern "system" fn boot_overlay_flush_hook(obj: u64, bind_gfx: u64) -> u64 {
+    // SAFETY: original `loading_screen_overlay_flush(obj, bind_gfx)`, two integer arguments.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(BOOT_OVERLAY_FLUSH_ORIG.load(Ordering::Acquire)) };
+    boot_overlay_flush_dispatch(
+        bind_gfx as u8,
+        &BOOT_POOLS_READY,
+        &BOOT_POOL_GUARD_DEFERRED,
+        || original(obj, bind_gfx),
+    )
+}
+
+/// Optional boot-order guard (`XIAOHU_BOOT_POOL_GUARD=1`, default off): defers
+/// the loading-screen render thread's `loading_screen_overlay_flush(obj, 1)`
+/// call (`+0x0122190`) until `frame_linear_pools_init` (`+0x0cc8170`) has
+/// returned, preventing the `+0x031f50` `int3` crash when CPU oversubscription
+/// widens the window between boot task `0x36cc186c` publishing `[+0x9aae570]`
+/// and boot task `0x3e459916` initializing `[+0x77ae340]`.
+pub fn boot_pool_guard(blake3_hex: &str, base: usize) {
+    if !boot_pool_guard_enabled() {
+        return;
+    }
+    let Some(guard) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.boot_pool_guard) else {
+        tracing::warn!("hook: none for this build (boot pool guard)");
+        return;
+    };
+    BOOT_POOLS_READY.store(false, Ordering::Relaxed);
+    BOOT_POOL_GUARD_DEFERRED.store(0, Ordering::Relaxed);
+    // Place `pools_init` first so `overlay_flush` can never be guarded without
+    // the signal that unblocks it.
+    // SAFETY: exact retail image verified by hash and displaced entry bytes, before title threads run.
+    let init_res = unsafe {
+        xiaohu_loader::detour(
+            base + guard.pools_init.rva,
+            guard.pools_init.entry,
+            guard.pools_init.rip_relative,
+            boot_pools_init_hook as *const () as usize,
+            &BOOT_POOLS_INIT_ORIG,
+        )
+    };
+    if let Err(e) = init_res {
+        tracing::warn!(
+            "hook: frame_linear_pools_init at title+{:#x} not placed: {e} (boot pool guard disabled)",
+            guard.pools_init.rva
+        );
+        return;
+    }
+    // SAFETY: exact retail image verified by hash and displaced entry bytes, before title threads run.
+    let flush_res = unsafe {
+        xiaohu_loader::detour(
+            base + guard.overlay_flush.rva,
+            guard.overlay_flush.entry,
+            guard.overlay_flush.rip_relative,
+            boot_overlay_flush_hook as *const () as usize,
+            &BOOT_OVERLAY_FLUSH_ORIG,
+        )
+    };
+    match flush_res {
+        Ok(()) => tracing::info!(
+            "hook: boot pool guard placed at pools_init=title+{:#x}, overlay_flush=title+{:#x}",
+            guard.pools_init.rva,
+            guard.overlay_flush.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: loading_screen_overlay_flush at title+{:#x} not placed: {e} (boot pool guard inactive)",
+            guard.overlay_flush.rva
+        ),
     }
 }
 
@@ -2371,7 +3272,7 @@ static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
-    xiaohu_hle::dlss::resetting();
+    let _reset = xiaohu_hle::dlss::resetting_scope();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -2394,12 +3295,143 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
     let (w, h) = xiaohu_hle::dlss::render_size(out_width, out_height);
+    xiaohu_hle::dlss::note_fsr_render_size(w, h);
     // SAFETY: the two results the title's function has just written.
     unsafe {
         width.write(w);
         height.write(h);
     }
     h
+}
+
+/// The title's own upscaler's render size and resolve size as they were.
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_RESOLVE_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Whether both detours are placed: until then (or if one could not be)
+/// each passes the title's sizes through, so the render size is never
+/// changed without the resolve size.
+static OWN_BOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The render size last said (width in the high half), so that a line is
+/// written only when it changes.
+static OWN_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type OwnSize = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+
+/// In place of the title's own upscaler's (TAA2) render size: the function
+/// itself, which gives two thirds of the output whatever the render scale
+/// says, then, where the settings set the render scale, that part of the
+/// output size (`xiaohu_gpu::dlss` `own_sizes`).
+extern "system" fn own_render_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    // SAFETY: the two results the title's function has just written, not null.
+    let title = unsafe { (width.read(), height.read()) };
+    let taken = own_sizes_if_both(out_width, out_height).map(|(render, _)| render);
+    if let Some((w, h)) = taken {
+        // SAFETY: as above.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    let (w, h) = taken.unwrap_or(title);
+    xiaohu_hle::dlss::note_own_render_size(w, h);
+    let said = (u64::from(w as u32) << 32) | u64::from(h as u32);
+    if OWN_SAID.swap(said, Ordering::Relaxed) != said {
+        tracing::info!(
+            "upscaler: the title's own renders at {w}x{h} of a {out_width}x{out_height} output ({})",
+            if taken.is_some() {
+                format!("the render scale set; the title's own would be {}x{}", title.0, title.1)
+            } else {
+                "the title's own scale; set the render scale to change it".to_owned()
+            }
+        );
+    }
+    result
+}
+
+/// In place of the title's own upscaler's resolve size: the function
+/// itself (two thirds of the output on a Series X), then the whole output
+/// where the settings set the render scale, as FidelityFX resolves.
+extern "system" fn own_resolve_size(this: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: OwnSize = unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
+    let result = original(this, width, height, out_width, out_height);
+    if width.is_null() || height.is_null() {
+        return result;
+    }
+    if let Some((_, (w, h))) = own_sizes_if_both(out_width, out_height) {
+        // SAFETY: the two results the title's function has just written, not null.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+    }
+    result
+}
+
+/// The sizes the settings set (`xiaohu_gpu::dlss` `own_sizes`), but only
+/// once both detours are placed.
+fn own_sizes_if_both(out_width: i32, out_height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if !OWN_BOTH.load(Ordering::Acquire) {
+        return None;
+    }
+    xiaohu_hle::dlss::own_sizes(out_width, out_height)
+}
+
+/// The first of `fs` whose code in the image at `base` is not the code its
+/// detour was written for, if any.
+fn first_other_code<'a>(base: usize, fs: &[&'a xiaohu_game::hooks::Function]) -> Option<&'a xiaohu_game::hooks::Function> {
+    fs.iter().copied().find(|f| {
+        // SAFETY: the caller's image is mapped at `base`, and each entry
+        // lies in its code.
+        unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) != f.entry }
+    })
+}
+
+/// Detours the title's own upscaler's render and resolve sizes in the
+/// image at `base`, so that a render scale set in the settings counts on
+/// that path. Both or neither: both entries are checked before either is
+/// placed, and the sizes change only once both are. False if they do not,
+/// which leaves the title's sizes. Call before the title runs.
+pub fn own_upscaler_sizes(base: usize, mode: &xiaohu_game::hooks::UpscalerMode) -> bool {
+    if let Some(f) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
+        tracing::warn!(
+            "upscaler: the title's own upscaler's sizes not placed: the code at title+{:#x} is not the code the \
+             hook was written for; it renders at two thirds of the output whatever the render scale",
+            f.rva
+        );
+        return false;
+    }
+    for (f, entry, slot, name) in [
+        (&mode.own_render_size, own_render_size as *const () as usize, &OWN_RENDER_SIZE, "render size"),
+        (&mode.own_resolve_size, own_resolve_size as *const () as usize, &OWN_RESOLVE_SIZE, "resolve size"),
+    ] {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, slot) } {
+            Ok(()) => tracing::debug!("hook: the title's own upscaler's {name} at title+{:#x}: the render scale set", f.rva),
+            Err(e) => {
+                // A detour placed before this one passes the sizes through:
+                // `OWN_BOTH` stays false.
+                tracing::warn!(
+                    "upscaler: the title's own upscaler's {name} at title+{:#x} not placed: {e}; it renders at two \
+                     thirds of the output whatever the render scale",
+                    f.rva
+                );
+                return false;
+            }
+        }
+    }
+    OWN_BOTH.store(true, Ordering::Release);
+    true
 }
 
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
@@ -3555,9 +4587,29 @@ mod audio_lock_fix_tests {
 mod tests {
     use super::{
         DirectWaitOutcome, FENCE_WAIT_TIMEOUT_LONG_MS, FENCE_WAIT_TIMEOUT_SHORT_MS,
-        FENCE_WAIT_WATCHDOG_MS, fence_reached, map_upscaler_mode, parse_fence_wait_long,
+        FENCE_WAIT_WATCHDOG_MS, fence_reached, first_other_code, map_upscaler_mode, parse_fence_wait_long,
         run_direct_wait_loop,
     };
+
+    #[test]
+    fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {
+        use xiaohu_game::hooks::Function;
+        let render = Function { rva: 0, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0, 0, 0], rip_relative: &[] };
+        let resolve = Function { rva: 8, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0, 0, 0], rip_relative: &[] };
+        let mut image = [0u8; 16];
+        image[..8].copy_from_slice(render.entry);
+        image[8..].copy_from_slice(resolve.entry);
+        let base = image.as_ptr() as usize;
+        assert!(first_other_code(base, &[&render, &resolve]).is_none());
+        // Only the second differs: the first is not placed either.
+        image[8] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(first_other_code(base, &[&render, &resolve]).map(|f| f.rva), Some(8));
+        image[8] = 0xC5;
+        image[0] = 0xCC;
+        let base = image.as_ptr() as usize;
+        assert_eq!(first_other_code(base, &[&render, &resolve]).map(|f| f.rva), Some(0));
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3848,6 +4900,88 @@ mod tests {
             "CPUI_BENCH global_table_per_block_lock (8T x {TEST_BLOCKS} blocks/f): legacy={legacy_us_per_frame:.1} us/f fast={fast_us_per_frame:.1} us/f ({:.2}x)",
             legacy_us_per_frame / fast_us_per_frame.max(0.01)
         );
+    }
+
+    #[test]
+    fn boot_pool_guard_switch_is_default_off() {
+        use std::ffi::OsStr;
+        assert!(!super::parse_boot_pool_guard(None));
+        assert!(!super::parse_boot_pool_guard(Some(OsStr::new(""))));
+        assert!(!super::parse_boot_pool_guard(Some(OsStr::new("0"))));
+        assert!(!super::parse_boot_pool_guard(Some(OsStr::new("off"))));
+        assert!(!super::parse_boot_pool_guard(Some(OsStr::new("false"))));
+        assert!(!super::parse_boot_pool_guard(Some(OsStr::new("no"))));
+        assert!(super::parse_boot_pool_guard(Some(OsStr::new("1"))));
+        assert!(super::parse_boot_pool_guard(Some(OsStr::new(" true "))));
+        assert!(super::parse_boot_pool_guard(Some(OsStr::new("ON"))));
+        assert!(super::parse_boot_pool_guard(Some(OsStr::new("yes"))));
+    }
+
+    #[test]
+    fn boot_pool_guard_defers_loading_flush_until_pools_ready() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let ready = AtomicBool::new(false);
+        let deferred = AtomicU64::new(0);
+        let mut calls = 0u64;
+
+        // Loading-screen path (bind_gfx = 1) before frame linear pools init: deferred.
+        assert_eq!(
+            super::boot_overlay_flush_dispatch(1, &ready, &deferred, || {
+                calls += 1;
+                42
+            }),
+            0
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(deferred.load(Ordering::Relaxed), 1);
+
+        // Second loading tick while still uninitialized: still deferred.
+        assert_eq!(
+            super::boot_overlay_flush_dispatch(1, &ready, &deferred, || {
+                calls += 1;
+                42
+            }),
+            0
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(deferred.load(Ordering::Relaxed), 2);
+
+        // Main-frame caller (bind_gfx = 0) does not bind global tables and passes straight through.
+        assert_eq!(
+            super::boot_overlay_flush_dispatch(0, &ready, &deferred, || {
+                calls += 1;
+                77
+            }),
+            77
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(deferred.load(Ordering::Relaxed), 2);
+
+        // Once frame_linear_pools_init completes, loading-screen flushes pass through immediately.
+        ready.store(true, Ordering::Release);
+        assert_eq!(
+            super::boot_overlay_flush_dispatch(1, &ready, &deferred, || {
+                calls += 1;
+                99
+            }),
+            99
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(deferred.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn boot_pool_guard_retail_signatures_are_valid() {
+        let guard = xiaohu_game::hooks::hooks(super::RETAIL_BUILD)
+            .and_then(|h| h.boot_pool_guard)
+            .expect("retail build boot_pool_guard entry");
+        assert_eq!(guard.pools_init.rva, 0x0CC_8170);
+        assert_eq!(guard.overlay_flush.rva, 0x012_2190);
+        assert!((5..=19).contains(&guard.pools_init.entry.len()));
+        assert!((5..=19).contains(&guard.overlay_flush.entry.len()));
+        assert!(guard.pools_init.rip_relative.is_empty());
+        assert!(guard.overlay_flush.rip_relative.is_empty());
+        assert_ne!(guard.pools_init.rva, guard.overlay_flush.rva);
     }
 }
 

@@ -686,16 +686,19 @@ fn take(
             };
             if let Some(p) = pending {
                 let _z = xiaohu_tracy::zone!("alloc: inline Reset");
+                let _hitch = crate::hitch::Kind::CmdAlloc.enter();
                 reset_one(&p);
                 p
             } else {
                 let _z = xiaohu_tracy::zone!("alloc: CreateCommandAllocator");
+                let _hitch = crate::hitch::Kind::CmdAlloc.enter();
                 let Some(host) = crate::host::host() else {
                     return Err(windows::core::Error::empty());
                 };
                 crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
                 // SAFETY: plain object creation.
                 let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+                drop(_hitch);
                 COUNTS[ALIVE].fetch_add(1, Relaxed);
                 let target = if let Some(h) = home {
                     PoolTarget::Home(Arc::downgrade(h))
@@ -722,7 +725,11 @@ fn take(
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| {
+        let _hitch = crate::hitch::Kind::CmdAlloc.enter();
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -730,7 +737,10 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, |allocator| {
+        let _hitch = crate::hitch::Kind::CmdAlloc.enter();
+        unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) }
+    })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).

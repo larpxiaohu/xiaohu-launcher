@@ -23,7 +23,7 @@ param(
     # 1440p; 4k: stock Series X output (3840x2160); 936/720: lower output sizes.
     [ValidateSet('1080', '1440', '1080to1440', '4k', '936', '720')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'ultraquality', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
     # Render scale for DLSS and FSR: medium (0.5), high (0.75), or a number from 0.33 to 1.0 (empty leaves -Dlss to decide).
     [string]$RenderScale = '',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -281,6 +281,10 @@ function Resolve-MenuDlssMode([string]$Raw, [string]$Fallback) {
         '0' { return 'off' }
         'dlaa' { return 'dlaa' }
         'native' { return 'dlaa' }
+        'ultraquality' { return 'ultraquality' }
+        'ultra quality' { return 'ultraquality' }
+        'ultra_quality' { return 'ultraquality' }
+        'ultra-quality' { return 'ultraquality' }
         'quality' { return 'quality' }
         'balanced' { return 'balanced' }
         'performance' { return 'performance' }
@@ -813,6 +817,17 @@ $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction Sile
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 $vram8gbBelowMB = 8704
 $cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
+$simVramRaw = if ($menu['XIAOHU_SIMULATE_VRAM_MB']) { $menu['XIAOHU_SIMULATE_VRAM_MB'] }
+    elseif ($menu['VICTORY_SIMULATE_VRAM_MB']) { $menu['VICTORY_SIMULATE_VRAM_MB'] }
+    elseif ($More -and $More.ContainsKey('XIAOHU_SIMULATE_VRAM_MB')) { $More['XIAOHU_SIMULATE_VRAM_MB'] }
+    elseif ($More -and $More.ContainsKey('VICTORY_SIMULATE_VRAM_MB')) { $More['VICTORY_SIMULATE_VRAM_MB'] }
+    elseif ($env:XIAOHU_SIMULATE_VRAM_MB) { $env:XIAOHU_SIMULATE_VRAM_MB }
+    else { $env:VICTORY_SIMULATE_VRAM_MB }
+$simVramMB = if ($checks -and (Get-Command Get-SimulatedVramMB -ErrorAction SilentlyContinue)) { Get-SimulatedVramMB "$simVramRaw" } else { [int64]0 }
+if ($simVramMB -gt 0 -and $cardMB -gt 0) {
+    $cardMB = Get-EffectiveCardMB $cardMB $simVramMB
+    Write-Host "simulated card $simVramMB MiB (XIAOHU_SIMULATE_VRAM_MB; launcher card_mb=$cardMB)"
+}
 $vramUnder8500 = -not $NoCard8GB -and $cardMB -gt 0 -and $cardMB -lt $vram8gbBelowMB
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
@@ -1583,7 +1598,7 @@ if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and 
 }
 
 # Switches left over in this window are cleared; path settings and the named card stay.
-$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET'
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET', 'VICTORY_SIMULATE_VRAM_MB'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($stale in 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR') {
     Remove-Item "Env:$stale" -ErrorAction SilentlyContinue

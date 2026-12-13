@@ -72,6 +72,8 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | **Driver seat** | Vehicle Camera | Free camera (auto-center off; `F8` cycles) | — |
 | **Aircraft pilot** | Pitch / Roll / Throttle | `W` `A` `S` `D` / **LMB** (`RT`) / **RMB** (`LT`) | Left Stick / `RT` / `LT` |
 | **Radial wheel** | Select Sector / Cycle Variants | Persistent mouse cursor / **Scroll Wheel** (`LT`/`RT`) | Right Stick / `LT`/`RT` |
+| **Shop / bar lists** | Previous / Next Item | **Scroll Wheel** (`menu_scroll = 1`, build 1.0.2.1) | D-Pad Up / Down |
+| **Pool minigame** | Adjust Cue / Cue Stroke | **Mouse**, `A` `D` (without RMB), or `Left` `Right` / `W` `S` (`pool_controls = 1`, build 1.0.2.1) | Right Stick X / Left Stick Y |
 | **World map** | Pan / Zoom / Waypoint / WASD | Drag / Scroll / Click / `WASD` at `0.50x` speed | Left Stick / Triggers / `A` |
 
 Suggested is the default for anyone who never chose a preset. To switch to it from another preset:
@@ -87,8 +89,12 @@ Suggested is the default for anyone who never chose a preset. To switch to it fr
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
+### Vertical Shop / Bar Menus & Pool Minigame (on by default, build 1.0.2.1)
+- **Menu list scrolling (`menu_scroll = 1` / `XIAOHU_MENU_SCROLL`):** while a vertical shop, bar, or purchase list menu is open, scrolling the mouse wheel up / down steps previous / next row (D-pad Up / Down, one pulse per notch). Explicitly excluded on the weapon/radio wheel, cellphone, binoculars, map zoom, and during active gameplay. Set `menu_scroll = 0` in `controls.ini` (or `XIAOHU_MENU_SCROLL=0`) to disable.
+- **Pool cue aiming (`pool_controls = 1` / `XIAOHU_POOL_CONTROLS`):** while the pool minigame's cue-aiming context (`ADJUST CUE`) is active, direct camera look yields automatically so horizontal mouse movement, `A` / `D` (when `RMB` / `LT` is not held), and `Left` / `Right` arrow keys all steer Right Stick X to adjust the cue direction, while `W` / `S` remain on Left Stick Y for the cue stroke (and `RMB` + `WASD` preserves Left Stick spin / English). Set `pool_controls = 0` in `controls.ini` (or `XIAOHU_POOL_CONTROLS=0`) to disable.
+
 ### Puzzle drag (swipe / drag / turn minigames)
-`left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `XIAOHU_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
+`left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. The camera pauses while a drag key is held. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (mouse counts from center to a full stick, default 400; `XIAOHU_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Xiaohu\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
@@ -111,7 +117,7 @@ XIAOHU_PROMPTS=keys
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and start the game from `Xiaohu-Launcher.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `XIAOHU_PROMPTS=auto` detects a PlayStation controller.
-4. **Adaptive Triggers** (`XIAOHU_DS_TRIGGERS=1`) can be enabled in `victory-settings.txt`. While a resisting effect (`Feedback`, `MultiFeedback`, `Slope`, `Weapon`) holds a trigger, 95% of its travel reads as fully pressed: the Xbox build expects a full pull, and resistance can stop a DualSense trigger just short of its end.
+4. **Adaptive Triggers** (`XIAOHU_DS_TRIGGERS=1`) can be enabled in `victory-settings.txt`. On DualSense pads, 95% of trigger travel reads as fully pressed (with or without adaptive trigger resistance) so worn triggers or resistance effects never stop hold prompts or workout reps short of 1.0.
 5. **Optional Customization** (in `victory-settings.txt`):
    - `XIAOHU_DS_LIGHTBAR=FF0080` (hex RGB color, or `'off'` to turn off the LED bar)
    - `XIAOHU_DS_TRIGGER_RUMBLE=1` (mirrors game rumble motors onto adaptive triggers)

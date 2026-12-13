@@ -5,7 +5,9 @@
 //! BCPack textures, audio codecs (XMA2, Opus), and the zlib streams used by
 //! hardware decompression.
 
+pub mod abc;
 pub mod bcpack;
+pub mod bcpack_crate;
 pub mod gfx;
 pub mod texture;
 pub mod xma;

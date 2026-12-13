@@ -600,25 +600,106 @@ fn mix_module_identities(h: &mut blake3::Hasher, modules: &[&[u8]]) {
     }
 }
 
+/// The `xiaohu-gpu` source files that determine pipeline descriptions, root
+/// signatures, descriptor/sampler heap limits, shader replacement/caching, and
+/// blob names. Verified in `tests/pipeline_sources.rs` against `pipeline/` and
+/// `descriptor/` files and transitive `crate::` imports.
+pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("bvh.rs", include_str!("../bvh.rs")),
+    ("byteviews.rs", include_str!("../byteviews.rs")),
+    ("descriptor.rs", include_str!("../descriptor.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+    ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+    ("draw.rs", include_str!("../draw.rs")),
+    ("draw/camera_cb.rs", include_str!("../draw/camera_cb.rs")),
+    ("draw/camera_override.rs", include_str!("../draw/camera_override.rs")),
+    ("formatviews.rs", include_str!("../formatviews.rs")),
+    ("halves.rs", include_str!("../halves.rs")),
+    ("hwrt_policy.rs", include_str!("../hwrt_policy.rs")),
+    ("indirect.rs", include_str!("../indirect.rs")),
+    ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/catalog.rs", include_str!("catalog.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/drive.rs", include_str!("drive.rs")),
+    ("pipeline/hitch_detail.rs", include_str!("hitch_detail.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
+    ("pipeline/pso_first.rs", include_str!("pso_first.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("primitive.rs", include_str!("../primitive.rs")),
+    ("resource.rs", include_str!("../resource.rs")),
+    ("root.rs", include_str!("../root.rs")),
+    ("rootsize.rs", include_str!("../rootsize.rs")),
+    ("rt.rs", include_str!("../rt.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_cache/reuse.rs", include_str!("../shader_cache/reuse.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("signature.rs", include_str!("../signature.rs")),
+];
+
+const CARGO_LOCK: &[u8] = include_bytes!("../../../../Cargo.lock");
+const RUSTC_VERSION: &str = env!("XIAOHU_RUSTC_VERSION");
+const BUILD_CONFIG: &str = env!("XIAOHU_BUILD_CONFIG");
+
+fn warm_sources_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        let shader_sources = xiaohu_shader::manifest_sources();
+        h.update(&(shader_sources.len() as u64).to_le_bytes());
+        for source in shader_sources {
+            h.update(&(source.len() as u64).to_le_bytes());
+            h.update(source.as_bytes());
+        }
+        h.update(&(PIPELINE_SOURCES.len() as u64).to_le_bytes());
+        for &(path, source) in PIPELINE_SOURCES {
+            h.update(&(path.len() as u64).to_le_bytes());
+            h.update(path.as_bytes());
+            h.update(&(source.len() as u64).to_le_bytes());
+            h.update(source.as_bytes());
+        }
+        h.update(&(CARGO_LOCK.len() as u64).to_le_bytes());
+        h.update(CARGO_LOCK);
+        h.update(&(RUSTC_VERSION.len() as u64).to_le_bytes());
+        h.update(RUSTC_VERSION.as_bytes());
+        h.update(&(BUILD_CONFIG.len() as u64).to_le_bytes());
+        h.update(BUILD_CONFIG.as_bytes());
+        *h.finalize().as_bytes()
+    })
+}
+
 pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(WARM_MAP_TAG);
+    h.update(warm_sources_digest());
     h.update(crate::shader_cache::build_digest());
+    h.update(&crate::shader_cache::settings_digest());
     h.update(&crate::shader_replace::digest());
     h.update(&crate::shader_replace::identity());
-    let stamp = crate::host::host().map_or([0u8; 32], crate::host::Host::driver_stamp);
+    let host = crate::host::host();
+    let stamp = host.map_or([0u8; 32], crate::host::Host::driver_stamp);
     h.update(&stamp);
     super::samplers::mix_fingerprint(&mut h);
-    h.update(&xiaohu_shader::emit::view_heap_limit().to_le_bytes());
-    h.update(&xiaohu_shader::emit::view_title_limit().to_le_bytes());
+    h.update(&xiaohu_shader::emit::wave_lane_count_min().to_le_bytes());
     let pix = crate::pix::capturing()
         || WINDOWS_IDENTITY
             .get()
             .and_then(|id| *id)
             .is_some_and(|id| id.pix);
     h.update(&[
-        u8::from(xiaohu_shader::emit::host_uses_wave32()),
-        u8::from(xiaohu_shader::emit::nvidia_user_zero()),
+        u8::from(xiaohu_shader::emit::host_is_amd()),
+        u8::from(xiaohu_shader::emit::host_is_intel()),
+        u8::from(xiaohu_shader::emit::host_on_wine()),
+        u8::from(xiaohu_shader::emit::sites::counted()),
+        u8::from(host.is_some_and(crate::host::Host::mesh_shaders)),
+        u8::from(host.is_some_and(crate::host::Host::depth_bounds)),
+        u8::from(host.is_some_and(crate::host::Host::is_amd)),
         u8::from(pix),
     ]);
     if let Some(vkd3d) = vkd3d_host() {
@@ -1697,9 +1778,10 @@ thread_local! {
         skip_compute: false,
         passed: false,
     }) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last pipeline this thread created ([`pipeline_in`]): from its
+    /// blob or compiled without one, and the time in the driver's creation
+    /// call. Read by [`in_play`].
+    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether this thread is currently inside [`unless_on_disk`] / [`unless_on_disk_all`]
@@ -1776,33 +1858,32 @@ fn on_disk_key(key: &[u8; 16]) -> bool {
     store().is_some_and(|s| s.contains(key))
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
+/// Runs `f`, which makes one pipeline, and counts the creation it did (if
+/// any) towards the in-play split when `waited` says, once it is made, that
+/// a title thread waited for it ([`super::make::ready`]). Checked after the
+/// creation, so a title thread that started waiting while a worker was
+/// already in the driver's call counts too: fresh compiles in play are
+/// mostly made by workers while a title thread waits on another thread.
+pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+    LAST_CREATED.set(None);
+    let made = f();
+    if let Some((from_blob, driver)) = LAST_CREATED.take()
+        && waited()
+    {
+        let counts = if from_blob {
+            &COUNTS.in_play_from_blob
+        } else {
+            &COUNTS.in_play_compiled
+        };
+        counts.add(driver);
     }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+    made
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
+/// Notes a creation for [`in_play`]: with its blob or compiled without one,
+/// and the time in the driver's creation call.
+fn note_created(from_blob: bool, driver: Duration) {
+    LAST_CREATED.set(Some((from_blob, driver)));
 }
 
 /// What [`read`] found for a pipeline.
@@ -1927,8 +2008,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
+    /// Creation of a pipeline a title thread waited for, by that thread or
+    /// a worker ([`in_play`]): with its blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
@@ -2069,7 +2150,7 @@ fn pipeline_inner(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind_idx].add(driver);
-                    note_in_play(true, driver);
+                    note_created(true, driver);
                     COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     if !is_warming() {
@@ -2156,7 +2237,7 @@ fn pipeline_inner(
                                 drop(guard);
                                 let driver = created.elapsed();
                                 COUNTS.with_blob[kind_idx].add(driver);
-                                note_in_play(true, driver);
+                                note_created(true, driver);
                                 COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                                 LOADED.fetch_add(1, Relaxed);
                                 if !is_warming() {
@@ -2196,7 +2277,7 @@ fn pipeline_inner(
                         if let Ok(pso) = made {
                             let driver = created.elapsed();
                             COUNTS.with_blob[kind_idx].add(driver);
-                            note_in_play(true, driver);
+                            note_created(true, driver);
                             COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                             LOADED.fetch_add(1, Relaxed);
                             if !is_warming() {
@@ -2242,7 +2323,7 @@ fn pipeline_inner(
     };
     let driver = created.elapsed();
     COUNTS.without[kind_idx].add(driver);
-    note_in_play(false, driver);
+    note_created(false, driver);
     MADE.fetch_add(1, Relaxed);
     if !is_warming() {
         crate::host::trail(|| {
@@ -3221,6 +3302,43 @@ mod tests {
         }
     }
 
+    /// Midframe frame-generation pacing (`dlssfg::midframe_on`, present timing
+    /// only) and the kept-mip ceiling (`mips`, residency cap only) never enter
+    /// a pipeline's description or a shader's translation, so flipping either
+    /// in either direction must keep the warm-skip manifest intact.
+    #[test]
+    fn midframe_pacing_and_kept_cap_switches_keep_the_warm_manifest() {
+        for key in [
+            "XIAOHU_FG_MIDPOINT_PACER",
+            "VICTORY_FG_MIDPOINT_PACER",
+            "XIAOHU_FG_MIDFRAME",
+            "VICTORY_FG_MIDFRAME",
+            "XIAOHU_KEPT_CAP_MB",
+            "VICTORY_KEPT_CAP_MB",
+            "XIAOHU_KEPT_MIPS_MB",
+            "VICTORY_KEPT_MIPS_MB",
+        ] {
+            assert!(
+                !xiaohu_shader::SWITCHES.contains(&key),
+                "{key} must not be hashed into the shader build digest or warm manifest"
+            );
+        }
+        // `warm_map_fingerprint()` uses an allowlist of shader/pipeline inputs
+        // and does not scan arbitrary environment variables.
+        let src = include_str!("blobs.rs");
+        let fp_body = src
+            .split_once("fn warm_map_fingerprint()")
+            .and_then(|(_, rest)| rest.split_once("static WARM_MAP"))
+            .map(|(body, _)| body)
+            .expect("warm_map_fingerprint body");
+        for needle in ["MIDPOINT_PACER", "MIDFRAME", "KEPT_CAP", "KEPT_MIPS", "env::vars"] {
+            assert!(
+                !fp_body.contains(needle),
+                "warm_map_fingerprint must not depend on {needle}"
+            );
+        }
+    }
+
     #[test]
     fn writer_channel_bound_scales_with_ram() {
         let gib = 1u64 << 30;
@@ -3318,8 +3436,8 @@ mod tests {
     fn in_play_splits_creations_from_their_blob_and_compiled() {
         let (before_from_blob, before_compiled) = in_play_counts();
 
-        in_play(|| note_in_play(false, Duration::from_millis(3)));
-        in_play(|| note_in_play(true, Duration::from_millis(2)));
+        in_play(|| true, || note_created(false, Duration::from_millis(3)));
+        in_play(|| true, || note_created(true, Duration::from_millis(2)));
 
         let (from_blob, compiled) = in_play_counts();
         assert_eq!(compiled.n, before_compiled.n + 1);
@@ -3327,10 +3445,25 @@ mod tests {
         assert!(compiled.total_ms >= before_compiled.total_ms + 3.0);
         assert!(from_blob.total_ms >= before_from_blob.total_ms + 2.0);
 
-        // Outside `in_play` a creation is not counted.
-        note_in_play(true, Duration::from_millis(5));
-        note_in_play(false, Duration::from_millis(5));
+        // Nobody waited for it: not counted, inside `in_play` or outside.
+        in_play(|| false, || note_created(true, Duration::from_millis(5)));
+        note_created(true, Duration::from_millis(5));
+        note_created(false, Duration::from_millis(5));
         assert_eq!(in_play_counts(), (from_blob, compiled));
+
+        // A title thread started waiting while the creation was under way (a
+        // worker in the driver's call): asked after it, so counted.
+        let waited = std::cell::Cell::new(false);
+        in_play(
+            || waited.get(),
+            || {
+                note_created(true, Duration::from_millis(1));
+                waited.set(true);
+            },
+        );
+        let (after_from_blob, after_compiled) = in_play_counts();
+        assert_eq!(after_from_blob.n, from_blob.n + 1);
+        assert_eq!(after_compiled.n, compiled.n);
     }
 
     #[test]

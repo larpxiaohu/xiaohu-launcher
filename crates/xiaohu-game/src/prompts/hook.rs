@@ -9,16 +9,17 @@
 //! Nothing else about a request changes.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use xiaohu_formats::gfx;
-use xiaohu_loader::{LoadedImage, SlotError};
+use xiaohu_loader::{DetourError, LoadedImage, SlotError};
 
 use super::keyboard::{active_layout, printed_key};
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{HookOffsets, PromptLook, Refusal, Style, font::Fonts};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -77,6 +78,13 @@ impl TryFrom<u32> for Request {
 
 type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
 type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
+/// Scaleform `ApplicationDomain.getDefinition` helper (`0x58f_2b90`):
+/// `(vm, domain, result, name_utf8, name_len)`.
+type ClassLookup =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u8, u32);
+
+/// Offset of `VObj` inside Scaleform `AS3::Value` (0 on `SetNull`, non-zero on `Assign`).
+const AS3_VALUE_OBJECT_OFFSET: usize = 0x10;
 
 /// The title's own functions, set once before the pointer is replaced.
 struct Title {
@@ -90,9 +98,58 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
 
+/// Trampoline to the original `ApplicationDomain.getDefinition` helper when
+/// `XIAOHU_LIVE_PROMPTS=1` detours it.
+static CLASS_LOOKUP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast guard avoiding the `LIVE_CLASSES` read lock before any live movie is built.
+static HAS_LIVE_CLASSES: AtomicBool = AtomicBool::new(false);
+
+/// Map from original icon class name bytes (e.g. `b"icon_30"`) to its live
+/// wrapper class name (e.g. `"xh_live_30"`). Never held across calls into title code.
+static LIVE_CLASSES: OnceLock<RwLock<HashMap<Box<[u8]>, Box<str>>>> = OnceLock::new();
+
+fn live_classes() -> &'static RwLock<HashMap<Box<[u8]>, Box<str>>> {
+    LIVE_CLASSES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_live_redirects(redirects: &[(String, String)]) {
+    if redirects.is_empty() {
+        return;
+    }
+    let mut map = live_classes()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (orig, live) in redirects {
+        map.insert(
+            orig.as_bytes().to_vec().into_boxed_slice(),
+            live.clone().into_boxed_str(),
+        );
+    }
+    HAS_LIVE_CLASSES.store(true, Ordering::Release);
+}
+
+fn lookup_live_class(name: &[u8], out: &mut [u8; 64]) -> Option<usize> {
+    if !HAS_LIVE_CLASSES.load(Ordering::Acquire) || super::icon_number(name).is_none() {
+        return None;
+    }
+    let map = live_classes()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let target = map.get(name)?;
+    let bytes = target.as_bytes();
+    if bytes.is_empty() || bytes.len() > out.len() {
+        return None;
+    }
+    out[..bytes.len()].copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
+/// Whether a live icon class lookup has been redirected yet.
+static LIVE_CLASS_SERVED: AtomicBool = AtomicBool::new(false);
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +182,8 @@ struct MovieCache {
     last: Option<((u64, usize), Option<&'static [u8]>)>,
     // The title may still read any previously served address.
     variants: Vec<(Vec<(super::PadControl, String)>, &'static [u8])>,
+    live_last: Option<((u64, usize), Option<&'static [u8]>)>,
+    live_variants: Vec<(Vec<(super::PadControl, String)>, &'static [u8])>,
 }
 
 struct Stored {
@@ -164,6 +223,8 @@ pub enum Refused {
     AlreadyPlaced,
     #[error(transparent)]
     Slot(#[from] SlotError),
+    #[error("class lookup detour refused: {0}")]
+    Detour(#[from] DetourError),
 }
 
 /// Replaces the title's movie address pointer with [`movie_address`], which
@@ -204,6 +265,67 @@ pub unsafe fn install(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
+    Ok(())
+}
+
+/// Installs the live-switching icon movie hook and the Scaleform
+/// `ApplicationDomain.getDefinition` detour (`XIAOHU_LIVE_PROMPTS=1`).
+///
+/// # Safety
+///
+/// `image` is the mapped and bound image of the build `offsets` belong to,
+/// and no title thread runs yet.
+pub unsafe fn install_live(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    initial: PromptLook,
+) -> Result<(), Refused> {
+    if TITLE.get().is_some() {
+        return Err(Refused::AlreadyPlaced);
+    }
+    let assign_string = image.code_address(offsets.string_assign.0)?;
+    let lookup_target = image.code_address(offsets.class_lookup.0)?;
+    let slot = offsets.movie_address_builder.0;
+    // SAFETY: no title thread runs, per the caller.
+    let build_address = unsafe { image.read_pointer(slot) }?;
+    let builder_offset = build_address
+        .checked_sub(image.base())
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or(Refused::NotATitlePointer)?;
+    if image.code_address(builder_offset).is_err() {
+        return Err(Refused::NotATitlePointer);
+    }
+    // Place the class-lookup detour before modifying TITLE or the movie slot so
+    // a mismatched prologue fails cleanly and leaves static mode usable.
+    let lookup_hook: ClassLookup = class_lookup_hook;
+    // SAFETY: no title thread runs yet; `offsets.class_lookup_entry` is verified
+    // byte-for-byte by `detour` before any code is modified.
+    unsafe {
+        xiaohu_loader::detour(
+            lookup_target,
+            offsets.class_lookup_entry,
+            &[],
+            lookup_hook as usize,
+            &CLASS_LOOKUP_ORIGINAL,
+        )?;
+    }
+    // SAFETY: both addresses were validated against code sections of `image`.
+    let title = unsafe {
+        Title {
+            build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
+            assign_string: std::mem::transmute::<usize, AssignString>(assign_string),
+        }
+    };
+    TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    let _ = STYLE.set(Style::KeyCaps);
+    super::set_live_look(initial);
+    super::set_live_mode(true);
+    let hook: BuildAddress = movie_address;
+    // SAFETY: no title thread runs, per the caller.
+    if let Err(err) = unsafe { image.write_pointer(slot, hook as usize) } {
+        super::set_live_mode(false);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -376,6 +498,13 @@ fn prompt_labels(revision: u64, layout: usize) -> Vec<(super::PadControl, String
 
 impl IconMovie {
     fn current(&self) -> Option<&'static [u8]> {
+        if super::live_mode_active() {
+            let stamp = (
+                super::BOUND_KEYS.get().map_or(0, |s| (s.revision)()),
+                active_layout(),
+            );
+            return self.for_live_bindings(stamp, || prompt_labels(stamp.0, stamp.1));
+        }
         let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
         let stamp = match style {
             Style::KeyCaps => (
@@ -391,6 +520,53 @@ impl IconMovie {
                 Vec::new()
             }
         })
+    }
+
+    fn for_live_bindings(
+        &self,
+        stamp: (u64, usize),
+        labels: impl FnOnce() -> Vec<(super::PadControl, String)>,
+    ) -> Option<&'static [u8]> {
+        let mut cache = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((last, movie)) = cache.live_last
+            && last == stamp
+        {
+            return movie;
+        }
+        let labels = labels();
+        let movie = if let Some((_, bytes)) = cache
+            .live_variants
+            .iter()
+            .find(|(old, _)| old == &labels)
+        {
+            Some(*bytes)
+        } else {
+            let fonts = OnceCell::new();
+            let glyph = |ch| fonts.get_or_init(Fonts::open).glyph(ch);
+            match super::build_live_movie(
+                &self.original,
+                &|c| {
+                    labels
+                        .iter()
+                        .find(|(control, _)| *control == c)
+                        .map(|(_, s)| s.as_str())
+                },
+                &glyph,
+            ) {
+                Ok(live) => {
+                    register_live_redirects(&live.redirects);
+                    let bytes: &'static [u8] = Box::leak(live.bytes.into_boxed_slice());
+                    cache.live_variants.push((labels, bytes));
+                    Some(bytes)
+                }
+                Err(_) => {
+                    warn_once(Warning::NothingDrawn);
+                    None
+                }
+            }
+        };
+        cache.live_last = Some((stamp, movie));
+        movie
     }
 
     fn for_bindings(
@@ -494,15 +670,85 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
-            Style::KeyCaps => {
-                tracing::info!("prompts: the title loads the icon movie with key caps");
-            }
-            Style::PlayStation => {
-                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        if super::live_mode_active() {
+            tracing::info!(
+                "prompts: the title loads the live-switching icon movie (Xbox / PlayStation / KeyCaps)"
+            );
+        } else {
+            match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+                Style::KeyCaps => {
+                    tracing::info!("prompts: the title loads the icon movie with key caps");
+                }
+                Style::PlayStation => {
+                    tracing::info!(
+                        "prompts: the title loads the icon movie with PlayStation symbols"
+                    );
+                }
             }
         }
     }
+}
+
+/// Detour on Scaleform's `ApplicationDomain.getDefinition` helper (`0x58f_2b90`).
+///
+/// 1. Answers the AS3 probe (`LOOK_PROBE`) with the marker class for the
+///    currently active input device (`xh_look_xbox` / `xh_look_ps` / `xh_look_keys`).
+/// 2. Redirects lookups of original icon class names to their `xh_live_<n>`
+///    wrapper class, falling back to the original name if the queried domain
+///    does not define that wrapper.
+extern "system" fn class_lookup_hook(
+    vm: *mut c_void,
+    domain: *mut c_void,
+    result: *mut c_void,
+    name: *const u8,
+    len: u32,
+) {
+    let orig_addr = CLASS_LOOKUP_ORIGINAL.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: stored by `xiaohu_loader::detour` with `ClassLookup`'s exact ABI.
+    let orig = unsafe { std::mem::transmute::<usize, ClassLookup>(orig_addr) };
+
+    if name.is_null() || len == 0 || (len as usize) > TEXT_BUFFER_BYTES {
+        // SAFETY: forwarding caller's untouched arguments.
+        unsafe { orig(vm, domain, result, name, len) };
+        return;
+    }
+    // SAFETY: Scaleform passes a valid UTF-8 byte slice of `len` bytes.
+    let slice = unsafe { std::slice::from_raw_parts(name, len as usize) };
+
+    if slice == super::LOOK_PROBE.as_bytes() {
+        let marker = super::live_look().marker_name();
+        // SAFETY: `marker` is a static ASCII slice; `len` fits in `u32`.
+        unsafe { orig(vm, domain, result, marker.as_ptr(), marker.len() as u32) };
+        return;
+    }
+
+    let mut buf = [0u8; 64];
+    if let Some(live_len) = lookup_live_class(slice, &mut buf) {
+        // SAFETY: `buf[..live_len]` is valid UTF-8 on our stack; no lock is held.
+        unsafe { orig(vm, domain, result, buf.as_ptr(), live_len as u32) };
+        let found = !result.is_null()
+            // SAFETY: `result` points to Scaleform's `AS3::Value`, whose `VObj`
+            // slot at +0x10 is non-null iff `GetClassTrait` succeeded.
+            && unsafe {
+                result
+                    .cast::<u8>()
+                    .add(AS3_VALUE_OBJECT_OFFSET)
+                    .cast::<usize>()
+                    .read_unaligned()
+            } != 0;
+        if found {
+            if !LIVE_CLASS_SERVED.swap(true, Ordering::Relaxed) {
+                tracing::info!("prompts: live icon wrapper class resolved via getDefinition");
+            }
+            return;
+        }
+    }
+
+    // SAFETY: forwarding caller's untouched arguments.
+    unsafe { orig(vm, domain, result, name, len) };
 }
 
 /// The title's movie address function, with the icon movie's address
@@ -728,6 +974,10 @@ mod tests {
 
     #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
+        let _guard = super::super::LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::super::set_live_mode(false);
         assert!(
             TITLE
                 .set(Title {
@@ -767,5 +1017,100 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn class_lookup_hook_answers_probe_and_redirects_icons_with_null_fallback() {
+        use std::sync::atomic::Ordering;
+
+        use super::super::{LIVE_TEST_LOCK, LOOK_PROBE, PromptLook, set_live_look};
+        use super::{
+            CLASS_LOOKUP_ORIGINAL, ClassLookup, class_lookup_hook, register_live_redirects,
+        };
+
+        static QUERIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static DOMAIN_HAS_LIVE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
+
+        unsafe extern "system" fn fake_lookup(
+            _vm: *mut c_void,
+            _domain: *mut c_void,
+            result: *mut c_void,
+            name: *const u8,
+            len: u32,
+        ) {
+            let slice = unsafe { std::slice::from_raw_parts(name, len as usize) };
+            let text = std::str::from_utf8(slice).unwrap().to_owned();
+            let has_live = DOMAIN_HAS_LIVE.load(Ordering::Relaxed);
+            let found = !text.starts_with("xh_live_") || has_live;
+            QUERIED.lock().unwrap().push(text);
+            let slot = unsafe { result.cast::<usize>().add(2) }; // +0x10
+            unsafe { slot.write(if found { 0xCAFE_BABE } else { 0 }) };
+        }
+
+        let _guard = LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_orig =
+            CLASS_LOOKUP_ORIGINAL.swap(fake_lookup as ClassLookup as usize, Ordering::AcqRel);
+        register_live_redirects(&[("icon_30".to_owned(), "xh_live_30".to_owned())]);
+
+        let call = |name: &str| -> (usize, Vec<String>) {
+            QUERIED.lock().unwrap().clear();
+            let mut val = [0usize; 3];
+            class_lookup_hook(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                val.as_mut_ptr().cast(),
+                name.as_ptr(),
+                u32::try_from(name.len()).unwrap(),
+            );
+            let seen = std::mem::take(&mut *QUERIED.lock().unwrap());
+            (val[2], seen)
+        };
+
+        // 1. Probe switches marker class with `set_live_look`.
+        set_live_look(PromptLook::Xbox);
+        assert_eq!(call(LOOK_PROBE), (0xCAFE_BABE, vec!["xh_look_xbox".to_owned()]));
+        set_live_look(PromptLook::PlayStation);
+        assert_eq!(call(LOOK_PROBE), (0xCAFE_BABE, vec!["xh_look_ps".to_owned()]));
+        set_live_look(PromptLook::KeyCaps);
+        assert_eq!(call(LOOK_PROBE), (0xCAFE_BABE, vec!["xh_look_keys".to_owned()]));
+
+        // 2. Registered icon redirects to `xh_live_30` when present in domain.
+        DOMAIN_HAS_LIVE.store(true, Ordering::Relaxed);
+        assert_eq!(call("icon_30"), (0xCAFE_BABE, vec!["xh_live_30".to_owned()]));
+
+        // 3. If queried in another domain lacking `xh_live_30`, falls back to original name.
+        DOMAIN_HAS_LIVE.store(false, Ordering::Relaxed);
+        assert_eq!(
+            call("icon_30"),
+            (0xCAFE_BABE, vec!["xh_live_30".to_owned(), "icon_30".to_owned()])
+        );
+
+        // 4. Unrelated classes bypass the redirect map completely.
+        assert_eq!(call("HUD_Main"), (0xCAFE_BABE, vec!["HUD_Main".to_owned()]));
+
+        CLASS_LOOKUP_ORIGINAL.store(prev_orig, Ordering::Release);
+    }
+
+    #[test]
+    fn live_movie_cache_rebuilds_on_rebind_and_reuses_restored_bindings() {
+        use super::IconMovie;
+        use crate::prompts::PadControl;
+
+        let movie = IconMovie {
+            original: icon_movie(&known_icons()).into_boxed_slice(),
+            caps: Mutex::default(),
+        };
+        let draw = |rev, key: &str| {
+            movie
+                .for_live_bindings((rev, 0), || vec![(PadControl::B, key.to_owned())])
+                .unwrap()
+        };
+        let e = draw(1, "E");
+        let q = draw(2, "Q");
+        assert_ne!(e, q);
+        assert!(std::ptr::eq(e, draw(3, "E")));
     }
 }

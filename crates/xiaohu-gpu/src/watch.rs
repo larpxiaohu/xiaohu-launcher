@@ -1492,15 +1492,46 @@ fn write_told(at: usize, len: usize) {
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    our_write_telling(at, len, write, crate::texevents::ours, ours_tell_before())
+}
+
+/// Whether [`our_write`] tells `crate::texevents` before its bytes are in
+/// (`XIAOHU_OURS_TELL_BEFORE=1`, default off: the old order, kept for an
+/// A/B only). Before 13 Dec 2026 it told first, so a submission draining
+/// the uploads (`texevents::take`, on the submit thread) while the relay
+/// thread was still writing read title memory old or half new, sent that,
+/// and nothing queued the texture again (a frame of flicker, or a page that
+/// stays stale). Resolved and logged once (at device creation).
+pub(crate) fn ours_tell_before() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON,
+        "XIAOHU_OURS_TELL_BEFORE",
+        "layer copy-back tells texture uploads BEFORE its bytes are in (old order; off = after, whole bytes)",
+    )
+}
+
+/// [`our_write`] with the texture uploads' telling `tell` given: after
+/// `write` (whole bytes at the drain), or before it when `before` (the old
+/// order).
+fn our_write_telling<R>(
+    at: usize,
+    len: usize,
+    write: impl FnOnce() -> R,
+    tell: impl FnOnce(usize, usize),
+    before: bool,
+) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
+    let mut tell = Some(tell);
+    if before {
+        if let Some(t) = tell.take() {
+            t(at, len);
+        }
+    }
     // Open any guarded blocks and pin `[first, last)` in `Guards::writing`
     // while `write()` runs, then release `GUARDS` BEFORE `NtWriteVirtualMemory`
     // so unrelated `dstorage`/`kernel_write_begins`/fault threads do not stall
@@ -1521,6 +1552,15 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     };
     let r = write();
     drop(pin);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only now
+    // (the bytes are in), so they are counted and queued for upload again,
+    // as [`write_told`] does after [`writing`]: a drain on the submit thread
+    // reads them whole. Told before `write`, a drain meanwhile read them
+    // half written and nothing queued them again.
+    if let Some(t) = tell {
+        t(at, len);
+    }
     // If a submission's `ask_once` is active while the relay worker writes
     // GPU-produced bytes back into title memory (routinely hit on `BAR1=off`
     // via `Planned::Wait`), mark these pages written in the journal so
@@ -2239,6 +2279,47 @@ pub(crate) mod calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_write_tells_texture_uploads_after_the_bytes_are_in() {
+        use std::cell::Cell;
+        // New order (default): the uploads are told once, after `write`.
+        let written = Cell::new(false);
+        let told = Cell::new(0u32);
+        let r = our_write_telling(
+            0x7000_0000,
+            0,
+            || {
+                assert_eq!(told.get(), 0, "told while the bytes were not in yet");
+                written.set(true);
+                7u8
+            },
+            |at, len| {
+                assert_eq!((at, len), (0x7000_0000, 0));
+                assert!(written.get(), "told before the write");
+                told.set(told.get() + 1);
+            },
+            false,
+        );
+        assert_eq!((r, told.get()), (7, 1));
+        // Old order (XIAOHU_OURS_TELL_BEFORE=1): told once, before `write`.
+        let written = Cell::new(false);
+        let told = Cell::new(0u32);
+        our_write_telling(
+            0x7000_0000,
+            0,
+            || {
+                assert_eq!(told.get(), 1);
+                written.set(true);
+            },
+            |_, _| {
+                assert!(!written.get());
+                told.set(told.get() + 1);
+            },
+            true,
+        );
+        assert_eq!(told.get(), 1);
+    }
 
     fn empty_guards() -> Guards {
         Guards {

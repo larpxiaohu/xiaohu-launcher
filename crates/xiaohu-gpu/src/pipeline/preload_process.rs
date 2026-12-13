@@ -133,7 +133,7 @@ pub fn run_child(shaders: PathBuf) -> Result<()> {
         }
         drop(input);
         let graphics = listed.graphics();
-        let base = listed.key_with(graphics.as_ref().map_or("", |g| g.describe_str()));
+        let base = listed.key_with(Err(graphics.as_ref().map_or("", |g| g.describe_str())));
         let key = if quad[0] == 1 { quad_key(&base) } else { base };
         OUTPUT.replace(None);
         let ok = HostPipeline::preload_one_pinned(

@@ -605,6 +605,19 @@ static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// `smooth_steering` / `XIAOHU_SMOOTH_STEERING` (alias `VICTORY_SMOOTH_STEERING`; off by default): progressive
+/// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
+/// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+/// Faster release factor relative to attack tau so releasing A/D centers crisply.
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
 /// `driving_rmb_lb` / `XIAOHU_DRIVING_RMB_LB` (off by default, on in Suggested):
 /// in the driver's seat with radial wheel closed, RMB presses LB.
 static DRIVING_RMB_LB: AtomicBool = AtomicBool::new(false);
@@ -665,6 +678,7 @@ pub(super) fn pad_last_active() -> bool {
 
 pub(super) fn note_kbm_activity() {
     PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+    xiaohu_game::prompts::note_kbm_input();
 }
 
 pub(super) fn note_pad_activity() {
@@ -1800,8 +1814,16 @@ fn build_bindings(
     }
 
     // `controls.ini` (and default PC profile) path.
+    // Only binding keys count toward `explicit_vks`: non-binding options such
+    // as `smooth_steering = 1` or `invert_y = 1` must not look like explicit
+    // bindings of digit keys (`1`..`4`), which would otherwise drop default
+    // D-pad number keys and break Classic/Modern preset matching.
+    let binding_keys = binding_key_names();
     let mut explicit_vks: Vec<u8> = Vec::new();
-    for raw in custom.values() {
+    for (key, raw) in custom {
+        if !binding_keys.contains(&key.as_str()) {
+            continue;
+        }
         for part in raw.split(',') {
             if let Some(vk) = parse_vk(part.trim())
                 && !explicit_vks.contains(&vk)
@@ -2931,6 +2953,28 @@ fn store() -> &'static Mutex<LiveStore> {
                     .or_else(|_| std::env::var("VICTORY_WHEEL_RADIAL_PANELS"))
                     .is_ok_and(|v| on_off(v.trim()))
             });
+        let menu_scroll = custom
+            .get("menu_scroll")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| on_off(v.trim()))
+            .unwrap_or_else(|| {
+                std::env::var("XIAOHU_MENU_SCROLL")
+                    .or_else(|_| std::env::var("VICTORY_MENU_SCROLL"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map_or(true, |v| on_off(v.trim()))
+            });
+        let pool_controls = custom
+            .get("pool_controls")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| on_off(v.trim()))
+            .unwrap_or_else(|| {
+                std::env::var("XIAOHU_POOL_CONTROLS")
+                    .or_else(|_| std::env::var("VICTORY_POOL_CONTROLS"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map_or(true, |v| on_off(v.trim()))
+            });
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -2938,9 +2982,25 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32(&["XIAOHU_STICK_DRAG_RANGE", "VICTORY_STICK_DRAG_RANGE"]))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        let smooth_steering_ms = custom
+            .get("smooth_steering")
+            .and_then(|v| parse_smooth_steering_ms(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_steering") {
+                    None
+                } else {
+                    std::env::var("XIAOHU_SMOOTH_STEERING")
+                        .or_else(|_| std::env::var("VICTORY_SMOOTH_STEERING"))
+                        .ok()
+                        .and_then(|v| parse_smooth_steering_ms(&v))
+                }
+            });
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
+        MENU_SCROLL.store(menu_scroll, Ordering::Relaxed);
+        POOL_CONTROLS.store(pool_controls, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
 
         let profile = match startup_preset {
             Some(p) => p,
@@ -2952,12 +3012,13 @@ fn store() -> &'static Mutex<LiveStore> {
             base_sens,
             victory_sens_override,
         );
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
+                smooth_steering_ms,
                 "mouse & keyboard extras active"
             );
         }
@@ -4215,6 +4276,10 @@ pub(super) fn clear_motion() {
     if let Ok(mut w) = RADIAL_WHEEL.lock() {
         *w = RadialWheelState::default();
     }
+    if let Ok(mut m) = LIST_MENU_WHEEL.lock() {
+        *m = ListMenuWheelState::default();
+    }
+    clear_radial_wheel();
 }
 
 fn should_capture_now() -> bool {
@@ -5436,12 +5501,14 @@ fn handle_mnk_window_message(
             if !owns_capture(target) {
                 MANUAL_UNCAPTURED.store(false, Ordering::Relaxed);
                 if set_capture(hwnd, true) {
+                    note_kbm_activity();
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     return WindowAction::Handled(0);
                 }
                 return WindowAction::DefProc;
             }
+            note_kbm_activity();
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
             WindowAction::DefProc
         }
@@ -5453,6 +5520,7 @@ fn handle_mnk_window_message(
         }
         wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
             if owns_capture(target) {
+                note_kbm_activity();
                 MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             }
             WindowAction::DefProc
@@ -5465,6 +5533,7 @@ fn handle_mnk_window_message(
         }
         wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => {
             if owns_capture(target) {
+                note_kbm_activity();
                 MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             }
             WindowAction::DefProc
@@ -5990,17 +6059,65 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
-    // The wheel uses the normal shoulder buttons to switch panels in a vehicle.
-    let in_vehicle = driving && !cfg.buttons.iter().any(|&(vk, bit)| {
-        bit == LEFT_SHOULDER && input_held(keys, mb, vk)
-    });
+    eval_buttons_with_wheel(cfg, keys, mb, driving, cinematic, direct_active, false)
+}
+
+fn eval_buttons_with_wheel(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    cinematic: bool,
+    direct_active: bool,
+    wheel_open: bool,
+) -> u32 {
+    let mouse_claimed_static = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || cfg.focus_vks.contains(&vk)
+            || (direct_active && cfg.right_stick_mouse_vk == vk)
+            || cfg.left_trigger_vks.contains(&vk)
+            || cfg.right_trigger_vks.contains(&vk)
+            || is_move_vk(cfg, vk)
+            || cfg.walk_vks.contains(&vk)
+            || cfg.soft_trigger_vks.contains(&vk)
+            || cfg.left_drag_vks.contains(&vk)
+            || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
+    };
+    let implicit_x1_wheel = !cfg.explicit_mouse_binds
+        && (mb & MB_X1 != 0)
+        && !mouse_claimed_static(VK_XBUTTON1)
+        && !(driving && !cinematic && cfg.handbrake_vk == VK_XBUTTON1)
+        && !(driving
+            && (cfg.horn_vks.contains(&VK_XBUTTON1)
+                || cfg.radio_vks.contains(&VK_XBUTTON1)
+                || cfg.headlights_vks.contains(&VK_XBUTTON1)));
+    // While the weapon / radio wheel is open (either HUD visible or LB held,
+    // including modify mode after releasing Tab), yield vehicle driving
+    // remaps so Shift (A: change ammo / modify / quick use), Ctrl (LS),
+    // Space (X: suppressor / stow), and shoulder/face keys all work in a car.
+    let wheel_held = wheel_open
+        || implicit_x1_wheel
+        || cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == LEFT_SHOULDER && input_held(keys, mb, vk));
+    let in_vehicle = driving && !wheel_held;
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let lean_active = in_vehicle && !cinematic;
+    let handbrake_active = in_vehicle && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && !cinematic && lean_key(vk))
+            !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
@@ -6030,25 +6147,8 @@ fn eval_buttons(
 
     if !cfg.explicit_mouse_binds {
         let mouse_claimed = |vk: u8| {
-            cfg.buttons.iter().any(|&(k, _)| k == vk)
-                || cfg.focus_vks.contains(&vk)
+            mouse_claimed_static(vk)
                 || (handbrake_active && cfg.handbrake_vk == vk)
-                || (direct_active && cfg.right_stick_mouse_vk == vk)
-                || cfg.left_trigger_vks.contains(&vk)
-                || cfg.right_trigger_vks.contains(&vk)
-                || is_move_vk(cfg, vk)
-                || cfg.walk_vks.contains(&vk)
-                || cfg.soft_trigger_vks.contains(&vk)
-                || cfg.left_drag_vks.contains(&vk)
-                || cfg.right_drag_vks.contains(&vk)
-                || [
-                    &cfg.right_stick_up,
-                    &cfg.right_stick_down,
-                    &cfg.right_stick_left,
-                    &cfg.right_stick_right,
-                ]
-                .iter()
-                .any(|vks| vks.contains(&vk))
                 || (in_vehicle
                     && (cfg.horn_vks.contains(&vk)
                         || cfg.radio_vks.contains(&vk)
@@ -6090,8 +6190,8 @@ fn apply_driving_overrides(
         }
     };
     // While the radial wheel is open, leave the on-foot LT / RT triggers
-    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
-    // latch the triggers or LMB / RMB fire RB / LB.
+    // (RMB / LMB) and Shift / Ctrl intact for the wheel without letting W / S
+    // latch the triggers, LMB / RMB fire RB / LB, or Shift / Ctrl hijack left_y.
     if !radial_wheel_active {
         if cinematic {
             *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
@@ -6105,10 +6205,8 @@ fn apply_driving_overrides(
             if driving_rmb_lb && (mb & MB_RIGHT) != 0 {
                 *buttons |= LEFT_SHOULDER;
             }
+            *left_y = on(0x10) - on(0x11);
         }
-    }
-    if !cinematic {
-        *left_y = on(0x10) - on(0x11);
     }
 }
 
@@ -6131,15 +6229,284 @@ static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 /// panels (LB / RB) instead of sending D-pad Left / Right (or LT/RT variant
 /// cycling in `wheel_mode = radial`).
 static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
+/// `menu_scroll` / `XIAOHU_MENU_SCROLL` (on by default): while a vertical
+/// shop/bar/purchase list menu is open (never during weapon/radio wheel, phone,
+/// map, binoculars, or active gameplay), scrolling the mouse wheel up/down
+/// pulses D-pad Up/Down one notch per step.
+static MENU_SCROLL: AtomicBool = AtomicBool::new(true);
+/// `pool_controls` / `XIAOHU_POOL_CONTROLS` (on by default): while the pool
+/// minigame's cue-aiming context (`INPUT_MINIGAME_POOL_ADJUST_AIM_LR`) is
+/// active, route mouse movement and A/D / Left-Right arrows to `right_x` so
+/// keyboard and mouse adjust the pool cue smoothly.
+static POOL_CONTROLS: AtomicBool = AtomicBool::new(true);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+const MENU_WHEEL_PHASE_US: u64 = 40_000;
+const MENU_WHEEL_NOTCH_CAP: i32 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ListMenuWheelPhase {
+    #[default]
+    Idle,
+    Pulse { up: bool, start_us: u64 },
+    Gap { up: bool, start_us: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ListMenuWheelState {
+    wheel_rem: i32,
+    scroll_steps: i32,
+    phase: ListMenuWheelPhase,
+}
+
+static LIST_MENU_WHEEL: Mutex<ListMenuWheelState> = Mutex::new(ListMenuWheelState {
+    wheel_rem: 0,
+    scroll_steps: 0,
+    phase: ListMenuWheelPhase::Idle,
+});
+
+/// Steps the notched D-pad Up/Down pulse queue for vertical shop/bar purchase
+/// lists. Each 120-unit wheel notch emits a clean 40 ms pulse followed by a
+/// 40 ms release gap so fast scrolling steps one item per notch; reversing
+/// scroll direction cancels queued steps in the old direction immediately.
+fn step_menu_wheel(state: &mut ListMenuWheelState, open: bool, wheel_delta: i32, now_us: u64) -> u32 {
+    if !open {
+        *state = ListMenuWheelState::default();
+        return 0;
+    }
+    if wheel_delta != 0 {
+        state.wheel_rem = state.wheel_rem.saturating_add(wheel_delta);
+        let notches = state.wheel_rem / 120;
+        if notches != 0 {
+            state.wheel_rem %= 120;
+            if (state.scroll_steps > 0 && notches < 0) || (state.scroll_steps < 0 && notches > 0) {
+                state.scroll_steps = 0;
+            }
+            state.scroll_steps =
+                (state.scroll_steps + notches).clamp(-MENU_WHEEL_NOTCH_CAP, MENU_WHEEL_NOTCH_CAP);
+        }
+    }
+
+    match state.phase {
+        ListMenuWheelPhase::Idle => {
+            if state.scroll_steps != 0 {
+                let up = state.scroll_steps > 0;
+                state.scroll_steps += if up { -1 } else { 1 };
+                state.phase = ListMenuWheelPhase::Pulse { up, start_us: now_us };
+                if up { UP } else { DOWN }
+            } else {
+                0
+            }
+        }
+        ListMenuWheelPhase::Pulse { up, start_us } => {
+            if now_us.saturating_sub(start_us) >= MENU_WHEEL_PHASE_US {
+                state.phase = ListMenuWheelPhase::Gap { up, start_us: now_us };
+                0
+            } else if up {
+                UP
+            } else {
+                DOWN
+            }
+        }
+        ListMenuWheelPhase::Gap { start_us, .. } => {
+            if now_us.saturating_sub(start_us) >= MENU_WHEEL_PHASE_US {
+                if state.scroll_steps != 0 {
+                    let next_up = state.scroll_steps > 0;
+                    state.scroll_steps += if next_up { -1 } else { 1 };
+                    state.phase = ListMenuWheelPhase::Pulse { up: next_up, start_us: now_us };
+                    if next_up { UP } else { DOWN }
+                } else {
+                    state.phase = ListMenuWheelPhase::Idle;
+                    0
+                }
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// While the pool minigame's cue-aiming context (`INPUT_MINIGAME_POOL_ADJUST_AIM_LR`,
+/// bound to Right Stick X) is active, routes keyboard aiming (`A`/`D` when LT is
+/// not held for cue-ball spin, plus Left/Right arrow keys always) into `right_x`
+/// without clashing with W/S cue stroke (`left_y`) or LT+WASD spin (`left_x`).
+#[allow(clippy::too_many_arguments)]
+fn apply_pool_aim_inputs(
+    pool_aim: bool,
+    left_trigger: f32,
+    keys: &[KeyState],
+    mb: u32,
+    cfg: &Bindings,
+    left_x: &mut f32,
+    right_x: &mut f32,
+    buttons: &mut u32,
+) {
+    if !pool_aim {
+        return;
+    }
+    let arrow_left = key_held(keys, 0x25);
+    let arrow_right = key_held(keys, 0x27);
+    let arrow_x = (if arrow_right { 1.0 } else { 0.0 }) - (if arrow_left { 1.0 } else { 0.0 });
+    if arrow_x != 0.0 {
+        *right_x = stronger(arrow_x, *right_x);
+    }
+    if arrow_left
+        && !cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == LEFT && vk != 0x25 && input_held(keys, mb, vk))
+    {
+        *buttons &= !LEFT;
+    }
+    if arrow_right
+        && !cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == RIGHT && vk != 0x27 && input_held(keys, mb, vk))
+    {
+        *buttons &= !RIGHT;
+    }
+    if left_trigger <= 0.5 {
+        let wasd_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
+        if wasd_x != 0.0 {
+            *right_x = stronger(wasd_x, *right_x);
+            *left_x = 0.0;
+        }
+    }
+}
+
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
+/// and whether the right drag is the one pressed last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    right_newest: bool,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks {
+    left: None,
+    right: None,
+    right_newest: false,
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+/// Parses `smooth_steering` / `XIAOHU_SMOOTH_STEERING`:
+/// blank values explicitly disable (`None`), switch words (trimmed, any case; matched by
+/// `xiaohu_core::switch::match_word`: `0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes`
+/// -> default `120 ms`), and any
+/// other finite number `> 0.0` clamps to `30..=500 ms`. Quoted values are not unquoted.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match xiaohu_core::switch::match_word(trimmed, &["1", "on", "true", "yes", "0", "off", "false", "no"]) {
+        Some("0" | "off" | "false" | "no") => None,
+        Some(_) => Some(DEFAULT_STEERING_RAMP_MS),
+        None => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *s = SteerState::default();
+    }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: impl FnOnce() -> u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under STEER so a concurrent disable cannot be repopulated by an in-flight poll.
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    apply_smooth_steering_gate(&mut s, left_x, now_us(), ramp_ms, driving, wheel_open, map_open, left_drag_active)
+}
+
+fn apply_smooth_steering_gate(
+    state: &mut SteerState,
+    left_x: f32,
+    now_us: u64,
+    ramp_ms: f32,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+) -> f32 {
+    if driving && !wheel_open && !map_open && !left_drag_active {
+        step_smooth_steering(state, left_x, now_us, ramp_ms)
+    } else {
+        *state = SteerState::default();
+        left_x
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`DRAG_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = (ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * mag.min(1.0))
+    }
+}
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -6170,6 +6537,144 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Advances both drags. With both held, the mouse moves only the one pressed
+/// last and the other stays where it was left, so a two-stick puzzle
+/// (hotwiring: each stick held at its own spot) can be set one stick at a time.
+fn advance_drags(
+    d: &mut DragSticks,
+    left_held: bool,
+    right_held: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+    invert_y: bool,
+) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if right_held && d.right.is_none() {
+        d.right_newest = true;
+    }
+    if left_held && d.left.is_none() {
+        d.right_newest = false;
+    }
+    let both = left_held && right_held;
+    let (left_moves, right_moves) = (!both || !d.right_newest, !both || d.right_newest);
+    let delta = |moves: bool| if moves { (dx, dy) } else { (0.0, 0.0) };
+    let (ldx, ldy) = delta(left_moves);
+    let (rdx, rdy) = delta(right_moves);
+    (
+        advance_drag(&mut d.left, left_held, ldx, ldy, range, invert_y),
+        advance_drag(&mut d.right, right_held, rdx, rdy, range, invert_y),
+    )
+}
+
+/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
+/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
+/// filtered with a 40 ms decay to center), this holds the pointer's position on
+/// the unit circle while the mouse rests and lets circular sweeps glide around
+/// all slots without fighting velocity tangents.
+const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
+const RADIAL_DISC_DEADZONE: f32 = 0.20;
+const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
+
+static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
+static RADIAL_DISC: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
+}
+
+fn poll_radial_wheel_with_hook(
+    active: bool,
+    clear_gen: u64,
+    dx: f32,
+    dy: f32,
+    before_lock: impl FnOnce(),
+) -> (Option<(f32, f32)>, bool) {
+    if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
+        return (None, false);
+    }
+    let range = if active {
+        radial_wheel_range(look_sensitivity())
+    } else {
+        RADIAL_WHEEL_BASE_COUNTS
+    };
+    before_lock();
+    let mut w = RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner());
+    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
+        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
+        // `active = true`; refuse to resurrect the selector from stale state.
+        return (None, false);
+    }
+    let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
+    RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
+    (stick, just_closed)
+}
+
+fn clear_radial_wheel() {
+    // Always acquire `RADIAL_DISC` before clearing and bump `RADIAL_WHEEL_GEN`
+    // while holding the lock: `clear_motion()` can run on `WndProc`
+    // concurrently with `poll_radial_wheel()` on the input polling thread, so
+    // both in-flight activations and polls carrying a pre-clear `active = true`
+    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
+    let mut w = RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner());
+    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
+    *w = None;
+    RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
+}
+
+fn radial_wheel_range(sens: f32) -> f32 {
+    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
+}
+
+fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < RADIAL_DISC_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let frac = ((len - RADIAL_DISC_DEADZONE) / (1.0 - RADIAL_DISC_DEADZONE)).min(1.0);
+    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+fn radial_wheel_selector_active(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    right_drag_held: bool,
+    left_drag_held: bool,
+    flight_mouse: bool,
+    rs_mouse_held: bool,
+) -> bool {
+    wheel_open
+        && captured
+        && !map_open
+        && !right_drag_held
+        && !left_drag_held
+        && !flight_mouse
+        && !rs_mouse_held
+}
+
+/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
+/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
+/// circle; when `active` becomes `false`, resets to `None` and reports whether
+/// the wheel just closed so callers can clear stale look motion.
+fn advance_radial_wheel(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+) -> (Option<(f32, f32)>, bool) {
+    if !active {
+        let was_active = slot.take().is_some();
+        return (None, was_active);
+    }
+    let cur = slot.unwrap_or((0.0, 0.0));
+    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
+    *slot = Some(pos);
+    (Some(radial_wheel_output(pos)), false)
 }
 
 fn drag_range() -> f32 {
@@ -6385,6 +6890,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mb = live_mouse_buttons();
     let on_any = |vks: &[u8]| held_f32(keys, mb, vks);
 
+    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
+    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
+    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
+    // cannot resurrect the selector after a concurrent clear.
+    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -6402,6 +6912,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+    let pool_aim = !wheel_open
+        && !map_open
+        && !driving
+        && !flying
+        && crate::mousehook::refresh_pool_aim_cache(POOL_CONTROLS.load(Ordering::Relaxed));
 
     // Right-Stick mouse hold (default Alt) under direct camera: temporarily pauses
     // direct camera look and steers the 360-degree analog right stick with mouse.
@@ -6418,17 +6933,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let left_drag_held = drag_ok && any_input_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_input_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let mouse_on_pad =
+        rs_mouse_held || left_drag_held || right_drag_held || flight_mouse || (pool_aim && captured);
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
     if mouse_on_pad && !was_on_pad {
         crate::mousehook::clear_motion();
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = if flying {
+    let mut buttons = if flying && !wheel_open {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons_with_wheel(&cfg, keys, mb, driving, cinematic, direct_active, wheel_open)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -6444,7 +6960,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         cfg.explicit_mouse_binds,
         MB_RIGHT,
         0x02,
-        flying,
+        flying && !wheel_open,
         &cfg.flight,
     );
     let mut right_trigger = trigger_for_seat(
@@ -6454,7 +6970,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         cfg.explicit_mouse_binds,
         MB_LEFT,
         0x01,
-        flying,
+        flying && !wheel_open,
         &cfg.flight,
     );
     if !driving && !flying && any_input_held(keys, mb, &cfg.soft_trigger_vks) {
@@ -6467,14 +6983,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
                 && !crate::mousehook::is_menu_or_paused() && crate::vehicle::binoculars_equipped()
         },
     );
-    let radial_panels = WHEEL_RADIAL_PANELS.load(Ordering::Relaxed);
-    if !used_wheel {
+    let menu_list_open = !used_wheel
+        && !wheel_open
+        && !map_open
+        && MENU_SCROLL.load(Ordering::Relaxed)
+        && crate::mousehook::is_vertical_list_menu_active();
+    let menu_wheel_btns = {
+        let mut mw = LIST_MENU_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+        step_menu_wheel(&mut mw, menu_list_open, wheel, super::now())
+    };
+    if menu_list_open {
+        buttons |= menu_wheel_btns;
+    } else if !used_wheel {
+        let radial_panels = WHEEL_RADIAL_PANELS.load(Ordering::Relaxed);
         if wheel_mode == WheelMode::Dpad {
             buttons |= wheel_scroll_buttons(wheel, wheel_open, radial_panels);
         } else if wheel_open && radial_panels {
             buttons |= wheel_scroll_buttons(wheel, true, true);
         }
     }
+    let radial_panels = WHEEL_RADIAL_PANELS.load(Ordering::Relaxed);
 
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
@@ -6491,7 +7019,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
-    } else if flying {
+    } else if flying && !wheel_open {
         apply_flight_overrides(
             &cfg,
             keys,
@@ -6551,11 +7079,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
     let radial_cursor = RADIAL_WHEEL_CURSOR.load(Ordering::Relaxed);
     let radial_out = if radial_cursor || wheel_mode == WheelMode::Radial {
@@ -6585,10 +7109,29 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if let Some(rt) = radial_out.rt_override {
         right_trigger = rt;
     }
-
+    let wheel_active = !radial_cursor
+        && radial_wheel_selector_active(
+            wheel_open,
+            captured,
+            map_open,
+            right_drag_held,
+            left_drag_held,
+            flight_mouse,
+            rs_mouse_held,
+        );
+    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
+    if wheel_just_closed {
+        crate::mousehook::clear_motion();
+        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
     // With the direct camera (XIAOHU_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
+    // selector holds the chosen slot without snapping back to center (#3172); in menus,
+    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -6600,7 +7143,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
-    } else if !rs_mouse_held && (crate::mousehook::camera_live() || map_open) {
+    } else if let Some(w) = wheel_stick {
+        w
+    } else if !(rs_mouse_held || pool_aim) && (crate::mousehook::camera_live() || map_open) {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `XIAOHU_MAP_MOUSE=wheel` the mouse moves nothing.
@@ -6615,6 +7160,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
+    apply_pool_aim_inputs(
+        pool_aim,
+        left_trigger,
+        keys,
+        mb,
+        &cfg,
+        &mut left_x,
+        &mut rx,
+        &mut buttons,
+    );
+
     if zoom_axis != 0.0 {
         ry = zoom_axis;
     }
@@ -6626,6 +7182,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now,
+        driving,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     } else {
@@ -7868,6 +8433,22 @@ mod tests {
         assert_eq!(slot, None);
         let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
         assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    #[test]
+    fn with_both_drags_held_the_mouse_moves_only_the_one_pressed_last() {
+        let mut d = DragSticks::default();
+        let (left, right) = advance_drags(&mut d, true, false, 400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5) && right.is_none());
+        let (left, right) = advance_drags(&mut d, true, true, -400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5), "the left stick stays right");
+        assert!(right.is_some_and(|r| (r.0 + 1.0).abs() < 1e-5), "the right stick goes left");
+        let (left, right) = advance_drags(&mut d, true, true, 0.0, -400.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5));
+        assert!(right.is_some_and(|r| r.1 > 0.5), "the newest drag keeps the mouse");
+        let (left, right) = advance_drags(&mut d, true, false, 0.0, 400.0, 400.0, false);
+        assert!(right.is_none());
+        assert!(left.is_some_and(|l| l.1 < -0.5), "alone again, the left drag takes the mouse back");
     }
 
     #[test]
@@ -9880,6 +10461,227 @@ mod tests {
     }
 
     #[test]
+    fn smooth_steering_ramps_progressively_and_reaches_full_lock() {
+        let mut s = SteerState::default();
+        // First 16 ms tick clears dead zone with a gentle nudge, not instant full lock.
+        let first = step_smooth_steering(&mut s, 1.0, 1_000_000, 120.0);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.45, "first tick should be gentle: {first}");
+
+        // Stepping in 16 ms increments monotonically increases toward full lock.
+        let mut prev = first;
+        let mut t = 1_000_000;
+        for _ in 0..35 {
+            t += 16_000;
+            let cur = step_smooth_steering(&mut s, 1.0, t, 120.0);
+            assert!(cur >= prev && cur <= 1.0);
+            prev = cur;
+        }
+        assert!(prev > 0.98, "holding key should reach near full lock: {prev}");
+    }
+
+    #[test]
+    fn smooth_steering_releases_faster_than_attack_and_snaps_to_zero() {
+        let mut attack = SteerState::default();
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_000_000, 120.0);
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_066_000, 120.0);
+        let attack_delta = attack.raw;
+
+        let mut release = SteerState { raw: 1.0, last_us: 1_000_000 };
+        let _ = step_smooth_steering(&mut release, 0.0, 1_066_000, 120.0);
+        let release_delta = 1.0 - release.raw;
+        assert!(release_delta > attack_delta, "release ({release_delta}) should outpace attack ({attack_delta})");
+
+        let mut t = 1_066_000;
+        let mut out = 1.0;
+        for _ in 0..30 {
+            t += 16_000;
+            out = step_smooth_steering(&mut release, 0.0, t, 120.0);
+        }
+        assert_eq!(out, 0.0);
+        assert_eq!(release.raw, 0.0);
+    }
+
+    #[test]
+    fn smooth_steering_counter_steer_crosses_zero_quickly() {
+        let mut s = SteerState { raw: 0.85, last_us: 1_000_000 };
+        // At tau=120 ms, target=-1.0 from +0.85 crosses zero in ~74 ms.
+        let mut t = 1_000_000;
+        let mut out = 1.0;
+        for _ in 0..5 {
+            t += 16_000;
+            out = step_smooth_steering(&mut s, -1.0, t, 120.0);
+        }
+        assert!(out < 0.0, "counter-steer should cross zero within 80 ms: {out}");
+    }
+
+    #[test]
+    fn smooth_steering_resets_after_idle_gap_and_preserves_profile() {
+        let mut s = SteerState { raw: 0.9, last_us: 1_000_000 };
+        // Gap > 250 ms resets stale steering rather than decaying from old state.
+        let out = step_smooth_steering(&mut s, 0.0, 1_500_000, 120.0);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        // Adding smooth_steering (off, on, or custom ms) to any preset file
+        // preserves both profile recognition and the exact parsed bindings
+        // (including default `1` -> D-pad Up in Classic / Modern).
+        for p in [Profile::Classic, Profile::Suggested, Profile::Modern] {
+            let without = preset_entries(p);
+            assert_eq!(infer_profile(&without, false), p, "{p:?} base");
+            let base_bindings = build_bindings(&without, false, 1.0, None).0;
+            for val in ["0", "1", "160"] {
+                let mut with = without.clone();
+                with.insert("smooth_steering".to_owned(), val.to_owned());
+                assert_eq!(infer_profile(&with, false), p, "{p:?} smooth_steering={val}");
+                assert_eq!(
+                    build_bindings(&with, false, 1.0, None).0,
+                    base_bindings,
+                    "{p:?} bindings with smooth_steering={val}"
+                );
+            }
+        }
+        // An untouched controls file with only smooth_steering still takes the
+        // default startup profile (Suggested), whether off or on.
+        for val in ["0", "1"] {
+            let entries = parse_ini_text(&format!("smooth_steering = {val}\n"));
+            assert_eq!(
+                startup_profile(None, &entries, false),
+                (Some(DEFAULT_PROFILE), ProfileSource::Default),
+                "startup_profile smooth_steering={val}"
+            );
+        }
+
+        // Blanks explicitly disable; quoted words stay unstripped (matching `switch::on_off`).
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(parse_smooth_steering_ms(blank), None, "{blank:?}");
+        }
+        for quoted in ["\"1\"", "\"on\"", "\"0\"", "\"off\"", "\"160\"", "\"\""] {
+            assert_eq!(parse_smooth_steering_ms(quoted), None, "{quoted:?}");
+        }
+        assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("0\r"), None);
+        assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("false"), None);
+        assert_eq!(parse_smooth_steering_ms("no"), None);
+        assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("1\r"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("160"), Some(160.0));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0.5"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("-5"), None);
+        assert_eq!(parse_smooth_steering_ms("garbage"), None);
+    }
+
+    #[test]
+    fn smooth_steering_gate_applies_only_while_driving_and_resets_otherwise() {
+        // Active only in driver seat without wheel/map/left-drag.
+        let mut s = SteerState::default();
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_000_000, 120.0, true, false, false, false);
+        assert!(out > DRAG_DEAD_ZONE && out < 1.0, "expected ramped output, got {out}");
+        assert!(s.raw > 0.0);
+
+        // Leaving driver seat passes binary input through and clears filter state.
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_016_000, 120.0, false, false, false, false);
+        assert_eq!(out, 1.0);
+        assert_eq!(s.raw, 0.0);
+        assert_eq!(s.last_us, 0);
+
+        // Weapon wheel, map overlay, and mouse left-drag each bypass and reset state.
+        for (wheel, map, drag) in [(true, false, false), (false, true, false), (false, false, true)] {
+            s = SteerState { raw: 0.75, last_us: 1_000_000 };
+            let out = apply_smooth_steering_gate(&mut s, -1.0, 1_016_000, 120.0, true, wheel, map, drag);
+            assert_eq!(out, -1.0);
+            assert_eq!(s.raw, 0.0);
+            assert_eq!(s.last_us, 0);
+        }
+
+        // Disabled by default: smooth_steering_ms() returns None when bits are 0
+        // and skips evaluating the clock callback.
+        let _guard = test_lock();
+        let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
+        assert_eq!(smooth_steering_ms(), None);
+        let mut clock_called = false;
+        let out = poll_smooth_steering_with_hook(
+            0.75,
+            || {
+                clock_called = true;
+                1_000_000
+            },
+            true,
+            false,
+            false,
+            false,
+            || {},
+        );
+        assert_eq!(out, 0.75);
+        assert!(!clock_called);
+        SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn smooth_steering_disable_clears_stale_filter_state() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        // Disabling on config reload clears STEER so re-enabling within STEER_GAP_RESET_US starts fresh.
+        set_smooth_steering_ms(None);
+        assert_eq!(smooth_steering_ms(), None);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let out = apply_smooth_steering_gate(&mut s, 0.0, 1_016_000, DEFAULT_STEERING_RAMP_MS, true, false, false, false);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        *s = prev_steer;
+        drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn smooth_steering_concurrent_disable_during_poll_keeps_state_reset() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let paused_worker = Arc::clone(&paused);
+        let resume_worker = Arc::clone(&resume);
+
+        let handle = std::thread::spawn(move || {
+            poll_smooth_steering_with_hook(1.0, || 1_016_000, true, false, false, false, move || {
+                paused_worker.wait();
+                resume_worker.wait();
+            })
+        });
+
+        // Wait until the poll thread passed its outer enabled check, then disable before it locks STEER.
+        paused.wait();
+        set_smooth_steering_ms(None);
+        resume.wait();
+
+        let out = handle.join().expect("poll worker should not panic");
+        assert_eq!(out, 1.0);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
     fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
         // Default off: always D-pad Left / Right regardless of wheel_open.
         assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
@@ -9936,5 +10738,391 @@ mod tests {
 
         let (off, _, _) = build_bindings(&parse_ini_text("soft_trigger = none\n"), false, 1.0, None);
         assert!(off.soft_trigger_vks.is_empty());
+    }
+
+    #[test]
+    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Opening the wheel with no motion stays centered inside deadzone.
+        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+        assert!(!closed);
+
+        // Micro-jitter inside RADIAL_WHEEL_DEADZONE stays centered.
+        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+
+        // Flicking up-right selects the NE sector (mouse up = -dy -> +ry).
+        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
+        let (rx, ry) = out.expect("active wheel stick");
+        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
+        let len = rx.hypot(ry);
+        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
+
+        // Resting the mouse across many polls keeps the exact sector (no 40 ms snap-back).
+        for _ in 0..50 {
+            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+            assert_eq!(held, Some((rx, ry)));
+            assert!(!closed);
+        }
+
+        // Closing the wheel resets cleanly and signals `just_closed` once.
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(closed);
+        assert_eq!(slot, None);
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(!closed);
+    }
+
+    #[test]
+    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Start at East (+x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
+
+        // Sweep counter-clockwise: up -> North (0, +y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
+
+        // Sweep to West (-x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
+
+        // Sweep to South (0, -y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
+    }
+
+    #[test]
+    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
+        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
+        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
+        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
+        assert!(radial_wheel_range(100.0) >= 35.0);
+        assert!(radial_wheel_range(0.01) <= 500.0);
+    }
+
+    #[test]
+    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
+        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
+        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
+    }
+
+    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Hold the mutex on this thread: if the inactive fast path attempted to
+        // lock `RADIAL_DISC`, this call would deadlock.
+        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        {
+            let _held = RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
+        }
+
+        // Activating with a current generation acquires the mutex and sets the active flag.
+        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // First inactive poll clears state once, reports `just_closed`, and resets the flag.
+        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Subsequent inactive polls stay lock-free again.
+        {
+            let _held = RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
+        }
+    }
+
+    #[test]
+    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+
+        let paused_before_lock = Arc::new(Barrier::new(2));
+        let cleared = Arc::new(Barrier::new(2));
+        let paused_worker = Arc::clone(&paused_before_lock);
+        let cleared_worker = Arc::clone(&cleared);
+
+        let worker = std::thread::spawn(move || {
+            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
+                // Simulate `mnk_pad` having snapshotted `active = true` and `stale_gen`,
+                // then pausing before acquiring `RADIAL_DISC`.
+                paused_worker.wait();
+                cleared_worker.wait();
+            })
+        });
+
+        // Wait until the poller has passed the fast path and is paused before locking,
+        // then run a concurrent `clear_radial_wheel()` from another thread.
+        paused_before_lock.wait();
+        clear_radial_wheel();
+        cleared.wait();
+
+        let (stick, just_closed) = worker.join().expect("poller thread panicked");
+        assert_eq!((stick, just_closed), (None, false));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        assert!(RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // A subsequent poll with the post-clear generation still activates normally.
+        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        clear_radial_wheel();
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
+    fn bench_radial_wheel_inactive_path() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        const ITERS: u64 = 10_000_000;
+
+        let t0 = Instant::now();
+        let mut acc_before = 0usize;
+        for _ in 0..ITERS {
+            let mut w = RADIAL_DISC.lock().unwrap_or_else(|e| e.into_inner());
+            let (stick, closed) = advance_radial_wheel(
+                &mut w,
+                black_box(false),
+                black_box(0.0),
+                black_box(0.0),
+                radial_wheel_range(look_sensitivity()),
+            );
+            acc_before += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let before_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        let mut acc_after = 0usize;
+        for _ in 0..ITERS {
+            let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+            let (stick, closed) = poll_radial_wheel(
+                black_box(false),
+                black_box(clear_gen),
+                black_box(0.0),
+                black_box(0.0),
+            );
+            acc_after += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let after_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        assert_eq!(acc_before, 0);
+        assert_eq!(acc_after, 0);
+        println!(
+            "radial_wheel inactive path ({ITERS} iters): before={before_ns:.2} ns/poll (mutex+sensitivity), after={after_ns:.2} ns/poll (atomic fast path), speedup={:.1}x",
+            before_ns / after_ns.max(0.001)
+        );
+    }
+
+    #[test]
+    fn shift_and_wheel_buttons_work_while_driving_with_weapon_wheel_open() {
+        let mut suggested: HashMap<String, String> = SUGGESTED_PRESET
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        suggested.insert("handbrake".into(), "SPACE".into());
+        suggested.insert("horn".into(), "E".into());
+        suggested.insert("radio_wheel".into(), "Q".into());
+        suggested.insert("headlights".into(), "H".into());
+        let (cfg, _, _) = build_bindings(&suggested, false, 1.0, None);
+
+        // Normal driving (wheel closed): Shift is suppressed for vehicle lean,
+        // Space is remapped to handbrake A, and Q is remapped to radio LEFT.
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(0xA0)], 0, true, false, true, false), 0);
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(0x20)], 0, true, false, true, false), A);
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(b'Q')], 0, true, false, true, false), LEFT);
+
+        // Holding Tab (LB) while driving: Shift must fire A (Change Ammo / Modify /
+        // Quick Use), Space must fire X (Suppressor / Stow), Q must fire RB.
+        assert_eq!(
+            eval_buttons_with_wheel(&cfg, &[ks(0x09), ks(0xA0)], 0, true, false, true, false),
+            LEFT_SHOULDER | A
+        );
+        assert_eq!(
+            eval_buttons_with_wheel(&cfg, &[ks(0x09), ks(0x20)], 0, true, false, true, false),
+            LEFT_SHOULDER | X
+        );
+        assert_eq!(
+            eval_buttons_with_wheel(&cfg, &[ks(0x09), ks(b'Q')], 0, true, false, true, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+
+        // Wheel open in modify mode (Tab already released, HUD still visible):
+        // Shift (A), Ctrl (LS), Space (X), and Q (RB) must all stay active.
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(0xA0)], 0, true, false, true, true), A);
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(0xA2)], 0, true, false, true, true), LEFT_STICK);
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(0x20)], 0, true, false, true, true), X);
+        assert_eq!(eval_buttons_with_wheel(&cfg, &[ks(b'Q')], 0, true, false, true, true), RIGHT_SHOULDER);
+
+        // Non-explicit profile (Modern PC): implicit Mouse4 (MB_X1 -> LB) also
+        // unlocks Shift (A) on the weapon wheel while driving.
+        let modern = default_bindings();
+        assert_eq!(
+            eval_buttons_with_wheel(&modern, &[ks(0xA0)], MB_X1, true, false, true, false),
+            LEFT_SHOULDER | A
+        );
+
+        // Classic PC profile: holding Tab (LB) unlocks Shift (LS) while driving.
+        let classic_map: HashMap<String, String> = CLASSIC_PRESET
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let (classic, _, _) = build_bindings(&classic_map, false, 1.0, None);
+        assert_eq!(
+            eval_buttons_with_wheel(&classic, &[ks(0x09), ks(0xA0)], 0, true, false, true, false),
+            LEFT_SHOULDER | LEFT_STICK
+        );
+
+        // Driving overrides must not hijack Shift / Ctrl into left_y while the
+        // radial wheel is open.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0f32, 0.0f32, 0.0f32);
+        apply_driving_overrides(
+            &cfg,
+            &[ks(0xA0)],
+            0,
+            true,
+            false,
+            true,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!(ly, 0.0, "Shift must not lean left_y while weapon wheel is open");
+    }
+
+    #[test]
+    fn menu_wheel_pulses_dpad_up_and_down_per_notch_and_resets_on_close() {
+        let mut st = ListMenuWheelState::default();
+
+        // Sub-notch accumulation (60 + 60 = 120 -> 1 UP notch).
+        assert_eq!(step_menu_wheel(&mut st, true, 60, 0), 0);
+        assert_eq!(step_menu_wheel(&mut st, true, 60, 10_000), UP);
+        assert_eq!(step_menu_wheel(&mut st, true, 0, 30_000), UP);
+        // After 40 ms pulse, enters 40 ms gap (released).
+        assert_eq!(step_menu_wheel(&mut st, true, 0, 50_000), 0);
+        assert_eq!(step_menu_wheel(&mut st, true, 0, 70_000), 0);
+        // After gap finishes, returns to idle.
+        assert_eq!(step_menu_wheel(&mut st, true, 0, 95_000), 0);
+
+        // Multi-notch scroll down (-360 = 3 notches) emits 3 distinct DOWN pulses
+        // separated by gaps (not coalesced into a single press).
+        let mut t = 100_000u64;
+        assert_eq!(step_menu_wheel(&mut st, true, -360, t), DOWN);
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), 0); // gap 1
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), DOWN); // pulse 2
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), 0); // gap 2
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), DOWN); // pulse 3
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), 0); // gap 3
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), 0); // idle
+
+        // Reversing direction cancels queued opposite steps immediately.
+        assert_eq!(step_menu_wheel(&mut st, true, -360, t), DOWN);
+        // Reverse by +120 while pulse 1 is active: next pulse after gap must be UP.
+        assert_eq!(step_menu_wheel(&mut st, true, 120, t + 10_000), DOWN);
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), 0);
+        t += MENU_WHEEL_PHASE_US;
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t), UP);
+
+        // Closing the menu immediately clears pending steps and active pulse.
+        assert_eq!(step_menu_wheel(&mut st, false, 0, t + 5_000), 0);
+        assert_eq!(step_menu_wheel(&mut st, true, 0, t + 10_000), 0);
+    }
+
+    #[test]
+    fn pool_aim_routes_wasd_arrows_and_mouse_to_right_stick_without_clashing() {
+        let suggested: HashMap<String, String> = SUGGESTED_PRESET
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let (cfg, _, _) = build_bindings(&suggested, false, 1.0, None);
+
+        // Outside pool aim: completely untouched.
+        let (mut lx, mut rx, mut btns) = (-1.0f32, 0.0f32, LEFT);
+        apply_pool_aim_inputs(false, 0.0, &[ks(b'A'), ks(0x25)], 0, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (-1.0, 0.0, LEFT));
+
+        // During pool aim without LT: A / D adjust cue (right_x) and zero left_x.
+        let (mut lx, mut rx, mut btns) = (-1.0f32, 0.0f32, 0u32);
+        apply_pool_aim_inputs(true, 0.0, &[ks(b'A')], 0, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (0.0, -1.0, 0));
+
+        let (mut lx, mut rx, mut btns) = (1.0f32, 0.0f32, 0u32);
+        apply_pool_aim_inputs(true, 0.0, &[ks(b'D')], 0, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (0.0, 1.0, 0));
+
+        // Left / Right arrows drive right_x and suppress their own D-pad bits.
+        let (mut lx, mut rx, mut btns) = (0.0f32, 0.0f32, LEFT);
+        apply_pool_aim_inputs(true, 0.0, &[ks(0x25)], 0, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (0.0, -1.0, 0));
+
+        // If another key bound to RIGHT (e.g. E = interact in Modern/Classic) is
+        // held alongside Right arrow, RIGHT button stays set while Right arrow still aims.
+        let modern = default_bindings();
+        let (mut lx, mut rx, mut btns) = (0.0f32, 0.0f32, RIGHT);
+        apply_pool_aim_inputs(true, 0.0, &[ks(0x27), ks(b'E')], 0, &modern, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (0.0, 1.0, RIGHT));
+
+        // Mouse right_x is preserved when no aim key is held.
+        let (mut lx, mut rx, mut btns) = (0.0f32, 0.42f32, 0u32);
+        apply_pool_aim_inputs(true, 0.0, &[], 0, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (0.0, 0.42, 0));
+
+        // While holding LT (RMB, e.g. cue-ball spin/English): A / D stay on left_x,
+        // while Left / Right arrows and mouse still adjust right_x.
+        let (mut lx, mut rx, mut btns) = (-1.0f32, 0.35f32, 0u32);
+        apply_pool_aim_inputs(true, 1.0, &[ks(b'A')], MB_RIGHT, &cfg, &mut lx, &mut rx, &mut btns);
+        assert_eq!((lx, rx, btns), (-1.0, 0.35, 0));
+
+        let (mut lx, mut rx, mut btns) = (-1.0f32, 0.0f32, RIGHT);
+        apply_pool_aim_inputs(
+            true,
+            1.0,
+            &[ks(b'A'), ks(0x27)],
+            MB_RIGHT,
+            &cfg,
+            &mut lx,
+            &mut rx,
+            &mut btns,
+        );
+        assert_eq!((lx, rx, btns), (-1.0, 1.0, 0));
     }
 }

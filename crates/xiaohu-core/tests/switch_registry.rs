@@ -23,11 +23,14 @@
 //! failure would mean writing ninety rows at once, so it is not asserted here;
 //! a new switch should still be documented, as the contribution rules ask.
 //!
-//! Only Rust sources are scanned (`crates/`, `apps/`), including `build.rs`: a
-//! name set by a `.cmd` or `.ps1` launcher for a switch read in Rust is found
-//! through the Rust side. A switch read through a name built at runtime
-//! (`format!("XIAOHU_{..}")`) is not found, and a row for one must name the full
-//! name in a source, as the other switches do.
+//! Rust sources (`crates/`, `apps/`, including `build.rs`) and launcher
+//! PowerShell scripts (`scripts/*.ps1`) are scanned: a switch read in Rust is
+//! found through the Rust side (outside `//` comments), and a
+//! `victory-settings.txt` key consumed only by a launcher script (such as
+//! `XIAOHU_NV_DXCACHE_DIR` / `XIAOHU_NV_DXCACHE_MB`) is found in its `.ps1`
+//! code (outside `#` comments). A switch read through a name built at runtime
+//! (`format!("XIAOHU_{..}")` or `"XIAOHU_$name"`) is not found, and a row for
+//! one must name the full name in source code, as the other switches do.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -77,8 +80,15 @@ fn code(source: &str) -> String {
     source.lines().map(|line| line.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n")
 }
 
-/// The names in the code of every `.rs` under `dirs`, but `skip`, in one pass.
-fn read_names(dirs: &[PathBuf], skip: &Path) -> BTreeSet<String> {
+/// A PowerShell script's lines with everything from `#` on dropped: the names
+/// its code holds, not the ones its comments mention.
+fn ps1_code(source: &str) -> String {
+    source.lines().map(|line| line.split('#').next().unwrap_or_default()).collect::<Vec<_>>().join("\n")
+}
+
+/// The names in the code of every file with extension `ext` under `dirs`,
+/// skipping `skip`, stripped of line comments via `strip`.
+fn read_names_with(dirs: &[PathBuf], skip: &Path, ext: &str, strip: fn(&str) -> String) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut stack: Vec<PathBuf> = dirs.to_vec();
     while let Some(dir) = stack.pop() {
@@ -89,15 +99,25 @@ fn read_names(dirs: &[PathBuf], skip: &Path) -> BTreeSet<String> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
+            } else if path.extension().is_some_and(|e| e == ext)
                 && path.canonicalize().ok().as_deref() != Some(skip)
                 && let Ok(one) = std::fs::read_to_string(&path)
             {
-                found.extend(names(&code(&one)));
+                found.extend(names(&strip(&one)));
             }
         }
     }
     found
+}
+
+/// The names in the code of every `.rs` under `dirs`, but `skip`, in one pass.
+fn read_names(dirs: &[PathBuf], skip: &Path) -> BTreeSet<String> {
+    read_names_with(dirs, skip, "rs", code)
+}
+
+/// The names in the code of every `.ps1` under `dirs`, in one pass.
+fn read_script_names(dirs: &[PathBuf]) -> BTreeSet<String> {
+    read_names_with(dirs, Path::new("/nonexistent"), "ps1", ps1_code)
 }
 
 /// This file, which is not scanned.
@@ -118,12 +138,13 @@ fn every_documented_switch_is_mentioned_in_the_code() {
     let documented = names(&std::fs::read_to_string(&registry).expect("the switch registry is readable"));
     assert!(!documented.is_empty(), "the registry names no switch at all: something is wrong here");
 
-    let mentioned = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
+    let mut mentioned = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
+    mentioned.extend(read_script_names(&[workspace.join("scripts")]));
     let missing: Vec<&str> = documented.difference(&mentioned).map(String::as_str).collect();
     assert!(
         missing.is_empty(),
-        "{} documented switch(es) are mentioned nowhere in the code of the Rust sources: {}\nA row that no code reads tells someone \
-         to set something that changes nothing. Document the switch's reading, or drop the row.",
+        "{} documented switch(es) are mentioned nowhere in the code of the Rust sources or launcher scripts: {}\nA row that no code \
+         reads tells someone to set something that changes nothing. Document the switch's reading, or drop the row.",
         missing.len(),
         missing.join(", ")
     );
@@ -155,6 +176,14 @@ fn only_a_whole_name_in_code_counts_as_read() {
     ));
     assert_eq!(read, set(&["XIAOHU_FOO_BAR", "XIAOHU_KEPT"]));
     assert!(!read.contains("XIAOHU_FOO"), "a prefix of a longer name is not that name");
+}
+
+#[test]
+fn script_code_ignores_hash_comments() {
+    let read = names(&ps1_code(
+        "# XIAOHU_COMMENT_ONLY\n$dir = & $pick @('XIAOHU_NV_DXCACHE_DIR', 'VICTORY_NV_DXCACHE_DIR') # XIAOHU_TRAILING\n",
+    ));
+    assert_eq!(read, set(&["XIAOHU_NV_DXCACHE_DIR"]));
 }
 
 /// This file is left out of the scan, so its fixtures cannot satisfy a row.

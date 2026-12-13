@@ -352,6 +352,16 @@ macro_rules! registration {
             pub fn register(&self, callback: Option<$cb>) -> i32 {
                 callback.map_or(0, |f| self.register_address(f, f as usize))
             }
+            /// Registration that Present admission samples (Present callbacks, and
+            /// the lifecycle listeners that decide whether a frame takes a
+            /// retirement ticket) completes only between frames. Callbacks cannot
+            /// register at all, and on the Present thread one would wait on its own
+            /// admission, so reentry is refused before the lock.
+            pub fn register_between_frames(&self, callback: Option<$cb>) -> i32 {
+                if IN_CALLBACK.get() { return 0; }
+                let _present = PRESENT_REGISTRATION.write().unwrap();
+                self.register(callback)
+            }
         }
     };
 }
@@ -366,8 +376,9 @@ registration!(UpdateFn);
 registration!(PreViewFn);
 
 impl Subscribers<PreViewFn> {
-    pub fn edited_pose(&self, frame: u64, native: ViewPose) -> Option<ViewPose> {
+    pub fn edited_pose(&self, frame: u64, native: ViewPose) -> Option<(ViewPose, bool)> {
         self.entries().iter().find_map(|entry| {
+            let previous = WITHOUT_UI.replace(false);
             let mut pose = native;
             let edited = entry.call("pre-view", |f| {
                 let mut value = native;
@@ -382,11 +393,31 @@ impl Subscribers<PreViewFn> {
                 #[cfg(not(all(windows, target_env = "msvc")))]
                 { let _ = f; unreachable!("guarded registration requires Windows MSVC") }
             });
-            (edited.0 == 1).then_some(edited.1)
+            let hide = WITHOUT_UI.replace(previous);
+            (edited.0 == 1).then_some((edited.1, hide))
         })
     }
 }
 
+
+#[test]
+fn hud_request_belongs_only_to_an_accepted_view() {
+    extern "C" fn decline(_: u64, _: *mut ViewPose) -> i32 {
+        present_without_title_ui();
+        0
+    }
+    extern "C" fn edit(frame: u64, _: *mut ViewPose) -> i32 {
+        if frame == 1 { present_without_title_ui(); }
+        1
+    }
+    let views = Subscribers::<PreViewFn>::new();
+    views.insert(decline, None);
+    let native = [0.0; 13];
+    assert_eq!(views.edited_pose(1, native), None);
+    views.insert(edit, None);
+    assert_eq!(views.edited_pose(1, native), Some((native, true)));
+    assert_eq!(views.edited_pose(2, native), Some((native, false)));
+}
 
 macro_rules! notify {
     ($cb:ty, $kind:literal, $guard:ident, $( $arg:ident: $ty:ty ),+) => {

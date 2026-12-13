@@ -330,7 +330,7 @@ static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// D3D12 buffers, sparse spans, and host-copy wrappers settled by
 /// [`State::settle`], dropped *outside* the [`STATE`] mutex guard (and
-/// offloaded via [`crate::host::reap_now`]) so COM release never blocks piece
+/// offloaded via [`crate::host::drop_later`]) so COM release never blocks piece
 /// or submit work.
 #[derive(Default)]
 struct SettledDrops {
@@ -757,7 +757,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             add(REFUSED, 1);
             drop(g);
             if !dropped.is_empty() {
-                crate::host::reap_now(0, dropped);
+                crate::host::drop_later(dropped);
             }
             return None;
         };
@@ -789,7 +789,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         (address, id, dropped)
     };
     if !dropped.is_empty() {
-        crate::host::reap_now(0, dropped);
+        crate::host::drop_later(dropped);
     }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
@@ -920,7 +920,7 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         (copies, had, dropped)
     };
     if !dropped.is_empty() {
-        crate::host::reap_now(0, dropped);
+        crate::host::drop_later(dropped);
     }
     if had != 0 {
         DRAINED.notify_all();
@@ -1049,19 +1049,48 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    readable_piece(at, len, reader).0
+}
+
+/// The identity behind a system address recorded for a later CPU read.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceRead {
+    base: u64,
+    id: u64,
+}
+
+impl PieceRead {
+    /// Leases the recorded bytes for the copy only. The pager calls
+    /// [`released`] under its own lock before returning even a single slot.
+    /// The copy must not take the pager lock or wait for a mapping change.
+    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
+        let g = state();
+        let p = g.as_ref()?.pieces.get(&self.base)?;
+        // The aligned GPU allocation can extend past the actual system copy.
+        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
+            return None;
+        }
+        let result = copy();
+        drop(g);
+        result
+    }
+}
+
+/// Like [`readable`], also recording the piece identity in the same lookup.
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
-        return at;
+        return (at, None);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, None);
     };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1086,6 +1115,8 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Shaders were declared to write `[address, address + len)`, piece
 /// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
 /// Counted by asker, kind and bind.
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
@@ -1188,6 +1219,8 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
 /// buffer at `vb` from `header` (`crate::rt`): counted when `vb` is a
 /// piece's and the header lies outside that piece (the format's header is
 /// shorter than the input reads).
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
@@ -1603,8 +1636,103 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
+
+    pub(crate) const ADDRESS: u64 = 1 << 46;
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// A single piece address with real release indexing, without a GPU upload.
+    pub(crate) struct PieceRange {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        #[cfg(feature = "diagnostics")]
+        gone: u64,
+    }
+
+    impl PieceRange {
+        pub(crate) fn new() -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(RANGE[1].load(Relaxed), 0);
+            assert!(state().is_none());
+            RANGE[0].store(ADDRESS, Relaxed);
+            RANGE[1].store(UNIT, Relaxed);
+            Self {
+                _lock: lock,
+                #[cfg(feature = "diagnostics")]
+                gone: FRAME[RECTS_GONE].load(Relaxed),
+            }
+        }
+
+        pub(crate) fn place(&self, bytes: &[u8]) {
+            assert!(!bytes.is_empty());
+            let len = (bytes.len() as u64).next_multiple_of(UNIT);
+            RANGE[1].store(len, Relaxed);
+            let system = bytes.as_ptr() as usize;
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.next_id += 1;
+            let piece = Piece {
+                id: s.next_id,
+                slot: 0,
+                offset: 0,
+                len,
+                system,
+                used: bytes.len(),
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            };
+            assert!(s.pieces.insert(ADDRESS, piece).is_none());
+            for part in system / REACH..=(system + bytes.len() - 1) / REACH {
+                s.by_system.entry(part).or_default().push(ADDRESS);
+            }
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn gone(&self) -> u64 {
+            FRAME[RECTS_GONE].load(Relaxed) - self.gone
+        }
+    }
+
+    impl Drop for PieceRange {
+        fn drop(&mut self) {
+            RANGE[1].store(0, Relaxed);
+            RANGE[0].store(0, Relaxed);
+            *state() = None;
+            NEXT_REST.store(u64::MAX, Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ADDRESS, PieceRange};
+    use super::*;
+
+    #[test]
+    fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
+        let bytes = [0x11; 64];
+        let range = PieceRange::new();
+        range.place(&bytes);
+        let (from, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
+        let piece = piece.expect("a live piece");
+        let from = from as usize;
+        let blocked = piece.with_source(from, 48, || {
+            // A concurrent release must not get past the identity check.
+            let probe = std::thread::spawn(|| {
+                matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+            });
+            Some(probe.join().unwrap())
+        });
+        assert_eq!(blocked, Some(true));
+        assert_eq!(piece.with_source(from, 49, || Some(())), None);
+        released(from, 1);
+        assert_eq!(piece.with_source(from, 48, || Some(())), None);
+    }
 
     #[test]
     fn take_fast_path_skips_only_when_no_copies_and_no_ready_rest() {

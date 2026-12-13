@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
+use xiaohu_core::config::parse_saturating_u128;
 use crate::{HleModule, hle_export, runtime};
 
 /// Bumped whenever `kernel::SetThreadPriority` succeeds so per-thread
@@ -385,10 +386,13 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
+/// Parsed saturating (see [`xiaohu_core::config::parse_saturating_u128`]) so a
+/// value past `u32::MAX` -- or past `u128::MAX` -- clamps to the cap like
+/// any other too-large value, instead of failing to parse and reading as
+/// off. The cap is applied before narrowing to `u32`.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+    let parsed = raw.and_then(parse_saturating_u128).unwrap_or(0);
+    parsed.min(u128::from(MAX_WAIT_SPIN_US)) as u32
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
@@ -398,15 +402,13 @@ fn wait_spin_us() -> u32 {
         let raw = std::env::var("XIAOHU_WAIT_SPIN_US")
             .or_else(|_| std::env::var("VICTORY_WAIT_SPIN_US"))
             .ok();
-        let requested = raw
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u32>().ok());
+        let requested = raw.as_deref().and_then(parse_saturating_u128);
         let spin_us = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
-            if requested > MAX_WAIT_SPIN_US {
+            if requested > u128::from(MAX_WAIT_SPIN_US) {
                 tracing::warn!(
-                    requested_us = requested,
+                    requested_us = requested.min(u128::from(u64::MAX)) as u64,
                     max_us = MAX_WAIT_SPIN_US,
                     "XIAOHU_WAIT_SPIN_US was clamped"
                 );
@@ -603,7 +605,16 @@ mod tests {
         assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
         assert_eq!(parse_wait_spin_us(Some("200")), 200);
         assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("4294967295")), MAX_WAIT_SPIN_US);
+        // Past `u32::MAX`: clamps like the valid huge value above, not off.
+        assert_eq!(parse_wait_spin_us(Some("4294967296")), MAX_WAIT_SPIN_US);
+        // Past `u64::MAX`: still a positive overflow, so it saturates and
+        // clamps to the cap instead of reading as off (`u64::MAX + 1`).
+        assert_eq!(parse_wait_spin_us(Some("18446744073709551615")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("18446744073709551616")), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("99999999999999999999999999")), MAX_WAIT_SPIN_US);
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+        assert_eq!(parse_wait_spin_us(Some("-1")), 0);
     }
 
     #[test]

@@ -52,6 +52,11 @@
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
 //!   CCD0 (largest L3 cache, or first LLC group when VBS/HVCI reports uniform
 //!   L3 cache sizes).
+//! - `XIAOHU_PRELOAD_CORES=1` / `VICTORY_PRELOAD_CORES=1` (default OFF): on
+//!   native Windows NVIDIA with two unequal L3 domains (dual-CCD X3D), pins
+//!   each startup warmup pipeline worker to one physical core (larger L3 first,
+//!   then smaller L3) for the duration of each unasked warmup compile and
+//!   restores its affinity immediately afterwards.
 //! - `XIAOHU_SYMMETRIC_CCD_PIN=0` / `VICTORY_SYMMETRIC_CCD_PIN=0`: kill switch
 //!   disabling single-L3 CCD pinning on symmetric multi-CCD CPUs (restores
 //!   union placement; ON by default).
@@ -1818,16 +1823,102 @@ fn select_better_mask(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64>
     select_better_mask_with(cores, caches, true)
 }
 
+struct Placement {
+    title: u64,
+    // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
+    preload_large: u64,
+    preload_small: u64,
+}
+
+/// Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
+/// the title is waiting on pipeline compilation, so NVIDIA compiler workers
+/// can target the larger L3 (3D V-Cache) physical cores first and restore
+/// their affinity mask immediately after each compile (when `XIAOHU_PRELOAD_CORES=1`).
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
+        return None;
+    }
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
+    let mut seen = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
+    for &(_, core) in cores {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
+            return None;
+        }
+        seen |= core;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
+    }
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
+}
+
+// GroupCount occupies two formerly reserved bytes. The older layout
+// has one GroupMask at the same offset and reports zero in those bytes.
+fn single_group_cache(entry: &[u8]) -> bool {
+    word(entry, 16, 4) == 0 && word(entry, 38, 2) <= 1
+}
+
+fn select_placement(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    mode: Mode,
+    pin_symmetric_ccd: bool,
+) -> Option<Placement> {
+    if mode != Mode::Fast {
+        return None;
+    }
+    let title = select_better_mask_with(cores, caches, pin_symmetric_ccd)?;
+    let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
+    Some(Placement { title, preload_large, preload_small })
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs (unless `XIAOHU_SYMMETRIC_CCD_PIN=0`); otherwise all of
-/// that class. `None` where the host does not describe its cores or has several
-/// processor groups.
-fn better() -> Option<u64> {
+/// that class. Also collects physical-core masks per L3 domain for opt-in
+/// NVIDIA warmup preload (`XIAOHU_PRELOAD_CORES=1`) when the cache topology is
+/// complete and covers `system`. `None` where the host does not describe its
+/// cores or has several processor groups.
+fn better(system: u64) -> Option<Placement> {
     let cores = classed_cores().ok()?;
-    let caches = l3_caches();
-    select_better_mask_with(&cores, &caches, symmetric_ccd_pin_enabled())
+    let entries = described(CACHE).unwrap_or_default();
+    let mut complete = true;
+    let mut caches = Vec::new();
+    for entry in entries {
+        // Level, size, type and group count precede the first GROUP_AFFINITY.
+        if entry.len() < 56 || entry[8] > 3 {
+            complete = false;
+            continue;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 {
+                complete = false;
+                continue;
+            }
+            complete &= single_group_cache(&entry);
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    let mut placement = select_placement(&cores, &caches, mode(), symmetric_ccd_pin_enabled())?;
+    if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
+        placement.preload_large = 0;
+        placement.preload_small = 0;
+    }
+    Some(placement)
 }
 
 /// What `XIAOHU_CORES` / `VICTORY_CORES` / `VICTORY_HYBRID_PCORE` /
@@ -2174,14 +2265,18 @@ pub fn start() {
 }
 
 /// Current process affinity mask (group 0), queried once on demand.
-fn process_affinity_mask() -> Option<usize> {
+fn process_affinity_masks() -> Option<(usize, usize)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         return None;
     }
-    Some(allowed)
+    Some((allowed, system))
+}
+
+fn process_affinity_mask() -> Option<usize> {
+    process_affinity_masks().map(|(allowed, _)| allowed)
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -2194,11 +2289,12 @@ fn bound_to() -> Option<usize> {
 }
 
 fn chosen() -> Option<usize> {
-    let Some(allowed) = process_affinity_mask() else {
+    let Some((allowed, system)) = process_affinity_masks() else {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     };
-    let mut best = better();
+    let placement = better(system as u64);
+    let mut best = placement.as_ref().map(|p| p.title);
     // Under VBS/HVCI or BIOS configs where dual-CCD L3 sizes read as equal,
     // honor explicit `VICTORY_X3D_CCD_PIN=1` by targeting CCD0.
     if x3d_ccd_pin_enabled() {
@@ -2225,6 +2321,17 @@ fn chosen() -> Option<usize> {
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(p) = &placement
+        && allowed == system
+        && p.preload_large != 0
+    {
+        xiaohu_gpu::set_preload_cores(
+            system,
+            p.preload_large as usize,
+            p.preload_small as usize,
+        );
     }
     tracing::info!(
         bound = listed(wanted),
@@ -3786,6 +3893,87 @@ mod symmetric_l3_tests {
             |_| panic!("a caller-suspended thread must stay suspended"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
+    }
+
+    #[test]
+    fn legacy_and_current_single_group_cache_records_are_usable() {
+        let first: u64 = 0xffff;
+        let mut entry = [0u8; 56];
+        entry[8] = 3;
+        entry[40..48].copy_from_slice(&first.to_le_bytes());
+        for groups in [1u16, 2, 0] {
+            entry[38..40].copy_from_slice(&groups.to_le_bytes());
+            assert_eq!(super::single_group_cache(&entry), groups < 2, "{groups}");
+        }
+        entry[16] = 1;
+        assert!(!super::single_group_cache(&entry));
+    }
+
+    #[test]
+    fn both_cache_orders_and_both_chiplet_layouts_pick_large_l3_first_with_one_sibling_per_core() {
+        let first: u64 = 0xffff;
+        let second: u64 = 0xffff_0000;
+        let cores: Vec<_> = (0..16).rev().map(|i| (0, 3 << (2 * i))).collect();
+        for (big, small, large_cpus, small_cpus) in [
+            (first, second, 0x5555, 0x5555_0000),
+            (second, first, 0x5555_0000, 0x5555),
+        ] {
+            let a = (96 << 20, big);
+            let b = (32 << 20, small);
+            for caches in [[a, b], [b, a]] {
+                for pin in [true, false] {
+                    let p = super::select_placement(&cores, &caches, Mode::Fast, pin).unwrap();
+                    assert_eq!(p.title, big);
+                    assert_eq!(p.preload_large, large_cpus);
+                    assert_eq!(p.preload_small, small_cpus);
+                }
+                for mode in [Mode::Hybrid, Mode::Title, Mode::Free] {
+                    assert!(super::select_placement(&cores, &caches, mode, true).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preload_still_prefers_larger_l3_domain_when_fastest_class_is_on_smaller_cache() {
+        let first: u64 = 0xffff;
+        let second: u64 = 0xffff_0000;
+        let caches = [(96 << 20, first), (32 << 20, second)];
+        let mut cores: Vec<_> = (0..8)
+            .flat_map(|i| [(0, 0x101 << i), (0, 0x101_0000 << i)])
+            .collect();
+        cores[1].0 = 1;
+        let p = super::select_placement(&cores, &caches, Mode::Fast, true).unwrap();
+        assert_eq!(p.title, 0x101_0000);
+        assert_eq!(p.preload_large, 0xff);
+        assert_eq!(p.preload_small, 0xff_0000);
+    }
+
+    #[test]
+    fn incomplete_overlapping_or_uniform_topology_has_no_preload_processors() {
+        let first: u64 = 0xffff;
+        let second: u64 = 0xffff_0000;
+        let cores = [(0, first), (0, second)];
+        let a = (96 << 20, first);
+        let b = (32 << 20, second);
+        let preload = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
+            let p = super::select_placement(cores, caches, Mode::Fast, true).unwrap();
+            (p.preload_large, p.preload_small)
+        };
+        assert_eq!(preload(&cores, &[a, b]), (1, 1 << 16));
+        for caches in [
+            &[a][..],
+            &[a, b, b],
+            &[a, (a.0, second)],
+            &[a, (0, second)],
+            &[a, (b.0, second | 1)],
+            &[a, (b.0, second & !(1 << 16))],
+        ] {
+            assert_eq!(preload(&cores, caches), (0, 0));
+        }
+        assert_eq!(preload(&cores[..1], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, first | second)], &[a, b]), (0, 0));
+        assert_eq!(preload(&[(0, first), (0, second), (0, 1)], &[a, b]), (0, 0));
     }
 
     #[test]

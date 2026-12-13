@@ -1,0 +1,365 @@
+use super::*;
+
+#[test]
+fn shader_writer_channel_bound_scales_with_ram() {
+    let gib = 1u64 << 30;
+    assert_eq!(resolve_shader_writer_channel_bound(Some(16 * gib)), 64);
+    assert_eq!(resolve_shader_writer_channel_bound(Some(19 * gib)), 64);
+    assert_eq!(resolve_shader_writer_channel_bound(Some(20 * gib)), 256);
+    assert_eq!(resolve_shader_writer_channel_bound(Some(32 * gib)), 256);
+    assert_eq!(resolve_shader_writer_channel_bound(Some(64 * gib)), 256);
+    assert_eq!(resolve_shader_writer_channel_bound(None), 256);
+    assert_eq!(resolve_shader_writer_channel_bound(Some(0)), 256);
+}
+
+fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> SettingsKeyInputs<'a> {
+    SettingsKeyInputs {
+        loop_limit: xiaohu_shader::emit::DEFAULT_LOOP_LIMIT,
+        view_heap_limit: 1_000_000,
+        view_title_limit: 500_000,
+        host_uses_wave32: true,
+        host_float_bits: 0,
+        nvidia_user_zero: true,
+        hw_rt: false,
+        hw_rt_lift: true,
+        hwrt_min_t: true,
+        bvh_miss: true,
+        amd_heap_index_split: false,
+        amd_heap_first_lane: false,
+        amd_coherent_views: false,
+        amd_bvh_fences: false,
+        amd_wave32_fallback: false,
+        amd_wave32_lane_mask: true,
+        amd_loop_exit: false,
+        amd_join_edges: false,
+        shader_cfg_simplify: true,
+        shader_float_bitcast_opt: true,
+        defer_pixel_discards: false,
+        amd_no_live_quads: None,
+        intel_forms: 0,
+        table_atomics_scope: None,
+        shader_opt: 255,
+        loop_report: false,
+        mesh_edge_flags: false,
+        ps_keep_waterfall_enabled: false,
+        extra_shader_fixes: false,
+        sampler_sec_bias: None,
+        extra_switches,
+    }
+}
+
+#[test]
+fn collect_extra_switches_omits_unset_and_normalized_switches() {
+    let names = [
+        "XIAOHU_SHADER_LOOP_LIMIT",
+        "XIAOHU_SHADER_OPT",
+        "XIAOHU_LOOP_REPORT",
+        "XIAOHU_MESH_EDGE_FLAGS",
+        "XIAOHU_DEFER_DISCARDS",
+        "XIAOHU_EXTRA_SHADER_FIXES",
+        "VICTORY_EXTRA_SHADER_FIXES",
+        "XIAOHU_NVIDIA_USER_ZERO",
+        "XIAOHU_NAN_SCRUB",
+        "XIAOHU_TESS_MESH_FIX",
+    ];
+    let got = collect_extra_switches(&names, |name| match name {
+        "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
+        "XIAOHU_MESH_EDGE_FLAGS" => Some(OsString::from("1")),
+        "XIAOHU_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
+        "VICTORY_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
+        "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
+        _ => None,
+    });
+    assert_eq!(got.len(), 1);
+    assert_eq!(got.get("XIAOHU_NAN_SCRUB").map(Vec::as_slice), Some(&[][..]));
+    assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
+    assert!(!got.contains_key("XIAOHU_SHADER_OPT"));
+    assert!(!got.contains_key("XIAOHU_MESH_EDGE_FLAGS"));
+    assert!(!got.contains_key("XIAOHU_EXTRA_SHADER_FIXES"));
+    assert!(!got.contains_key("VICTORY_EXTRA_SHADER_FIXES"));
+}
+
+#[test]
+fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() {
+    let empty = BTreeMap::new();
+    let base = base_settings(&empty);
+    let base_digest = settings_digest_from(&base);
+    let base_build = build_digest_from(&BuildKeyInputs {
+        sources_digest: [0x11u8; 32],
+        settings: base,
+    });
+    assert_ne!(base_digest, base_build);
+
+    let mut mesh = base;
+    mesh.mesh_edge_flags = true;
+    assert_ne!(settings_digest_from(&mesh), base_digest);
+
+    let mut wf = base;
+    wf.ps_keep_waterfall_enabled = true;
+    assert_ne!(settings_digest_from(&wf), base_digest);
+
+    let mut extra_fixes = base;
+    extra_fixes.extra_shader_fixes = true;
+    assert_ne!(settings_digest_from(&extra_fixes), base_digest);
+    let mut sec_title = base;
+    sec_title.sampler_sec_bias = Some("title");
+    let mut sec_upscaler = base;
+    sec_upscaler.sampler_sec_bias = Some("upscaler");
+    assert_ne!(settings_digest_from(&sec_title), base_digest);
+    assert_ne!(settings_digest_from(&sec_upscaler), base_digest);
+    assert_ne!(settings_digest_from(&sec_title), settings_digest_from(&sec_upscaler));
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: sec_title,
+        }),
+        base_build
+    );
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: sec_upscaler,
+        }),
+        base_build
+    );
+
+    let mut extra = BTreeMap::new();
+    extra.insert("XIAOHU_NAN_SCRUB", b"1".to_vec());
+    let with_extra = base_settings(&extra);
+    assert_ne!(settings_digest_from(&with_extra), base_digest);
+
+    // Length-prefixed framing distinguishes (k="AB", v="C") from (k="A", v="BC").
+    let mut split_a = BTreeMap::new();
+    split_a.insert("AB", b"C".to_vec());
+    let mut split_b = BTreeMap::new();
+    split_b.insert("A", b"BC".to_vec());
+    assert_ne!(
+        settings_digest_from(&base_settings(&split_a)),
+        settings_digest_from(&base_settings(&split_b))
+    );
+}
+
+fn dummy_host_shader(dxil: Vec<u8>) -> HostShader {
+    HostShader {
+        stage: HwStage::Cs,
+        dxil,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    }
+}
+
+#[test]
+fn cached_coalesces_concurrent_misses_and_retries_errors() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+
+    const WORKERS: usize = 8;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "xiaohu-shader-coalesce-{}-{unique}",
+        std::process::id()
+    ));
+    let cache = Cache::open(&dir).unwrap();
+    let build = [0x11u8; 32];
+    let rules = [0x22u8; 32];
+    let start = Barrier::new(WORKERS);
+    let calls = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            let (cache, start, calls) = (&cache, &start, &calls);
+            scope.spawn(move || {
+                start.wait();
+                let shader = cached(
+                    cache,
+                    "test.shader",
+                    &build,
+                    true,
+                    false,
+                    &rules,
+                    b"same-container",
+                    |c| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(dummy_host_shader(c.to_vec()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(shader.dxil, b"same-container");
+            });
+        }
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Failed translation must not poison the flight map and can be retried.
+    let attempts = AtomicUsize::new(0);
+    let err = cached(
+        &cache,
+        "test.shader",
+        &build,
+        true,
+        false,
+        &rules,
+        b"retry-container",
+        |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("transient".to_owned())
+        },
+    );
+    assert!(err.is_err());
+    let ok = cached(
+        &cache,
+        "test.shader",
+        &build,
+        true,
+        false,
+        &rules,
+        b"retry-container",
+        |c| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_host_shader(c.to_vec()))
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.dxil, b"retry-container");
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+    flush_writer();
+    let key = CacheKey::from_parts(
+        "test.shader",
+        SHADER_CACHE_VERSION,
+        &[&build[..], &[1], &[0], &rules[..], b"same-container"],
+    );
+    assert!(!shader_flights().lock().unwrap().contains_key(&cache.path_for(&key)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[path = "../../../xiaohu-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use xiaohu_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    flush_writer();
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        flush_writer();
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}

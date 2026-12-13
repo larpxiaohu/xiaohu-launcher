@@ -191,10 +191,10 @@ fn core_reaches_scoped_only_at_known_sites() {
 
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/lower.rs", "let plan = rayquery::analyze(parts);"),
-        ("emit/lower.rs", "let mut l = lower_with(parts, &fixed, rayquery::Plan::default())?;"),
-        ("emit/lower.rs", "let mut l = lower_with(parts, &fixed, rayquery::Plan::default())?;"),
+        ("emit/lower.rs", "let mut l = lower_with(parts, fixed, ieee, rayquery::Plan::default())?;"),
+        ("emit/lower.rs", "let mut l = lower_with(parts, fixed, ieee, rayquery::Plan::default())?;"),
         ("emit/lower.rs", "why: Some(rayquery::lowering_refused(&e)),"),
-        ("emit/lower.rs", "fn lower_with(parts: &Parts, fixed: &Fixed<'_>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {"),
+        ("emit/lower.rs", "plan: rayquery::Plan,"),
         ("emit/lower.rs", "plan: &rayquery::Plan,"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
@@ -214,6 +214,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
+        ("emit/lower.rs", "let empty_rq = super::rayquery::Plan::default();"),
+        ("emit/lower.rs", "let empty_rq = super::rayquery::Plan::default();"),
         ("emit/mod.rs", "let counted = counted::Counted::new(p);"),
         ("emit/mod.rs", "let alike: Option<alike::Alike> = None;"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
@@ -349,4 +351,44 @@ fn only_modules_declared_for_tests_are_left_out() {
     let sources = xiaohu_shader::sources();
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+}
+
+#[test]
+fn manifest_sources_covers_every_non_test_and_data_file_once() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let manifest = xiaohu_shader::manifest_sources();
+    let mut expected = 0;
+    let mut missing = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let listed = manifest.iter().any(|s| *s == text);
+        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" {
+            assert!(
+                !listed,
+                "{name}: auxiliary file should not be in `manifest_sources`"
+            );
+        } else {
+            expected += 1;
+            if !listed {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "sources missing from `xiaohu_shader::manifest_sources`: {missing:?}"
+    );
+    assert_eq!(
+        expected,
+        manifest.len(),
+        "`xiaohu_shader::manifest_sources` holds an entry twice"
+    );
 }

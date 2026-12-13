@@ -226,7 +226,7 @@ pub(super) mod gpu {
     use super::super::{HostShader, lower, validator};
     use super::run_on_capable_backends;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use crate::{io, ir, resource, structure};
+    use crate::{ShaderError, io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -295,14 +295,14 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, 0, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, None, 0, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -311,18 +311,26 @@ pub(super) mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, extra_uav, 0, check)
     }
 
-    fn build_cs_full(
+    // A barrier can order global memory without using LDS. Only fixtures
+    // accessing shared memory should request it in COMPUTE_PGM_RSRC2.
+    fn test_cs_io(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
+    }
+
+    /// The console program [`build_cs_full`] translates: user data in `s0..s4`, `body`, then
+    /// every lane stores `v0`. `lds_bytes` of group memory.
+    fn cs_native(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
-        emitted: bool,
         extra_uav: Option<u32>,
-        check: impl FnOnce(&lower::Lowered),
-    ) -> HostShader {
+        lds_bytes: u32,
+    ) -> NativeProgram {
+        let lds = lds_bytes.div_ceil(512) << 15;
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -364,8 +372,8 @@ pub(super) mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads,
+                rsrc2: compute.rsrc2 | lds,
+                ..compute
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -382,18 +390,46 @@ pub(super) mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads,
+                rsrc2: (compute.rsrc2 & !(0x1f << 1)) | (8 << 1) | lds, // user SGPRs s0..s7
+                ..compute
             });
         }
+        native
+    }
+
+    /// A container with no parts, for translating a program built here.
+    fn no_container() -> crate::dxbc::Container<'static> {
+        crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cs_full(
+        body: &[u32],
+        heap: bool,
+        compute: ComputeIo,
+        wave64: bool,
+        emitted: bool,
+        extra_uav: Option<u32>,
+        lds_bytes: u32,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        let native = cs_native(body, heap, compute, wave64, extra_uav, lds_bytes);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
-            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
-            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let shader =
+                super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit");
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
             }
@@ -751,6 +787,16 @@ pub(super) mod gpu {
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
+                    1 if slot == super::super::SLOT_MEMORY => {
+                        // Map guest page zero to the target UAV in slot 1, byte zero.
+                        let pages = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        pages.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                        data.cast::<[u32; 2]>().write([1, 0]);
+                        pages.Unmap(0, None);
+                        list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
+                        scratch.push(pages);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -766,6 +812,7 @@ pub(super) mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
@@ -1550,6 +1597,112 @@ pub(super) mod gpu {
         0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
+    #[test]
+    fn entry_barrier_then_scalar_join_is_not_a_loop() {
+        // The first EXECZ guards only a barrier. Its appended meeting block jumps
+        // back in storage order, not in control flow. The second guards an SGPR.
+        let words = [v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+            S_BARRIER, s_or_exec64(20), s_mov_b32(16, 129), v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20), s_cbranch_execz(1), s_mov_b32(16, 130),
+            s_or_exec64(20), vop1(1, 0, 16)];
+        let code = words.iter().copied().chain([S_ENDPGM]).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = ir::build(&code, true, 8).unwrap();
+        let mut rewritten = ir::reconverge_entry_barrier(&p).unwrap();
+        let st = structure::structure(&rewritten).unwrap();
+        let wide = lower::escaping_execz_branches(&rewritten, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!lower::unsafe_scalar_widening(&rewritten, &wide));
+        // A real back edge to the entry must still fail closed.
+        let end = rewritten.blocks.iter_mut().find(|b| b.exit == ir::Exit::End).unwrap();
+        end.exit = ir::Exit::Jump(0);
+        assert!(lower::unsafe_scalar_widening(&rewritten, &wide));
+        for wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            build_cs_with(&words, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    #[test]
+    fn non_entry_scalar_join_cannot_widen_over_a_group_barrier() {
+        // The first (scalar) branch puts the EXECZ in a non-entry block. The
+        // scalar is live at the join; only the fallthrough arm has the barrier.
+        let words = [s_mov_b32(16, 129), 0xbf06_8000, 0xbf84_0001, vop1(1, 2, 128),
+            v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 5, 16), S_ENDPGM];
+        let native = NativeProgram { stage: HwStage::Cs, wave64: true, vgprs: 8, layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { threads: [128, 1, 1], rsrc2: 1 << 15 }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        assert!(ir::reconverge_entry_barrier(&p).is_none());
+        let st = structure::structure(&p).unwrap();
+        let wide = lower::escaping_execz_branches(&p, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!wide.contains(&0));
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        for host_wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let result = super::super::emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert!(matches!(result, Err(crate::ShaderError::Unsupported { what: "a wave-wide EXECZ branch can bypass a group barrier", .. })), "host_wave32={host_wave32}: {:?}", result.err());
+        }
+    }
+
+    #[test]
+    fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
+        let body = [
+            s_mov_b32(16, 129), v_cmp_eq_v0(32), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 0, 16),
+        ];
+        // Both the original guard and the retest after the unconditional
+        // meeting must be wide. Neither is an independent scalar join now.
+        for host_wave32 in [true, false] {
+            let (_, widened) = translated(&body, 128, true, host_wave32);
+            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            if hosts.is_empty() {
+                eprintln!("EXECZ readback skipped: no D3D12 adapter supporting wave{width}");
+                continue;
+            }
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in hosts {
+                for (selected, barrier) in [0, 32, 64, 255].into_iter().flat_map(|lane| [(lane, false), (lane, true)]) {
+                    let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
+                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1 + u32::from(barrier)), s_mov_b32(16, 130)];
+                    if barrier { words.push(S_BARRIER); }
+                    words.extend([s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082]);
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} barrier {barrier} lane {lane}"); }
+                }
+                let mut body = vec![0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
+                    s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let mut compute = test_cs_io([128, 1, 1]);
+                compute.rsrc2 |= 1 << 15; // 128 LDS dwords for the cross-wave exchange
+                let shader = build_cs_full(&body, false, compute, true, true, None, 0, |_| {});
+                let result = run_words(&host, &shader, [0;4], 129).unwrap();
+                for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
+                eprintln!("EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target");
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
@@ -1689,6 +1842,430 @@ pub(super) mod gpu {
             assert_eq!(widened, 0, "{handles:?}");
             assert!(all_non_uniform(&handles), "{handles:?}");
         });
+    }
+
+    /// A loop each lane leaves on its own. It reads a dword of group memory and adds to another
+    /// one, like the slot ring of CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) at
+    /// 0x1c00-0x1c5c. The first round skips the loop's head, and a lane leaves when the dword it
+    /// read is below the one its add found.
+    fn slot_ring_loop() -> Vec<u32> {
+        let mut body = vec![
+            vop1(0x001, 5, 128), // v_mov_b32 v5, 0
+            0xBE8E_047E,         // s_mov_b64 s[14:15], exec
+            0xBE8C_047E,         // s_mov_b64 s[12:13], exec
+            0xBF82_0001,         // s_branch past the head
+            0x87FE_0C00,         // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD8D8_0014, 0x0600_0005]); // ds_read_b32 v6, v5 offset:20
+        body.extend([0xD880_0040, 0x0700_0005]); // ds_add_rtn_u32 v7, v5, v0 offset:64
+        let below = 0x7C00_0000 | 0xC1 << 17 | 7 << 9 | vgpr(6) as u32;
+        body.extend([
+            0xBF8C_C07F,             // s_waitcnt lgkmcnt(0)
+            below,                   // v_cmp_lt_u32 vcc, v6, v7
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF6,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`slot_ring_loop`] in a group of 64 lanes with 68 bytes of group memory. With `emitted`,
+    /// `emit` builds it and tries its forms. Without, it is lowered once.
+    fn slot_ring(emitted: bool) -> HostShader {
+        let body = slot_ring_loop();
+        build_cs_full(
+            &body,
+            false,
+            test_cs_io([64, 1, 1]),
+            true,
+            emitted,
+            None,
+            68,
+            |_| {},
+        )
+    }
+
+    /// [`slot_ring_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once
+    /// as two host waves, the loop keeps a barrier for each access inside it. `emit` takes the
+    /// program as lane pairs instead, so the group is one host wave and makes no LDS meeting.
+    #[test]
+    fn group_memory_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        let split = slot_ring(false);
+        let kept = lower::take_loop_barriers();
+        let paired = slot_ring(true);
+        lower::TEST_HOST_WAVE32.set(was);
+        let meetings = split.lds_meetings;
+        assert!(kept, "split meetings {meetings:?}");
+        assert!(meetings[0] > 0, "split meetings {meetings:?}");
+        assert_eq!(paired.lds_meetings, [0, 0]);
+    }
+
+    /// Through `emit` on a host of 32-lane waves, lane pairs are taken only for the shape above:
+    /// a group of one console wave whose group memory accesses are in no loop each lane leaves
+    /// on its own keeps the form of two host waves, which meet at its group memory accesses.
+    #[test]
+    fn group_memory_outside_such_a_loop_keeps_two_host_waves() {
+        let straight = [
+            0xD765_0005,
+            126 | 128 << 9, // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+            0xD766_0005,
+            127 | 261 << 9, // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+            0x340C_0A82,    // v_lshlrev_b32 v6, 2, v5
+            0xD834_0000,
+            0x0000_0506, // ds_write_b32 v6, v5
+            0xD8D8_0000,
+            0x0900_0006, // ds_read_b32 v9, v6
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shader = build_cs_full(
+            &straight,
+            false,
+            test_cs_io([64, 1, 1]),
+            true,
+            true,
+            None,
+            256,
+            |_| {},
+        );
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(
+            shader.lds_meetings[0] > 0,
+            "meetings {:?}",
+            shader.lds_meetings
+        );
+    }
+
+    /// A loop each lane leaves on its own whose test counts the lanes still going around below
+    /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
+    /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.
+    fn rank_loop() -> Vec<u32> {
+        let mut body = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // head: s_and_b64 exec, s[0:1], s[12:13]
+        ];
+        body.extend([0xD765_0008, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+        body.extend([0xD766_0008, 127 | 264 << 9]); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+        let first = 0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128;
+        body.extend([
+            first,                   // v_cmp_eq_u32 vcc, 0, v8
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF7,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        body
+    }
+
+    /// [`rank_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once as
+    /// two host waves, the halves exchange their lane masks in the loop's test behind a group
+    /// barrier. `emit` takes the program as lane pairs instead.
+    #[test]
+    fn a_lane_count_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let body = rank_loop();
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            false,
+            None,
+            0,
+            |l| assert_eq!(l.wave_size, Some(32)),
+        );
+        let kept = lower::take_loop_barriers();
+        let emitted = build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            true,
+            None,
+            0,
+            |_| {},
+        );
+        lower::TEST_HOST_WAVE32.set(was);
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave, _) =
+            super::super::lane_pairs(&no_container(), &native, &p, None, None).expect("lane pairs");
+        assert!(kept);
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    /// [`rank_loop`] as above, with its lane pairs refused. The form `emit` chose runs the
+    /// console wave as two host waves that meet in the loop's test, which can hang the GPU, so
+    /// the program is refused, and the error names the program and both causes. Each refusal
+    /// is given as the lowering returns it: the one `pair_lanes` gives a write to memory other
+    /// than the group's (`OTHER_MEMORY` in `bitcode/pairs.rs`), and resource tracking's of a
+    /// per-lane descriptor written where some lanes may keep the old one. The controls: the
+    /// same form with the pairing that succeeds gives the paired form, a paired form of 64-lane
+    /// waves is refused too, and without a pairing (no loop barriers kept) the chosen form is
+    /// kept. On a 64-lane host's retry with the forms for 32 lanes, a pairing that succeeds
+    /// gives the paired form, and one that is refused, or asks for 64-lane waves, gives the
+    /// chosen form. The test gives the forms to [`super::super::paired_or_refused`] rather than
+    /// building programs `emit` refuses for each reason.
+    #[test]
+    fn a_loop_barrier_form_whose_lane_pairs_are_refused_is_refused() {
+        const OTHER_MEMORY: &str = "lane pairs: a write to memory other than the thread group's";
+        const PER_LANE_DESCRIPTOR: &str =
+            "a per-lane descriptor written where some lanes may keep the old one";
+        let body = rank_loop();
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        let split = build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            false,
+            None,
+            0,
+            |_| {},
+        );
+        let kept = lower::take_loop_barriers();
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(kept, "the split form keeps a group barrier in the loop");
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let paired = super::super::lane_pairs(&no_container(), &native, &p, None, None)
+            .map(|(shader, wave, _)| (shader, wave));
+        let hash = 0x0123_4567_89ab_cdef;
+        let refusal = ShaderError::Unsupported {
+            offset: 0,
+            what: OTHER_MEMORY,
+        };
+
+        let descriptor = ShaderError::Unsupported {
+            offset: 0,
+            what: PER_LANE_DESCRIPTOR,
+        };
+        let split_chosen = (split.clone(), Some(32));
+        for (refusal, reason) in [(refusal, OTHER_MEMORY), (descriptor, PER_LANE_DESCRIPTOR)] {
+            let got = super::super::paired_or_refused(
+                Ok(split_chosen.clone()),
+                Some(Err(refusal)),
+                hash,
+                true,
+            );
+            let Err(ShaderError::Unsupported { what, .. }) = &got else {
+                panic!(
+                    "{reason}: expected a refusal, got {:?}",
+                    got.map(|(s, _)| (s.dxil.len(), s.lds_meetings))
+                );
+            };
+            for cause in [
+                "0123456789abcdef",
+                "a loop each lane leaves on its own",
+                "32-lane",
+                reason,
+            ] {
+                assert!(what.contains(cause), "{cause:?} not in {what:?}");
+            }
+        }
+
+        let (pairs, wave) = paired.expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        let paired = Some(Ok((pairs.clone(), wave)));
+        let got = super::super::paired_or_refused(Ok(split_chosen.clone()), paired, hash, true);
+        assert_eq!(got.map(|(s, _)| s.dxil), Ok(pairs.dxil.clone()));
+        let wide = Some(Ok((pairs.clone(), Some(64))));
+        let got = super::super::paired_or_refused(Ok(split_chosen.clone()), wide, hash, true);
+        assert!(
+            matches!(&got, Err(ShaderError::Unsupported { what, .. }) if what.contains("64-lane waves")),
+            "a paired form of 64-lane waves: {:?}",
+            got.map(|(s, _)| s.dxil.len())
+        );
+        let kept_form = super::super::paired_or_refused(Ok(split_chosen.clone()), None, hash, true);
+        assert_eq!(kept_form, Ok(split_chosen.clone()));
+
+        // A 64-lane host's retry with the forms for 32 lanes keeps a pairing that succeeded, and
+        // falls back to the chosen form where the pairing is refused or asks for 64-lane waves;
+        // the 32-lane host's refusals above are its own.
+        let retry = |paired| {
+            super::super::paired_or_refused(Ok(split_chosen.clone()), Some(paired), hash, false)
+        };
+        let refused = ShaderError::Unsupported {
+            offset: 0,
+            what: OTHER_MEMORY,
+        };
+        assert_eq!(
+            retry(Ok((pairs.clone(), Some(32)))).map(|(s, _)| s.dxil),
+            Ok(pairs.dxil.clone()),
+            "a successful pairing gives the paired form"
+        );
+        assert_eq!(retry(Err(refused)), Ok(split_chosen.clone()), "a refused pairing");
+        let wide = (split.clone(), Some(64));
+        assert_eq!(
+            retry(Ok(wide)),
+            Ok(split_chosen.clone()),
+            "a pairing of 64-lane waves"
+        );
+    }
+
+    /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of
+    /// the loop other than its test. Lowered as two host waves, the barrier waits there while
+    /// lanes 32..63 go around 32 rounds after lanes 0..31 have left; `emit` takes the program as
+    /// lane pairs instead.
+    #[test]
+    fn a_barrier_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let mut body = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // head: s_and_b64 exec, s[0:1], s[12:13]
+            0xBF8A_0000, // s_barrier
+            0xBF82_0000, // s_branch to the next instruction (the barrier keeps a block of its own)
+        ];
+        body.extend([0xD765_0008, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+        body.extend([0xD766_0008, 127 | 264 << 9]); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+        let first = 0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128;
+        body.extend([
+            first,                   // v_cmp_eq_u32 vcc, 0, v8
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF5,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let emitted = build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            true,
+            None,
+            0,
+            |_| {},
+        );
+        lower::TEST_HOST_WAVE32.set(was);
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave, _) =
+            super::super::lane_pairs(&no_container(), &native, &p, None, None).expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
+    /// the next instruction, under the same mask, reads the dword of its peer: the lane that
+    /// `peer` leaves in `v8`, from the lane's own number in `v5`. The mask holds the lanes below
+    /// `v1`. `v1` and `v2` are the first two root constants. Then every lane leaves in `v0` the
+    /// number of lanes that did not read their peer's number plus `v2`.
+    fn peer_exchange(peer: &[u32]) -> Vec<u32> {
+        let mut body = Vec::new();
+        body.extend([0xD765_0005, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+        body.extend([0xD766_0005, 127 | 261 << 9]); // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+        let in_mask = 0x7C00_0000 | 0xC1 << 17 | 1 << 9 | vgpr(5) as u32;
+        let wrong = 0x7C00_0000 | 0xC5 << 17 | 10 << 9 | vgpr(9) as u32;
+        body.extend([
+            0x340C_0A82, // v_lshlrev_b32 v6, 2, v5
+            0x4A0E_0B02, // v_add_nc_u32 v7, v2, v5
+        ]);
+        body.extend_from_slice(peer);
+        body.extend([
+            0x4A14_1102,              // v_add_nc_u32 v10, v2, v8
+            0x3410_1082,              // v_lshlrev_b32 v8, 2, v8
+            in_mask,                  // v_cmp_lt_u32 vcc, v5, v1
+            s_and_saveexec_vcc64(12), // s_and_saveexec_b64 s[12:13], vcc
+        ]);
+        body.extend([0xD834_0000, 0x0000_0706]); // ds_write_b32 v6, v7
+        body.extend([0xD8D8_0000, 0x0900_0008]); // ds_read_b32 v9, v8
+        body.extend([
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0xBEFE_040C,              // s_mov_b64 exec, s[12:13]
+            wrong,                    // v_cmp_ne_u32 vcc, v9, v10
+            0xBE90_106A,              // s_bcnt1_i32_b64 s16, vcc
+            vop1(0x001, 0, sgpr(16)), // v_mov_b32 v0, s16
+        ]);
+        body
+    }
+
+    /// Whether `host` runs waves of `lanes` lanes (between its `WaveLaneCountMin` and
+    /// `WaveLaneCountMax`).
+    fn takes_waves_of(host: &Host, lanes: u32) -> bool {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a plain feature query with a valid out pointer.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o).cast(),
+                size_of_val(&o) as u32,
+            )
+        };
+        asked.is_ok() && (o.WaveLaneCountMin..=o.WaveLaneCountMax).contains(&lanes)
+    }
+
+    /// [`peer_exchange`] with `peer` in a group of one console wave, as lane pairs, run with
+    /// every lane in the mask on the devices that run waves of 32. A host thread holds console
+    /// lanes `n` and `n + 32`, and the mask guards the write and the read each on its own, once
+    /// per lane of the pair. Every write must land before any lane reads, and each lane that
+    /// read too early counts. The second dispatch writes other values, so a read of what the
+    /// first one left in group memory counts too.
+    fn exchange_on_waves_of_32(peer: &[u32]) {
+        let body = peer_exchange(peer);
+        let native = cs_native(&body, false, test_cs_io([64, 1, 1]), true, None, 256);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave, _) =
+            super::super::lane_pairs(&no_container(), &native, &p, None, None).expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = paired.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // (a device that runs no waves of 32 cannot take the paired form: skipped)
+        let open = |warp| {
+            let host = device(warp)?;
+            if takes_waves_of(&host, 32) {
+                Ok(host)
+            } else {
+                Err("it runs no waves of 32".to_owned())
+            }
+        };
+        run_on_capable_backends(open, |label, host| {
+            let got = run(host, &paired, &[[64, 1000, 0, 0], [64, 2000, 0, 0]], None)?;
+            assert_eq!(
+                got,
+                [0, 0],
+                "{label}: lanes that did not read their peer's write"
+            );
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The peer is lane `n ^ 32`, in the other half of the wave. It runs on the same host thread
+    /// as lane `n`, so the pair's two writes must both land before either of its reads.
+    #[test]
+    fn a_masked_group_memory_write_reaches_the_other_half_before_the_next_read() {
+        exchange_on_waves_of_32(&[0x3A10_0AA0]); // v_xor_b32 v8, 32, v5
+    }
+
+    /// The peer is lane `(n + 1) & 63`, which always runs on another host thread. The paired form
+    /// has no barrier between the write and the read, as the console has none in a group of one
+    /// wave, so the other thread's write must reach group memory while the host wave runs as one.
+    #[test]
+    fn a_masked_group_memory_write_reaches_a_lane_on_another_host_thread_before_the_next_read() {
+        exchange_on_waves_of_32(&[
+            0x4A10_0A81, // v_add_nc_u32 v8, 1, v5
+            0x3610_10BF, // v_and_b32 v8, 63, v8
+        ]);
     }
 
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
@@ -1836,6 +2413,1312 @@ pub(super) mod gpu {
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 1, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// VOP3 `op dst, src0, src1, src2`.
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            src0 as u32 & 0x1FF | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
+
+    /// A scalar `s_cbranch_scc0` on a uniform root constant, `v_readfirstlane_b32`, or
+    /// `v_readlane_b32` with a uniform lane selector inside an outer per-lane skip resolves to
+    /// one wave-wide descriptor at its join without widening the outer skip or marking the
+    /// handle non-uniform (across one-wave compute, multi-wave compute, and mesh).
+    #[test]
+    fn a_scalar_branch_inside_an_outer_per_lane_skip_stays_uniform_without_widening() {
+        let mut cs_body = Vec::new();
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        cs_body.push(s_or_exec(20));
+
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&cs_body, threads, false, true);
+            assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+        }
+
+        let mut ms_body = Vec::new();
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s8, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend_from_slice(&buffer_store_dword(0, 16, 4));
+        ms_body.push(s_or_exec(20));
+        let ms_handles = mesh_handles_of(&ms_body);
+        assert!(all_uniform(&ms_handles), "{ms_handles:?}");
+
+        // Also test a `v_readfirstlane_b32` scalar test with an unrelated inner per-lane skip
+        // inside the taken arm before the descriptor join.
+        let mut rf_body = Vec::new();
+        rf_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rf_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(12),
+            // v_readfirstlane_b32 s16, v0; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +7
+            0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(0)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 7,
+            // inner unrelated per-lane skip that rejoins before the outer scalar join
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(1),
+            vop1(0x001, 2, 129),
+            s_or_exec(21),
+        ]);
+        rf_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rf_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        rf_body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&rf_body, threads, false, true);
+            assert_eq!(widened, 0, "readfirstlane {threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "readfirstlane {threads} threads: {handles:?}");
+        }
+
+        // Also test `v_readlane_b32` with a constant (uniform) lane selector in compute.
+        let mut rl_body = Vec::new();
+        rl_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rl_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(8),
+        ]);
+        // v_readlane_b32 s16, v0, 0
+        rl_body.extend_from_slice(&vop3(0x360, 16, vgpr(0), 128, 0));
+        rl_body.extend([
+            // s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        rl_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rl_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        rl_body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&rl_body, threads, false, true);
+            assert_eq!(widened, 0, "readlane {threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "readlane {threads} threads: {handles:?}");
+        }
+    }
+
+    /// Soundness guard: if an `s_cbranch_scc0` inside an outer per-lane skip tests an SGPR that
+    /// escaped from an earlier per-lane skip (`s16`), lanes can disagree on SCC at that branch,
+    /// so its descriptor join must NOT be treated as wave-uniform.
+    #[test]
+    fn a_branch_on_an_escaping_per_lane_scalar_is_not_mistaken_for_a_uniform_join() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend([
+            s_mov_b32(16, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(1),
+            s_mov_b32(16, 129),
+            s_or_exec(20),
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        body.push(s_or_exec(21));
+
+        let (handles_1w, widened_1w) = translated(&body, 32, false, true);
+        assert!(widened_1w >= 1, "expected widening on 1-wave CS: {handles_1w:?}");
+        assert!(all_uniform(&handles_1w), "{handles_1w:?}");
+
+        let (handles_4w, widened_4w) = translated(&body, 128, false, true);
+        assert_eq!(widened_4w, 0, "{handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "expected non-uniform handle on multi-wave CS: {handles_4w:?}"
+        );
+    }
+
+    /// Several independent per-lane descriptor joins in one compute shader gather all split-join
+    /// predecessors in a single lowering scan and widen together in one `widen` iteration.
+    #[test]
+    fn multiple_sequential_per_lane_descriptor_joins_widen_in_a_single_pass() {
+        let mut body = Vec::new();
+        for k in 0..4u32 {
+            body.extend([v_cmp_eq_v0(k), s_and_saveexec_vcc(20), s_cbranch_execz(2)]);
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec(20));
+            body.extend_from_slice(&buffer_store_dword(0, 8, (4 * (k + 1)) as u16));
+        }
+        super::super::WIDEN_PASSES.set(0);
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 4, "{handles:?}");
+        assert_eq!(super::super::WIDEN_PASSES.get(), 1, "expected 1 widened pass");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// A one-wave compute program that both joins a descriptor across a per-lane skip and needs
+    /// `threading::constant_edges` to separate an unsupported SGPR on a mutually exclusive path
+    /// widens cleanly on the threaded form without falling back to non-uniform handles.
+    #[test]
+    fn a_per_lane_descriptor_join_widens_cleanly_after_constant_edge_threading() {
+        let mut body = per_lane_skip();
+        body.extend([
+            // v6 = 0; v7 = 0
+            vop1(0x001, 6, 128),
+            vop1(0x001, 7, 128),
+            // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+            // taken arm: v6 = 1; v7 = s30 (unsupported hardware SGPR unless threaded away)
+            vop1(0x001, 6, 129),
+            vop1(0x001, 7, sgpr(30)),
+            // join: if (v6 == 0) v0 = v7
+            0x7C00_0000 | 0xC2 << 17 | 6 << 9 | 128,
+            s_and_saveexec_vcc(22),
+            s_cbranch_execz(1),
+            vop1(0x001, 0, vgpr(7)),
+            s_or_exec(22),
+        ]);
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 1, "{handles:?}");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// Negative control (bug 1): lane-mask reads (`vcc_lo` ballot mask and `exec_lo`) must fail
+    /// closed as non-uniform in `UniformJoins` rather than proving an inner scalar join uniform.
+    #[test]
+    fn a_lane_mask_read_branch_is_not_treated_as_a_uniform_join() {
+        // Case A: ballot-popcount on `vcc_lo` inside an outer per-lane skip.
+        let mut vcc_body = Vec::new();
+        vcc_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        vcc_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(8),
+            v_cmp_eq_v0(0),
+            // s_bcnt1_i32_b32 s16, vcc_lo; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBE80_0000 | 16 << 16 | 0x0F << 8 | VCC_LO,
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        vcc_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        vcc_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        vcc_body.push(s_or_exec(20));
+
+        // Case B: direct `exec_lo` popcount inside an outer per-lane skip.
+        let mut exec_body = Vec::new();
+        exec_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        exec_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(7),
+            // s_bcnt1_i32_b32 s16, exec_lo; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBE80_0000 | 16 << 16 | 0x0F << 8 | EXEC_LO,
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        exec_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        exec_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        exec_body.push(s_or_exec(20));
+
+        for (label, body) in [("vcc_lo", &vcc_body), ("exec_lo", &exec_body)] {
+            let (handles_4w, widened_4w) = translated(body, 128, false, true);
+            assert_eq!(widened_4w, 0, "{label} 128t: {handles_4w:?}");
+            assert!(
+                handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+                "{label} 128t: lane-mask read must fail closed as non-uniform: {handles_4w:?}"
+            );
+
+            let (handles_1w, widened_1w) = translated(body, 32, false, true);
+            assert!(
+                widened_1w >= 1,
+                "{label} 32t: lane-mask read must not bypass widening: {handles_1w:?}"
+            );
+        }
+    }
+
+    /// A minimal pixel shader (wave32) with root constants `s0..s3`, table UAV at `s4`,
+    /// per-lane `v0` from `v_mbcnt_lo_u32_b32`, initial descriptor in `s[8:11]`, running `body`
+    /// and exporting `mrt0`. Returns the heap handles emitted.
+    fn pixel_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // v_mbcnt_lo_u32_b32 v0, -1, 0 (per-lane value, not in `vgpr_uniform`)
+        words.extend([0xD765_0000, 193 | 128 << 9]);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0xF800_180F, 0x0000_0000, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                rsrc2: 0,
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        assert_eq!(shader.stage, HwStage::Ps);
+        assert_eq!(super::super::WIDENED.get(), 0, "a pixel program is not widened");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        handles
+    }
+
+    /// Negative controls (bug 2): in a pixel shader, BOTH `v_readfirstlane_b32` and
+    /// `v_readlane_b32` on a per-lane VGPR (`v0`) must fail closed due to helper-lane divergence,
+    /// and `v_readlane_b32` with a non-uniform lane selector must fail closed in compute too.
+    #[test]
+    fn pixel_shader_readfirstlane_and_readlane_on_per_lane_vgpr_are_not_uniform_joins() {
+        // PS control: uniform root constant `s0` inside an outer per-lane skip stays uniform.
+        let mut ps_uniform = Vec::new();
+        ps_uniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_uniform.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_uniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_uniform.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_uniform.push(s_or_exec(20));
+        let ctrl = pixel_handles_of(&ps_uniform);
+        assert!(all_uniform(&ctrl), "PS uniform root-constant control: {ctrl:?}");
+
+        // PS negative control A: `v_readfirstlane_b32 s16, v0` on per-lane `v0`.
+        let mut ps_rf = Vec::new();
+        ps_rf.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rf.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(7),
+            // v_readfirstlane_b32 s16, v0; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(0)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_rf.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rf.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_rf.push(s_or_exec(20));
+        let rf_handles = pixel_handles_of(&ps_rf);
+        assert!(
+            rf_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "PS v_readfirstlane_b32 on per-lane VGPR must fail closed: {rf_handles:?}"
+        );
+
+        // PS negative control B: `v_readlane_b32 s16, v0, s0` on per-lane `v0` with wave-uniform
+        // dynamic lane selector `s0` (lowers to `WaveReadLaneAt` in PS; helper lanes can diverge).
+        let mut ps_rl = Vec::new();
+        ps_rl.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rl.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(8),
+        ]);
+        ps_rl.extend_from_slice(&vop3(0x360, 16, vgpr(0), sgpr(0), 0));
+        ps_rl.extend([
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_rl.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rl.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_rl.push(s_or_exec(20));
+        let rl_handles = pixel_handles_of(&ps_rl);
+        assert!(
+            rl_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "PS v_readlane_b32 on per-lane VGPR must fail closed: {rl_handles:?}"
+        );
+
+        // CS negative control C: `v_readlane_b32 s16, v0, s17` with non-uniform escaping `s17`.
+        let mut cs_rl_nonuniform = Vec::new();
+        cs_rl_nonuniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_rl_nonuniform.extend([
+            s_mov_b32(17, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(1),
+            s_mov_b32(17, 129),
+            s_or_exec(20),
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(8),
+        ]);
+        cs_rl_nonuniform.extend_from_slice(&vop3(0x360, 16, vgpr(0), sgpr(17), 0));
+        cs_rl_nonuniform.extend([
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        cs_rl_nonuniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_rl_nonuniform.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        cs_rl_nonuniform.push(s_or_exec(21));
+        let (handles_4w, widened_4w) = translated(&cs_rl_nonuniform, 128, false, true);
+        assert_eq!(widened_4w, 0, "{handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "CS v_readlane_b32 with non-uniform lane selector must fail closed: {handles_4w:?}"
+        );
+    }
+
+    /// Negative controls (bug 4): `UniformJoins` must be disabled for wave64-on-wave32,
+    /// `LOCAL_WAVES`, and `LANE_PAIRS` forms (matching the `split_join` comment 100%).
+    #[test]
+    fn wave64_on_wave32_local_waves_and_lane_pairs_disable_uniform_joins() {
+        // Wave64 uniform-join body.
+        let mut body64 = Vec::new();
+        body64.extend_from_slice(&s_load_dwordx4(12, 4));
+        body64.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        body64.extend_from_slice(&s_load_dwordx4(12, 4));
+        body64.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        body64.push(s_or_exec64(20));
+
+        // Control: wave64 on wave64 host keeps the join uniform with 0 widening.
+        for threads in [64, 128] {
+            let (handles, widened) = translated(&body64, threads, true, false);
+            assert_eq!(widened, 0, "w64/w64 {threads}t: {handles:?}");
+            assert!(all_uniform(&handles), "w64/w64 {threads}t: {handles:?}");
+        }
+        // Negative control: wave64 on wave32 host excludes `UniformJoins` -> non-uniform.
+        for threads in [64, 128] {
+            let (handles, widened) = translated(&body64, threads, true, true);
+            assert_eq!(widened, 0, "w64/w32 {threads}t: {handles:?}");
+            assert!(
+                handles.iter().any(|&(_, nonuniform)| nonuniform),
+                "w64/w32 {threads}t must disable UniformJoins: {handles:?}"
+            );
+        }
+
+        // Wave32 uniform-join body under `with_local_waves` and `with_lane_pairs`.
+        let mut body32 = Vec::new();
+        body32.extend_from_slice(&s_load_dwordx4(12, 4));
+        body32.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        body32.extend_from_slice(&s_load_dwordx4(12, 4));
+        body32.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        body32.push(s_or_exec(20));
+
+        let (local_handles, local_widened) =
+            lower::with_local_waves(|| translated(&body32, 32, false, true));
+        assert_eq!(local_widened, 0, "local_waves: {local_handles:?}");
+        assert!(
+            local_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "with_local_waves must disable UniformJoins: {local_handles:?}"
+        );
+
+        // Lane-pairs control: wave64 on wave64 host (`wave64 && host_uses_wave32()` is false, so
+        // ONLY `LANE_PAIRS` disables `UniformJoins`), with `v_mbcnt_lo` so `wave_size == Some(64)`.
+        let mut body64_pairs = vec![0xD765_0005, 193 | 128 << 9];
+        body64_pairs.extend_from_slice(&body64);
+        let (pair_ctrl_handles, pair_ctrl_widened) = translated(&body64_pairs, 64, true, false);
+        assert_eq!(pair_ctrl_widened, 0, "lane_pairs control: {pair_ctrl_handles:?}");
+        assert!(all_uniform(&pair_ctrl_handles), "lane_pairs control: {pair_ctrl_handles:?}");
+
+        let (pair_handles, pair_widened) =
+            lower::with_lane_pairs(|| translated(&body64_pairs, 64, true, false));
+        assert_eq!(pair_widened, 0, "lane_pairs: {pair_handles:?}");
+        assert!(
+            pair_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "with_lane_pairs must disable UniformJoins: {pair_handles:?}"
+        );
+    }
+
+    /// Negative controls: a barrier inside a per-lane skip in multi-wave compute and a
+    /// waterfall-loop descriptor load inside a per-lane/uniform region must stay non-uniform.
+    #[test]
+    fn barrier_and_waterfall_inside_per_lane_region_are_not_uniform_joins() {
+        // Barrier negative control: outer per-lane skip + inner per-lane skip holding `s_barrier`
+        // + descriptor load in 128-thread (4-wave) compute.
+        let mut barrier_body = Vec::new();
+        barrier_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        barrier_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(9),
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(3),
+        ]);
+        barrier_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        barrier_body.extend([S_BARRIER, s_or_exec(21)]);
+        barrier_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        barrier_body.push(s_or_exec(20));
+        for host_wave32 in [true, false] {
+            let (handles, widened) = translated(&barrier_body, 128, false, host_wave32);
+            assert_eq!(widened, 0, "barrier host32={host_wave32}: {handles:?}");
+            assert!(
+                handles.iter().any(|&(_, nonuniform)| nonuniform),
+                "barrier host32={host_wave32} must stay non-uniform: {handles:?}"
+            );
+        }
+
+        // Waterfall negative control: outer per-lane skip + inner uniform branch whose arm
+        // runs a single-block waterfall loop (`v_readfirstlane_b32`, `v_cmp_eq_u32`,
+        // `s_and_saveexec_b32`, `s_load_dwordx4`, `buffer_store_dword`, `s_xor_b32`,
+        // `s_cbranch_execnz`) indexing the table per lane (`v5 = v0 << 5`).
+        let mut wf_body = Vec::new();
+        wf_body.extend([
+            // v5 = v0 << 5 (v_lshlrev_b32 v5, 5, v0)
+            0x1A << 25 | 5 << 17 | (128 + 5),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(14),
+            // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +11
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 11,
+            // s_mov_b32 s22, exec_lo
+            s_mov_b32(22, EXEC_LO as u8),
+            // waterfall loop block (9 dwords):
+            // 0: v_readfirstlane_b32 s17, v5
+            0x7E00_0000 | 17 << 17 | 0x02 << 9 | u32::from(vgpr(5)),
+            // 1: v_cmp_eq_u32 vcc_lo, s17, v5
+            0x7C00_0000 | 0xC2 << 17 | 5 << 9 | 17,
+            // 2: s_and_saveexec_b32 s23, vcc_lo
+            s_and_saveexec_vcc(23),
+        ]);
+        // 3..5: s_load_dwordx4 s[12:15], s[4:5], s17
+        wf_body.extend_from_slice(&s_load_dwordx4_at(12, 4, 17));
+        // 5..7: buffer_store_dword v0, 0, s[12:15], 0 offset:4
+        wf_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        wf_body.extend([
+            // 7: s_xor_b32 exec_lo, exec_lo, s23
+            0x8000_0000 | 0x12 << 23 | EXEC_LO << 16 | 23 << 8 | EXEC_LO,
+            // 8: s_cbranch_execnz -9 (back to v_readfirstlane_b32)
+            0xBF80_0000 | 9 << 16 | ((-9i16) as u16 as u32),
+            // restore exec_lo from s22
+            s_mov_b32(EXEC_LO as u8, 22),
+            // close outer skip
+            s_or_exec(20),
+        ]);
+
+        // Verify `resource::track` actually recognized the waterfall load in this shader.
+        let mut wf_words = vec![s_mov_b32(5, 0x80)];
+        wf_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            wf_words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        wf_words.extend_from_slice(&wf_body);
+        wf_words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        wf_words.push(S_ENDPGM);
+        let wf_code: Vec<u8> = wf_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let wf_p = ir::build(&wf_code, false, 8).expect("ir::build");
+        let wf_st = structure::structure(&wf_p).expect("structure");
+        let wf_layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        let wf_res = resource::track(&wf_p, &wf_layout, HwStage::Cs, Some(&wf_st)).expect("resource::track");
+        assert!(
+            !wf_res.waterfall.loads.is_empty(),
+            "test setup: expected a proved waterfall load"
+        );
+
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&wf_body, threads, false, true);
+            assert_eq!(widened, 0, "waterfall {threads}t: {handles:?}");
+            assert!(
+                handles.iter().any(|&(_, nonuniform)| nonuniform),
+                "waterfall {threads}t must emit a non-uniform handle: {handles:?}"
+            );
+        }
+    }
+
+    /// Negative control (bug 5): an internal cycle inside one arm of a dominator hammock that
+    /// does NOT touch `dom` or `join` violates the acyclic-hammock invariant and must fail closed.
+    #[test]
+    fn internal_hammock_loop_cycle_not_touching_dom_or_join_is_not_uniform() {
+        let build_body = |with_internal_cycle: bool| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend([
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc(20),
+                s_cbranch_execz(10),
+                // dom: s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +6 (to join)
+                0xBF00_0000 | 0x06 << 16 | 128 << 8,
+                0xBF80_0000 | 4 << 16 | 6,
+                // arm entry (separate from dom so the internal loop touches neither dom nor join):
+                // s_mov_b32 s16, 1
+                s_mov_b32(16, 129),
+                // internal loop L (3 dwords): s_sub_u32 s16, s16, 1; s_cmp_lg_u32 s16, 0; s_cbranch_scc1 -3
+                0x8000_0000 | 0x01 << 23 | 16 << 16 | 129 << 8 | 16,
+                0xBF00_0000 | 0x07 << 16 | 128 << 8 | 16,
+                if with_internal_cycle {
+                    // s_cbranch_scc1 -3 (back to s_sub_u32, not touching dom or join)
+                    0xBF80_0000 | 5 << 16 | ((-3i16) as u16 as u32)
+                } else {
+                    // s_nop 0 (acyclic control)
+                    0xBF80_0000
+                },
+                // post-loop load before join (2 dwords):
+            ]);
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            // join:
+            body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+            body.push(s_or_exec(20));
+            body
+        };
+
+        // Acyclic control: stays uniform with 0 widening on both 32 and 128 threads.
+        let acyclic = build_body(false);
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&acyclic, threads, false, true);
+            assert_eq!(widened, 0, "acyclic control {threads}t: {handles:?}");
+            assert!(all_uniform(&handles), "acyclic control {threads}t: {handles:?}");
+        }
+
+        // Internal cycle: must be rejected by strict 3-color DFS acyclicity check!
+        let cyclic = build_body(true);
+        let (handles_4w, widened_4w) = translated(&cyclic, 128, false, true);
+        assert_eq!(widened_4w, 0, "cyclic 128t: {handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "cyclic hammock (not touching dom/join) must fail closed on 128t: {handles_4w:?}"
+        );
+        let (handles_1w, widened_1w) = translated(&cyclic, 32, false, true);
+        assert!(
+            widened_1w >= 1,
+            "cyclic hammock (not touching dom/join) must widen on 32t instead of being proved uniform: {handles_1w:?}"
+        );
+    }
+
+    /// Negative control (bug 6): a genuine `Stop::Fail` after a deferred split-join must be
+    /// preserved with its real error and non-zero byte offset, NEVER rewritten to `LANE_MASK`
+    /// at offset `0`.
+    #[test]
+    fn genuine_stop_fail_after_deferred_split_join_is_not_rewritten_to_lane_mask() {
+        // Construct a 1-wave (32-thread) CS where:
+        // 1. `per_lane_skip()` + `buffer_store_dword` triggers `split_join` (`split_join_needed = true`).
+        // 2. A subsequent effect instruction reads an unsupported hardware SGPR (`s108` / `ttmp0`
+        //    -> `v2` -> `buffer_store_dword`), triggering a genuine `Stop::Fail` at
+        //    `expected_offset > 0` with `what == "a hardware SGPR input"`.
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&per_lane_skip());
+        words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        words.push(vop1(0x001, 2, sgpr(108)));
+        let expected_offset = words.len() * 4;
+        words.extend_from_slice(&buffer_store_dword(2, 8, 8));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+
+        // Direct `lower::lower` check:
+        lower::take_needs();
+        let lower_err = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .err()
+        .expect("expected genuine failure from lower::lower");
+        assert!(
+            !lower::take_needs().is_empty(),
+            "test setup: split_join must have recorded needs before the genuine failure"
+        );
+        match lower_err {
+            crate::ShaderError::Unsupported { offset, what } => {
+                assert_eq!(offset, expected_offset, "real failure offset must not be zeroed");
+                assert_ne!(what, lower::LANE_MASK, "real Stop::Fail must not be rewritten to LANE_MASK");
+                assert_eq!(what, "a hardware SGPR input");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // End-to-end `emit` check:
+        let emit_err = super::super::emit(&c, &native, &p, &st, &io, &res)
+            .expect_err("expected genuine failure from emit");
+        match emit_err {
+            crate::ShaderError::Unsupported { offset, what } => {
+                assert_eq!(offset, expected_offset, "emit must preserve real failure offset");
+                assert_ne!(what, lower::LANE_MASK, "emit must not rewrite Stop::Fail to LANE_MASK");
+                assert_eq!(what, "a hardware SGPR input");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    /// GPU + WARP output-equivalence test: a compute shader with an outer per-lane skip
+    /// (`v0 < 16`) and two inner wave-uniform scalar descriptor joins (`s0 == 0` -> View B,
+    /// `s0 == 1` -> stays View A) produces bit-for-bit identical output across:
+    /// 1. `UniformJoins` fast-path (`widened == 0`, uniform handles)
+    /// 2. Widened fallback (`TEST_DISABLE_UNIFORM_JOINS = true`, `widened >= 1`, uniform handles)
+    /// 3. Split-joins non-uniform fallback (`TEST_DISABLE_UNIFORM_JOINS = true` + `with_split_joins`)
+    ///
+    /// Runs on both hardware D3D12 and WARP, checking exact expected View A / View B contents.
+    #[test]
+    fn uniform_join_matches_widened_fallback_bit_for_bit_on_gpu_and_warp() {
+        let gbv = std::env::var_os("XIAOHU_TEST_GBV").is_some();
+        let body = [
+            // Copy initial View A descriptor s[8:11] -> s[12:15] (by loading View A into s[12:15])
+            // and prepare table offset s13 = 32 (View B).
+            s_mov_b32(13, 128 + 32),
+            // v1 = (v0 + 1) * 4 (byte offset for lane v0)
+            0x1A << 25 | 1 << 17 | (128 + 2),          // v_lshlrev_b32 v1, 2, v0
+            0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 4), // v_add_nc_u32 v1, 4, v1
+            // Outer per-lane skip: only lanes 0..15 enter (`v_cmp_gt_u32 vcc_lo, 16, v0`).
+            0x7C00_0000 | 0xC4 << 17 | (128 + 16),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(17),
+            // First inner uniform scalar branch: `s0 == 0` is true (root constant 0 is 0),
+            // so fallthrough loads View B (offset 32) into s[8:11].
+            0xBF00_0000 | 0x06 << 16 | 128 << 8, // s_cmp_eq_u32 s0, 0
+            0xBF80_0000 | 4 << 16 | 2,           // s_cbranch_scc0 +2
+            s_load_dwordx4_at(8, 4, 13)[0],      // s_load_dwordx4 s[8:11], s[4:5], s13 (View B)
+            s_load_dwordx4_at(8, 4, 13)[1],
+            // v2 = v0 + 17; store v2 through joined s[8:11] (View B) at byte `v1`
+            0x25 << 25 | 2 << 17 | (128 + 17), // v_add_nc_u32 v2, 17, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+            // Reload View A into s[8:11] for the second uniform join test.
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            // Second inner uniform scalar branch: `s0 == 1` is false, so branch skips loading
+            // View B and keeps View A.
+            0xBF00_0000 | 0x06 << 16 | 129 << 8, // s_cmp_eq_u32 s0, 1
+            0xBF80_0000 | 4 << 16 | 2,           // s_cbranch_scc0 +2
+            s_load_dwordx4_at(8, 4, 13)[0],      // skipped
+            s_load_dwordx4_at(8, 4, 13)[1],
+            // v3 = v0 + 49; store v3 through joined s[8:11] (View A) at byte `v1`
+            0x25 << 25 | 3 << 17 | (128 + 49), // v_add_nc_u32 v3, 49, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12, // buffer_store_dword v3, v1, s[8:11], 0 offen
+            0x80 << 24 | (8 >> 2) << 16 | 3 << 8 | 1,
+            // Rejoin outer per-lane skip.
+            s_or_exec(20),
+        ];
+
+        // 1. Uniform-join path (`widened == 0`, uniform handles).
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let uniform_shader = build_two_view_cs(&body);
+        let uniform_handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert_eq!(super::super::WIDENED.get(), 0, "uniform-join path must not widen");
+        assert!(all_uniform(&uniform_handles), "uniform-join handles: {uniform_handles:?}");
+
+        // 2. Widened-fallback path (`UniformJoins` disabled -> widens outer skip).
+        // 3. Split-joins non-uniform fallback path (`UniformJoins` disabled + `with_split_joins`).
+        // Restore `TEST_DISABLE_UNIFORM_JOINS` via a `Drop` guard so panics cannot leak it.
+        let (widened_shader, widened_handles, widened_count, split_shader, split_handles, split_widened) = {
+            struct DisableUniformJoinsGuard(bool);
+            impl Drop for DisableUniformJoinsGuard {
+                fn drop(&mut self) {
+                    lower::TEST_DISABLE_UNIFORM_JOINS.set(self.0);
+                }
+            }
+            let _guard = DisableUniformJoinsGuard(lower::TEST_DISABLE_UNIFORM_JOINS.replace(true));
+            super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            super::super::WIDENED.set(0);
+            let widened_shader = build_two_view_cs(&body);
+            let widened_handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+            let widened_count = super::super::WIDENED.get();
+
+            super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            super::super::WIDENED.set(0);
+            let split_shader = lower::with_split_joins(|| build_two_view_cs(&body));
+            let split_handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+            let split_widened = super::super::WIDENED.get();
+            (widened_shader, widened_handles, widened_count, split_shader, split_handles, split_widened)
+        };
+
+        assert!(widened_count >= 1, "widened fallback must widen: {widened_handles:?}");
+        assert!(all_uniform(&widened_handles), "widened fallback handles: {widened_handles:?}");
+        assert_eq!(split_widened, 0, "split-joins fallback must not widen");
+        assert!(
+            split_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "split-joins fallback must emit non-uniform handles: {split_handles:?}"
+        );
+
+        let mut expected = vec![0u32; 128];
+        for lane in 0..16u32 {
+            expected[(lane + 1) as usize] = lane + 49; // View A
+            expected[(64 + lane + 1) as usize] = lane + 17; // View B
+        }
+
+        let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        let mut skipped = Vec::new();
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    skipped.push(format!("{backend}: no device: {e}"));
+                    continue;
+                }
+            };
+            clear_debug_messages(&host);
+            let uniform_out = match run_two_views(&host, &uniform_shader) {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("{backend}: uniform_shader failed/refused: {e}");
+                    skipped.push(format!("{backend}: uniform: {e}"));
+                    continue;
+                }
+            };
+            let widened_out = match run_two_views(&host, &widened_shader) {
+                Ok(out) => out,
+                Err(e) => {
+                    // WARP may refuse WaveSize(32) required by widened_shader; still verify
+                    // uniform_shader vs expected and split_shader on WARP!
+                    eprintln!("{backend}: widened_shader refused (e.g. wave size on WARP): {e}");
+                    let split_out = run_two_views(&host, &split_shader)
+                        .unwrap_or_else(|se| panic!("{backend}: split_shader failed: {se}"));
+                    if uniform_out != expected {
+                        wrong.push(format!("{backend}: uniform_out != expected"));
+                    }
+                    if uniform_out != split_out {
+                        wrong.push(format!("{backend}: uniform_out != split_out"));
+                    }
+                    ran.push(backend);
+                    continue;
+                }
+            };
+            let split_out = run_two_views(&host, &split_shader)
+                .unwrap_or_else(|e| panic!("{backend}: split_shader failed: {e}"));
+            let messages = match debug_messages(&host) {
+                Ok(messages) => messages,
+                Err(e) if gbv => panic!("{backend}: XIAOHU_TEST_GBV: {e}"),
+                Err(_) => Vec::new(),
+            };
+            for (severity, m) in messages {
+                eprintln!("{backend} debug layer ({severity}): {m}");
+                if gbv && severity <= 2 {
+                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
+                }
+            }
+            ran.push(backend);
+            if uniform_out != expected {
+                wrong.push(format!("{backend}: uniform_out != expected"));
+            }
+            if uniform_out != widened_out {
+                wrong.push(format!("{backend}: uniform_out != widened_out"));
+            }
+            if uniform_out != split_out {
+                wrong.push(format!("{backend}: uniform_out != split_out"));
+            }
+        }
+        assert!(
+            !ran.is_empty(),
+            "expected at least one GPU/WARP backend to execute ({})",
+            skipped.join("; ")
+        );
+        if gbv {
+            assert!(
+                ran.contains(&"hardware"),
+                "XIAOHU_TEST_GBV: hardware backend did not run ({})",
+                skipped.join("; ")
+            );
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Regression test (Critical #1): a hammock with a side-exit cycle `B -> y -> dom`
+    /// (`y ∉ masks`, `y != join`) must be rejected by `hammock_is_uniform` even when every
+    /// branch inside `masks` is uniform, `masks` itself is acyclic, and `join` cannot reach `dom`.
+    #[test]
+    fn hammock_side_exit_cycle_back_to_dom_is_not_uniform() {
+        let build_body = |side_exit_loops_to_dom: bool| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend([
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc(20),
+                // Outer skip jumps over indices 0..11 to `s_or_exec(20)` at 11.
+                s_cbranch_execz(11),
+                // 0 (dom): s_cmp_eq_u32 s0, 0
+                0xBF00_0000 | 0x06 << 16 | 128 << 8,
+                // 1: s_cbranch_scc0 +7 (-> join at 9)
+                0xBF80_0000 | 4 << 16 | 7,
+                // 2 (B): s_cmp_eq_u32 s1, 0
+                0xBF00_0000 | 0x06 << 16 | 128 << 8 | 1,
+                // 3: s_cbranch_scc0 +3 (-> side-exit y at 7)
+                0xBF80_0000 | 4 << 16 | 3,
+            ]);
+            // 4..6 (B2): s_load_dwordx4 s[12:15], s[4:5], 0
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend([
+                // 6: s_branch +2 (-> join at 9)
+                0xBF80_0000 | 2 << 16 | 2,
+                // 7 (y): s_nop 0
+                0xBF80_0000,
+                // 8: s_branch -9 (back to dom at 0) OR s_branch +2 (forward to s_or_exec at 11)
+                if side_exit_loops_to_dom {
+                    0xBF80_0000 | 2 << 16 | ((-9i16) as u16 as u32)
+                } else {
+                    0xBF80_0000 | 2 << 16 | 2
+                },
+            ]);
+            // 9..11 (join): buffer_store_dword v0, 0, s[12:15], 0 offset:4
+            body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+            // 11: s_or_exec(20)
+            body.push(s_or_exec(20));
+            body
+        };
+
+        // Positive control: forward side exit `B -> y -> after_join` stays uniform with 0 widening.
+        let acyclic = build_body(false);
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&acyclic, threads, false, true);
+            assert_eq!(widened, 0, "acyclic side-exit {threads}t: {handles:?}");
+            assert!(all_uniform(&handles), "acyclic side-exit {threads}t: {handles:?}");
+        }
+
+        // Negative control: side-exit cycle `B -> y -> dom` must fail closed.
+        let cyclic = build_body(true);
+        let (handles_4w, widened_4w) = translated(&cyclic, 128, false, true);
+        assert_eq!(widened_4w, 0, "side-exit cycle 128t: {handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "side-exit cycle B -> y -> dom must fail closed on 128t: {handles_4w:?}"
+        );
+        let (handles_1w, widened_1w) = translated(&cyclic, 32, false, true);
+        assert!(
+            widened_1w >= 1,
+            "side-exit cycle B -> y -> dom must widen on 32t: {handles_1w:?}"
+        );
+    }
+
+    /// Regression test (High #2): in a pixel shader, copying a non-uniform SGPR (from a rejected
+    /// `v_readfirstlane_b32` or a lane-mask `s_bcnt1_i32_b32`) into a VGPR via `v_mov_b32 v2, s16`
+    /// and reading it back via `v_readfirstlane_b32 s17, v2` must NOT bypass `ps_src0_is_uniform`
+    /// and enter `wave_uniform`, while copying a genuine uniform SGPR (`s0`) stays uniform.
+    #[test]
+    fn pixel_shader_nonuniform_sgpr_copied_through_vgpr_is_not_uniform() {
+        // Positive control: uniform root constant `s0` -> `v_mov_b32 v2, s0` -> `v_readfirstlane_b32 s17, v2`.
+        let mut ps_uniform = Vec::new();
+        ps_uniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_uniform.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(8),
+            vop1(0x001, 2, sgpr(0)),
+            0x7E00_0000 | 17 << 17 | 0x02 << 9 | u32::from(vgpr(2)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 17,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_uniform.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_uniform.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_uniform.push(s_or_exec(20));
+        let ctrl = pixel_handles_of(&ps_uniform);
+        assert!(all_uniform(&ctrl), "PS uniform s0 -> v2 -> s17 control: {ctrl:?}");
+
+        // Negative control A: rejected `v_readfirstlane_b32 s16, v0` -> `v_mov_b32 v2, s16` -> `v_readfirstlane_b32 s17, v2`.
+        let mut ps_rf_bounce = Vec::new();
+        ps_rf_bounce.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rf_bounce.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(9),
+            0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(0)),
+            vop1(0x001, 2, sgpr(16)),
+            0x7E00_0000 | 17 << 17 | 0x02 << 9 | u32::from(vgpr(2)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 17,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_rf_bounce.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_rf_bounce.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_rf_bounce.push(s_or_exec(20));
+        let rf_handles = pixel_handles_of(&ps_rf_bounce);
+        assert!(
+            rf_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "PS rejected v_readfirstlane -> v_mov -> v_readfirstlane must fail closed: {rf_handles:?}"
+        );
+
+        // Negative control B: lane-mask `s_bcnt1_i32_b32 s16, vcc_lo` -> `v_mov_b32 v2, s16` -> `v_readfirstlane_b32 s17, v2`.
+        let mut ps_bcnt_bounce = Vec::new();
+        ps_bcnt_bounce.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_bcnt_bounce.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(10),
+            v_cmp_eq_v0(0),
+            0xBE80_0000 | 16 << 16 | 0x0F << 8 | VCC_LO,
+            vop1(0x001, 2, sgpr(16)),
+            0x7E00_0000 | 17 << 17 | 0x02 << 9 | u32::from(vgpr(2)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 17,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ps_bcnt_bounce.extend_from_slice(&s_load_dwordx4(12, 4));
+        ps_bcnt_bounce.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ps_bcnt_bounce.push(s_or_exec(20));
+        let bcnt_handles = pixel_handles_of(&ps_bcnt_bounce);
+        assert!(
+            bcnt_handles.iter().any(|&(_, nonuniform)| nonuniform),
+            "PS s_bcnt1(vcc_lo) -> v_mov -> v_readfirstlane must fail closed: {bcnt_handles:?}"
+        );
+    }
+
+    /// Regression test (High #3): an escaping per-lane scalar (`s16`) driving a whole-wave
+    /// `s_cbranch_scc0` around `s_mov_b32 s17, 1` must NOT let `s17_phi` enter `wave_uniform`
+    /// even though both incoming values are constants and `all_lane_blocks` marks both
+    /// predecessors `whole`.
+    #[test]
+    fn escaping_per_lane_scalar_branch_does_not_poison_whole_wave_scalar_phi() {
+        let build_body = |use_escaping_scalar: bool| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend([
+                s_mov_b32(16, 128),
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc(20),
+                s_cbranch_execz(1),
+                s_mov_b32(16, 129),
+                s_or_exec(20),
+                s_mov_b32(17, 128),
+                0xBF00_0000 | 0x06 << 16 | 128 << 8 | if use_escaping_scalar { 16 } else { 0 },
+                0xBF80_0000 | 4 << 16 | 1,
+                s_mov_b32(17, 129),
+                v_cmp_eq_v0(1),
+                s_and_saveexec_vcc(21),
+                s_cbranch_execz(6),
+                0xBF00_0000 | 0x06 << 16 | 128 << 8 | 17,
+                0xBF80_0000 | 4 << 16 | 2,
+            ]);
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+            body.push(s_or_exec(21));
+            body
+        };
+
+        // Positive control: uniform `s0` driving `s_cbranch_scc0` around `s_mov_b32 s17, 1`.
+        let uniform = build_body(false);
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&uniform, threads, false, true);
+            assert_eq!(widened, 0, "uniform scalar phi {threads}t: {handles:?}");
+            assert!(all_uniform(&handles), "uniform scalar phi {threads}t: {handles:?}");
+        }
+
+        // Negative control: escaping per-lane `s16` driving `s_cbranch_scc0` around `s_mov_b32 s17, 1`.
+        let poisoned = build_body(true);
+        let (handles_4w, widened_4w) = translated(&poisoned, 128, false, true);
+        assert_eq!(widened_4w, 0, "poisoned scalar phi 128t: {handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "escaping per-lane s16 branch must not put s17_phi into wave_uniform on 128t: {handles_4w:?}"
+        );
+        let (handles_1w, widened_1w) = translated(&poisoned, 32, false, true);
+        assert!(
+            widened_1w >= 1,
+            "escaping per-lane s16 branch must widen on 32t: {handles_1w:?}"
+        );
+    }
+
+    /// Regression test (Medium #4, end-to-end): a standalone `Source::Select { scc, .. }` inside
+    /// a per-lane skip (`!whole[at_block]`) with a non-uniform `scc` must emit a non-uniform
+    /// handle, while the same `Source::Select` with a uniform `scc` stays uniform. (Nested
+    /// `Source::Select` inside `Source::Phi` is also tested directly on `Lower::joined_alike_at`
+    /// in `lower::tests::source_select_with_nonuniform_scc_inside_phi_is_rejected_by_joined_alike_at`.)
+    #[test]
+    fn source_select_with_nonuniform_scc_inside_per_lane_skip_is_nonuniform() {
+        const fn s_cselect_b64(sdst: u8, src0: u8, src1: u8) -> u32 {
+            0x8000_0000 | 0x0B << 23 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+        }
+        let build_body = |nonuniform_scc: bool| {
+            let mut body = Vec::new();
+            body.push(s_mov_b32(23, 128 + 32));
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(&s_load_dwordx4_at(16, 4, 23));
+            body.extend([
+                s_mov_b32(22, 128),
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc(20),
+                s_cbranch_execz(1),
+                s_mov_b32(22, 129),
+                s_or_exec(20),
+                v_cmp_eq_v0(1),
+                s_and_saveexec_vcc(21),
+                s_cbranch_execz(5),
+                // Select condition inside per-lane skip (`!whole[at_block]`): non-uniform `s22` vs uniform `s1`.
+                0xBF00_0000 | 0x06 << 16 | 128 << 8 | if nonuniform_scc { 22 } else { 1 },
+                s_cselect_b64(12, 16, 12),
+                s_cselect_b64(14, 18, 14),
+            ]);
+            body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+            body.push(s_or_exec(21));
+            body
+        };
+
+        // Both descriptor loads are read as operands of `s_cselect_b64`, so `size_view_handle`
+        // emits two non-uniform size-query handles regardless; the `Source::Select` store handle
+        // itself is uniform for `s1` (2 uniform handles total) and non-uniform for `s22` (1 total).
+        let uniform = build_body(false);
+        let nonuniform = build_body(true);
+        for threads in [32, 128] {
+            let (u_handles, u_widened) = translated(&uniform, threads, false, true);
+            assert_eq!(u_widened, 0, "uniform standalone select {threads}t: {u_handles:?}");
+            let (nu_handles, nu_widened) = translated(&nonuniform, threads, false, true);
+            assert_eq!(nu_widened, 0, "nonuniform standalone select {threads}t: {nu_handles:?}");
+            let u_uniform_count = u_handles.iter().filter(|&&(_, nu)| !nu).count();
+            let nu_uniform_count = nu_handles.iter().filter(|&&(_, nu)| !nu).count();
+            assert_eq!(
+                u_uniform_count, 2,
+                "uniform standalone Source::Select must emit a uniform store handle on {threads}t: {u_handles:?}"
+            );
+            assert_eq!(
+                nu_uniform_count, 1,
+                "non-uniform standalone Source::Select must emit a non-uniform store handle on {threads}t: {nu_handles:?}"
+            );
+        }
+    }
+
+    /// Regression test (Medium #5): `SMEM` loads with `cache.glc`, loads targeting writable
+    /// `MEMORY` UAVs (`Address::param == MEMORY`), and `s_buffer_load_*` reading a `ResourceType::Uav`
+    /// must be excluded from `wave_uniform`, while non-`glc` read-only `CODE` and `ResourceType::Srv`
+    /// `SMEM` loads remain uniform.
+    #[test]
+    fn smem_glc_memory_and_uav_loads_are_excluded_from_wave_uniform() {
+        const fn s_getpc_b64(sdst: u8) -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | 0x1F << 8
+        }
+        const fn s_load_dword(dst: u8, base: u8, glc: bool) -> [u32; 2] {
+            [
+                0x3D << 26 | (glc as u32) << 16 | (dst as u32) << 6 | (base as u32 >> 1),
+                125 << 25,
+            ]
+        }
+        const fn s_buffer_load_dword(dst: u8, base: u8, glc: bool) -> [u32; 2] {
+            [
+                0x3D << 26
+                    | 0x08 << 18
+                    | (glc as u32) << 16
+                    | (dst as u32) << 6
+                    | (base as u32 >> 1),
+                125 << 25,
+            ]
+        }
+
+        let wrap_branch_on_s16 = |load_s16: &[u32]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(load_s16);
+            body.extend([
+                v_cmp_eq_v0(0),
+                s_and_saveexec_vcc(20),
+                s_cbranch_execz(6),
+                0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+                0xBF80_0000 | 4 << 16 | 2,
+            ]);
+            body.extend_from_slice(&s_load_dwordx4(12, 4));
+            body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+            body.push(s_or_exec(20));
+            body
+        };
+
+        // 1. Read-only CODE `s_load_dword` without `glc` (positive control) vs with `glc` (rejected).
+        let mut code_no_glc = vec![s_getpc_b64(24)];
+        code_no_glc.extend_from_slice(&s_load_dword(16, 24, false));
+        let body_code_ok = wrap_branch_on_s16(&code_no_glc);
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&body_code_ok, threads, false, true);
+            assert_eq!(widened, 0, "CODE s_load_dword no-glc {threads}t: {handles:?}");
+            assert!(all_uniform(&handles), "CODE s_load_dword no-glc {threads}t: {handles:?}");
+        }
+
+        let mut code_glc = vec![s_getpc_b64(24)];
+        code_glc.extend_from_slice(&s_load_dword(16, 24, true));
+        let body_code_glc = wrap_branch_on_s16(&code_glc);
+        let (glc_4w, glc_w4) = translated(&body_code_glc, 128, false, true);
+        assert_eq!(glc_w4, 0, "CODE s_load_dword glc 128t: {glc_4w:?}");
+        assert!(
+            glc_4w.iter().any(|&(_, nu)| nu),
+            "SMEM cache.glc must be excluded from wave_uniform on 128t: {glc_4w:?}"
+        );
+        let (glc_1w, glc_w1) = translated(&body_code_glc, 32, false, true);
+        assert!(glc_w1 >= 1, "SMEM cache.glc must widen on 32t: {glc_1w:?}");
+
+        // 2. Writable MEMORY UAV `s_load_dword s16, s[0:1], 0` (`s[0:1]` are root constants -> `MEMORY`).
+        let body_memory = wrap_branch_on_s16(&s_load_dword(16, 0, false));
+        let mut mem_words = vec![s_mov_b32(5, 0x80)];
+        mem_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        mem_words.extend_from_slice(&body_memory);
+        mem_words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        mem_words.push(S_ENDPGM);
+        let mem_code: Vec<u8> = mem_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mem_p = ir::build(&mem_code, false, 8).expect("ir::build");
+        let mem_st = structure::structure(&mem_p).expect("structure");
+        let mem_layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        let mem_res =
+            resource::track(&mem_p, &mem_layout, HwStage::Cs, Some(&mem_st)).expect("resource::track");
+        assert!(
+            mem_res.scalar.iter().any(|&(_, a)| a.param == crate::resource::MEMORY),
+            "test setup: expected s_load_dword targeting MEMORY"
+        );
+        let (mem_4w, mem_w4) = translated(&body_memory, 128, false, true);
+        assert_eq!(mem_w4, 0, "MEMORY s_load_dword 128t: {mem_4w:?}");
+        assert!(
+            mem_4w.iter().any(|&(_, nu)| nu),
+            "MEMORY s_load_dword must be excluded from wave_uniform on 128t: {mem_4w:?}"
+        );
+        let (mem_1w, mem_w1) = translated(&body_memory, 32, false, true);
+        assert!(mem_w1 >= 1, "MEMORY s_load_dword must widen on 32t: {mem_1w:?}");
+
+        // 3. `s_buffer_load_dword` from `ResourceType::Srv` (no-glc uniform, glc rejected) vs
+        //    `ResourceType::Uav` (rejected even without glc).
+        let run_sbuf = |kind: ResourceType, glc: bool, threads: u32| -> (Vec<(bool, bool)>, usize) {
+            let mut load = vec![s_mov_b32(23, 128 + 32)];
+            load.extend_from_slice(&s_load_dwordx4_at(24, 4, 23));
+            load.extend_from_slice(&s_buffer_load_dword(16, 24, glc));
+            let body = wrap_branch_on_s16(&load);
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&body);
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![
+                    UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                    UsedResource { kind, root: RootType::Table, table_offset_dwords: 8, lower_bound: 1, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                ],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [threads, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            super::super::WIDENED.set(0);
+            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            (super::super::shader::HEAP_HANDLES.with(|h| h.take()), super::super::WIDENED.get())
+        };
+
+        for threads in [32, 128] {
+            let (srv_h, srv_w) = run_sbuf(ResourceType::Srv, false, threads);
+            assert_eq!(srv_w, 0, "SRV s_buffer_load no-glc {threads}t: {srv_h:?}");
+            assert!(all_uniform(&srv_h), "SRV s_buffer_load no-glc {threads}t: {srv_h:?}");
+        }
+        let (srv_glc_h, srv_glc_w) = run_sbuf(ResourceType::Srv, true, 128);
+        assert_eq!(srv_glc_w, 0, "SRV s_buffer_load glc 128t: {srv_glc_h:?}");
+        assert!(
+            srv_glc_h.iter().any(|&(_, nu)| nu),
+            "SRV s_buffer_load with glc must fail closed on 128t: {srv_glc_h:?}"
+        );
+        let (uav_4w, uav_w4) = run_sbuf(ResourceType::Uav, false, 128);
+        assert_eq!(uav_w4, 0, "UAV s_buffer_load 128t: {uav_4w:?}");
+        assert!(
+            uav_4w.iter().any(|&(_, nu)| nu),
+            "UAV s_buffer_load must be excluded from wave_uniform on 128t: {uav_4w:?}"
+        );
+        let (uav_1w, uav_w1) = run_sbuf(ResourceType::Uav, false, 32);
+        assert!(uav_w1 >= 1, "UAV s_buffer_load must widen on 32t: {uav_1w:?}");
     }
 
     /// A one-group console compute program of 32 threads (wave32) with two raw buffer views in
@@ -2334,6 +4217,57 @@ pub(super) mod gpu {
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 
+    /// The console's integer dot product of four signed bytes: `acc` plus the
+    /// products of the bytes of `a` and `b`, wrapping at 32 bits.
+    fn dot4_i8_reference(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |s, i| s.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    /// `v_dot4c_i32_i8` (VOP2: the destination is the accumulator) and
+    /// `v_dot4_i32_i8` (VOP3P) add the four signed byte products of the two
+    /// sources, wrapping at 32 bits: the float form is exact here (the sum
+    /// reaches 2^16), including the halves `op_sel`/`op_sel_hi` pick.
+    #[test]
+    fn integer_dot4_adds_signed_byte_products_with_wraparound() {
+        // v_mov_b32 v0, v3; v_dot4c_i32_i8 v0, v1, v2 (VOP2 opcode 0x0D: the
+        // destination is the accumulator).
+        let dot4c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), 0x1A00_0501]);
+        // v_dot4_i32_i8 v0, v1, v2, v3 (VOP3P opcode 0x16, op_sel_hi:[1,1,1]).
+        let dot4 = build_valu_cs(&[0xCC16_4000, 0x1C0E_0501]);
+        // The same, op_sel:[0,1,0] op_sel_hi:[1,0,1]: the halves of v2 swapped.
+        let swapped = build_valu_cs(&[0xCC16_5000, 0x0C0E_0501]);
+        // The same, op_sel_hi:[1,0,1]: the low half of v2 twice.
+        let low_twice = build_valu_cs(&[0xCC16_4000, 0x0C0E_0501]);
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            // The largest sum, 4 x (-128 x -128) = 2^16, the exactness limit
+            // of the float path.
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
+            ("v_dot4c_i32_i8", &dot4c, |b| b),
+            ("v_dot4_i32_i8", &dot4, |b| b),
+            ("v_dot4_i32_i8 swapped", &swapped, |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 low twice", &low_twice, |b| b & 0xFFFF | b << 16),
+        ];
+        for (label, shader, src1) in shaders {
+            run_cases(shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_reference(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {label}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}",
+                );
+            });
+        }
+    }
+
     /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and
     /// WARP: the conversion-free lowering (`lower.rs` `f16_bits_rne`) gives the bits of its
     /// CPU model (which `rne_tests` holds to the bit path) for every f16 tie and its
@@ -2454,5 +4388,56 @@ pub(super) mod gpu {
         assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
         let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
         assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
+    }
+
+    #[test]
+    fn global_float_atomic_batch_preserves_bits_and_shrinks_cfg() {
+        // v[1:2] = page zero, v3 = initial bits, v4 = operand. Alternate
+        // min/max with one repeated address to exercise source ordering.
+        let build = |separate: bool, wave64: bool| {
+            let mut body = Vec::new();
+            for off in [4, 8, 12, 16] {
+                body.extend(buffer_store_dword(3, 8, off));
+            }
+            body.push(0xBF8A_0000); // s_barrier
+            for (op, off, src) in [(63, 4, 4), (64, 8, 4), (63, 12, 4), (64, 16, 4), (64, 12, 3)] {
+                if separate {
+                    body.push(vop1(0x001, 4, sgpr(3))); // reload v4 between operations
+                }
+                body.extend([(0x37 << 26) | (op << 18) | (2 << 14) | off, (125 << 16) | (src << 8) | 1]);
+            }
+            let mut counts = (0, 0);
+            let (shader, ops) = super::super::shader::recording(|| {
+                build_cs_full(&body, false, test_cs_io([1, 1, 1]), wave64, false, None, 0, |l| counts = l.blocks_and_phis)
+            });
+            let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
+            assert_eq!(sites, if separate { 5 } else { 1 });
+            (shader, counts)
+        };
+        // Compare raw output words to the scalar DXIL operations on the
+        // same backend, including both NaN payloads and signed-zero ties.
+        let values = [0, 0x80000000, 0x40400000, 0xc0000000, 0x7f800000,
+                      0xff800000, 1, 0x80000001, 0x7fc01234, 0xff801234];
+        let cases: Vec<_> = values.into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [0, 0, a, b]))
+            .collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for wave64 in [false, true] {
+            let (single, before) = build(true, wave64);
+            let (batch, after) = build(false, wave64);
+            assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
+
+            run_on_capable_backends(device, |label, host| {
+                let expected = run_and_read(host, &single, &cases, None, 5)?;
+                let actual = run_and_read(host, &batch, &cases, None, 5)?;
+                for ((case, a), b) in cases.iter().zip(expected.chunks_exact(5)).zip(actual.chunks_exact(5)) {
+                    assert_eq!(&a[1..], &b[1..], "{label} {case:x?}");
+                    if case[2..] == [0x40400000, 0xc0000000] {
+                        assert_eq!(&b[1..], &[case[3], case[2], case[2], case[2]]);
+                    }
+                }
+                Ok(())
+            }).unwrap();
+        }
     }
 }

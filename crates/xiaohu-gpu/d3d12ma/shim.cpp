@@ -23,8 +23,17 @@
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
 
+#include <atomic>
+#include <unordered_map>
+
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+
+struct TrackedHeap {
+    UINT64 liveCount;
+    UINT64 lastUseMs;
+    bool demoted;
+};
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
@@ -32,6 +41,58 @@ struct Heaps {
     D3D12MA::Pool* pools[3];
     UINT64 block;
     BOOL prioritizeTargets;
+    BOOL trackStreamedHeaps;
+    SRWLOCK trackedLock;
+    std::unordered_map<ID3D12Heap*, TrackedHeap> tracked;
+};
+
+// Lightweight COM wrapper around a D3D12MA::Allocation for non-target pooled
+// streamed textures when the VRAM governor is active. Removes the heap entry
+// from `heaps->tracked` BEFORE releasing `alloc`, guaranteeing any ID3D12Heap*
+// found under `trackedLock` still holds a live COM reference.
+class TrackedPiece final : public IUnknown {
+    std::atomic<ULONG> refs;
+    Heaps* heaps;
+    D3D12MA::Allocation* alloc;
+    ID3D12Heap* heap;
+
+public:
+    TrackedPiece(Heaps* h, D3D12MA::Allocation* a, ID3D12Heap* backing)
+        : refs(1), heaps(h), alloc(a), heap(backing) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown) {
+            AddRef();
+            *ppv = static_cast<IUnknown*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            AcquireSRWLockExclusive(&heaps->trackedLock);
+            auto it = heaps->tracked.find(heap);
+            if (it != heaps->tracked.end()) {
+                if (it->second.liveCount > 1) {
+                    it->second.liveCount -= 1;
+                } else {
+                    heaps->tracked.erase(it);
+                }
+            }
+            ReleaseSRWLockExclusive(&heaps->trackedLock);
+            alloc->Release();
+            delete this;
+        }
+        return r;
+    }
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -39,32 +100,39 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT xiaohu_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, BOOL prioritizeTargets, Heaps** heaps) {
+extern "C" HRESULT xiaohu_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, BOOL prioritizeTargets, BOOL trackStreamedHeaps, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    Heaps made = {};
-    made.block = block;
-    made.prioritizeTargets = prioritizeTargets;
-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
+    Heaps* made = new Heaps();
+    made->allocator = nullptr;
+    made->pools[0] = nullptr;
+    made->pools[1] = nullptr;
+    made->pools[2] = nullptr;
+    made->block = block;
+    made->prioritizeTargets = prioritizeTargets;
+    made->trackStreamedHeaps = trackStreamedHeaps;
+    InitializeSRWLock(&made->trackedLock);
+    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
         if (prioritizeTargets && i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
+        for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        if (made->allocator) made->allocator->Release();
+        delete made;
         return hr;
     }
-    *heaps = new Heaps(made);
+    *heaps = made;
     return S_OK;
 }
 
@@ -135,7 +203,27 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) {
+        ID3D12Heap* backing = piece->GetHeap();
+        if (heaps->trackStreamedHeaps && !target && info->SizeInBytes <= heaps->block && backing != nullptr) {
+            const UINT64 nowMs = GetTickCount64();
+            AcquireSRWLockExclusive(&heaps->trackedLock);
+            TrackedHeap& entry = heaps->tracked[backing];
+            entry.liveCount += 1;
+            entry.lastUseMs = nowMs;
+            ReleaseSRWLockExclusive(&heaps->trackedLock);
+            // TrackedPiece owns `piece` and releases it after removing from `tracked`.
+            TrackedPiece* wrapped = new TrackedPiece(heaps, piece, backing);
+            hr = (*texture)->SetPrivateDataInterface(PIECE, wrapped);
+            wrapped->Release();
+            if (FAILED(hr) && *texture) {
+                (*texture)->Release();
+                *texture = nullptr;
+            }
+            return hr;
+        }
+        hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -222,4 +310,44 @@ extern "C" HRESULT xiaohu_d3d12ma_pregrow(Heaps* heaps, int pool_index, int* gre
         *grew = 1;
     }
     return hr;
+}
+
+// Collects up to `cap` AddRef'd cold non-target streamed-texture heaps (idle for
+// at least `coldMs` and not yet demoted) and marks them demoted. Caller must
+// Release each returned ID3D12Heap*.
+extern "C" UINT32 xiaohu_d3d12ma_demote_cold_heaps(Heaps* heaps, UINT64 coldMs, ID3D12Heap** out, UINT32 cap) {
+    if (!heaps || !heaps->trackStreamedHeaps || !out || cap == 0) return 0;
+    const UINT64 nowMs = GetTickCount64();
+    UINT32 count = 0;
+    AcquireSRWLockExclusive(&heaps->trackedLock);
+    for (auto& kv : heaps->tracked) {
+        if (count >= cap) break;
+        TrackedHeap& info = kv.second;
+        if (info.liveCount > 0 && !info.demoted && nowMs >= info.lastUseMs && (nowMs - info.lastUseMs) >= coldMs) {
+            info.demoted = true;
+            kv.first->AddRef();
+            out[count++] = kv.first;
+        }
+    }
+    ReleaseSRWLockExclusive(&heaps->trackedLock);
+    return count;
+}
+
+// Collects up to `cap` AddRef'd previously-demoted non-target streamed-texture
+// heaps and clears their demoted flag. Caller must Release each returned ID3D12Heap*.
+extern "C" UINT32 xiaohu_d3d12ma_restore_demoted_heaps(Heaps* heaps, ID3D12Heap** out, UINT32 cap) {
+    if (!heaps || !heaps->trackStreamedHeaps || !out || cap == 0) return 0;
+    UINT32 count = 0;
+    AcquireSRWLockExclusive(&heaps->trackedLock);
+    for (auto& kv : heaps->tracked) {
+        if (count >= cap) break;
+        TrackedHeap& info = kv.second;
+        if (info.liveCount > 0 && info.demoted) {
+            info.demoted = false;
+            kv.first->AddRef();
+            out[count++] = kv.first;
+        }
+    }
+    ReleaseSRWLockExclusive(&heaps->trackedLock);
+    return count;
 }

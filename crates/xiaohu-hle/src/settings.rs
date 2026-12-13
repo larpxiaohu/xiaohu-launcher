@@ -342,6 +342,8 @@ pub(super) struct ExtraOpt {
 pub(super) fn title_case_choice(s: &str) -> String {
     match s {
         "dlss" => return "DLSS".to_owned(),
+        "dlaa" => return "DLAA".to_owned(),
+        "native" => return "Native / DLAA".to_owned(),
         "fsr" => return "FSR".to_owned(),
         "xess" => return "XeSS".to_owned(),
         "mvfg" => return "MVFG".to_owned(),
@@ -707,6 +709,8 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
         },
         "upscaler_mode" => {
             let v = match pick_text {
+                Some("native") => "dlaa",
+                Some("ultra quality") => "ultraquality",
                 Some("ultra performance") => "ultraperformance",
                 Some(t) => t,
                 None => "",
@@ -884,11 +888,22 @@ impl Opt {
         }
     }
 
+    /// The title's value as it takes effect: its own, but for the render
+    /// scale, whose own upscaler renders at two thirds whatever it holds
+    /// (`xiaohu_gpu::dlss` `own_sizes`) while it is left to the title.
+    pub(crate) fn title_in_effect(&self) -> Option<f64> {
+        if self.def.key == "scaling_mode" {
+            return self.def.choices.iter().find(|c| c.text == "2/3").map(|c| c.value);
+        }
+        self.title
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None => match self.title {
+            None if self.def.key == "scaling_mode" => "title (console default)".to_owned(),
+            None => match self.title_in_effect() {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
@@ -908,9 +923,13 @@ impl Opt {
                 };
                 format!("{default_word} ({ours_label})")
             }
+            None if self.def.key == "scaling_mode" => {
+                let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
+                format!("{title_word} ({})", xiaohu_core::i18n::text("menu.value.console_default"))
+            }
             None => {
                 let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
-                match self.title {
+                match self.title_in_effect() {
                     Some(v) => {
                         let shown = display_choice(self.def.target, &self.number(v));
                         format!("{title_word} ({shown})")
@@ -1210,6 +1229,25 @@ fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
         .map(|c| c.value)
 }
 
+fn upscaler_scale_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("dlaa") {
+        "native"
+    } else if t.eq_ignore_ascii_case("ultraquality")
+        || t.eq_ignore_ascii_case("ultra_quality")
+        || t.eq_ignore_ascii_case("ultra-quality")
+    {
+        "ultra quality"
+    } else if t.eq_ignore_ascii_case("ultraperformance")
+        || t.eq_ignore_ascii_case("ultra_performance")
+        || t.eq_ignore_ascii_case("ultra-performance")
+    {
+        "ultra performance"
+    } else {
+        t
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -1218,6 +1256,8 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
+    } else if s.target == Target::UpscalerScale {
+        upscaler_scale_alias(value)
     } else {
         value
     };
@@ -1260,9 +1300,9 @@ fn env_source_for_setting(s: &Setting) -> Source {
 }
 
 /// The environment's value for `s`, checking both `XIAOHU_*` and `VICTORY_*`.
-fn env(s: &Setting) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
     let var = s.env?;
-    env_with(s, var, &|name| std::env::var(name).ok())
+    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
 }
 
 /// [`env`] with the variable's text taken by `lookup` (a closure, so a test
@@ -1271,11 +1311,12 @@ fn env_with(
     s: &Setting,
     var: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
 ) -> Option<(String, f64)> {
     let (used_var, text) = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
-        // an invalid value logs a warning under its own variable name before
+        // an invalid value is reported under its own variable name before
         // falling through so a valid `XIAOHU_RESOLUTION` still counts.
         for name in [
             Some("XIAOHU_NATIVE_OUTPUT"),
@@ -1298,10 +1339,10 @@ fn env_with(
             if let Some(value) = output_size_value(s, trimmed) {
                 return Some((trimmed.to_owned(), value));
             }
-            tracing::warn!(
-                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{name}={trimmed:?} (accepted: {})",
                 env_values(s)
-            );
+            ));
         }
         return None;
     } else if s.target == Target::Vsync {
@@ -1342,9 +1383,10 @@ fn env_with(
         // takes it), or a part of the output's size.
         Target::UpscalerScale => {
             let t = text.trim();
+            let lookup = upscaler_scale_alias(t);
             s.choices
                 .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .find(|c| c.text.eq_ignore_ascii_case(lookup))
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
@@ -1449,10 +1491,11 @@ fn env_with(
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!(
-                "settings: {used_var}={text} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{used_var}={:?} (accepted: {})",
+                text.trim(),
                 env_values(s)
-            );
+            ));
             None
         }
     }
@@ -1502,6 +1545,39 @@ pub(super) fn apply_frame_rate_pacing(value: Option<f64>) {
     xiaohu_gpu::frame::set_menu_uncapped(mode);
 }
 
+/// Whether `scale` requests native/DLAA render resolution on the Series S
+/// profile, where the title has no room for native size (+0x2219650) and
+/// Xiaohu clamps it to quality (2/3).
+pub(super) fn is_series_s_native_clamped(scale: f64, series_s: bool) -> bool {
+    series_s && scale > 0.99
+}
+
+/// The render scale asked for, as the console profile can take it: under the
+/// Series S profile the title has no room for native size (1.0, e.g. 1080p
+/// DLAA) and stops at boot (+0x2219650), so native is clamped to quality
+/// (2/3) and logged with a note that Series X mode allows native.
+fn series_s_scale(scale: f64, series_s: bool) -> f64 {
+    if is_series_s_native_clamped(scale, series_s) {
+        tracing::warn!(
+            "upscaler: native/DLAA render size has no room under the Series S profile (+0x2219650); running as quality (2/3) instead — switch to Series X mode for native"
+        );
+        2.0 / 3.0
+    } else {
+        scale
+    }
+}
+
+/// The single warning emitted for rejected environment overrides; none if there are no rejections.
+fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
+        rejected.len(),
+        rejected.join("; ")
+    ))
+}
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -1519,7 +1595,10 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::MfgUnlocker => xiaohu_gpu::mfg::ask(value.map(|v| v >= 0.5)),
         Target::Upscaler => xiaohu_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => xiaohu_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => xiaohu_gpu::dlss::ask_scale(series_s_scale(
+            value.unwrap_or(0.5),
+            crate::console::current() == crate::console::Console::SeriesS,
+        )),
         Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -1562,6 +1641,8 @@ pub(super) fn choice_label_key(text: &str) -> Option<&'static str> {
         "ultra" => Some("menu.choice.ultra"),
         "custom" => Some("menu.choice.custom"),
         "special" => Some("menu.choice.special"),
+        "native" => Some("menu.choice.native"),
+        "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -1786,10 +1867,11 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
+    let mut rejected = Vec::new();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| {
-            let env_val = env(def);
+            let env_val = env(def, &mut rejected);
             let source = if env_val.is_some() {
                 env_source_for_setting(def)
             } else {
@@ -1807,6 +1889,9 @@ pub fn load(path: PathBuf) {
             }
         })
         .collect();
+    if let Some(warning) = invalid_environment_warning(&rejected) {
+        tracing::warn!("{}", warning);
+    }
 
     // Seed Xiaohu extension controls from defaults, then settings.ini [xiaohu],
     // then victory-settings.txt, then env (`XIAOHU_*` / `VICTORY_*`).
@@ -1823,7 +1908,6 @@ pub fn load(path: PathBuf) {
         })
         .collect();
     let mut unknown_keys: Vec<String> = Vec::new();
-
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -2428,6 +2512,15 @@ fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
     (title_value > limit).then_some(limit)
 }
 
+/// The render scale's choice of value `value` as a fraction (its text,
+/// `2/3`), if one is set.
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
@@ -2445,6 +2538,11 @@ pub unsafe fn applying(block: *mut u8) {
     for o in &mut s.opts {
         if matches!(o.def.key, "object_detail_distance" | "lod_scale") {
             lod_want(o.written());
+        }
+        if o.def.key == "scaling_mode" {
+            // The title's own upscaler renders at two thirds whatever its
+            // render scale says; one set here is made to count there.
+            xiaohu_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -2579,6 +2677,13 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "scaling_mode" {
+            // Also where the title takes no change (1/1 and the console
+            // default leave its block alike) and so runs no apply
+            // ([`applying`]): the scale is asked for here, and the frame
+            // reset follows (`xiaohu_gpu::dlss` `render_frame_begins`).
+            xiaohu_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -3704,8 +3809,34 @@ mod tests {
     use super::{
         EXTRAS, ExtraOpt, Opt, Pick, State, alt_enter_switched_state, applying,
         display_mode_fixed_by_env, env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say,
-        menu, parse, put, state,
+        menu, parse, put, render_scale, state,
     };
+
+    #[test]
+    fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        // The title's block holds 1/1, but its own upscaler renders at 2/3,
+        // and on Series X resolves at 2/3 too: not the same as picking 2/3.
+        let opt = Opt { def: scale, wanted: None, running: None, running_env: None, queued: None, title: Some(0.0), env: None, source: super::Source::Default };
+        assert_eq!(opt.text(None), "title (console default)");
+        assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
+        let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
+        let opt = Opt { def: other, wanted: None, running: None, running_env: None, queued: None, title: Some(2.0), env: None, source: super::Source::Default };
+        assert_eq!(opt.text(None), "title (2)");
+    }
+
+    #[test]
+    fn every_render_scale_choice_is_its_fraction() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        assert_eq!(render_scale(scale, None), None);
+        assert_eq!(render_scale(scale, Some(0.0)), Some((1, 1)));
+        assert_eq!(render_scale(scale, Some(1.0)), Some((1, 2)));
+        assert_eq!(render_scale(scale, Some(2.0)), Some((2, 3)));
+        for c in scale.choices {
+            let (n, d) = render_scale(scale, Some(c.value)).unwrap_or_else(|| panic!("{} is a fraction", c.text));
+            assert!(n > 0 && n <= d, "{}", c.text);
+        }
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -3895,7 +4026,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
@@ -3903,6 +4034,15 @@ mod tests {
 
     #[test]
     fn upscaler_scale_env_takes_the_choice_names() {
+        assert_eq!(scale_from_env("native"), Some(("native".to_owned(), 1.0)));
+        assert_eq!(scale_from_env("DLAA"), Some(("DLAA".to_owned(), 1.0)));
+        for alias in ["ultra quality", "ultra_quality", "ultra-quality", "ultraquality", " Ultra Quality "] {
+            assert_eq!(
+                scale_from_env(alias),
+                Some((alias.trim().to_owned(), 0.77)),
+                "{alias}"
+            );
+        }
         assert_eq!(
             scale_from_env("quality"),
             Some(("quality".to_owned(), 2.0 / 3.0))
@@ -3910,6 +4050,10 @@ mod tests {
         assert_eq!(
             scale_from_env(" Ultra Performance "),
             Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
+        );
+        assert_eq!(
+            scale_from_env("ultra-performance"),
+            Some(("ultra-performance".to_owned(), 1.0 / 3.0))
         );
         assert_eq!(scale_from_env("BALANCED"), Some(("BALANCED".to_owned(), 0.58)));
         // A number still works, in range only.
@@ -3927,7 +4071,7 @@ mod tests {
         let read = |value: &str| {
             // SAFETY: only this test reads or writes this variable.
             unsafe { std::env::set_var(VAR, value) };
-            let got = env(&s);
+            let got = env(&s, &mut Vec::new());
             // SAFETY: as above.
             unsafe { std::env::remove_var(VAR) };
             got
@@ -4044,13 +4188,19 @@ mod tests {
             ("yes", Some(1.0)),
             ("0", Some(0.0)),
             ("off", Some(0.0)),
+            (" OFF ", Some(0.0)),
             ("false", Some(0.0)),
             ("no", Some(0.0)),
+            (" yes\t", Some(1.0)),
+            ("", None),
+            ("2", None),
+            ("maybe", None),
+            ("0.5", None),
             ("bogus", None),
         ] {
             // SAFETY: only this test reads or writes `VAR`.
             unsafe { std::env::set_var(VAR, raw) };
-            let got = env(&s).map(|(_, v)| v);
+            let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
             // SAFETY: as above.
             unsafe { std::env::remove_var(VAR) };
             assert_eq!(got, want, "raw={raw:?}");
@@ -4094,6 +4244,18 @@ mod tests {
             source: super::Source::Default,
         };
         assert_eq!(opt_env_off_wins.written(), Some(0.0));
+    }
+
+    #[test]
+    fn the_antilag2_rejected_value_hint_lists_every_accepted_word() {
+        let s = SETTINGS
+            .iter()
+            .find(|s| s.key == "antilag2")
+            .expect("antilag2 setting exists");
+        let hint = super::env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {hint:?} is missing {word:?}");
+        }
     }
 
     #[test]
@@ -4193,7 +4355,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -4234,7 +4396,7 @@ mod tests {
         let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
         assert_eq!(
             env_values(by_key("upscaler_mode")),
-            "quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+            "native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
         );
         assert_eq!(
             env_values(by_key("upscaler")),
@@ -4343,12 +4505,52 @@ mod tests {
             env: Some("XIAOHU_RESOLUTION"),
             ..*def
         };
-        env_with(&s, "XIAOHU_RESOLUTION", &|name| {
-            lookup
-                .iter()
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, v)| v.map(str::to_owned))
-        })
+        env_with(
+            &s,
+            "XIAOHU_RESOLUTION",
+            &|name| lookup.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.map(str::to_owned)),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn invalid_environment_overrides_are_reported_with_rejected_and_accepted_values() {
+        let lookup = |name: &str| {
+            Some(match name {
+                "XIAOHU_NATIVE_OUTPUT" => "960x540",
+                "XIAOHU_RESOLUTION" => "720p",
+                "XIAOHU_UPSCALER_SCALE" => "super-turbo",
+                "XIAOHU_FRAME_GENERATOR" => "off",
+                "XIAOHU_TEXTURE_DETAIL" => "3",
+                _ => return None,
+            }.to_owned())
+        };
+        let mut rejected = Vec::new();
+        for (var, accepted) in [
+            ("XIAOHU_RESOLUTION", Some("720p")),
+            ("XIAOHU_UPSCALER_SCALE", None),
+            ("XIAOHU_FRAME_GENERATOR", None),
+            ("XIAOHU_TEXTURE_DETAIL", None),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.env == Some(var)).expect("setting exists");
+            let result = env_with(s, var, &lookup, &mut rejected);
+            assert_eq!(result.as_ref().map(|(text, _)| text.as_str()), accepted, "{var}");
+        }
+        assert_eq!(rejected.len(), 4);
+        // Check the exact warning payload for both rejected and accepted values.
+        assert!(super::invalid_environment_warning(&[]).is_none());
+        let warning = super::invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
+            ("XIAOHU_NATIVE_OUTPUT", "960x540", "1280x720"),
+            ("XIAOHU_UPSCALER_SCALE", "super-turbo", "ultra quality"),
+            ("XIAOHU_FRAME_GENERATOR", "off", "fsr"),
+            ("XIAOHU_TEXTURE_DETAIL", "3", "2 levels down"),
+        ]) {
+            assert!(entry.starts_with(var), "{entry}");
+            assert!(entry.contains(rejected_value), "{entry}");
+            assert!(entry.contains(accepted_value), "{entry}");
+            assert!(warning.contains(entry), "{warning}");
+        }
     }
 
     /// A variable that is set and valid still wins in the documented order:
@@ -4498,5 +4700,50 @@ mod hdr_settings_tests {
     #[test]
     fn other_extras_do_not_snap_numbers() {
         assert_eq!(chosen("ds5_triggers", "7"), None);
+    }
+
+    #[test]
+    fn native_size_as_series_s_is_quality() {
+        assert!(super::is_series_s_native_clamped(1.0, true));
+        assert!(super::is_series_s_native_clamped(0.995, true));
+        assert!(!super::is_series_s_native_clamped(1.0, false));
+        assert!(!super::is_series_s_native_clamped(0.77, true));
+        assert_eq!(super::series_s_scale(1.0, true), 2.0 / 3.0);
+        assert_eq!(super::series_s_scale(0.995, true), 2.0 / 3.0);
+        assert_eq!(super::series_s_scale(1.0, false), 1.0);
+        assert_eq!(super::series_s_scale(0.77, true), 0.77);
+        assert_eq!(super::series_s_scale(0.67, true), 0.67);
+        assert_eq!(super::series_s_scale(0.58, true), 0.58);
+    }
+
+    #[test]
+    fn upscaler_mode_ini_parse_and_victory_writes_cover_ultra_quality_and_native() {
+        let def = super::SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        let names: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
+        assert_eq!(
+            names,
+            ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]
+        );
+        for alias in ["native", "dlaa", "DLAA", "1.0"] {
+            let pick = super::parse(def, alias).flatten().expect(alias);
+            assert_eq!(def.choices[pick].text, "native", "{alias}");
+        }
+        for alias in ["ultra quality", "ultra_quality", "ultra-quality", "ultraquality", "0.77"] {
+            let pick = super::parse(def, alias).flatten().expect(alias);
+            assert_eq!(def.choices[pick].text, "ultra quality", "{alias}");
+            assert!((def.choices[pick].value - 0.77).abs() < 1e-6);
+        }
+        assert_eq!(
+            super::victory_writes_for_opt("upscaler_mode", Some("native")),
+            vec![("VICTORY_MENU_DLSS".to_owned(), "dlaa".to_owned())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("upscaler_mode", Some("ultra quality")),
+            vec![("VICTORY_MENU_DLSS".to_owned(), "ultraquality".to_owned())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("upscaler_mode", Some("ultra performance")),
+            vec![("VICTORY_MENU_DLSS".to_owned(), "ultraperformance".to_owned())]
+        );
     }
 }

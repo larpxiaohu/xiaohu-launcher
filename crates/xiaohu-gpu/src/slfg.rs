@@ -267,6 +267,7 @@ pub(crate) fn init() {
         if !backend_streamline() {
             return;
         }
+        let _ = auto_rearm_enabled();
         match load_and_init() {
             Ok(()) => start_warning_worker(),
             Err(why) => {
@@ -277,6 +278,20 @@ pub(crate) fn init() {
     });
 }
 
+/// The folder `XIAOHU_STREAMLINE_LOG` names, or `None` when it is unset,
+/// empty or `0`. Only the `0` compare trims: `cmd` keeps the space of
+/// `set XIAOHU_STREAMLINE_LOG=0 && ...` in the value, and that must still
+/// switch the log off instead of naming a folder called `0 `. Any other
+/// value is the folder as written, surrounding spaces included.
+fn log_folder(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value
+        .filter(|v| {
+            !v.is_empty()
+                && xiaohu_core::switch::match_word(&v.to_string_lossy(), &["0"]).is_none()
+        })
+        .map(PathBuf::from)
+}
+
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (XIAOHU_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
@@ -285,7 +300,9 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if env_var("XIAOHU_STREAMLINE_VERIFY", "VICTORY_STREAMLINE_VERIFY").is_some_and(|v| v.trim() == "0") {
+    if env_var("XIAOHU_STREAMLINE_VERIFY", "VICTORY_STREAMLINE_VERIFY").is_some_and(|v| {
+        xiaohu_core::switch::match_word(&v, &["0"]).is_some()
+    }) {
         tracing::warn!("Streamline: the interposer's signature is not checked (XIAOHU_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
@@ -300,7 +317,7 @@ fn load_and_init() -> Result<(), String> {
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = env_var_os("XIAOHU_STREAMLINE_LOG", "VICTORY_STREAMLINE_LOG").filter(|v| v != "0").map(PathBuf::from);
+    let log_dir = log_folder(env_var_os("XIAOHU_STREAMLINE_LOG", "VICTORY_STREAMLINE_LOG").as_deref());
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
@@ -860,6 +877,9 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// The last present was tagged with a colour without the layer's panels.
     hudless_tagged: bool,
+    /// Focus-regain / stuck-FG two-frame re-arm and out-of-VRAM warning state
+    /// (`XIAOHU_SL_AUTO_REARM`).
+    rearm: RearmState,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -891,7 +911,7 @@ pub(crate) fn overlay_hudless_wanted() -> bool {
 /// Streamline's frame generation is live and asked for, and
 /// [`overlay_hudless_wanted`].
 pub(crate) fn overlay_hudless_now() -> bool {
-    live() && crate::dlssfg::asked_count() != 0 && overlay_hudless_wanted()
+    live() && crate::dlssfg::asked_count() != 0 && !crate::dlssfg::min_fps_paused() && overlay_hudless_wanted()
 }
 
 fn overlay_hudless_on(value: Option<&str>) -> bool {
@@ -960,6 +980,238 @@ pub(crate) fn copy_overlay_hudless(list: &ID3D12GraphicsCommandList, back: &ID3D
     }
     Some(copy)
 }
+/// `XIAOHU_SL_PRESENT_UNLOCKED` / `VICTORY_SL_PRESENT_UNLOCKED` (default off):
+/// the present of Streamline's swap chain is called without the host's
+/// graphics queue lock. Streamline's present submits its frame generation on
+/// the native queue and may wait inside for its flip metering; under the lock
+/// every host submission to the graphics queue from another thread waits as
+/// long. Off: under the lock, as before.
+pub(crate) fn present_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SL_PRESENT_UNLOCKED",
+        "VICTORY_SL_PRESENT_UNLOCKED",
+        "Streamline: present without the graphics queue lock",
+    )
+}
+
+/// `XIAOHU_SL_TITLE_HUDLESS` / `VICTORY_SL_TITLE_HUDLESS` (default off): the
+/// title's picture as it is before its interface composite
+/// (`crate::hudless`, the capture xiaohu's own generation uses) is tagged as
+/// DLSS-G's HUD-less colour, so the minimap, prompts and subtitles are not
+/// moved with the scene in the generated frames. Only where that picture has
+/// the back buffer's size and fills it ([`title_hudless_fits`]); else the
+/// tags are as before. It also keeps the layer's panels out (they are not in
+/// it either), in place of [`copy_overlay_hudless`]'s copy.
+pub(crate) fn title_hudless_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SL_TITLE_HUDLESS",
+        "VICTORY_SL_TITLE_HUDLESS",
+        "Streamline: the title's picture before its interface tagged as the HUD-less colour",
+    )
+}
+
+/// The title's interface capture is wanted for Streamline now: its frame
+/// generation is live and asked for, and [`title_hudless_wanted`].
+pub(crate) fn title_hudless_now() -> bool {
+    live() && crate::dlssfg::asked_count() != 0 && !crate::dlssfg::min_fps_paused() && title_hudless_wanted()
+}
+
+/// `XIAOHU_SL_AUTO_REARM` / `VICTORY_SL_AUTO_REARM` (default off): on the
+/// Streamline DLSS-G path, tracks foreground window focus to run a clean
+/// two-frame `Off -> On` re-arm after Alt-Tab or after [`REARM_STUCK_PRESENTS`]
+/// consecutive focused presents with no generated frames, and accepts
+/// `eWarnOutOfVRAM` (39) in `slDLSSGGetState` with a debounced warning instead
+/// of dropping FG status.
+pub(crate) fn auto_rearm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SL_AUTO_REARM",
+        "VICTORY_SL_AUTO_REARM",
+        "Streamline: re-arm frame generation after focus regain or stuck presents and warn on out-of-VRAM",
+    )
+}
+
+/// Whether an `slDLSSGSetOptions` / `slDLSSGGetState` result code means DLSS-G
+/// succeeded (including the non-fatal out-of-VRAM warning `39`).
+#[inline]
+const fn dlssg_result_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
+/// Focused presents in a row with DLSS-G enabled and `< 2` frames shown (or a
+/// failed `slDLSSGGetState`) before scheduling a stuck-FG re-arm.
+const REARM_STUCK_PRESENTS: u32 = 90;
+/// Maximum automatic stuck-FG re-arms before stopping retries until a generated
+/// frame is shown again.
+const REARM_MAX_STUCK_ATTEMPTS: u32 = 3;
+/// Minimum cooldown between consecutive stuck-FG re-arm attempts.
+const REARM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum RearmReason {
+    FocusRegained = 1,
+    Stuck = 2,
+}
+
+impl RearmReason {
+    fn from_code(code: u32) -> &'static str {
+        match code {
+            1 => "focus_regained",
+            2 => "stuck_presents",
+            _ => "unknown",
+        }
+    }
+}
+
+#[derive(Default)]
+struct RearmState {
+    /// Last foreground state observed in `before_present`.
+    was_focused: Option<bool>,
+    /// Whether the presentation window was focused during this frame's
+    /// `before_present` (read by `after_present`).
+    focused_this_present: bool,
+    /// Deferred stuck-FG re-arm scheduled by `after_present` to run its
+    /// `DLSSG_OFF` frame on the next `before_present`.
+    pending_stuck_rearm: Option<u32>,
+    /// Consecutive focused presents with DLSS-G ON and `< 2` frames shown.
+    stuck_presents: u32,
+    /// Automatic stuck-FG re-arms used since the last generated frame.
+    stuck_attempts: u32,
+    /// When the last stuck-FG re-arm was scheduled (for [`REARM_COOLDOWN`]).
+    last_stuck_rearm: Option<std::time::Instant>,
+    /// True while Streamline is actively returning `RESULT_WARN_OUT_OF_VRAM`
+    /// so we warn once per episode rather than every frame.
+    out_of_vram_warned: bool,
+}
+
+impl RearmState {
+    /// Called at the start of `before_present`. Returns `Some((reason, attempt))`
+    /// when this present must hold DLSS-G `Off` for one frame so the following
+    /// present cleanly transitions `Off -> On` (avoiding two `slDLSSGSetOptions`
+    /// calls in the same frame).
+    fn on_before_present(
+        &mut self,
+        focused: bool,
+        fg_active: bool,
+        fg_wanted: bool,
+        optiscaler: bool,
+    ) -> Option<(RearmReason, u32)> {
+        let prev_focused = self.was_focused.replace(focused);
+        self.focused_this_present = focused;
+
+        if !focused {
+            self.stuck_presents = 0;
+            self.pending_stuck_rearm = None;
+            return None;
+        }
+        if !fg_active || !fg_wanted || optiscaler {
+            self.stuck_presents = 0;
+            self.pending_stuck_rearm = None;
+            return None;
+        }
+        if prev_focused == Some(false) {
+            self.stuck_presents = 0;
+            self.pending_stuck_rearm = None;
+            return Some((RearmReason::FocusRegained, 0));
+        }
+        if let Some(attempt) = self.pending_stuck_rearm.take() {
+            return Some((RearmReason::Stuck, attempt));
+        }
+        None
+    }
+
+    /// Called in `after_present` when `state.on` was true. `presented` is `None`
+    /// when `slDLSSGGetState` returned a non-OK error code. Returns `true` if a
+    /// stuck-FG re-arm was just scheduled for the next `before_present`.
+    fn on_after_present(
+        &mut self,
+        now: std::time::Instant,
+        focused: bool,
+        presented: Option<u32>,
+        optiscaler: bool,
+    ) -> bool {
+        if !focused || optiscaler {
+            self.stuck_presents = 0;
+            return false;
+        }
+        if presented.is_some_and(|n| n > 1) {
+            self.stuck_presents = 0;
+            self.stuck_attempts = 0;
+            return false;
+        }
+        self.stuck_presents = self.stuck_presents.saturating_add(1);
+        if self.stuck_presents >= REARM_STUCK_PRESENTS
+            && self.stuck_attempts < REARM_MAX_STUCK_ATTEMPTS
+            && self
+                .last_stuck_rearm
+                .is_none_or(|t| now.saturating_duration_since(t) >= REARM_COOLDOWN)
+        {
+            self.stuck_presents = 0;
+            self.stuck_attempts += 1;
+            self.last_stuck_rearm = Some(now);
+            self.pending_stuck_rearm = Some(self.stuck_attempts);
+            return true;
+        }
+        false
+    }
+
+    /// Clears pending re-arm and stuck counters on swap-chain resize (which
+    /// already turns DLSS-G off cleanly).
+    fn on_resize(&mut self) {
+        self.stuck_presents = 0;
+        self.pending_stuck_rearm = None;
+    }
+
+    /// Records an `eWarnOutOfVRAM` (39) status; returns `true` on the first
+    /// occurrence of an episode so the caller queues one warning.
+    fn record_out_of_vram(&mut self) -> bool {
+        if self.out_of_vram_warned {
+            false
+        } else {
+            self.out_of_vram_warned = true;
+            true
+        }
+    }
+
+    /// Clears the out-of-VRAM episode flag after an `RESULT_OK` status so a
+    /// future VRAM pressure spike warns again once.
+    fn clear_out_of_vram(&mut self) {
+        self.out_of_vram_warned = false;
+    }
+}
+
+/// Whether the swap chain's presentation window (or an owned dialog) is currently
+/// in the foreground. Before a window is published, returns `true` so startup
+/// presents are not suppressed.
+fn presentation_focused() -> bool {
+    let hwnd = crate::host::presentation_hwnd() as usize;
+    hwnd == 0 || crate::dxgi::focus::is_window_focused(hwnd)
+}
+
+fn note_out_of_vram(rearm: &mut RearmState, estimated_bytes: u64) {
+    if rearm.record_out_of_vram() {
+        VRAM_WARN_ESTIMATED_MB.store(estimated_bytes >> 20, Relaxed);
+        queue_warning(WARN_OUT_OF_VRAM);
+    }
+}
+
+/// Whether a capture of `size` (the title's picture) can be tagged for a back
+/// buffer of `back` with the picture at `picture` in it: the same size, and
+/// the picture fills the buffer (no bars, no stretch).
+fn title_hudless_fits(size: [u32; 2], back: [u32; 2], picture: abi::Extent) -> bool {
+    size == back && picture.left == 0 && picture.top == 0 && picture.width == back[0] && picture.height == back[1]
+}
+
+/// The state [`crate::hudless`]'s copies rest in (`D3D12_RESOURCE_STATE_COPY_DEST`),
+/// which their tag says.
+const TITLE_HUDLESS_STATE: u32 = 0x400;
+
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
@@ -1027,16 +1279,33 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// without the layer's panels ([`copy_overlay_hudless`]), tagged as the HUD-less
 /// colour with the frame's depth and motion vectors. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>, title_hudless: Option<&ID3D12Resource>) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let raw_wanted = crate::dlssfg::asked_count();
+    crate::dlssfg::observe_min_fps_present(raw_wanted != 0);
+    let wanted = if crate::dlssfg::min_fps_paused() { 0 } else { raw_wanted };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let rearm_off = if auto_rearm_enabled() {
+        state.rearm.on_before_present(
+            presentation_focused(),
+            state.on,
+            wanted != 0,
+            crate::mfg::optiscaler_generates(),
+        )
+    } else {
+        None
+    };
+    if let Some((reason, attempt)) = rearm_off {
+        REARM_REASON_CODE.store(reason as u32, Relaxed);
+        REARM_ATTEMPT_COUNT.store(attempt, Relaxed);
+        queue_warning(WARN_REARM);
+    }
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && rearm_off.is_none());
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -1053,6 +1322,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    // `XIAOHU_SL_TITLE_HUDLESS`: the title's picture before its interface,
+    // where it fills the back buffer; else the copy without the layer's panels.
+    let title = title_hudless.filter(|t| {
+        // SAFETY: a live texture of ours.
+        let desc = unsafe { t.GetDesc() };
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
+        let fits = title_hudless_fits([desc.Width as u32, desc.Height], size, picture);
+        if !fits {
+            once!(info, picture = ?picture, back_buffer = ?size, "Streamline: the title's picture before its interface does not fill the back buffer; not tagged as HUD-less");
+        }
+        fits
+    });
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -1070,7 +1351,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
-        let mut hudless_resource = hudless.map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
+        let mut hudless_resource = match title {
+            Some(t) => {
+                once!(info, "Streamline: the title's picture before its interface is tagged as the HUD-less colour (XIAOHU_SL_TITLE_HUDLESS)");
+                Some(abi::Resource::texture(t.as_raw(), TITLE_HUDLESS_STATE))
+            }
+            None => hudless.map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE)),
+        };
         let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
@@ -1119,7 +1406,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
     }
-    state.hudless_tagged = tagged && hudless.is_some();
+    state.hudless_tagged = tagged && (hudless.is_some() || title.is_some());
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
@@ -1155,6 +1442,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    let auto_rearm = auto_rearm_enabled();
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1165,7 +1453,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let ok = if auto_rearm { dlssg_result_ok(code) } else { code == abi::RESULT_OK };
+        if auto_rearm && code == abi::RESULT_WARN_OUT_OF_VRAM {
+            note_out_of_vram(&mut state.rearm, s.estimated_vram_usage_in_bytes);
+        }
+        let native_most = if ok { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1197,6 +1489,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+        if auto_rearm && code == abi::RESULT_WARN_OUT_OF_VRAM {
+            note_out_of_vram(&mut state.rearm, 0);
+        }
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
@@ -1236,6 +1531,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                if auto_rearm && code == abi::RESULT_WARN_OUT_OF_VRAM {
+                    note_out_of_vram(&mut state.rearm, 0);
+                }
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
@@ -1254,7 +1552,12 @@ unsafe extern "C" fn present_error(error: *const i32) {
 
 const WARN_REFUSAL: u32 = 1;
 const WARN_STATUS: u32 = 2;
+const WARN_OUT_OF_VRAM: u32 = 4;
+const WARN_REARM: u32 = 8;
 static PENDING_WARNINGS: AtomicU32 = AtomicU32::new(0);
+static VRAM_WARN_ESTIMATED_MB: AtomicU64 = AtomicU64::new(0);
+static REARM_REASON_CODE: AtomicU32 = AtomicU32::new(0);
+static REARM_ATTEMPT_COUNT: AtomicU32 = AtomicU32::new(0);
 static WARNING_WORKER: OnceLock<std::thread::Thread> = OnceLock::new();
 
 fn queue_warning(flag: u32) {
@@ -1278,6 +1581,20 @@ fn start_warning_worker() {
             tracing::warn!(
                 status = format_args!("{:#x}", FG_STATUS.load(Relaxed)),
                 "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+            );
+        }
+        if pending & WARN_OUT_OF_VRAM != 0 {
+            tracing::warn!(
+                estimated_vram_mb = VRAM_WARN_ESTIMATED_MB.load(Relaxed),
+                code = abi::RESULT_WARN_OUT_OF_VRAM,
+                "Streamline: DLSS Frame Generation reported out-of-VRAM warning (eWarnOutOfVRAM=39); keeping FG active (lower texture quality, resolution, or ray tracing if frames drop)"
+            );
+        }
+        if pending & WARN_REARM != 0 {
+            tracing::info!(
+                reason = RearmReason::from_code(REARM_REASON_CODE.load(Relaxed)),
+                attempt = REARM_ATTEMPT_COUNT.load(Relaxed),
+                "Streamline: re-arming DLSS Frame Generation (two-frame Off -> On) (XIAOHU_SL_AUTO_REARM)"
             );
         }
         std::thread::park();
@@ -1316,7 +1633,14 @@ pub(crate) fn after_present() {
         apply_after_present_state(&FG_PER, None);
         return;
     };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    let auto_rearm = auto_rearm_enabled();
+    let (on, focused) = {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(s) => (s.on, s.rearm.focused_this_present),
+            None => (false, false),
+        }
+    };
     if !on {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1325,6 +1649,46 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    if auto_rearm {
+        let optiscaler = crate::mfg::optiscaler_generates();
+        if !dlssg_result_ok(code) {
+            apply_after_present_state(&FG_PER, None);
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = guard.as_mut() {
+                s.rearm.on_after_present(std::time::Instant::now(), focused, None, optiscaler);
+            }
+            return;
+        }
+        let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+        let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+        QUIET.store(quiet, Relaxed);
+        if say && refused(quiet, optiscaler) {
+            queue_warning(WARN_REFUSAL);
+        }
+        {
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = guard.as_mut() {
+                if code == abi::RESULT_WARN_OUT_OF_VRAM {
+                    note_out_of_vram(&mut s.rearm, state.estimated_vram_usage_in_bytes);
+                } else {
+                    s.rearm.clear_out_of_vram();
+                }
+                s.rearm.on_after_present(
+                    std::time::Instant::now(),
+                    focused,
+                    Some(state.num_frames_actually_presented),
+                    optiscaler,
+                );
+            }
+        }
+        SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+        crate::overlay::perf::presented_more(u64::from(extra));
+        let before = FG_STATUS.swap(state.status, Relaxed);
+        if state.status != before {
+            queue_warning(WARN_STATUS);
+        }
+        return;
+    }
     if code != 0 {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1359,6 +1723,7 @@ pub(crate) fn resizing() {
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        s.rearm.on_resize();
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }
@@ -1381,6 +1746,15 @@ pub(crate) fn status() -> Option<String> {
     if !live() {
         return Some("Streamline: not in (see the log).".to_owned());
     }
+    if crate::dlssfg::min_fps_paused()
+        && let Some(min_fps) = crate::dlssfg::min_fps_threshold()
+    {
+        return Some(format!(
+            "DLSS-G through Streamline: paused (real FPS below {:.0}, resumes above {:.0}; XIAOHU_FG_MIN_FPS).",
+            min_fps,
+            min_fps + crate::dlssfg::MIN_FPS_RESUME_MARGIN,
+        ));
+    }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
         Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler_generates()) => format!(
@@ -1390,6 +1764,9 @@ pub(crate) fn status() -> Option<String> {
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
+    if state.as_ref().is_some_and(|s| s.rearm.out_of_vram_warned) {
+        said.push_str(" (VRAM low warning)");
+    }
     drop(state);
     if let Some(note) = crate::mfg::status_note() {
         said.push(' ');
@@ -1461,6 +1838,19 @@ mod tests {
         for v in ["ngx", "NGX", "", "streamlin", "1"] {
             assert!(!asks(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn streamline_log_zero_is_off_even_with_cmds_trailing_space() {
+        let folder = |v: &str| log_folder(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(log_folder(None), None, "unset");
+        for value in ["", "0", "0 ", " 0", "0\t", " 0\r\n"] {
+            assert_eq!(folder(value), None, "{value:?} should switch the log off");
+        }
+        assert_eq!(folder(r"C:\logs"), Some(PathBuf::from(r"C:\logs")));
+        // Only the sentinel compare trims: a folder value is used as written.
+        assert_eq!(folder(r"C:\logs "), Some(PathBuf::from(r"C:\logs ")));
+        assert_eq!(folder("0logs"), Some(PathBuf::from("0logs")));
     }
 
     /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
@@ -1545,6 +1935,32 @@ mod tests {
     }
 
     #[test]
+    fn preference_flags_match_the_streamline_header() {
+        // `sl::PreferenceFlags` in include/sl_core_types.h (NVIDIAGameWorks/Streamline, main):
+        // eDisableDebugText = 1 << 1. A port elsewhere set 1 << 8, a bit the header does not define.
+        assert_eq!(abi::DISABLE_CL_STATE_TRACKING, 1 << 0);
+        assert_eq!(abi::DISABLE_DEBUG_TEXT, 1 << 1);
+        assert_eq!(abi::USE_MANUAL_HOOKING, 1 << 2);
+        assert_eq!(abi::USE_DXGI_FACTORY_PROXY, 1 << 5);
+        assert_eq!(abi::USE_FRAME_BASED_RESOURCE_TAGGING, 1 << 7);
+    }
+
+    #[test]
+    fn the_title_hudless_is_tagged_only_where_it_fills_the_back_buffer() {
+        let full = abi::Extent { top: 0, left: 0, width: 2560, height: 1440 };
+        assert!(title_hudless_fits([2560, 1440], [2560, 1440], full));
+        // Another size (the picture stretched to the window): not tagged.
+        assert!(!title_hudless_fits([1920, 1080], [2560, 1440], full));
+        // Bars (the window's aspect differs): not tagged.
+        let barred = abi::Extent { top: 0, left: 440, width: 2560, height: 1440 };
+        assert!(!title_hudless_fits([2560, 1440], [3440, 1440], barred));
+        let pillar = abi::Extent { top: 0, left: 100, width: 2360, height: 1440 };
+        assert!(!title_hudless_fits([2560, 1440], [2560, 1440], pillar));
+        // Its tag names the state the capture rests in (COPY_DEST).
+        assert_eq!(TITLE_HUDLESS_STATE, 0x400);
+    }
+
+    #[test]
     fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
         assert_eq!(kept_limit(0), 2);
         assert_eq!(kept_limit(2), 4);
@@ -1563,5 +1979,135 @@ mod tests {
         assert!(!is_wine_rsync_mfg_noise(
             "sl.dlss_g: DLSS Frame Generation present failed"
         ));
+    }
+
+    #[test]
+    fn dlssg_result_ok_accepts_ok_and_out_of_vram_warning_only() {
+        assert!(dlssg_result_ok(abi::RESULT_OK));
+        assert!(dlssg_result_ok(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(-1));
+        assert!(!dlssg_result_ok(abi::RESULT_FEATURE_NOT_SUPPORTED));
+        assert!(!dlssg_result_ok(38));
+    }
+
+    #[test]
+    fn auto_rearm_runs_two_frame_off_then_on_after_alt_tab_focus_regain() {
+        let mut rearm = RearmState::default();
+        let now = std::time::Instant::now();
+
+        // Steady focused play: no re-arm.
+        assert_eq!(rearm.on_before_present(true, true, true, false), None);
+        assert!(!rearm.on_after_present(now, true, Some(2), false));
+
+        // Alt-Tab away: unfocused presents do NOT count as stuck.
+        for i in 0..(REARM_STUCK_PRESENTS + 20) {
+            assert_eq!(rearm.on_before_present(false, true, true, false), None);
+            assert!(!rearm.on_after_present(
+                now + std::time::Duration::from_millis(16 * u64::from(i)),
+                false,
+                Some(1),
+                false,
+            ));
+        }
+        assert_eq!(rearm.stuck_presents, 0);
+
+        // Alt-Tab back in (Frame N): triggers a single Off-frame re-arm.
+        assert_eq!(
+            rearm.on_before_present(true, true, true, false),
+            Some((RearmReason::FocusRegained, 0)),
+        );
+        // Frame N+1 (state.on is now false after Frame N turned DLSS-G off):
+        // no Off-frame, so switch() turns DLSS-G back On cleanly.
+        assert_eq!(rearm.on_before_present(true, false, true, false), None);
+        // Frame N+2 (focused and back on): normal operation, no second re-arm.
+        assert_eq!(rearm.on_before_present(true, true, true, false), None);
+    }
+
+    #[test]
+    fn auto_rearm_recovers_stuck_fg_with_cooldown_attempt_cap_and_reset() {
+        let mut rearm = RearmState::default();
+        let mut now = std::time::Instant::now();
+        assert_eq!(rearm.on_before_present(true, true, true, false), None);
+
+        // First 89 focused presents without generated frames: no re-arm yet.
+        for _ in 0..(REARM_STUCK_PRESENTS - 1) {
+            now += std::time::Duration::from_millis(16);
+            assert!(!rearm.on_after_present(now, true, Some(1), false));
+        }
+        // 90th stuck present schedules attempt 1 for the next before_present.
+        now += std::time::Duration::from_millis(16);
+        assert!(rearm.on_after_present(now, true, Some(1), false));
+        assert_eq!(
+            rearm.on_before_present(true, true, true, false),
+            Some((RearmReason::Stuck, 1)),
+        );
+        // Next frame (DLSS-G off) does not repeat the off-frame.
+        assert_eq!(rearm.on_before_present(true, false, true, false), None);
+
+        // Another 90 stuck presents INSIDE the 15 s cooldown: blocked by cooldown.
+        for _ in 0..REARM_STUCK_PRESENTS {
+            now += std::time::Duration::from_millis(16);
+            assert!(!rearm.on_after_present(now, true, None, false));
+        }
+
+        // Once the cooldown elapses, the next stuck present triggers attempt 2.
+        now += REARM_COOLDOWN;
+        assert!(rearm.on_after_present(now, true, None, false));
+        assert_eq!(
+            rearm.on_before_present(true, true, true, false),
+            Some((RearmReason::Stuck, 2)),
+        );
+
+        // Attempt 3 after another cooldown + 90 stuck presents.
+        now += REARM_COOLDOWN;
+        for _ in 0..(REARM_STUCK_PRESENTS - 1) {
+            assert!(!rearm.on_after_present(now, true, Some(1), false));
+        }
+        assert!(rearm.on_after_present(now, true, Some(1), false));
+        assert_eq!(
+            rearm.on_before_present(true, true, true, false),
+            Some((RearmReason::Stuck, 3)),
+        );
+
+        // Attempt 4 is refused once REARM_MAX_STUCK_ATTEMPTS is exhausted.
+        now += REARM_COOLDOWN;
+        for _ in 0..REARM_STUCK_PRESENTS {
+            assert!(!rearm.on_after_present(now, true, Some(1), false));
+        }
+        assert_eq!(rearm.stuck_attempts, REARM_MAX_STUCK_ATTEMPTS);
+
+        // Once a real generated frame is shown (presented >= 2), attempts reset.
+        assert!(!rearm.on_after_present(now, true, Some(2), false));
+        assert_eq!(rearm.stuck_attempts, 0);
+        assert_eq!(rearm.stuck_presents, 0);
+    }
+
+    #[test]
+    fn auto_rearm_respects_optiscaler_resize_and_vram_warning_debounce() {
+        let mut rearm = RearmState::default();
+        let now = std::time::Instant::now();
+
+        // With OptiScaler generating, neither Alt-Tab nor stuck presents re-arm.
+        assert_eq!(rearm.on_before_present(false, true, true, true), None);
+        assert_eq!(rearm.on_before_present(true, true, true, true), None);
+        for _ in 0..(REARM_STUCK_PRESENTS + 10) {
+            assert!(!rearm.on_after_present(now, true, Some(1), true));
+        }
+
+        // Pending stuck re-arm is cancelled cleanly by a swap-chain resize.
+        assert_eq!(rearm.on_before_present(true, true, true, false), None);
+        for _ in 0..REARM_STUCK_PRESENTS {
+            let _ = rearm.on_after_present(now, true, Some(1), false);
+        }
+        assert!(rearm.pending_stuck_rearm.is_some());
+        rearm.on_resize();
+        assert_eq!(rearm.pending_stuck_rearm, None);
+        assert_eq!(rearm.stuck_presents, 0);
+
+        // Out-of-VRAM warning fires once per episode, then re-arms after RESULT_OK.
+        assert!(rearm.record_out_of_vram());
+        assert!(!rearm.record_out_of_vram());
+        rearm.clear_out_of_vram();
+        assert!(rearm.record_out_of_vram());
     }
 }

@@ -50,13 +50,19 @@ pub fn run(
     xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let cfg = xiaohu_core::Config::load()?;
     let mut original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let exe_bytes = original.len();
+    let exe_label = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe.display().to_string());
     let reuse_image = std::env::var("XIAOHU_REUSE_TITLE_IMAGE")
         .is_ok_and(|value| crate::launch_gate::is_truthy(&value));
     let prepared = if reuse_image {
-        xiaohu_loader::prepare::prepare_owned(std::mem::take(&mut original))?
+        xiaohu_loader::prepare::prepare_owned(std::mem::take(&mut original))
     } else {
-        xiaohu_loader::prepare(&original)?
-    };
+        xiaohu_loader::prepare(&original)
+    }
+    .with_context(|| format!("preparing {exe_label} ({exe_bytes} bytes)"))?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = xiaohu_game::identify(&hash);
@@ -109,6 +115,13 @@ pub fn run(
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
+        if xiaohu_gpu::init_dred_after_hang(&cfg.data_dir)
+            == xiaohu_gpu::DredAfterHangOutcome::ArmedOnce
+        {
+            crate::outln!(
+                "dred           on once (previous run ended in device removal; XIAOHU_DRED_AFTER_HANG=0 to disable)"
+            );
+        }
         if xiaohu_core::switch::prewarm_opt_in("XIAOHU_PREWARM_PIPELINE_KEYS") {
             xiaohu_gpu::pipeline::prewarm_pipeline_keys();
         }
@@ -173,6 +186,24 @@ pub fn run(
                 crate::outln!("save_share     WARNING: pending save import failed: {err}");
             }
         }
+        if save_backup_enabled() {
+            let title_data = cfg.data_dir.join(&title_id);
+            let backups = title_data.join("save-backups");
+            let stamp = local_backup_stamp();
+            match backup_saves_before_start(&title_data, &backups, &stamp) {
+                Ok(Some(dest)) => {
+                    let name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    tracing::info!(backup = %name, "saves: backed up before start");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "saves: pre-start backup failed; continuing launch");
+                }
+            }
+        }
     }
     let dlls = xiaohu_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -225,25 +256,91 @@ pub fn run(
         let prompts_env = std::env::var_os("VICTORY_PROMPTS")
             .filter(|v| !v.to_string_lossy().trim().is_empty())
             .or_else(|| std::env::var_os("XIAOHU_PROMPTS"));
-        let style = match prompts_asked(prompts_env.as_deref()) {
+        let live_prompts_on = live_prompts_asked(
+            std::env::var_os("XIAOHU_LIVE_PROMPTS").as_deref(),
+            std::env::var_os("VICTORY_LIVE_PROMPTS").as_deref(),
+        );
+        tracing::info!(
+            enabled = live_prompts_on,
+            "XIAOHU_LIVE_PROMPTS: {}",
+            if live_prompts_on { "on" } else { "off (default)" }
+        );
+        let asked = prompts_asked(prompts_env.as_deref());
+        let style = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
         xiaohu_game::prompts::set_chosen_style(style);
-        if let Some(style) = style {
+
+        let mut live_installed = false;
+        if live_prompts_on && asked == PromptsAsked::Auto {
+            if xiaohu_hle::modules::gameinput::mouse::mnk_enabled() {
+                use xiaohu_hle::modules::gameinput::mouse;
+                xiaohu_game::prompts::use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
+            }
+            let initial = xiaohu_game::prompts::PromptLook::from_style(style);
+            let initial_label = match initial {
+                xiaohu_game::prompts::PromptLook::Xbox => "Xbox",
+                xiaohu_game::prompts::PromptLook::PlayStation => "PlayStation",
+                xiaohu_game::prompts::PromptLook::KeyCaps => "Keyboard key caps",
+            };
+            if let Some(b) = build {
+                // SAFETY: `image` is the recognized mapped build and no title thread runs yet.
+                match unsafe {
+                    xiaohu_game::prompts::hook::install_live(&image, b.key_prompts, initial)
+                } {
+                    Ok(()) => {
+                        live_installed = true;
+                        crate::outln!(
+                            "prompts        live switching (initial {initial_label}): hooks placed"
+                        );
+                        tracing::info!(
+                            initial = initial_label,
+                            build = b.label,
+                            "prompts: live-switching hooks placed"
+                        );
+                    }
+                    Err(refused) => {
+                        crate::outln!(
+                            "prompts        live switching refused ({refused}); falling back to static prompts"
+                        );
+                        tracing::warn!(
+                            build = b.label,
+                            reason = %refused,
+                            "prompts: live-switching hooks refused; falling back to static prompts"
+                        );
+                    }
+                }
+            } else {
+                crate::outln!(
+                    "prompts        live switching: unknown game build, the title keeps its Xbox icons"
+                );
+                tracing::warn!(
+                    "prompts: unknown game build, live-switching hooks skipped; the title keeps its Xbox icons"
+                );
+            }
+        } else if live_prompts_on {
+            tracing::info!(
+                "prompts: XIAOHU_LIVE_PROMPTS=1 inactive because XIAOHU_PROMPTS forces a fixed style"
+            );
+        }
+
+        if !live_installed
+            && let Some(style) = style
+        {
             let label = match style {
                 xiaohu_game::prompts::Style::PlayStation => "PlayStation symbols",
                 xiaohu_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
-            
+
             if style == xiaohu_game::prompts::Style::KeyCaps
                 && xiaohu_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 use xiaohu_hle::modules::gameinput::mouse;
                 xiaohu_game::prompts::use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
             }
-            
+
             // The outcome also goes to the log file, so a player's report shows why
             // the title kept its own Xbox icons (an unknown game build said nothing before).
             if let Some(b) = build {
@@ -342,6 +439,13 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    if crate::hooks::record_set_guard_enabled(
+        std::env::var_os("XIAOHU_RECORD_SET_GUARD")
+            .or_else(|| std::env::var_os("VICTORY_RECORD_SET_GUARD"))
+            .as_deref(),
+    ) {
+        crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -352,6 +456,7 @@ pub fn run(
     xiaohu_gpu::pipeline::start_listed_early();
     let _tick_ready = crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
+    crate::hooks::boot_pool_guard(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
@@ -421,6 +526,7 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _achievements = xiaohu_hle::achievements::start();
+    let _keep_awake = crate::keepawake::start();
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
@@ -433,6 +539,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
+    drop(_keep_awake);
     crate::outln!("title exited with {code}");
     xiaohu_core::logging::flush();
     Ok(())
@@ -660,7 +767,14 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
     use xiaohu_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
+    dlss::init_upscaler_reset();
     let mode = xiaohu_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    // The title's own upscaler is in use with the upscaler off and while
+    // the settings pick it at a frame reset, so its sizes are hooked
+    // whatever is asked at the start.
+    if let Some(mode) = mode {
+        crate::hooks::own_upscaler_sizes(image.base(), &mode);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
@@ -982,6 +1096,28 @@ mod loader_lock_tests {
     }
 }
 
+/// `XIAOHU_LIVE_PROMPTS` (alias `VICTORY_LIVE_PROMPTS`, default OFF): opt-in
+/// live button-prompt switching following the last used input device.
+/// `XIAOHU_LIVE_PROMPTS` takes precedence over `VICTORY_LIVE_PROMPTS` when set
+/// and non-empty.
+fn live_prompts_asked(
+    xiaohu: Option<&std::ffi::OsStr>,
+    victory: Option<&std::ffi::OsStr>,
+) -> bool {
+    let raw = xiaohu
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .or(victory);
+    let Some(text) = raw.and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map_or(trimmed, str::trim);
+    xiaohu_core::switch::explicit_on(Some(std::ffi::OsStr::new(unquoted)))
+}
+
 /// What `XIAOHU_PROMPTS` / `VICTORY_PROMPTS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptsAsked {
@@ -1221,6 +1357,795 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn live_prompts_switch_defaults_off_and_honors_alias_and_precedence() {
+        use super::live_prompts_asked;
+
+        fn os(s: &str) -> Option<&OsStr> {
+            Some(OsStr::new(s))
+        }
+        assert!(!live_prompts_asked(None, None), "default off");
+        for off in ["0", "off", "false", "no", "", "typo", "\"0\""] {
+            assert!(!live_prompts_asked(os(off), None), "xiaohu={off:?}");
+            assert!(!live_prompts_asked(None, os(off)), "victory={off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " ON ", "\"1\""] {
+            assert!(live_prompts_asked(os(on), None), "xiaohu={on:?}");
+            assert!(live_prompts_asked(None, os(on)), "victory={on:?}");
+        }
+        // XIAOHU_LIVE_PROMPTS overrides VICTORY_LIVE_PROMPTS when non-empty.
+        assert!(!live_prompts_asked(os("0"), os("1")));
+        assert!(live_prompts_asked(os("1"), os("0")));
+        // Empty XIAOHU_LIVE_PROMPTS falls back to VICTORY_LIVE_PROMPTS.
+        assert!(live_prompts_asked(os(" "), os("1")));
+    }
+}
+
+/// Maximum automatic pre-start save backups retained in `save-backups/`.
+const MAX_PRE_START_SAVE_BACKUPS: usize = 5;
+/// Maximum total size of `saves` + `storage` copied by automatic pre-start backups (2 GiB).
+const MAX_PRE_START_SAVE_BACKUP_BYTES: u64 = 2 << 30;
+/// Extra free-space headroom required beyond `2 * backup_bytes` (256 MiB).
+const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 256 << 20;
+/// Age after which a leftover `.tmp-saves-*` staging directory is considered orphaned
+/// even if its trailing PID cannot be proven dead.
+const STALE_TMP_BACKUP_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn save_backup_enabled_from(xiaohu_val: Option<&str>, victory_val: Option<&str>) -> bool {
+    let val = xiaohu_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| victory_val.map(str::trim).filter(|s| !s.is_empty()));
+    !matches!(
+        val.map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn save_backup_enabled() -> bool {
+    let x = std::env::var("XIAOHU_SAVE_BACKUP").ok();
+    let v = std::env::var("VICTORY_SAVE_BACKUP").ok();
+    save_backup_enabled_from(x.as_deref(), v.as_deref())
+}
+
+fn local_backup_stamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `GetLocalTime` writes into our stack `SYSTEMTIME`.
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+fn dir_has_any_file(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() || (ft.is_dir() && dir_has_any_file(&entry.path())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_tree_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total = total.saturating_add(len);
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_tree_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn disk_free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let null = std::ptr::null_mut();
+    // SAFETY: NUL-terminated path and valid output pointer.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null, null) };
+    (ok != 0).then_some(free)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: querying liveness of `pid` with minimal rights and closing handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+/// Parses an orphaned `.tmp-saves-*` staging folder name, returning `Some(Some(pid))`
+/// if it ends with `-<pid>`, `Some(None)` if it starts with `.tmp-saves-` without a
+/// numeric PID suffix, or `None` for all other folder names.
+fn parse_tmp_save_backup_pid(name: &str) -> Option<Option<u32>> {
+    let rest = name.strip_prefix(".tmp-saves-")?;
+    let pid = rest
+        .rsplit_once('-')
+        .and_then(|(_, tail)| {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                tail.parse::<u32>().ok().filter(|&p| p > 0)
+            } else {
+                None
+            }
+        });
+    Some(pid)
+}
+
+/// Removes orphaned `.tmp-saves-*` staging directories in `backups_dir` whose
+/// owning PID is no longer alive or whose modification time is older than `max_age`.
+/// Completed `saves-*` backups and user-named folders are never touched.
+fn cleanup_orphan_tmp_backups_with<F>(
+    backups_dir: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    mut is_alive: F,
+) -> usize
+where
+    F: FnMut(u32) -> bool,
+{
+    if !backups_dir.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(backups_dir) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(maybe_pid) = parse_tmp_save_backup_pid(&name) else {
+            continue;
+        };
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= max_age);
+        let dead_pid = maybe_pid.is_some_and(|pid| pid != my_pid && !is_alive(pid));
+        if stale || dead_pid {
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn check_save_backup_budget(
+    total_bytes: u64,
+    free_bytes: Option<u64>,
+    max_total_bytes: u64,
+    min_headroom_bytes: u64,
+) -> Result<(), String> {
+    if total_bytes > max_total_bytes {
+        return Err(format!(
+            "save data size ({total_bytes} bytes, {} MiB) exceeds cap ({max_total_bytes} bytes, {} MiB)",
+            total_bytes >> 20,
+            max_total_bytes >> 20
+        ));
+    }
+    let required_free = total_bytes
+        .saturating_mul(2)
+        .saturating_add(min_headroom_bytes);
+    match free_bytes {
+        Some(free) if free < required_free => Err(format!(
+            "free disk space ({free} bytes, {} MiB) is below required 2x save size + headroom ({required_free} bytes, {} MiB)",
+            free >> 20,
+            required_free >> 20
+        )),
+        None => Err("could not query free disk space on backup drive".to_owned()),
+        Some(_) => Ok(()),
+    }
+}
+
+fn copy_tree_for_backup(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if ft.is_dir() {
+            copy_tree_for_backup(&src, &dst)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parses only automatic backup folder names produced by
+/// [`backup_saves_before_start`]: `saves-YYYYMMDD-HHMMSS` or
+/// `saves-YYYYMMDD-HHMMSS-<N>` (where `<N>` is a positive decimal integer with
+/// no leading zero). User folders (e.g. `saves-000-favorite`, `saves-100pct`)
+/// return `None` and are never pruned.
+fn parse_auto_save_backup_name(name: &str) -> Option<(&str, &str, u32)> {
+    let rest = name.strip_prefix("saves-")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 15 || bytes[8] != b'-' {
+        return None;
+    }
+    let date = &rest[0..8];
+    let time = &rest[9..15];
+    if !date.bytes().all(|b| b.is_ascii_digit()) || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let tail = &rest[15..];
+    let seq = if tail.is_empty() {
+        0
+    } else {
+        let digits = tail.strip_prefix('-')?;
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse::<u32>().ok()?
+    };
+    Some((date, time, seq))
+}
+
+/// Copies the title's `saves` and `storage` folders into a temporary folder
+/// under `backups_dir` and renames it atomically to `<backups_dir>/saves-<stamp>`
+/// before starting the game, then prunes the oldest automatic backup directories
+/// beyond [`MAX_PRE_START_SAVE_BACKUPS`] (leaving user folders and manual `.zip`
+/// backups untouched). Returns `Ok(None)` when neither folder has any files yet.
+fn backup_saves_before_start(
+    title_data_dir: &Path,
+    backups_dir: &Path,
+    stamp: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    backup_saves_before_start_with_limits(
+        title_data_dir,
+        backups_dir,
+        stamp,
+        MAX_PRE_START_SAVE_BACKUP_BYTES,
+        MIN_FREE_DISK_HEADROOM_BYTES,
+        STALE_TMP_BACKUP_AGE,
+        disk_free_bytes,
+        is_pid_alive,
+        copy_tree_for_backup,
+    )
+}
+
+#[cfg(test)]
+fn backup_saves_before_start_with<F>(
+    title_data_dir: &Path,
+    backups_dir: &Path,
+    stamp: &str,
+    copy_fn: F,
+) -> std::io::Result<Option<std::path::PathBuf>>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    backup_saves_before_start_with_limits(
+        title_data_dir,
+        backups_dir,
+        stamp,
+        MAX_PRE_START_SAVE_BACKUP_BYTES,
+        MIN_FREE_DISK_HEADROOM_BYTES,
+        STALE_TMP_BACKUP_AGE,
+        disk_free_bytes,
+        is_pid_alive,
+        copy_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backup_saves_before_start_with_limits<FreeFn, AliveFn, CopyFn>(
+    title_data_dir: &Path,
+    backups_dir: &Path,
+    stamp: &str,
+    max_total_bytes: u64,
+    min_headroom_bytes: u64,
+    stale_tmp_age: std::time::Duration,
+    mut disk_free_fn: FreeFn,
+    is_alive_fn: AliveFn,
+    mut copy_fn: CopyFn,
+) -> std::io::Result<Option<std::path::PathBuf>>
+where
+    FreeFn: FnMut(&Path) -> Option<u64>,
+    AliveFn: FnMut(u32) -> bool,
+    CopyFn: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    // Sweep orphaned `.tmp-saves-*` staging folders from prior crashes first so
+    // they neither leak permanently nor waste free space before the budget check.
+    let orphans_removed = cleanup_orphan_tmp_backups_with(
+        backups_dir,
+        std::time::SystemTime::now(),
+        stale_tmp_age,
+        is_alive_fn,
+    );
+    if orphans_removed > 0 {
+        tracing::info!(
+            removed = orphans_removed,
+            "saves: cleaned orphaned .tmp-saves-* staging folder(s)"
+        );
+    }
+    let parts: Vec<&str> = ["saves", "storage"]
+        .into_iter()
+        .filter(|p| {
+            let dir = title_data_dir.join(p);
+            dir.is_dir() && dir_has_any_file(&dir)
+        })
+        .collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let total_bytes: u64 = parts
+        .iter()
+        .map(|p| dir_tree_bytes(&title_data_dir.join(p)))
+        .fold(0u64, u64::saturating_add);
+    std::fs::create_dir_all(backups_dir)?;
+    if let Err(reason) = check_save_backup_budget(
+        total_bytes,
+        disk_free_fn(backups_dir),
+        max_total_bytes,
+        min_headroom_bytes,
+    ) {
+        tracing::warn!(
+            total_bytes,
+            reason = %reason,
+            "saves: skipping pre-start backup"
+        );
+        return Ok(None);
+    }
+    let mut dest_name = format!("saves-{stamp}");
+    let mut dest = backups_dir.join(&dest_name);
+    if dest.exists() {
+        let mut found = false;
+        for n in 1u32..1000 {
+            let cand_name = format!("saves-{stamp}-{n}");
+            let cand = backups_dir.join(&cand_name);
+            if !cand.exists() {
+                dest_name = cand_name;
+                dest = cand;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("save backup destination already exists for stamp {stamp}"),
+            ));
+        }
+    }
+    let tmp = backups_dir.join(format!(".tmp-{dest_name}-{}", std::process::id()));
+    if tmp.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    let staged = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&tmp)?;
+        for part in &parts {
+            copy_fn(&title_data_dir.join(part), &tmp.join(part))?;
+        }
+        std::fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    if let Err(err) = staged {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    let mut kept: Vec<((String, String, u32), std::path::PathBuf)> =
+        std::fs::read_dir(backups_dir)?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let (d, t, seq) = parse_auto_save_backup_name(&name)?;
+                Some(((d.to_owned(), t.to_owned(), seq), e.path()))
+            })
+            .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    while kept.len() > MAX_PRE_START_SAVE_BACKUPS {
+        let (_, oldest) = kept.remove(0);
+        let _ = std::fs::remove_dir_all(oldest);
+    }
+    Ok(Some(dest))
+}
+
+#[cfg(test)]
+mod save_backup_tests {
+    use super::{
+        backup_saves_before_start, backup_saves_before_start_with,
+        backup_saves_before_start_with_limits, check_save_backup_budget,
+        cleanup_orphan_tmp_backups_with, copy_tree_for_backup, parse_auto_save_backup_name,
+        parse_tmp_save_backup_pid, save_backup_enabled_from,
+    };
+
+    #[test]
+    fn save_backup_defaults_on_and_honours_opt_out() {
+        assert!(save_backup_enabled_from(None, None));
+        assert!(save_backup_enabled_from(Some(""), Some("")));
+        assert!(save_backup_enabled_from(Some("1"), None));
+        assert!(save_backup_enabled_from(None, Some("on")));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!save_backup_enabled_from(Some(off), None), "{off}");
+            assert!(!save_backup_enabled_from(None, Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn auto_save_backup_name_parser_only_matches_our_stamps() {
+        assert_eq!(
+            parse_auto_save_backup_name("saves-20261212-120000"),
+            Some(("20261212", "120000", 0))
+        );
+        assert_eq!(
+            parse_auto_save_backup_name("saves-20261212-120000-2"),
+            Some(("20261212", "120000", 2))
+        );
+        assert_eq!(
+            parse_auto_save_backup_name("saves-20261212-120000-10"),
+            Some(("20261212", "120000", 10))
+        );
+        for user_name in [
+            "saves-000-favorite",
+            "saves-100pct",
+            "saves-manual",
+            "saves-20261212",
+            "saves-20261212-12000",
+            "saves-20261212-120000-0",
+            "saves-20261212-120000-01",
+            "saves-20261212-120000-keep",
+            ".tmp-saves-20261212-120000-1234",
+            "my-backup",
+        ] {
+            assert_eq!(parse_auto_save_backup_name(user_name), None, "{user_name}");
+        }
+    }
+
+    #[test]
+    fn saves_are_backed_up_before_start_and_newest_five_kept_without_pruning_user_folders() {
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-save-backup-prune-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("7952987A");
+        let backups = data.join("save-backups");
+
+        // Missing or empty save folders produce no backup.
+        assert_eq!(
+            backup_saves_before_start(&data, &backups, "20261212-120000").unwrap(),
+            None
+        );
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        assert_eq!(
+            backup_saves_before_start(&data, &backups, "20261212-120001").unwrap(),
+            None
+        );
+
+        // Populate saves + storage, a manual zip, and user-named folders that
+        // sort before our timestamps and must NEVER be pruned.
+        std::fs::create_dir_all(data.join("saves").join("slot0")).unwrap();
+        std::fs::write(data.join("saves").join("slot0").join("data.bin"), b"save-bytes").unwrap();
+        std::fs::create_dir_all(data.join("storage")).unwrap();
+        std::fs::write(data.join("storage").join("state.bin"), b"storage-bytes").unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("saves-backup-manual.zip"), b"zip").unwrap();
+        for user_dir in ["saves-000-favorite", "saves-100pct", "saves-20261212-120000-keep", "my-saves"] {
+            std::fs::create_dir_all(backups.join(user_dir)).unwrap();
+            std::fs::write(backups.join(user_dir).join("keep.txt"), b"user").unwrap();
+        }
+
+        for i in 0..7 {
+            let stamp = format!("20261212-12000{i}");
+            let dest = backup_saves_before_start(&data, &backups, &stamp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                std::fs::read(dest.join("saves").join("slot0").join("data.bin")).unwrap(),
+                b"save-bytes"
+            );
+            assert_eq!(
+                std::fs::read(dest.join("storage").join("state.bin")).unwrap(),
+                b"storage-bytes"
+            );
+        }
+
+        let mut dirs: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            [
+                "my-saves",
+                "saves-000-favorite",
+                "saves-100pct",
+                "saves-20261212-120000-keep",
+                "saves-20261212-120002",
+                "saves-20261212-120003",
+                "saves-20261212-120004",
+                "saves-20261212-120005",
+                "saves-20261212-120006",
+            ]
+        );
+        assert!(backups.join("saves-backup-manual.zip").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_backup_copy_cleans_up_temp_dir_and_preserves_existing_backups() {
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-save-backup-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("7952987A");
+        let backups = data.join("save-backups");
+
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("slot.bin"), b"save").unwrap();
+        std::fs::create_dir_all(data.join("storage")).unwrap();
+        std::fs::write(data.join("storage").join("meta.bin"), b"storage").unwrap();
+
+        // Seed 5 complete backups first.
+        for i in 0..5 {
+            let stamp = format!("20261212-13000{i}");
+            backup_saves_before_start(&data, &backups, &stamp)
+                .unwrap()
+                .unwrap();
+        }
+
+        // Simulate a failure partway through copying `storage` after `saves`
+        // already wrote into the staging temp folder.
+        let mut calls = 0usize;
+        let err = backup_saves_before_start_with(&data, &backups, "20261212-130009", |from, to| {
+            calls += 1;
+            if calls == 1 {
+                copy_tree_for_backup(from, to)
+            } else {
+                std::fs::create_dir_all(to)?;
+                std::fs::write(to.join("partial.bin"), b"half")?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated disk full",
+                ))
+            }
+        })
+        .expect_err("partial copy must fail");
+        assert!(err.to_string().contains("simulated disk full"), "{err}");
+
+        // Neither the destination folder nor any `.tmp-*` staging dir remains,
+        // and all 5 prior complete backups are intact (none pruned).
+        let mut dirs: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            [
+                "saves-20261212-130000",
+                "saves-20261212-130001",
+                "saves-20261212-130002",
+                "saves-20261212-130003",
+                "saves-20261212-130004",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_backup_skips_when_total_size_exceeds_cap_or_free_disk_below_2x() {
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-save-backup-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("7952987A");
+        let backups = data.join("save-backups");
+
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("slot.bin"), vec![0xAAu8; 600]).unwrap();
+        std::fs::create_dir_all(data.join("storage")).unwrap();
+        std::fs::write(data.join("storage").join("state.bin"), vec![0xBBu8; 400]).unwrap();
+        // Total save size = 1000 bytes.
+
+        // Pure budget checks.
+        assert!(check_save_backup_budget(1000, Some(5000), 999, 0).is_err());
+        assert!(check_save_backup_budget(1000, Some(1999), 2000, 0).is_err());
+        assert!(check_save_backup_budget(1000, Some(2000), 2000, 1).is_err());
+        assert!(check_save_backup_budget(1000, None, 2000, 0).is_err());
+        assert!(check_save_backup_budget(1000, Some(2500), 2000, 500).is_ok());
+
+        // 1. Total size exceeds cap -> skips cleanly without invoking copy_fn.
+        let mut copy_calls = 0usize;
+        let skipped_cap = backup_saves_before_start_with_limits(
+            &data,
+            &backups,
+            "20261212-140000",
+            999,
+            0,
+            std::time::Duration::from_secs(600),
+            |_| Some(100_000),
+            |_| false,
+            |from, to| {
+                copy_calls += 1;
+                copy_tree_for_backup(from, to)
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped_cap, None);
+        assert_eq!(copy_calls, 0);
+
+        // 2. Free disk below 2x save size + headroom -> skips cleanly without copying.
+        let skipped_free = backup_saves_before_start_with_limits(
+            &data,
+            &backups,
+            "20261212-140001",
+            10_000,
+            500,
+            std::time::Duration::from_secs(600),
+            |_| Some(2499),
+            |_| false,
+            |from, to| {
+                copy_calls += 1;
+                copy_tree_for_backup(from, to)
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped_free, None);
+        assert_eq!(copy_calls, 0);
+
+        // 3. Within cap and free disk >= 2x + headroom -> copies normally.
+        let backed_up = backup_saves_before_start_with_limits(
+            &data,
+            &backups,
+            "20261212-140002",
+            10_000,
+            500,
+            std::time::Duration::from_secs(600),
+            |_| Some(2500),
+            |_| false,
+            |from, to| {
+                copy_calls += 1;
+                copy_tree_for_backup(from, to)
+            },
+        )
+        .unwrap();
+        assert!(backed_up.is_some());
+        assert_eq!(copy_calls, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphan_tmp_save_backup_folders_are_cleaned_at_start_without_touching_live_or_user_dirs() {
+        assert_eq!(
+            parse_tmp_save_backup_pid(".tmp-saves-20261212-120000-4242"),
+            Some(Some(4242))
+        );
+        assert_eq!(
+            parse_tmp_save_backup_pid(".tmp-saves-20261212-120000-1-99"),
+            Some(Some(99))
+        );
+        assert_eq!(parse_tmp_save_backup_pid(".tmp-saves-nopid"), Some(None));
+        assert_eq!(parse_tmp_save_backup_pid("saves-20261212-120000"), None);
+        assert_eq!(parse_tmp_save_backup_pid(".tmp-other-123"), None);
+
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-save-backup-orphan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("7952987A");
+        let backups = data.join("save-backups");
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("slot.bin"), b"save").unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+
+        let dead_pid = std::process::id().wrapping_add(50_001).max(2);
+        let live_pid = std::process::id().wrapping_add(50_002).max(3);
+        let dead_dir = backups.join(format!(".tmp-saves-20261212-120000-{dead_pid}"));
+        let live_dir = backups.join(format!(".tmp-saves-20261212-120001-{live_pid}"));
+        let kept_backup = backups.join("saves-20261212-110000");
+        let user_dir = backups.join("saves-favorite");
+        let unrelated_tmp = backups.join(".tmp-other-999");
+        for d in [&dead_dir, &live_dir, &kept_backup, &user_dir, &unrelated_tmp] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f.bin"), b"x").unwrap();
+        }
+
+        // Dead PID orphan is removed immediately at backup start; fresh live PID
+        // and non-matching folders remain untouched.
+        let dest = backup_saves_before_start_with_limits(
+            &data,
+            &backups,
+            "20261212-150000",
+            10_000,
+            0,
+            std::time::Duration::from_secs(600),
+            |_| Some(100_000),
+            |pid| pid == live_pid,
+            copy_tree_for_backup,
+        )
+        .unwrap();
+        assert!(dest.is_some());
+        assert!(!dead_dir.exists(), "dead-PID .tmp-saves-* must be cleaned");
+        assert!(live_dir.exists(), "fresh live-PID .tmp-saves-* must be preserved");
+        assert!(kept_backup.exists());
+        assert!(user_dir.exists());
+        assert!(unrelated_tmp.exists());
+
+        // When age exceeds max_age (e.g. 15 min later), even live-PID staging dir is cleaned.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(15 * 60);
+        let removed_stale = cleanup_orphan_tmp_backups_with(
+            &backups,
+            future,
+            std::time::Duration::from_secs(10 * 60),
+            |pid| pid == live_pid,
+        );
+        assert_eq!(removed_stale, 1);
+        assert!(!live_dir.exists(), "stale .tmp-saves-* must be cleaned by age");
+        assert!(kept_backup.exists());
+        assert!(user_dir.exists());
+        assert!(unrelated_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

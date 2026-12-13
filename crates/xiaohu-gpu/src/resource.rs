@@ -438,21 +438,121 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a resource description asks for both depth-stencil and unordered
+/// access on a texture (never a buffer).
+#[inline]
+fn depth_and_unordered_desc(desc: &ResourceDesc) -> bool {
+    desc.dimension != BUFFER && desc.flags & 6 == 6
+}
+
+/// Double-checked lazy initialisation of a colour twin under `made_lock`,
+/// mirrored into `twin_once` for lock-free reads and `twin_refused` so an
+/// unsupported format or allocation failure is never retried.
+fn resolve_lazy_twin<'a, H, T>(
+    made_lock: &std::sync::Mutex<Option<(H, Option<std::sync::Arc<T>>)>>,
+    twin_once: &'a std::sync::OnceLock<std::sync::Arc<T>>,
+    twin_refused: &std::sync::atomic::AtomicBool,
+    eligible: bool,
+    make: impl FnOnce(&H) -> Option<std::sync::Arc<T>>,
+) -> Option<&'a std::sync::Arc<T>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if let Some(twin) = twin_once.get() {
+        return Some(twin);
+    }
+    if !eligible || twin_refused.load(Acquire) {
+        return None;
+    }
+    let mut made = made_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(twin) = twin_once.get() {
+        return Some(twin);
+    }
+    if twin_refused.load(Relaxed) {
+        return None;
+    }
+    let Some((host, made_twin)) = made.as_mut() else {
+        return None;
+    };
+    if let Some(twin) = made_twin {
+        let _ = twin_once.set(twin.clone());
+        return twin_once.get();
+    }
+    match make(host) {
+        Some(twin) => {
+            *made_twin = Some(twin.clone());
+            let _ = twin_once.set(twin);
+            twin_once.get()
+        }
+        None => {
+            twin_refused.store(true, Release);
+            None
+        }
+    }
+}
+
+/// Lock-free read of a depth texture's already-materialised colour twin
+/// without triggering lazy creation.
+#[inline]
+pub(crate) fn twin_if_made<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.twin_once.get()
+}
+
+/// Returns a reference to the colour twin of depth+UAV texture `this`,
+/// creating it lazily under `r.host.made`'s lock on first UAV or
+/// entering-UAV-barrier use when `XIAOHU_LAZY_DEPTH_TWINS` deferred its
+/// creation. Returns `None` for non-depth/non-UAV resources or if twin
+/// creation is unsupported or failed (cached in `twin_refused`).
+pub(crate) fn ensure_twin_ref<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Acquire;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if let Some(twin) = r.host.twin_once.get() {
+        return Some(twin);
+    }
+    let eligible = depth_and_unordered_desc(&r.desc);
+    if !eligible || r.host.twin_refused.load(Acquire) {
+        return None;
+    }
+    // Ensure the host depth texture itself exists first.
+    hosted(this, true)?;
+    resolve_lazy_twin(
+        &r.host.made,
+        &r.host.twin_once,
+        &r.host.twin_refused,
+        eligible,
+        |host| {
+            let twin = twin_texture(&r.desc, &host.texture)?;
+            tracing::debug!(
+                resource = ?this,
+                desc = ?r.desc,
+                "depth textures: colour twin created lazily on first UAV use"
+            );
+            Some(twin)
+        },
+    )
+}
+
+/// Owned clone of [`ensure_twin_ref`], for callers that retain the twin
+/// (command lists, staged `TextureSide`, legacy UAV barriers).
+#[inline]
+pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    ensure_twin_ref(this).cloned()
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
+    let twin = ensure_twin_ref(this)?;
     #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -460,11 +560,7 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = ensure_twin_ref(this)?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -565,7 +661,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
+        let Some(buffer) = host.uav_buffer_scratch(crate::hostmem::Pool::Textures, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -1336,6 +1432,11 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Alias-pool byte span if this texture was placed in a shared alias-pool
+    /// heap (`crate::poolheap`); `None` for committed and non-pool textures.
+    pool_span: Option<crate::poolheap::PoolSpan>,
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1445,6 +1546,13 @@ struct Hosted {
     made: std::sync::Mutex<Option<Made>>,
     /// Lock-free mirror of `made`, initialized once under `made`'s lock.
     made_once: std::sync::OnceLock<Made>,
+    /// Colour twin mirrored for lock-free reads; populated eagerly in
+    /// `hosted()` when `XIAOHU_LAZY_DEPTH_TWINS` is off, or lazily on first
+    /// UAV / entering-UAV-barrier use under `made`'s lock when on.
+    twin_once: std::sync::OnceLock<std::sync::Arc<Twin>>,
+    /// The host refused to make a colour twin (or the texture is not eligible
+    /// for one): not tried again.
+    twin_refused: std::sync::atomic::AtomicBool,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1711,6 +1819,24 @@ pub(crate) fn cast_at(
     }
 }
 
+/// Whether `texture` is the host copy of the title texture the host writes
+/// at `address`. Makes none, and waits for none being made, which is then
+/// taken for `texture`.
+pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    // Under the table's lock to the end: a texture leaves it before it is
+    // freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&at) = targets.get(&address) else { return false };
+    // (Not waited for: the lock is held over a copy's making, which takes
+    // the table's.)
+    let made = match resource(at as This).host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    made.as_ref().is_some_and(|(copy, _)| copy.texture == *texture)
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -1812,7 +1938,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, pool_span)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1828,7 +1954,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        let lazy_twin = crate::perf_flags::lazy_depth_twins();
+        let twin = if lazy_twin {
+            None
+        } else {
+            twin_texture(&r.desc, &texture)
+        };
+        if let Some(t) = &twin {
+            let _ = r.host.twin_once.set(t.clone());
+        } else if !lazy_twin || !depth_and_unordered_desc(&r.desc) {
+            r.host
+                .twin_refused
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -1837,10 +1975,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 resource = ?this,
                 desc = ?r.desc,
                 twin = twin.is_some(),
+                lazy = lazy_twin,
                 "depth textures: one with unordered access made"
             );
         }
         let mut host = HostTexture::new(texture, layout);
+        host.pool_span = pool_span;
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2314,6 +2454,7 @@ impl HostTexture {
         HostTexture {
             layouts: LayoutTracker::new(layout),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2324,6 +2465,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pool_span: None,
         }
     }
 
@@ -2351,6 +2493,18 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// The alias-pool byte span of this texture if placed in a shared pool heap.
+    #[inline]
+    pub(crate) fn pool_span(&self) -> Option<crate::poolheap::PoolSpan> {
+        self.pool_span
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -2640,7 +2794,11 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Box<[u32]>,
+    Option<crate::poolheap::PoolSpan>,
+)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2694,7 +2852,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2718,13 +2876,16 @@ fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let pooled = std::cell::Cell::new(false);
+    let pooled_span = std::cell::Cell::new(None);
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset, pool_id)) = &in_pool {
+        if let Some((pool_heap, span)) = &in_pool {
             let _zone = xiaohu_tracy::zone!("host texture: CreatePlacedResource2");
             let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
             // SAFETY: as the committed creation below, in a live heap at
@@ -2733,7 +2894,7 @@ fn host_texture(
                 let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexObj);
                 device.CreatePlacedResource2(
                     pool_heap,
-                    *offset,
+                    span.offset,
                     &desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2742,8 +2903,11 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold_in_pool(&t, pool_heap, *pool_id) => {
-                    pooled.set(true);
+                (Ok(()), Some(t)) if crate::poolheap::hold_in_pool(&t, pool_heap, span.pool_id) => {
+                    pooled_span.set(Some(*span));
+                    if crate::perf_flags::alias_init() {
+                        crate::poolheap::to_init(&t, state, *span);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2753,12 +2917,22 @@ fn host_texture(
                         tracing::warn!(
                             error = ?made.err(),
                             desc = ?d,
-                            offset,
+                            offset = span.offset,
                             "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
                              once; counted)"
                         );
                     });
                 }
+            }
+        }
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = xiaohu_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) =
+                crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts)
+            {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
             }
         }
         let _zone = xiaohu_tracy::zone!("host texture: CreateCommittedResource3");
@@ -2800,15 +2974,25 @@ fn host_texture(
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            let span = pooled_span.get();
+            if span.is_none() {
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it, and takes its residency priority.)
+                let own_heap = own_heap.take();
+                match &own_heap {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
+                    match &own_heap {
+                        Some(h) => crate::residency::set_heap(&host.device, h, priority),
+                        None => crate::residency::set_resource(&host.device, &t, priority),
+                    }
                 }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), span))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2931,6 +3115,8 @@ fn new_resource(
         host: Hosted {
             made: std::sync::Mutex::new(None),
             made_once: std::sync::OnceLock::new(),
+            twin_once: std::sync::OnceLock::new(),
+            twin_refused: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2983,6 +3169,7 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let lazy_twin = self.host.twin_once.take();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3007,9 +3194,11 @@ impl Drop for Resource {
         // texture's colour twin).
         if let Some((host, twin)) = made {
             crate::host::retire(host);
-            if let Some(twin) = twin {
+            if let Some(twin) = twin.or(lazy_twin) {
                 crate::host::retire(twin);
             }
+        } else if let Some(twin) = lazy_twin {
+            crate::host::retire(twin);
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
@@ -3522,7 +3711,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4994,5 +5183,163 @@ mod layout_tests {
 
         degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
         assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+    }
+}
+
+#[cfg(test)]
+mod lazy_twin_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+
+    use super::{BUFFER, ResourceDesc, depth_and_unordered_desc, resolve_lazy_twin};
+
+    fn desc(dimension: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 39,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    #[test]
+    fn eligibility_requires_non_buffer_with_depth_and_uav_flags() {
+        assert!(!depth_and_unordered_desc(&desc(BUFFER, 6)));
+        assert!(!depth_and_unordered_desc(&desc(3, 0)));
+        assert!(!depth_and_unordered_desc(&desc(3, 2))); // depth only
+        assert!(!depth_and_unordered_desc(&desc(3, 4))); // uav only
+        assert!(depth_and_unordered_desc(&desc(3, 6))); // 2D depth + uav
+        assert!(depth_and_unordered_desc(&desc(4, 7))); // 3D depth + uav + rt
+    }
+
+    #[test]
+    fn lazy_twin_defers_until_first_request_and_updates_made_slot() {
+        let made = Mutex::new(Some((100u32, None::<Arc<u32>>)));
+        let twin_once = OnceLock::new();
+        let refused = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+
+        // Before any UAV request, twin_once is empty and made holds no twin.
+        assert!(twin_once.get().is_none());
+        assert!(made.lock().unwrap().as_ref().unwrap().1.is_none());
+
+        // First request creates the twin once and mirrors it into both `made` and `twin_once`.
+        let first = resolve_lazy_twin(&made, &twin_once, &refused, true, |&host| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(host + 1))
+        })
+        .expect("lazy twin created");
+        assert_eq!(**first, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!refused.load(Ordering::Acquire));
+
+        let made_guard = made.lock().unwrap();
+        let stored = made_guard.as_ref().unwrap().1.as_ref().expect("made slot updated");
+        assert!(Arc::ptr_eq(first, stored));
+        drop(made_guard);
+
+        // Repeat requests hit the lock-free `twin_once` fast path without calling `make`.
+        let second = resolve_lazy_twin(&made, &twin_once, &refused, true, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(999))
+        })
+        .expect("cached twin");
+        assert!(Arc::ptr_eq(first, second));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lazy_twin_caches_refusal_and_skips_ineligible_resources() {
+        let made = Mutex::new(Some((1u32, None::<Arc<u32>>)));
+        let twin_once = OnceLock::new();
+        let refused = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+
+        // Ineligible resources never call `make` and never poison `refused`.
+        assert!(
+            resolve_lazy_twin(&made, &twin_once, &refused, false, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(Arc::new(1))
+            })
+            .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // A refusal sets `twin_refused` so subsequent calls never retry allocation.
+        assert!(
+            resolve_lazy_twin(&made, &twin_once, &refused, true, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(refused.load(Ordering::Acquire));
+
+        assert!(
+            resolve_lazy_twin(&made, &twin_once, &refused, true, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(Arc::new(2))
+            })
+            .is_none()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lazy_twin_concurrent_requests_create_exactly_once() {
+        const THREADS: usize = 8;
+        let state = Arc::new((
+            Mutex::new(Some((42u32, None::<Arc<u32>>))),
+            OnceLock::<Arc<u32>>::new(),
+            AtomicBool::new(false),
+            AtomicUsize::new(0),
+            Barrier::new(THREADS),
+        ));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let s = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                s.4.wait();
+                resolve_lazy_twin(&s.0, &s.1, &s.2, true, |&host| {
+                    s.3.fetch_add(1, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    Some(Arc::new(host * 2))
+                })
+                .cloned()
+                .expect("twin created")
+            }));
+        }
+        let results: Vec<Arc<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(state.3.load(Ordering::SeqCst), 1, "twin maker must run once");
+        for r in &results {
+            assert_eq!(**r, 84);
+            assert!(Arc::ptr_eq(&results[0], r));
+        }
+    }
+
+    #[test]
+    fn lazy_twin_reuses_eager_made_slot_without_remaking() {
+        let eager = Arc::new(77u32);
+        let made = Mutex::new(Some((0u32, Some(Arc::clone(&eager)))));
+        let twin_once = OnceLock::new();
+        let refused = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+
+        let got = resolve_lazy_twin(&made, &twin_once, &refused, true, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(88))
+        })
+        .expect("eager twin mirrored");
+        assert!(Arc::ptr_eq(&eager, got));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(twin_once.get().is_some_and(|t| Arc::ptr_eq(&eager, t)));
     }
 }

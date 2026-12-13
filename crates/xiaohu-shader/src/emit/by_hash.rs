@@ -237,8 +237,9 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
+    /// wave and gives the wave-wide values itself: no group barrier between host waves, and
+    /// no group memory but the dword the host waves count themselves with, or in a group of
+    /// one console wave the program's own. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
@@ -368,6 +369,21 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Compute programs whose point-sampled texture coordinates are rounded to the
+/// nearest 1/256 texel before floor and re-centered on that texel (`lower::Lower::round_point_sample_coords`),
+/// gated by `XIAOHU_EXTRA_SHADER_FIXES=1`.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// Programs whose table-backed scalar SRV buffer reads (`s_buffer_load_dword*`)
+/// request bounded host SRV descriptors via `HostShader::slot_views` instead of
+/// unbounded `BYTES_IN_HEAP` offsets, gated by `XIAOHU_EXTRA_SHADER_FIXES=1`.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Compute programs whose 12-entry VGPR-array (`v11..v22`) loop is capped at
+/// 12 iterations so out-of-range upper bounds cannot spin to the compute loop
+/// limit, gated by `XIAOHU_EXTRA_SHADER_FIXES=1`.
+const TILE_BALANCE_CLAMP: &[u64] = include!("by_hash/tile_balance_clamp.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -389,6 +405,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`ROUNDED_POINT_SAMPLES`] (opt-in via `XIAOHU_EXTRA_SHADER_FIXES=1`).
+    pub rounded_point_samples: bool,
+    /// [`BOUNDED_SCALAR_READS`] (opt-in via `XIAOHU_EXTRA_SHADER_FIXES=1`).
+    pub bounded_scalar_reads: bool,
+    /// [`TILE_BALANCE_CLAMP`] (opt-in via `XIAOHU_EXTRA_SHADER_FIXES=1`).
+    pub tile_balance_clamp: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -397,6 +419,7 @@ pub(super) fn lowering(c: &Container) -> Lowering {
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    let extra = super::extra_shader_fixes();
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -409,6 +432,9 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        rounded_point_samples: extra && ROUNDED_POINT_SAMPLES.contains(&h),
+        bounded_scalar_reads: extra && BOUNDED_SCALAR_READS.contains(&h),
+        tile_balance_clamp: extra && TILE_BALANCE_CLAMP.contains(&h),
     }
 }
 
@@ -425,6 +451,9 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
+            rounded_point_samples: false,
+            bounded_scalar_reads: false,
+            tile_balance_clamp: false,
         }) };
 }
 
@@ -539,10 +568,11 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// as one digest (tags 1–6 for rules/tables, tags 11–17 for scoped subsystems:
 /// `rayquery.rs` for CS programs with BVH ops, `alike.rs` for `ALIKE`,
 /// `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts, `bitcode/pairs.rs`
-/// for `Rule::LanePairs` on wave64 CS targeting wave32, `intersect.rs` for BVH
-/// ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`, and `counted.rs` for
-/// backward branches, and tag 18 when `XIAOHU_NO_LIVE_QUADS_EXCEPT` excludes a
-/// pixel shader from `XIAOHU_NO_LIVE_QUADS`); [`NO_RULES`] when none applies.
+/// for `Rule::LanePairs` on wave64 CS targeting wave32 and for a one-wave
+/// wave64 CS with a loop there, `intersect.rs` for BVH ops, `lower/perm.rs` for
+/// `v_perm_b32`/`v_movrel*`, and `counted.rs` for backward branches, and tag 18
+/// when `XIAOHU_NO_LIVE_QUADS_EXCEPT` excludes a pixel shader from
+/// `XIAOHU_NO_LIVE_QUADS`); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
@@ -685,7 +715,18 @@ fn rules_digest_with_scoped(
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            uint_buffer,
+            rounded_point_samples,
+            bounded_scalar_reads,
+            tile_balance_clamp,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -704,6 +745,15 @@ fn rules_digest_with_scoped(
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if rounded_point_samples {
+            f.u64(9);
+        }
+        if bounded_scalar_reads {
+            f.u64(10);
+        }
+        if tile_balance_clamp {
+            f.u64(11);
         }
         any = true;
     }
@@ -734,9 +784,13 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
+    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop, once
+    // it has lowered the program: [`super::one_console_wave`])
+    let one_wave_loop = program.is_some_and(super::one_console_wave) && features.backward_branch;
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+        && (rule_of(h) == Some(Rule::LanePairs)
+            && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+            || one_wave_loop)
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
@@ -830,7 +884,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -843,6 +897,9 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("TILE_BALANCE_CLAMP", TILE_BALANCE_CLAMP.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1008,7 +1065,8 @@ mod tests {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
 
-        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        // Tag 14: Rule::LanePairs on wave64 CS targeting wave32 host (one-wave programs with a
+        // loop: `tag14_keys_a_one_wave_program_with_a_loop_on_wave32`).
         let h_pairs = WHOLE
             .iter()
             .find(|(_, r)| *r == Rule::LanePairs)
@@ -1047,6 +1105,54 @@ mod tests {
         tags.clear();
         let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
         assert!(tags.contains(&11) && tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    /// A wave64 compute program of one console wave with a loop may take lane pairs once it
+    /// is lowered (`emit_forms`), with no rule by hash: `bitcode/pairs.rs` reaches its key on
+    /// a 32-lane host, and only there and only for such a program.
+    #[test]
+    fn tag14_keys_a_one_wave_program_with_a_loop_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0005;
+        assert_eq!(rule_of(UNLISTED), None);
+        let looping = |wave64: bool, threads: [u32; 3]| {
+            let mut p = cs_program(wave64, threads);
+            // s_nop, s_branch back to it, s_endpgm
+            p.code = [0xBF80_0000u32, 0xBF82_FFFE, 0xBF81_0000]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            p
+        };
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        for threads in [[64, 1, 1], [8, 8, 1]] {
+            let p = looping(true, threads);
+            assert!(
+                tags(&p, true).contains(&14),
+                "{threads:?} on wave32: {:?}",
+                tags(&p, true)
+            );
+            assert!(!tags(&p, false).contains(&14), "{threads:?} on wave64");
+        }
+        assert!(
+            !tags(&looping(true, [128, 1, 1]), true).contains(&14),
+            "two console waves"
+        );
+        assert!(
+            !tags(&looping(false, [64, 1, 1]), true).contains(&14),
+            "console waves of 32"
+        );
+        let no_loop = cs_program(true, [64, 1, 1]);
+        assert!(!tags(&no_loop, true).contains(&14), "no loop");
     }
 
     #[test]
@@ -1196,5 +1302,76 @@ mod tests {
         TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| {
             *o.borrow_mut() = prev;
         });
+    }
+
+    #[test]
+    fn extra_shader_fixes_switch_parser_and_per_program_cache_keys() {
+        use super::super::{TEST_EXTRA_SHADER_FIXES, parse_extra_shader_fixes};
+
+        assert!(!parse_extra_shader_fixes(None));
+        for off in ["", " ", "0", "off", "false", "no", "junk"] {
+            assert!(!parse_extra_shader_fixes(Some(off)), "expected off for {off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(parse_extra_shader_fixes(Some(on)), "expected on for {on:?}");
+        }
+
+        const SUN_SHADOW: u64 = 0x52a8_6f2c_41d1_882b;
+        const MAKEUP_A: u64 = 0xfd67_a8f1_ed9d_bd52;
+        const MAKEUP_B: u64 = 0x99c7_7b68_6a2d_332c;
+        const TILE_BAL: u64 = 0x7b2c_3c1d_b229_8f44;
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0099;
+
+        // TV_GenerateTiles (0x1aa247ed3653b616) is already covered by Rule::LocalWaves
+        // (and shaders/replace/1aa247ed3653b616.compute.hlsl).
+        assert_eq!(rule_of(0x1aa2_47ed_3653_b616), Some(Rule::LocalWaves));
+
+        let prev = TEST_EXTRA_SHADER_FIXES.replace(Some(false));
+        let p = cs_program(false, [64, 1, 1]);
+        for h in [SUN_SHADOW, MAKEUP_A, MAKEUP_B, TILE_BAL, UNLISTED] {
+            assert_eq!(lowering_of(h), Lowering::default(), "off must leave {h:#018x} unchanged");
+            assert_eq!(
+                rules_digest(h, Some(&p), Rules::default(), false, None),
+                NO_RULES,
+                "off must keep NO_RULES for {h:#018x}"
+            );
+        }
+
+        TEST_EXTRA_SHADER_FIXES.set(Some(true));
+        let l_sun = lowering_of(SUN_SHADOW);
+        assert!(l_sun.rounded_point_samples && !l_sun.bounded_scalar_reads && !l_sun.tile_balance_clamp);
+        let l_ma = lowering_of(MAKEUP_A);
+        let l_mb = lowering_of(MAKEUP_B);
+        assert!(l_ma.bounded_scalar_reads && !l_ma.rounded_point_samples && !l_ma.tile_balance_clamp);
+        assert_eq!(l_ma, l_mb);
+        let l_tb = lowering_of(TILE_BAL);
+        assert!(l_tb.tile_balance_clamp && !l_tb.rounded_point_samples && !l_tb.bounded_scalar_reads);
+        assert_eq!(lowering_of(UNLISTED), Lowering::default());
+
+        let mut tags = Vec::new();
+        let d_sun = rules_digest(SUN_SHADOW, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&4));
+        assert_ne!(d_sun, NO_RULES);
+
+        tags.clear();
+        let d_ma = rules_digest(MAKEUP_A, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&4));
+        let d_mb = rules_digest(MAKEUP_B, Some(&p), Rules::default(), false, None);
+        assert_eq!(d_ma, d_mb);
+        assert_ne!(d_ma, d_sun);
+
+        tags.clear();
+        let d_tb = rules_digest(TILE_BAL, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&4));
+        assert_ne!(d_tb, d_sun);
+        assert_ne!(d_tb, d_ma);
+
+        assert_eq!(
+            rules_digest(UNLISTED, Some(&p), Rules::default(), false, None),
+            NO_RULES,
+            "unlisted shaders must stay NO_RULES even when XIAOHU_EXTRA_SHADER_FIXES=1"
+        );
+
+        TEST_EXTRA_SHADER_FIXES.set(prev);
     }
 }

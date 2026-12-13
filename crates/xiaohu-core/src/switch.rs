@@ -71,6 +71,19 @@ pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
     word_in(name, std::env::var_os(name).as_deref(), words)
 }
 
+/// Match a trimmed, case-insensitive word without warning. Use this when other
+/// values are meaningful to the caller (for example, a path with a `0` sentinel).
+pub fn match_word<'a>(value: &str, words: &[&'a str]) -> Option<&'a str> {
+    let said = value.trim();
+    if said.is_empty() {
+        return None;
+    }
+    words
+        .iter()
+        .copied()
+        .find(|word| word.eq_ignore_ascii_case(said))
+}
+
 /// Read a word variable from a value already read, as [`word`] does; `name`
 /// is only for the warning. For a reader that keeps its own value parser.
 pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Option<&'a str> {
@@ -80,7 +93,7 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     if said.is_empty() {
         return None;
     }
-    let found = words.iter().copied().find(|w| w.eq_ignore_ascii_case(said));
+    let found = match_word(said, words);
     if found.is_none() {
         let list = words.join(", ");
         tracing::warn!("{name}: {raw:?} is none of {list}; ignored");
@@ -143,7 +156,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, said, value_on, word_in};
+    use super::{Said, exact_on_in, match_word, said, value_on, word_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -304,6 +317,15 @@ mod tests {
 
     fn word_str(value: &str) -> Option<&'static str> {
         word_in("XIAOHU_TEST", Some(OsStr::new(value)), WORDS)
+    }
+
+    #[test]
+    fn match_word_trims_and_ignores_ascii_case_without_warning() {
+        assert_eq!(match_word(" OFF ", &["0", "off"]), Some("off"));
+        assert_eq!(match_word("FALSE", &["false", "no"]), Some("false"));
+        assert_eq!(match_word(" 0 ", &["0"]), Some("0"));
+        assert_eq!(match_word("C:\\logs", &["0"]), None);
+        assert_eq!(match_word(" ", &["0"]), None);
     }
 
     #[test]

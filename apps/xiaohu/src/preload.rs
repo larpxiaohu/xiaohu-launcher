@@ -408,6 +408,19 @@ fn fingerprint(inputs: KeyInputs) -> String {
     hasher.update(&optimizer.to_le_bytes());
     hasher.update(b"\n");
 
+    let sec_bias = match inputs {
+        KeyInputs::Runtime => xiaohu_gpu::sampler::sec_bias_mode(),
+        KeyInputs::Requested(_) => xiaohu_gpu::sampler::parse_sec_bias_mode_str(
+            get("XIAOHU_SAMPLER_SEC_BIAS").as_deref(),
+            get("VICTORY_SAMPLER_SEC_BIAS").as_deref(),
+        ),
+    };
+    if let Some(mode) = sec_bias.cache_key() {
+        hasher.update(b"sampler_sec_bias=");
+        hasher.update(mode.as_bytes());
+        hasher.update(b"\n");
+    }
+
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",
         "VICTORY_LEAVE_OUT",
@@ -493,7 +506,7 @@ fn record_runtime_key(pipelines_dir: &Path) -> (String, Result<()>) {
 
 /// Spawns a lightweight background thread during `run --execute` that stamps
 /// `preloaded-keys.txt` the moment in-game startup shader warmup completes
-/// (`holding_input()` transitions `true -> false`), so the launcher shows
+/// (`warming_up()` transitions `true -> false`), so the launcher shows
 /// `UP TO DATE` even if the user closes the window with X or crashes later.
 /// When two-tier mode is off (`VICTORY_TWO_TIER=0`), also stamps `prebuild-state.txt`
 /// as `scope=all` once startup warmup finishes.
@@ -530,7 +543,7 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
             // Wait up to 5 minutes for startup pipeline warmup to begin.
             let mut saw_hold = false;
             for _ in 0..1200 {
-                if xiaohu_hle::modules::d3d12x::holding_input() {
+                if xiaohu_hle::modules::d3d12x::warming_up() {
                     saw_hold = true;
                     break;
                 }
@@ -539,8 +552,8 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
             if !saw_hold {
                 return;
             }
-            // Wait until startup pipeline warmup finishes and input unlocks.
-            while xiaohu_hle::modules::d3d12x::holding_input() {
+            // Wait until startup pipeline warmup finishes.
+            while xiaohu_hle::modules::d3d12x::warming_up() {
                 std::thread::sleep(Duration::from_millis(250));
             }
             // Host-dependent translation defaults have been configured by warmup.
@@ -879,6 +892,53 @@ mod tests {
         assert_eq!(on, key("XIAOHU_SHADER_OPT=1279"));
         assert_eq!(on, key("XIAOHU_SHADER_HOIST=1\nXIAOHU_SHADER_HOIST= \nVICTORY_SHADER_HOIST=1"));
         assert_eq!(off, key("XIAOHU_SHADER_HOIST=0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_ignores_midframe_pacing_and_kept_cap() {
+        let dir = test_dir("midframe-kept");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let base = key("");
+        for (k, v) in [
+            ("XIAOHU_FG_MIDPOINT_PACER", "1"),
+            ("XIAOHU_FG_MIDPOINT_PACER", "0"),
+            ("VICTORY_FG_MIDPOINT_PACER", "1"),
+            ("VICTORY_FG_MIDPOINT_PACER", "0"),
+            ("XIAOHU_KEPT_CAP_MB", "512"),
+            ("XIAOHU_KEPT_CAP_MB", "0"),
+            ("VICTORY_KEPT_CAP_MB", "512"),
+            ("VICTORY_KEPT_CAP_MB", "0"),
+        ] {
+            assert_eq!(key(&format!("{k}={v}")), base, "{k}={v} must not change readiness key");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_tracks_sampler_sec_bias() {
+        let dir = test_dir("sampler-sec-bias");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let title = key("XIAOHU_SAMPLER_SEC_BIAS=title");
+        let upscaler = key("XIAOHU_SAMPLER_SEC_BIAS=upscaler");
+        assert_ne!(off, title);
+        assert_ne!(off, upscaler);
+        assert_ne!(title, upscaler);
+        assert_eq!(off, key("XIAOHU_SAMPLER_SEC_BIAS=off"));
+        assert_eq!(off, key("XIAOHU_SAMPLER_SEC_BIAS=0"));
+        assert_eq!(off, key("VICTORY_SAMPLER_SEC_BIAS=off"));
+        assert_eq!(off, key("XIAOHU_SAMPLER_SEC_BIAS=off\nVICTORY_SAMPLER_SEC_BIAS=title"));
+        assert_eq!(title, key("VICTORY_SAMPLER_SEC_BIAS= TITLE "));
+        assert_eq!(upscaler, key("VICTORY_SAMPLER_SEC_BIAS=upscaler"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -84,7 +84,7 @@ enum Job<D, T, B> {
 
 struct Queue<D, T, B> {
     heap_refills: VecDeque<(D, usize)>,
-    heap_queued: [bool; 4],
+    heap_queued: [bool; 5],
     tex_pregrows: VecDeque<usize>,
     tex_pool_queued: [bool; 3],
     textures: VecDeque<T>,
@@ -96,7 +96,7 @@ impl<D, T, B> Queue<D, T, B> {
     const fn new() -> Self {
         Self {
             heap_refills: VecDeque::new(),
-            heap_queued: [false; 4],
+            heap_queued: [false; 5],
             tex_pregrows: VecDeque::new(),
             tex_pool_queued: [false; 3],
             textures: VecDeque::new(),
@@ -211,7 +211,9 @@ fn ensure_workers() -> bool {
                 workers = spawned,
                 vram_reserve_mb = VRAM_PREALLOC_RESERVE >> 20,
                 ram_reserve_mb = RAM_PREALLOC_RESERVE >> 20,
-                "alloc_bg: background allocation workers started (XIAOHU_ALLOC_OFF_FRAME)"
+                alloc_off_frame = crate::perf_flags::alloc_off_frame(),
+                buf_commit_pool = crate::perf_flags::buf_commit_pool(),
+                "alloc_bg: background allocation workers started"
             );
             true
         } else {
@@ -221,6 +223,17 @@ fn ensure_workers() -> bool {
 }
 
 fn worker_loop() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: lowering the current background worker thread's priority prevents
+        // off-frame heap/resource creation from preempting title render/submit threads.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     let _bg = crate::hitch::bg_alloc_scope();
     let mut bufobj_ops: u64 = 0;
     loop {
@@ -270,10 +283,10 @@ fn worker_loop() {
     }
 }
 
-/// Enqueues a background heap refill for `heaps::Kind` (`0..4`).
+/// Enqueues a background heap refill for `heaps::Kind` (`0..5`).
 /// Returns `true` if queued; `false` if already queued or workers unavailable.
 pub(crate) fn enqueue_heap_refill(device: ID3D12Device, kind: usize) -> bool {
-    if !crate::perf_flags::alloc_off_frame() || !ensure_workers() {
+    if !crate::heaps::bg_refill_allowed(kind) || !ensure_workers() {
         return false;
     }
     let queued = {
@@ -368,6 +381,9 @@ mod tests {
         assert!(q.push_heap_refill(1, 0));
         assert!(!q.push_heap_refill(2, 0));
         assert!(q.push_heap_refill(3, 1));
+        assert!(q.push_heap_refill(6, 4));
+        assert!(!q.push_heap_refill(7, 4));
+        assert!(!q.push_heap_refill(4, 5));
         assert!(!q.push_heap_refill(4, 99));
 
         assert!(q.push_tex_pregrow(0));
@@ -377,6 +393,7 @@ mod tests {
         assert_eq!(q.pop(), Some(Job::HeapRefill(1, 0)));
         assert!(q.push_heap_refill(5, 0));
         assert_eq!(q.pop(), Some(Job::HeapRefill(3, 1)));
+        assert_eq!(q.pop(), Some(Job::HeapRefill(6, 4)));
         assert_eq!(q.pop(), Some(Job::HeapRefill(5, 0)));
         assert_eq!(q.pop(), Some(Job::TexPregrow(0)));
         assert!(q.push_tex_pregrow(0));

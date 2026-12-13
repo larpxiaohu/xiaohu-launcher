@@ -39,11 +39,32 @@ const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
+/// Build 1.0.2.1 `CControl` player singleton and its `ioMapper` action slots
+/// (verified from `0x14501bdd0` / `0x14501bc50`).
+const CONTROL_MGR: usize = 0x0ab7_78d0;
+const CONTROL_ENTRIES_OFF: usize = 0x0308;
+const CONTROL_GEN_OFF: usize = 0x2a45;
+const CONTROL_MAP_OFF: usize = 0x2a50;
+const CONTROL_ENTRY_STRIDE: usize = 0x160;
+const CONTROL_ENTRY_FLAGS_OFF: usize = 0x158;
+const CONTROL_ENTRY_ACTIVE_BIT: u8 = 0x02;
+const CONTROL_ACTION_COUNT: usize = 0x35a;
+const CONTROL_MAX_SLOT: usize = 4096;
+
+/// Verified action indices in build 1.0.2.1's `0x146191240` action table.
+const ACT_MOVE_LR: usize = 65; // INPUT_MOVE_LR (0x4d8fb4c1)
+const ACT_VEH_ACCELERATE: usize = 165; // INPUT_VEH_ACCELERATE (0x5b9fd4e2)
+const ACT_GAME_MENU_UP: usize = 429; // INPUT_GAME_MENU_UP (0x911cb09e)
+const ACT_GAME_MENU_DOWN: usize = 430; // INPUT_GAME_MENU_DOWN (0x4403f97f)
+const ACT_MINIGAME_POOL_ADJUST_AIM_LR: usize = 770; // INPUT_MINIGAME_POOL_ADJUST_AIM_LR (0xeafad9ba)
 
 /// The weapon / equipment / radio wheel.
 const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
 const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
+const HUD_CELLPHONE: u32 = crate::namehash::joaat("cellphone");
+const HUD_CELLPHONE_CAMERA: u32 = crate::namehash::joaat("cellphone_camera");
+const HUD_MAP: u32 = crate::namehash::joaat("map");
 
 /// Radians per mouse count at `sensitivity = 1.0`.
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -54,6 +75,10 @@ const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// The mapped title image once its build-1.0.2.1 prologue matched (0: not matched).
+/// Populated whenever MnK is enabled so HUD/wheel queries work under both
+/// `XIAOHU_MOUSE_CAMERA=direct` and `XIAOHU_MOUSE_CAMERA=stick`.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -61,6 +86,11 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// avoids walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Cached pool-minigame aim flag (`INPUT_MINIGAME_POOL_ADJUST_AIM_LR` active)
+/// refreshed on the input poll so `look_returned` pauses direct camera look
+/// and lets mouse horizontal movement drive `right_x`.
+static POOL_AIM_CACHED: AtomicBool = AtomicBool::new(false);
+static POOL_AIM_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
@@ -155,6 +185,24 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
+/// Refreshes the cached pool-aim state from the input poll thread.
+/// When `enabled` is false (`pool_controls = 0`), clears the cache to false.
+pub fn refresh_pool_aim_cache(enabled: bool) -> bool {
+    let active = enabled && is_pool_aim_active();
+    POOL_AIM_CACHED.store(active, Ordering::Relaxed);
+    POOL_AIM_CACHED_US.store(now_us(), Ordering::Release);
+    active
+}
+
+fn cached_pool_aim_active() -> bool {
+    let last = POOL_AIM_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        POOL_AIM_CACHED.load(Ordering::Relaxed)
+    } else {
+        false
+    }
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
@@ -170,15 +218,18 @@ pub fn clear_motion() {
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, no weapon / radio wheel is open, and
-/// `right_stick_mouse` (default Alt) is not held.
+/// title asked for the camera lately, no weapon / radio wheel is open,
+/// pool cue aiming is not active, and `right_stick_mouse` (default Alt) is not held.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0
+        && now_us().saturating_sub(last) < LIVE_US
+        && !cached_radial_wheel_active()
+        && !cached_pool_aim_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -222,7 +273,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active()
+        || cached_pool_aim_active()
+        || mouse::right_stick_mouse_active()
+    {
         clear_motion();
         return;
     }
@@ -315,13 +369,19 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Returns the verified build-1.0.2.1 title image base for read-only HUD queries,
+/// independent of whether the direct look hook (`BASE`) is installed.
+fn hud_query_base() -> usize {
+    IMAGE_BASE.load(Ordering::Acquire)
+}
+
 /// Whether the title is currently in a pause, frontend, or shop menu.
 pub fn is_menu_or_paused() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = hud_query_base();
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -338,15 +398,14 @@ pub fn is_menu_or_paused() -> bool {
     }
     false
 }
-
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = hud_query_base();
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -368,6 +427,82 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether `action_idx` (`0..CONTROL_ACTION_COUNT`) is mapped and active in
+/// `CControl` at `ctrl` (matching `0x14501bdd0` + `0x14501bc50`).
+unsafe fn control_action_active_at(ctrl: usize, action_idx: usize) -> bool {
+    if action_idx >= CONTROL_ACTION_COUNT || !ptr_ok(ctrl as u64) {
+        return false;
+    }
+    // SAFETY: caller verified `ctrl` points to a readable `CControl` block.
+    unsafe {
+        let entries = ((ctrl + CONTROL_ENTRIES_OFF) as *const u64).read_unaligned();
+        if !ptr_ok(entries) {
+            return false;
+        }
+        let cur_gen = ((ctrl + CONTROL_GEN_OFF) as *const u8).read();
+        let map_at = ctrl + CONTROL_MAP_OFF + action_idx * 4;
+        let slot = (map_at as *const u16).read_unaligned() as usize;
+        let entry_gen = ((map_at + 2) as *const u8).read();
+        if slot == 0 || slot >= CONTROL_MAX_SLOT || entry_gen == 0 || entry_gen != cur_gen {
+            return false;
+        }
+        let entry = entries.wrapping_add((slot * CONTROL_ENTRY_STRIDE) as u64);
+        if !ptr_ok(entry) {
+            return false;
+        }
+        let flags = ((entry as usize) + CONTROL_ENTRY_FLAGS_OFF) as *const u8;
+        (flags.read() & CONTROL_ENTRY_ACTIVE_BIT) != 0
+    }
+}
+
+unsafe fn control_action_active(base: usize, action_idx: usize) -> bool {
+    // SAFETY: `IMAGE_BASE` is set only for build 1.0.2.1; `CONTROL_MGR` lies in its `.data`.
+    unsafe { control_action_active_at(base + CONTROL_MGR, action_idx) }
+}
+
+/// Whether a vertical shop / bar / purchase list menu is currently open, while
+/// explicitly excluding the weapon/radio wheel, cellphone, map, and active
+/// on-foot / driving gameplay.
+pub fn is_vertical_list_menu_active() -> bool {
+    let base = hud_query_base();
+    if base == 0 || crate::mapmouse::is_map_active() {
+        return false;
+    }
+    // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
+                || hud_comp_visible(base, entries, count, HUD_CELLPHONE)
+                || hud_comp_visible(base, entries, count, HUD_CELLPHONE_CAMERA)
+                || hud_comp_visible(base, entries, count, HUD_MAP)
+            {
+                return false;
+            }
+            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+                return true;
+            }
+        }
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        control_action_active(base, ACT_GAME_MENU_UP)
+            && control_action_active(base, ACT_GAME_MENU_DOWN)
+            && !control_action_active(base, ACT_MOVE_LR)
+            && !control_action_active(base, ACT_VEH_ACCELERATE)
+    }
+}
+
+/// Whether the pool minigame's cue-aiming context (`INPUT_MINIGAME_POOL_ADJUST_AIM_LR`)
+/// is currently active in `CControl` (and no pause/shop/wheel/map menu is open).
+pub fn is_pool_aim_active() -> bool {
+    let base = hud_query_base();
+    if base == 0 || crate::mapmouse::is_map_active() || is_menu_or_paused() || is_radial_wheel_active() {
+        return false;
+    }
+    // SAFETY: `IMAGE_BASE` is set only for the known build; `CONTROL_MGR` lies in its `.data`.
+    unsafe { control_action_active(base, ACT_MINIGAME_POOL_ADJUST_AIM_LR) }
+}
+
 fn build_matches(blake3_hex: &str) -> bool {
     blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1)
 }
@@ -378,21 +513,29 @@ fn build_matches(blake3_hex: &str) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !*WANTED {
+    if !mouse::mnk_enabled() {
         return;
     }
     if !build_matches(blake3_hex) {
-        tracing::warn!(
-            "mouse camera: not for this build; direct 1:1 camera stays off and the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                "mouse camera: not for this build; direct 1:1 camera stays off and the mouse stays on the right stick"
+            );
+        }
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
-        tracing::warn!(
-            ?found,
-            "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                ?found,
+                "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
+            );
+        }
+        return;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    if !*WANTED {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -421,7 +564,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILD_1_0_2_1, build_matches, parse_direct_camera};
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        BASE, BUILD_1_0_2_1, IMAGE_BASE, active, build_matches, camera_live, hud_query_base,
+        parse_direct_camera,
+    };
+
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]
@@ -429,6 +580,85 @@ mod tests {
         assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
         assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
         assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
+        assert_eq!(super::HUD_CELLPHONE, 0xc44a_10d7);
+        assert_eq!(super::HUD_CELLPHONE_CAMERA, 0x85f4_84de);
+        assert_eq!(super::HUD_MAP, 0x8646_b488);
+    }
+
+    #[test]
+    fn control_action_active_checks_generation_slot_and_active_bit() {
+        let mut ctrl = vec![0u8; super::CONTROL_MAP_OFF + super::CONTROL_ACTION_COUNT * 4];
+        let mut entries = vec![0u8; 8 * super::CONTROL_ENTRY_STRIDE];
+        let entries_ptr = entries.as_ptr() as u64;
+        let ctrl_ptr = ctrl.as_ptr() as usize;
+
+        // Wire entries pointer and current generation = 5.
+        ctrl[super::CONTROL_ENTRIES_OFF..super::CONTROL_ENTRIES_OFF + 8]
+            .copy_from_slice(&entries_ptr.to_le_bytes());
+        ctrl[super::CONTROL_GEN_OFF] = 5;
+
+        // Map pool aim action (770) to slot 3 with matching generation 5 and active bit 0x02.
+        let map_off = super::CONTROL_MAP_OFF + super::ACT_MINIGAME_POOL_ADJUST_AIM_LR * 4;
+        ctrl[map_off..map_off + 2].copy_from_slice(&3u16.to_le_bytes());
+        ctrl[map_off + 2] = 5;
+        entries[3 * super::CONTROL_ENTRY_STRIDE + super::CONTROL_ENTRY_FLAGS_OFF] =
+            super::CONTROL_ENTRY_ACTIVE_BIT;
+
+        // SAFETY: both buffers are valid heap allocations of the exact expected sizes.
+        unsafe {
+            assert!(super::control_action_active_at(
+                ctrl_ptr,
+                super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
+            ));
+            // Unmapped action (slot 0) must be false.
+            assert!(!super::control_action_active_at(ctrl_ptr, super::ACT_GAME_MENU_UP));
+            // Out-of-bounds action index must be false.
+            assert!(!super::control_action_active_at(ctrl_ptr, super::CONTROL_ACTION_COUNT));
+        }
+
+        // Clearing active bit (0x02) must mark the action inactive.
+        entries[3 * super::CONTROL_ENTRY_STRIDE + super::CONTROL_ENTRY_FLAGS_OFF] = 0x01;
+        unsafe {
+            assert!(!super::control_action_active_at(
+                ctrl_ptr,
+                super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
+            ));
+        }
+
+        // Restoring active bit but bumping generation must mark the old slot stale/inactive.
+        entries[3 * super::CONTROL_ENTRY_STRIDE + super::CONTROL_ENTRY_FLAGS_OFF] =
+            super::CONTROL_ENTRY_ACTIVE_BIT;
+        ctrl[super::CONTROL_GEN_OFF] = 6;
+        unsafe {
+            assert!(!super::control_action_active_at(
+                ctrl_ptr,
+                super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
+            ));
+        }
+    }
+
+    #[test]
+    fn camera_live_pauses_while_pool_aim_cached() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::now_us();
+        let prev_base = super::BASE.swap(0x1000, Ordering::SeqCst);
+        let prev_last = super::LAST_LOOK_US.swap(now, Ordering::SeqCst);
+        let prev_wheel = super::RADIAL_WHEEL_CACHED.swap(false, Ordering::SeqCst);
+        let prev_wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(now, Ordering::SeqCst);
+        let prev_pool = super::POOL_AIM_CACHED.swap(true, Ordering::SeqCst);
+        let prev_pool_us = super::POOL_AIM_CACHED_US.swap(now, Ordering::SeqCst);
+
+        assert!(!super::camera_live(), "pool aim must pause direct camera so mouse drives right_x");
+
+        super::POOL_AIM_CACHED.store(false, Ordering::SeqCst);
+        assert!(super::camera_live(), "direct camera resumes once pool aim ends");
+
+        super::BASE.store(prev_base, Ordering::SeqCst);
+        super::LAST_LOOK_US.store(prev_last, Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(prev_wheel, Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, Ordering::SeqCst);
+        super::POOL_AIM_CACHED.store(prev_pool, Ordering::SeqCst);
+        super::POOL_AIM_CACHED_US.store(prev_pool_us, Ordering::SeqCst);
     }
 
     #[test]
@@ -452,5 +682,32 @@ mod tests {
         assert!(build_matches("B99F876B74D4A77Fdeadbeef"));
         assert!(!build_matches("0000000000000000"));
         assert!(!build_matches(""));
+    }
+
+    #[test]
+    fn camera_live_is_true_immediately_after_fresh_last_look() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
+        let prev_last = super::LAST_LOOK_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel = super::RADIAL_WHEEL_CACHED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let live = super::camera_live();
+        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
+        super::LAST_LOOK_US.store(prev_last, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(prev_wheel, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, std::sync::atomic::Ordering::SeqCst);
+        assert!(live);
+    }
+
+    #[test]
+    fn radial_wheel_hud_query_base_is_independent_of_direct_hook() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = BASE.swap(0, Ordering::AcqRel);
+        let prev_img = IMAGE_BASE.swap(0x14000_0000, Ordering::AcqRel);
+        assert_eq!(hud_query_base(), 0x14000_0000);
+        assert!(!active(), "direct look hook must still report inactive when BASE == 0");
+        assert!(!camera_live(), "direct camera must remain inactive when BASE == 0");
+        IMAGE_BASE.store(prev_img, Ordering::Release);
+        BASE.store(prev_base, Ordering::Release);
     }
 }

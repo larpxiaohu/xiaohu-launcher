@@ -167,6 +167,17 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             _ => {}
         },
         "upscaler_mode" => match choice_text {
+            "native" => {
+                push_unique_str(&mut aliases, "dlaa");
+                push_unique_str(&mut aliases, "1.0");
+                push_unique_str(&mut aliases, "1");
+            }
+            "ultra quality" => {
+                push_unique_str(&mut aliases, "ultraquality");
+                push_unique_str(&mut aliases, "ultra_quality");
+                push_unique_str(&mut aliases, "ultra-quality");
+                push_unique_str(&mut aliases, "0.77");
+            }
             "quality" => {
                 push_unique_str(&mut aliases, "0.6667");
                 push_unique_str(&mut aliases, "0.667");
@@ -174,6 +185,7 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "balanced" => push_unique_str(&mut aliases, "0.58"),
             "performance" => push_unique_str(&mut aliases, "0.5"),
             "ultra performance" => {
+                push_unique_str(&mut aliases, "ultraperformance");
                 push_unique_str(&mut aliases, "ultra_performance");
                 push_unique_str(&mut aliases, "ultra-performance");
                 push_unique_str(&mut aliases, "0.3333");
@@ -1163,6 +1175,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn upscaler_mode_schema_lists_native_and_ultra_quality_with_aliases() {
+        let schema = build_schema();
+        let mode = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "upscaler_mode")
+            .expect("upscaler_mode setting present");
+        assert_eq!(mode.default_id, "default");
+        let ids: Vec<&str> = mode.values.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "default",
+                "native",
+                "ultra quality",
+                "quality",
+                "balanced",
+                "performance",
+                "ultra performance",
+            ]
+        );
+        let native = mode.values.iter().find(|v| v.id == "native").unwrap();
+        assert_eq!(native.value, "dlaa");
+        assert_eq!(native.label_key, Some("menu.choice.native"));
+        for alias in ["dlaa", "native", "1.0", "1"] {
+            assert!(
+                native.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)),
+                "native missing alias {alias}: {:?}",
+                native.aliases
+            );
+        }
+        let uq = mode.values.iter().find(|v| v.id == "ultra quality").unwrap();
+        assert_eq!(uq.value, "ultraquality");
+        assert_eq!(uq.label_key, Some("menu.choice.ultra_quality"));
+        for alias in ["ultraquality", "ultra_quality", "ultra quality", "ultra-quality", "0.77"] {
+            assert!(
+                uq.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)),
+                "ultra quality missing alias {alias}: {:?}",
+                uq.aliases
+            );
         }
     }
 }

@@ -25,7 +25,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -76,6 +77,106 @@ const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
+
+/// Count of active `XGameSave` write commits (and container deletes) currently in
+/// flight. Checked by `lifecycle::end()` and the exit watchdog so the process is
+/// never terminated mid-save.
+static SAVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SAVE_DONE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_DONE_CV: Condvar = Condvar::new();
+
+struct SaveCommitGuard;
+
+impl SaveCommitGuard {
+    fn enter() -> Self {
+        SAVES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SaveCommitGuard {
+    fn drop(&mut self) {
+        let prev = SAVES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            let _guard = SAVE_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            SAVE_DONE_CV.notify_all();
+        }
+    }
+}
+
+/// Returns the number of `XGameSave` commits currently in flight.
+pub(crate) fn in_flight_saves() -> usize {
+    SAVES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+fn wait_for_in_flight_saves_in(
+    in_flight: &AtomicUsize,
+    done_lock: &Mutex<()>,
+    done_cv: &Condvar,
+    saves: &Mutex<()>,
+) {
+    if in_flight.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut guard = done_lock.lock().unwrap_or_else(|e| e.into_inner());
+    while in_flight.load(Ordering::SeqCst) > 0 {
+        guard = done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(guard);
+    let _saves = saves.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+fn try_lock_saves_for_exit_in<'a>(
+    in_flight: &AtomicUsize,
+    saves: &'a Mutex<()>,
+) -> Result<std::sync::MutexGuard<'a, ()>, usize> {
+    let active = in_flight.load(Ordering::SeqCst);
+    if active > 0 {
+        return Err(active);
+    }
+    let guard = saves.lock().unwrap_or_else(|e| e.into_inner());
+    let active = in_flight.load(Ordering::SeqCst);
+    if active > 0 {
+        drop(guard);
+        return Err(active);
+    }
+    Ok(guard)
+}
+
+/// Blocks until every in-flight `XGameSave` commit has completed and released
+/// [`SAVES`].
+pub(crate) fn wait_for_in_flight_saves() {
+    wait_for_in_flight_saves_in(&SAVES_IN_FLIGHT, &SAVE_DONE_LOCK, &SAVE_DONE_CV, &SAVES);
+}
+
+/// Attempts to lock [`SAVES`] for process exit while verifying atomically that
+/// no `XGameSave` commit is in flight.
+///
+/// Returns `Ok(guard)` only when `SAVES` is held and `in_flight_saves() == 0`;
+/// keeping `guard` live across `TerminateProcess` ensures no title thread can
+/// write to disk in the window before termination. Returns `Err(in_flight)`
+/// (without holding `SAVES`) if a commit is active or entered before `SAVES`
+/// was acquired.
+pub(crate) fn try_lock_saves_for_exit() -> Result<std::sync::MutexGuard<'static, ()>, usize> {
+    try_lock_saves_for_exit_in(&SAVES_IN_FLIGHT, &SAVES)
+}
+
+/// Blocks until every in-flight `XGameSave` commit finishes and returns a held
+/// `saves` guard with `in_flight == 0` for atomic process exit.
+#[cfg(test)]
+fn lock_saves_for_exit_in<'a>(
+    in_flight: &AtomicUsize,
+    done_lock: &Mutex<()>,
+    done_cv: &Condvar,
+    saves: &'a Mutex<()>,
+) -> std::sync::MutexGuard<'a, ()> {
+    loop {
+        wait_for_in_flight_saves_in(in_flight, done_lock, done_cv, saves);
+        if let Ok(guard) = try_lock_saves_for_exit_in(in_flight, saves) {
+            return guard;
+        }
+    }
+}
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
@@ -707,6 +808,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let _in_flight = SaveCommitGuard::enter();
         let _saves = saves_lock();
         let mut corrupt_highest: Option<u64> = None;
         let current = match current(&self.dir) {
@@ -818,6 +920,7 @@ impl Update {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
+    let _in_flight = SaveCommitGuard::enter();
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
@@ -1935,4 +2038,82 @@ fn layout_writes_checked_size() {
     let out = layout(&[("a".to_string(), vec![7; 5])], 0).unwrap();
     assert_eq!(&out[8..12], &5u32.to_le_bytes());
     assert_eq!(reportable_size(u64::from(u32::MAX) + 2), None);
+}
+
+#[cfg(test)]
+static IN_FLIGHT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+#[test]
+fn wait_for_in_flight_saves_blocks_until_commit_guard_drops() {
+    let _serial = IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = SaveCommitGuard::enter();
+    assert!(in_flight_saves() >= 1);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let waiter = std::thread::spawn(move || {
+        wait_for_in_flight_saves();
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+        "wait_for_in_flight_saves must not return while a save commit is active"
+    );
+    drop(guard);
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("wait_for_in_flight_saves must unblock once the save commit finishes");
+    let _ = waiter.join();
+}
+
+#[cfg(test)]
+#[test]
+fn exit_save_lock_rejects_in_flight_commits_and_holds_saves_mutex_when_idle() {
+    let _serial = IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Global wiring: active SaveCommitGuard always prevents exit lock acquisition.
+    let commit = SaveCommitGuard::enter();
+    assert!(try_lock_saves_for_exit().is_err());
+    drop(commit);
+
+    // Isolated primitives verify exact mutex-held / released invariants without
+    // racing concurrent xgamesave tests that use the global SAVES mutex.
+    let state = std::sync::Arc::new((
+        AtomicUsize::new(1),
+        Mutex::new(()),
+        Condvar::new(),
+        Mutex::new(()),
+    ));
+    assert_eq!(try_lock_saves_for_exit_in(&state.0, &state.3).unwrap_err(), 1);
+    assert!(
+        state.3.try_lock().is_ok(),
+        "saves mutex must not remain locked when try_lock_saves_for_exit returns Err"
+    );
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let state_bg = state.clone();
+    let waiter = std::thread::spawn(move || {
+        let _exit_guard = lock_saves_for_exit_in(&state_bg.0, &state_bg.1, &state_bg.2, &state_bg.3);
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+    });
+    assert!(
+        locked_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+        "lock_saves_for_exit must wait while a save commit is active"
+    );
+    state.0.fetch_sub(1, Ordering::SeqCst);
+    {
+        let _g = state.1.lock().unwrap();
+        state.2.notify_all();
+    }
+    locked_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("lock_saves_for_exit must succeed once commit finishes");
+    // While the exit guard is held, saves mutex stays locked so no new commit can write.
+    assert!(
+        state.3.try_lock().is_err(),
+        "saves mutex must stay locked while exit guard is held"
+    );
+    let _ = release_tx.send(());
+    let _ = waiter.join();
+    assert!(try_lock_saves_for_exit_in(&state.0, &state.3).is_ok());
 }

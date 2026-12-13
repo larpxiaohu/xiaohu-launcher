@@ -207,6 +207,14 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// Whether an SDL gamepad's reported name belongs to a PlayStation controller.
+fn is_playstation_pad_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["playstation", "dualsense", "dualshock", "ps5", "ps4", "ps3", "sony"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -215,6 +223,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// True when the pad is a PlayStation controller (DualSense / DualShock).
+    playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -237,7 +247,8 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets
+            .read_pad(slot, pad.changes, pad.down, &pad.state, pad.playstation);
         Some(pad.state)
     }
 
@@ -321,6 +332,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -475,11 +487,13 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
+            let playstation = is_playstation_pad_name(&name);
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                playstation,
                 raw,
                 rumble: None,
             });
@@ -488,6 +502,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                playstation,
             });
         }
     }
@@ -507,6 +522,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    playstation: pad.playstation,
                 });
             }
         }
@@ -577,6 +593,34 @@ fn pump() {
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_playstation_pad_name;
+
+    #[test]
+    fn playstation_pad_names_are_distinguished_from_xbox_pads() {
+        for ps in [
+            "PS5 Controller",
+            "DualSense Wireless Controller",
+            "DualSense Edge",
+            "PS4 Controller",
+            "Sony DualShock 4",
+            "PlayStation 4 Controller",
+        ] {
+            assert!(is_playstation_pad_name(ps), "{ps}");
+        }
+        for xbox in [
+            "Xbox Series X Controller",
+            "Xbox One Controller",
+            "XInput Controller",
+            "Nintendo Switch Pro Controller",
+            "",
+        ] {
+            assert!(!is_playstation_pad_name(xbox), "{xbox}");
         }
     }
 }

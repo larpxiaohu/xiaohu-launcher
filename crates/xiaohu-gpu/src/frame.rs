@@ -635,6 +635,7 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
+        crate::ramtrim::start();
         crate::reflex::submit_begin();
         crate::xell::submit_begin();
         if !token.is_null() {

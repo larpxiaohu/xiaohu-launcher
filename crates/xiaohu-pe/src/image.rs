@@ -119,12 +119,23 @@ impl CodeViewInfo {
     }
 }
 
+/// The fewest bytes a PE32+ image can hold: DOS header (64) plus PE signature
+/// and COFF file header (4 + 20) plus PE32+ optional header (240).
+const MIN_IMAGE_BYTES: usize = 64 + 24 + 240;
+
 /// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
 const MAX_TLS_CALLBACKS: usize = 1024;
 
 impl ImageInfo {
     /// Parses a complete PE32+ x86-64 image from its file bytes.
     pub fn parse(data: &[u8]) -> Result<Self, PeError> {
+        if data.len() < MIN_IMAGE_BYTES {
+            return Err(PeError::Malformed(format!(
+                "the file is {} bytes, too short for an executable: an incomplete copy of the game (a copy or an \
+                 extraction cut short, or a cloud file not on this PC); copy the game folder again",
+                data.len()
+            )));
+        }
         let kind = object::FileKind::parse(data)?;
         if kind != object::FileKind::Pe64 {
             return Err(PeError::Unsupported(format!(
@@ -1051,5 +1062,16 @@ mod tests {
         let msg = entry_rva_error(0x2001);
         assert!(msg.contains("entry point RVA 0x2001"), "{msg}");
         assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
+    }
+
+    #[test]
+    fn a_file_too_short_for_an_executable_is_said_to_be_an_incomplete_copy() {
+        for data in [&[][..], &[0x4D, 0x5A][..], &[0u8; MIN_IMAGE_BYTES - 1][..]] {
+            let err = ImageInfo::parse(data).expect_err("short file must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("malformed image"), "{msg}");
+            assert!(msg.contains("an incomplete copy of the game"), "{msg}");
+            assert!(msg.contains(&format!("is {} bytes", data.len())), "{msg}");
+        }
     }
 }

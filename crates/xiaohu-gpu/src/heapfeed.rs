@@ -222,9 +222,18 @@ pub(crate) struct TakenFeed {
     pub(crate) to: ID3D12Resource,
 }
 
+#[cfg(test)]
+pub(crate) fn test_upload(buffer: ID3D12Resource, to: ID3D12Resource, len: u64) -> TakenFeed {
+    TakenFeed {
+        queued: vec![Queued { buffer: Some(buffer), offset: 0, arena: None, at: 0, len, pieces: 1, seq: 0 }],
+        arenas: Vec::new(),
+        to,
+    }
+}
+
 impl TakenFeed {
     #[inline]
-    fn source<'a>(&'a self, q: &'a Queued) -> &'a ID3D12Resource {
+    pub(crate) fn source<'a>(&'a self, q: &'a Queued) -> &'a ID3D12Resource {
         if let Some(ref buf) = q.buffer {
             buf
         } else {
@@ -456,6 +465,35 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Queued bytes from which an announcement sends them to the copy queue
+/// at once, ahead of the next submission (`crate::host::heap_early`). The
+/// card's link to the PC moves some 6 GB/s at best (PCIe 3.0 x8 on a
+/// laptop card), and a frame announces some 22-25 MB: sent only with the
+/// next submission, a frame's last batch made the graphics queue wait for
+/// it, about 5 ms a frame of a 6 GB card's 44. Sent as they come, the copy
+/// queue moves them while the title still records and the graphics queue
+/// still runs the frame before.
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+/// Whether the queued copies are [`EARLY_BYTES`] or more.
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -532,6 +570,7 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         let tls_on = lanes::enabled();
         let seq = if tls_on { lanes::next_seq() } else { 0 };
         if let Some(prev) = self.queued.last_mut()
@@ -879,6 +918,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     };
     // Small announcements go to this thread's lane (XIAOHU_FEED_TLS_LANES).
     if len <= lanes::TLS_MAX_COPY && lanes::try_write_one(address, len, event) {
+        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
         return;
     }
     let end = address.saturating_add(len);
@@ -942,6 +982,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         drop(made.take());
                         take(from, data, to - from);
                         IN_FLIGHT.finish(slot_idx, slot_gen);
+                        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
                         return;
                     }
                     // All 64 in-flight slots busy: complete the already-cut piece under FEED.
@@ -953,6 +994,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(HELD_US, held.elapsed().as_micros() as u64);
                     }
                     drop(made.take());
+                    try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
                     return;
                 }
             }
@@ -997,6 +1039,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 take(from, piece.data, to - from);
                 job.finish();
                 self::feed().snapshots.retain(|(_, _, entry)| !Arc::ptr_eq(entry, &job));
+                try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
                 return;
             }
         }
@@ -1056,7 +1099,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1165,6 +1211,7 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
         return;
     }
     if lanes::try_write_batch(&buf[..m], event) {
+        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
         return;
     }
 
@@ -1365,6 +1412,8 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
             }
             idx = next_idx;
             at_override = Some(next_at);
+        } else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
         }
     }
 }
@@ -2484,6 +2533,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
     };
     let (mut queued, has_tls, arenas, to, snapshots, active_n) = {
         let mut feed = feed();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let has_tls = std::mem::take(&mut feed.has_tls_entries);
         if feed.queued.is_empty() {
@@ -2821,6 +2871,17 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        // Small batches wait for the next submission; a frame's 22-25 MB
+        // goes in many early sends.
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
+        assert!(25_000_000 / EARLY_BYTES >= 8);
     }
 
     #[test]

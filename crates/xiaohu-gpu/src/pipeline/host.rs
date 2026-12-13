@@ -1249,6 +1249,8 @@ fn root_for_stages(
     };
     for (k, &(_, visibility, _, translated)) in stages.iter().enumerate() {
         let t = &translated.host;
+        // Log only: immediate samplers' secondary bias words (`crate::sampler`).
+        crate::sampler::note_immediate(&t.samplers);
         let mut stage_b = StageBindings {
             user_data: user_data[k],
             root_cbvs: Vec::new(),
@@ -1318,15 +1320,22 @@ fn root_for_stages(
                 });
             }
         }
-        if !t.static_samplers.is_empty() {
+        let (stage_samplers, used_sec_bias) =
+            crate::sampler::effective_static_samplers(&t.static_samplers, &t.samplers);
+        if used_sec_bias
+            && crate::sampler::sec_bias_mode() == crate::sampler::SecBiasMode::Upscaler
+        {
+            run_own = true;
+        }
+        if !stage_samplers.is_empty() {
             places.extend(track_root_call(slot_shaders, || {
-                super::samplers::places(device, &t.static_samplers)
+                super::samplers::places(device, &stage_samplers)
             }));
             if super::samplers::take_run_own() {
                 run_own = true;
             }
         }
-        for (n, s) in t.static_samplers.iter().enumerate() {
+        for (n, s) in stage_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(s.filter as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),

@@ -16,7 +16,8 @@
 mod reuse;
 pub use reuse::reuse_preload_entries;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -138,21 +139,285 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `include_str!("shader_cache.rs")` so I/O-only edits to this file never
 /// invalidate every cached shader translation on disk.
 const SHADER_CACHE_FORMAT_TAG: &[u8] = b"xiaohu-vsh1-format-v2";
+const BUILD_KEY_DOMAIN: &[u8] = b"xiaohu-shader-cache-build-v2";
+const SETTINGS_KEY_DOMAIN: &[u8] = b"xiaohu-shader-cache-settings-v1";
 
 /// Normalized boolean helper matching `apps/xiaohu/src/preload.rs` so unset
 /// and explicit default values (`"0"` / `"1"`) produce identical shader cache
 /// keys instead of triggering spurious full re-translations.
-fn normalized_bool(xiaohu: &str, victory: &str, default_on: bool) -> u8 {
+fn normalized_bool(xiaohu: &str, victory: &str, default_on: bool) -> bool {
     let raw = std::env::var(xiaohu)
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var(victory).ok().filter(|s| !s.trim().is_empty()));
-    let on = match raw.as_deref().map(str::trim) {
+    match raw.as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => default_on,
+    }
+}
+
+/// Canonical effective translation settings shared by [`build_digest`] and
+/// [`settings_digest`]: every setting that changes emitted [`HostShader`]s,
+/// independent of the translator sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettingsKeyInputs<'a> {
+    loop_limit: u32,
+    view_heap_limit: u32,
+    view_title_limit: u32,
+    host_uses_wave32: bool,
+    host_float_bits: u32,
+    nvidia_user_zero: bool,
+    hw_rt: bool,
+    hw_rt_lift: bool,
+    hwrt_min_t: bool,
+    bvh_miss: bool,
+    amd_heap_index_split: bool,
+    amd_heap_first_lane: bool,
+    amd_coherent_views: bool,
+    amd_bvh_fences: bool,
+    amd_wave32_fallback: bool,
+    amd_wave32_lane_mask: bool,
+    amd_loop_exit: bool,
+    amd_join_edges: bool,
+    shader_cfg_simplify: bool,
+    shader_float_bitcast_opt: bool,
+    defer_pixel_discards: bool,
+    amd_no_live_quads: Option<&'a str>,
+    intel_forms: u8,
+    table_atomics_scope: Option<&'a str>,
+    shader_opt: u32,
+    loop_report: bool,
+    mesh_edge_flags: bool,
+    ps_keep_waterfall_enabled: bool,
+    extra_shader_fixes: bool,
+    sampler_sec_bias: Option<&'a str>,
+    extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
+}
+
+/// Canonical inputs to [`build_digest_from`]: the translator's source digest
+/// and the effective translation settings ([`SettingsKeyInputs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildKeyInputs<'a> {
+    sources_digest: [u8; 32],
+    settings: SettingsKeyInputs<'a>,
+}
+
+fn hash_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn hash_tagged(hash: &mut blake3::Hasher, domain: &[u8], key: &[u8], value: &[u8]) {
+    hash_bytes(hash, domain);
+    hash_bytes(hash, key);
+    hash_bytes(hash, value);
+}
+
+fn sources_digest() -> [u8; 32] {
+    sources_digest_from(xiaohu_shader::sources().iter().copied())
+}
+
+fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in sources {
+        hash_bytes(&mut hash, source.as_bytes());
+    }
+    hash_bytes(&mut hash, SHADER_CACHE_FORMAT_TAG);
+    *hash.finalize().as_bytes()
+}
+
+/// Switches already represented by typed fields in [`SettingsKeyInputs`].
+const NORMALIZED_SWITCHES: &[&str] = &[
+    "XIAOHU_SHADER_LOOP_LIMIT",
+    "XIAOHU_SHADER_OPT",
+    "XIAOHU_LOOP_REPORT",
+    "XIAOHU_MESH_EDGE_FLAGS",
+    "XIAOHU_DEFER_DISCARDS",
+    "VICTORY_DEFER_DISCARDS",
+    "XIAOHU_EXTRA_SHADER_FIXES",
+    "VICTORY_EXTRA_SHADER_FIXES",
+    "XIAOHU_HW_RT",
+    "XIAOHU_HW_RT_LIFT",
+    "XIAOHU_HWRT_MIN_T",
+    "XIAOHU_BVH_MISS",
+    "XIAOHU_AMD_BVH_FENCES",
+    "VICTORY_AMD_BVH_FENCES",
+    "XIAOHU_AMD_COHERENT_VIEWS",
+    "VICTORY_AMD_COHERENT_VIEWS",
+    "XIAOHU_AMD_HEAP_FIRST_LANE",
+    "VICTORY_AMD_HEAP_FIRST_LANE",
+    "XIAOHU_AMD_HEAP_INDEX_SPLIT",
+    "VICTORY_AMD_HEAP_INDEX_SPLIT",
+    "XIAOHU_AMD_JOIN_EDGES",
+    "VICTORY_AMD_JOIN_EDGES",
+    "XIAOHU_AMD_LOOP_EXIT",
+    "VICTORY_AMD_LOOP_EXIT",
+    "XIAOHU_AMD_NO_LIVE_QUADS",
+    "VICTORY_AMD_NO_LIVE_QUADS",
+    "XIAOHU_AMD_WAVE32_FALLBACK",
+    "VICTORY_AMD_WAVE32_FALLBACK",
+    "XIAOHU_AMD_WAVE32_LANE_MASK",
+    "VICTORY_AMD_WAVE32_LANE_MASK",
+    "XIAOHU_NVIDIA_USER_ZERO",
+    "VICTORY_NVIDIA_USER_ZERO",
+    "XIAOHU_PS_KEEP_WATERFALL",
+    "VICTORY_PS_KEEP_WATERFALL",
+    "XIAOHU_SHADER_CFG_SIMPLIFY",
+    "VICTORY_SHADER_CFG_SIMPLIFY",
+    "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
+    "VICTORY_SHADER_FLOAT_BITCAST_OPT",
+];
+
+/// Canonicalizes `xiaohu_shader::SWITCHES` from `lookup`:
+/// - Switches represented by typed [`SettingsKeyInputs`] fields are excluded
+///   from raw string hashing.
+/// - Any remaining switch is omitted when unset (`None`), and otherwise
+///   included by name and raw bytes (including present-empty `Some("")`).
+fn collect_extra_switches<'a>(
+    names: &[&'a str],
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> BTreeMap<&'a str, Vec<u8>> {
+    let mut extra = BTreeMap::<&'a str, Vec<u8>>::new();
+    for &name in names {
+        if NORMALIZED_SWITCHES.contains(&name) {
+            continue;
+        }
+        match lookup(name) {
+            Some(value) => {
+                extra.insert(name, value.as_encoded_bytes().to_vec());
+            }
+            None => {
+                extra.remove(name);
+            }
+        }
+    }
+    extra
+}
+
+fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
+    hash_bytes(hash, &settings.loop_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_heap_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_title_limit.to_le_bytes());
+    hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
+    hash_bytes(hash, &settings.host_float_bits.to_le_bytes());
+    hash_bytes(hash, &[u8::from(settings.nvidia_user_zero)]);
+    hash_bytes(
+        hash,
+        &[
+            u8::from(settings.hw_rt),
+            u8::from(settings.hw_rt_lift),
+            u8::from(settings.hwrt_min_t),
+            u8::from(settings.bvh_miss),
+            u8::from(settings.amd_heap_index_split),
+            u8::from(settings.amd_heap_first_lane),
+            u8::from(settings.amd_coherent_views),
+            u8::from(settings.amd_bvh_fences),
+            u8::from(settings.amd_wave32_fallback),
+            u8::from(settings.amd_wave32_lane_mask),
+            u8::from(settings.amd_loop_exit),
+            u8::from(settings.amd_join_edges),
+            u8::from(settings.shader_cfg_simplify),
+            u8::from(settings.shader_float_bitcast_opt),
+            u8::from(settings.defer_pixel_discards),
+        ],
+    );
+    if let Some(key) = settings.amd_no_live_quads {
+        hash_tagged(hash, b"opt", b"amd_no_live_quads", key.as_bytes());
+    }
+    if settings.intel_forms != 0 {
+        hash_tagged(hash, b"opt", b"intel_forms", &[settings.intel_forms]);
+    }
+    if let Some(scope) = settings.table_atomics_scope {
+        hash_tagged(hash, b"opt", b"table_atomics_scope", scope.as_bytes());
+    }
+    hash_bytes(hash, &settings.shader_opt.to_le_bytes());
+    if settings.loop_report {
+        hash_tagged(hash, b"opt", b"loop_report", &[1]);
+    }
+    if settings.mesh_edge_flags {
+        hash_tagged(hash, b"opt", b"mesh_edge_flags", &[1]);
+    }
+    if settings.ps_keep_waterfall_enabled {
+        hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
+    }
+    if settings.extra_shader_fixes {
+        hash_tagged(hash, b"opt", b"extra_shader_fixes", &[1]);
+    }
+    if let Some(mode) = settings.sampler_sec_bias {
+        hash_tagged(hash, b"opt", b"sampler_sec_bias", mode.as_bytes());
+    }
+    for (&name, value) in settings.extra_switches {
+        hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
+    }
+}
+
+fn settings_digest_from(settings: &SettingsKeyInputs<'_>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_bytes(&mut hash, SETTINGS_KEY_DOMAIN);
+    hash_settings(&mut hash, settings);
+    *hash.finalize().as_bytes()
+}
+
+fn build_digest_from(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_bytes(&mut hash, BUILD_KEY_DOMAIN);
+    hash_bytes(&mut hash, &inputs.sources_digest);
+    hash_settings(&mut hash, &inputs.settings);
+    *hash.finalize().as_bytes()
+}
+
+fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+    let loop_limit = xiaohu_shader::emit::loop_limit();
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    let extra_switches =
+        collect_extra_switches(xiaohu_shader::SWITCHES, |name| std::env::var_os(name));
+    let quads = xiaohu_shader::emit::amd_no_live_quads_key();
+    let table_atomics_scope = xiaohu_shader::emit::table_atomics_scope_key();
+    let settings = SettingsKeyInputs {
+        loop_limit,
+        view_heap_limit: xiaohu_shader::emit::view_heap_limit(),
+        view_title_limit: xiaohu_shader::emit::view_title_limit(),
+        host_uses_wave32: xiaohu_shader::emit::host_uses_wave32(),
+        host_float_bits: xiaohu_shader::emit::host_float_bits(),
+        nvidia_user_zero: xiaohu_shader::emit::nvidia_user_zero(),
+        hw_rt: xiaohu_shader::emit::hw_rt(),
+        hw_rt_lift: normalized_bool("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true),
+        hwrt_min_t: normalized_bool("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true),
+        bvh_miss: normalized_bool("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true),
+        amd_heap_index_split: xiaohu_shader::emit::amd_heap_index_split(),
+        amd_heap_first_lane: xiaohu_shader::emit::amd_heap_first_lane(),
+        amd_coherent_views: xiaohu_shader::emit::amd_coherent_views(),
+        amd_bvh_fences: xiaohu_shader::emit::amd_bvh_fences(),
+        amd_wave32_fallback: xiaohu_shader::emit::amd_wave32_fallback(),
+        amd_wave32_lane_mask: xiaohu_shader::emit::amd_wave32_lane_mask(),
+        amd_loop_exit: xiaohu_shader::emit::amd_loop_exit(),
+        amd_join_edges: xiaohu_shader::emit::amd_join_edges(),
+        shader_cfg_simplify: xiaohu_shader::emit::shader_cfg_simplify(),
+        shader_float_bitcast_opt: xiaohu_shader::emit::shader_float_bitcast_opt(),
+        defer_pixel_discards: xiaohu_shader::emit::defer_pixel_discards(),
+        amd_no_live_quads: quads.as_deref(),
+        intel_forms: xiaohu_shader::emit::intel_forms(),
+        table_atomics_scope: table_atomics_scope.as_deref(),
+        shader_opt: xiaohu_shader::emit::shader_opt(),
+        loop_report: xiaohu_shader::emit::loop_report(),
+        mesh_edge_flags: xiaohu_shader::emit::mesh_edge_flags(),
+        ps_keep_waterfall_enabled: xiaohu_shader::emit::ps_keep_waterfall_enabled(),
+        extra_shader_fixes: xiaohu_shader::emit::extra_shader_fixes(),
+        sampler_sec_bias: crate::sampler::sec_bias_mode().cache_key(),
+        extra_switches: &extra_switches,
     };
-    u8::from(on)
+    f(&settings)
+}
+
+/// Canonical digest of the current effective translation settings (without
+/// [`sources_digest`]), shared with [`crate::pipeline::blobs`].
+pub(crate) fn settings_digest() -> [u8; 32] {
+    with_current_settings(settings_digest_from)
 }
 
 /// Public crate-internal accessor for the deterministic translator build digest
@@ -164,166 +429,23 @@ pub(crate) fn build_digest() -> &'static [u8; 32] {
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`xiaohu_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of the entry format tag,
-/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `XIAOHU_` switch a translation reads, `xiaohu_shader::SWITCHES`).
+/// and of the canonicalized effective translation settings.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let limit = xiaohu_shader::emit::loop_limit();
-        if limit != xiaohu_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "XIAOHU_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let mut hash = blake3::Hasher::new();
-        for source in xiaohu_shader::sources().iter().copied() {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(&(SHADER_CACHE_FORMAT_TAG.len() as u64).to_le_bytes());
-        hash.update(SHADER_CACHE_FORMAT_TAG);
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&xiaohu_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&xiaohu_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(xiaohu_shader::emit::host_uses_wave32())]);
-        hash.update(&xiaohu_shader::emit::host_float_bits().to_le_bytes());
-        // And whether graphics stages add the host zero dword to user-data rows
-        // (`xiaohu_shader::emit::USER_ZERO`: default on on NVIDIA, overridable via
-        // `XIAOHU_NVIDIA_USER_ZERO` / `VICTORY_NVIDIA_USER_ZERO`).
-        hash.update(&[u8::from(xiaohu_shader::emit::nvidia_user_zero())]);
-        // Normalized boolean switches so unset and explicit defaults share entries.
-        let norm: &[(&str, u8)] = &[
-            ("hw_rt", u8::from(xiaohu_shader::emit::hw_rt())),
-            ("hw_rt_lift", normalized_bool("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
-            ("hwrt_min_t", normalized_bool("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true)),
-            ("bvh_miss", normalized_bool("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),
-            (
-                "amd_heap_index_split",
-                u8::from(xiaohu_shader::emit::amd_heap_index_split()),
-            ),
-            (
-                "amd_heap_first_lane",
-                u8::from(xiaohu_shader::emit::amd_heap_first_lane()),
-            ),
-            (
-                "amd_coherent_views",
-                u8::from(xiaohu_shader::emit::amd_coherent_views()),
-            ),
-            (
-                "amd_bvh_fences",
-                u8::from(xiaohu_shader::emit::amd_bvh_fences()),
-            ),
-            (
-                "amd_wave32_fallback",
-                u8::from(xiaohu_shader::emit::amd_wave32_fallback()),
-            ),
-            (
-                "amd_wave32_lane_mask",
-                u8::from(xiaohu_shader::emit::amd_wave32_lane_mask()),
-            ),
-            (
-                "amd_loop_exit",
-                u8::from(xiaohu_shader::emit::amd_loop_exit()),
-            ),
-            (
-                "amd_join_edges",
-                u8::from(xiaohu_shader::emit::amd_join_edges()),
-            ),
-            (
-                "shader_cfg_simplify",
-                u8::from(xiaohu_shader::emit::shader_cfg_simplify()),
-            ),
-            (
-                "shader_float_bitcast_opt",
-                u8::from(xiaohu_shader::emit::shader_float_bitcast_opt()),
-            ),
-        ];
-        for &(name, val) in norm {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            hash.update(&[val, 0]);
-        }
-        if let Some(nlq) = xiaohu_shader::emit::amd_no_live_quads_key() {
-            hash.update(b"amd_no_live_quads=");
-            hash.update(nlq.as_bytes());
-            hash.update(&[0]);
-        }
-        // Forms for an Intel card under Windows (`xiaohu_shader::emit::intel_forms`):
-        // nothing hashed when none is on, so the keys of other hosts stay unchanged.
-        let intel_forms = xiaohu_shader::emit::intel_forms();
-        if intel_forms != 0 {
-            hash.update(b"INTEL_FORMS=");
-            hash.update(&[intel_forms, 0]);
-        }
-        if let Some(scope) = xiaohu_shader::emit::table_atomics_scope_key() {
-            hash.update(b"TABLE_ATOMICS_SCOPE=");
-            hash.update(scope.as_bytes());
-            hash.update(&[0]);
-        }
-        // And whether pixel shaders keep the console's own waterfall loops (Windows AMD RDNA 1;
-        // `xiaohu_shader::emit::ps_keep_waterfall_enabled`), separating enabled vs. disabled
-        // translations within the same build (even when `XIAOHU_PS_KEEP_WATERFALL` is unset and
-        // resolved from the host default). Nothing is hashed when it is off, so other hosts keep
-        // their keys; the switch itself is normalized (listed below), its effect hashed here.
-        if xiaohu_shader::emit::ps_keep_waterfall_enabled() {
-            hash.update(b"ps_keep_waterfall");
-        }
-        const NORMALIZED_SWITCHES: &[&str] = &[
-            "XIAOHU_HW_RT",
-            "XIAOHU_HW_RT_LIFT",
-            "XIAOHU_HWRT_MIN_T",
-            "XIAOHU_BVH_MISS",
-            "XIAOHU_AMD_BVH_FENCES",
-            "VICTORY_AMD_BVH_FENCES",
-            "XIAOHU_AMD_COHERENT_VIEWS",
-            "VICTORY_AMD_COHERENT_VIEWS",
-            "XIAOHU_AMD_HEAP_FIRST_LANE",
-            "VICTORY_AMD_HEAP_FIRST_LANE",
-            "XIAOHU_AMD_HEAP_INDEX_SPLIT",
-            "VICTORY_AMD_HEAP_INDEX_SPLIT",
-            "XIAOHU_AMD_JOIN_EDGES",
-            "VICTORY_AMD_JOIN_EDGES",
-            "XIAOHU_AMD_LOOP_EXIT",
-            "VICTORY_AMD_LOOP_EXIT",
-            "XIAOHU_AMD_NO_LIVE_QUADS",
-            "VICTORY_AMD_NO_LIVE_QUADS",
-            "XIAOHU_AMD_WAVE32_FALLBACK",
-            "VICTORY_AMD_WAVE32_FALLBACK",
-            "XIAOHU_AMD_WAVE32_LANE_MASK",
-            "VICTORY_AMD_WAVE32_LANE_MASK",
-            "XIAOHU_NVIDIA_USER_ZERO",
-            "VICTORY_NVIDIA_USER_ZERO",
-            "XIAOHU_PS_KEEP_WATERFALL",
-            "VICTORY_PS_KEEP_WATERFALL",
-            "XIAOHU_SHADER_CFG_SIMPLIFY",
-            "VICTORY_SHADER_CFG_SIMPLIFY",
-            "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
-            "VICTORY_SHADER_FLOAT_BITCAST_OPT",
-        ];
-        // Remaining switches a translation reads.
-        for name in xiaohu_shader::SWITCHES {
-            if NORMALIZED_SWITCHES.contains(name) {
-                continue;
+        with_current_settings(|settings| {
+            let limit = settings.loop_limit;
+            if limit != xiaohu_shader::emit::DEFAULT_LOOP_LIMIT {
+                tracing::info!(
+                    limit,
+                    "XIAOHU_SHADER_LOOP_LIMIT: translated loops stop sooner"
+                );
             }
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&xiaohu_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+            build_digest_from(&BuildKeyInputs {
+                sources_digest: sources_digest(),
+                settings: *settings,
+            })
+        })
     })
 }
 
@@ -716,246 +838,4 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     })
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shader_writer_channel_bound_scales_with_ram() {
-        let gib = 1u64 << 30;
-        assert_eq!(resolve_shader_writer_channel_bound(Some(16 * gib)), 64);
-        assert_eq!(resolve_shader_writer_channel_bound(Some(19 * gib)), 64);
-        assert_eq!(resolve_shader_writer_channel_bound(Some(20 * gib)), 256);
-        assert_eq!(resolve_shader_writer_channel_bound(Some(32 * gib)), 256);
-        assert_eq!(resolve_shader_writer_channel_bound(Some(64 * gib)), 256);
-        assert_eq!(resolve_shader_writer_channel_bound(None), 256);
-        assert_eq!(resolve_shader_writer_channel_bound(Some(0)), 256);
-    }
-
-    fn dummy_host_shader(dxil: Vec<u8>) -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil,
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn cached_coalesces_concurrent_misses_and_retries_errors() {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::Barrier;
-
-        const WORKERS: usize = 8;
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "xiaohu-shader-coalesce-{}-{unique}",
-            std::process::id()
-        ));
-        let cache = Cache::open(&dir).unwrap();
-        let build = [0x11u8; 32];
-        let rules = [0x22u8; 32];
-        let start = Barrier::new(WORKERS);
-        let calls = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..WORKERS {
-                let (cache, start, calls) = (&cache, &start, &calls);
-                scope.spawn(move || {
-                    start.wait();
-                    let shader = cached(
-                        cache,
-                        "test.shader",
-                        &build,
-                        true,
-                        false,
-                        &rules,
-                        b"same-container",
-                        |c| {
-                            calls.fetch_add(1, Ordering::Relaxed);
-                            std::thread::sleep(Duration::from_millis(40));
-                            Ok(dummy_host_shader(c.to_vec()))
-                        },
-                    )
-                    .unwrap();
-                    assert_eq!(shader.dxil, b"same-container");
-                });
-            }
-        });
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        // Failed translation must not poison the flight map and can be retried.
-        let attempts = AtomicUsize::new(0);
-        let err = cached(
-            &cache,
-            "test.shader",
-            &build,
-            true,
-            false,
-            &rules,
-            b"retry-container",
-            |_| {
-                attempts.fetch_add(1, Ordering::Relaxed);
-                Err("transient".to_owned())
-            },
-        );
-        assert!(err.is_err());
-        let ok = cached(
-            &cache,
-            "test.shader",
-            &build,
-            true,
-            false,
-            &rules,
-            b"retry-container",
-            |c| {
-                attempts.fetch_add(1, Ordering::Relaxed);
-                Ok(dummy_host_shader(c.to_vec()))
-            },
-        )
-        .unwrap();
-        assert_eq!(ok.dxil, b"retry-container");
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-
-        flush_writer();
-        let key = CacheKey::from_parts(
-            "test.shader",
-            SHADER_CACHE_VERSION,
-            &[&build[..], &[1], &[0], &rules[..], b"same-container"],
-        );
-        assert!(!shader_flights().lock().unwrap().contains_key(&cache.path_for(&key)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-#[path = "../../xiaohu-shader/tests/page_boundaries/dispatch.rs"]
-mod page_boundary;
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires D3D12 with shader model 6.6"]
-fn page_boundary_shader_cache_replays_dispatch() {
-    use xiaohu_shader::emit::{self, host::Host};
-
-    let host = Host::new().expect("D3D12 host");
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("xiaohu-shader-boundary-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-    };
-
-    let before = counts();
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
-    });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
-    flush_writer();
-
-    let cache = Cache::open(&dir).expect("reopen populated shader cache");
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
-    });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
-    std::fs::remove_dir_all(dir).expect("remove test shader cache");
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
-    use std::sync::atomic::AtomicUsize;
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("xiaohu-shader-scoped-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        }
-    };
-
-    let build_digest = [0xAAu8; 32];
-    let containers: [&[u8]; 4] = [
-        b"bucket-rayquery",
-        b"bucket-alike",
-        b"bucket-own-bits",
-        b"bucket-plain",
-    ];
-    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
-
-    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
-        let misses = AtomicUsize::new(0);
-        for (i, &c) in containers.iter().enumerate() {
-            let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
-                misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
-            })
-            .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
-        }
-        flush_writer();
-        misses.load(Ordering::Relaxed)
-    };
-
-    // Cold pass: all 4 entries miss.
-    assert_eq!(run_pass(&base_rules), 4);
-    // Warm pass: all 4 hit on disk.
-    assert_eq!(run_pass(&base_rules), 0);
-
-    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
-    for bucket in 0..3 {
-        let mut mutated = base_rules;
-        mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
-        // Immediate replay with the mutated rules is 100% warm again.
-        assert_eq!(run_pass(&mutated), 0);
-    }
-
-    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
-    assert_eq!(run_pass(&base_rules), 0);
-    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
-}
+pub(crate) mod tests;

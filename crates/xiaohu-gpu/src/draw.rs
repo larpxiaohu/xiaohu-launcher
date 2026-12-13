@@ -9,7 +9,7 @@
 //! title sets it.
 
 mod camera_cb;
-mod camera_override;
+pub(crate) mod camera_override;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5592,17 +5592,56 @@ fn refresh_root_srv(
     refresh_cache.refresh(list, shadow, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// The address a root view reads: `resolved`, where the title's view came to in a host copy,
+/// or with none a buffer of zeros (`zeros` makes it, so it is asked only then), what a null
+/// view reads. A root view left unset is undefined.
+#[inline]
+fn root_source(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    resolved.or_else(zeros)
+}
+
+/// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or
+/// `Arg::Cbv`) at `param`, or with none the buffer of zeros
+/// (`crate::shadow::zeros`, 64 KiB: the most a constant buffer view reads).
+/// False if there is nothing to bind.
+#[inline]
+fn root_at(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
+    let Some(gpu) = root_source(gpu, crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// The bytes of a vertex or index buffer view of `size` bytes that the host
+/// copy ending `left` bytes past the view's address can back: the whole
+/// view unless the copy ends first (a streamed piece's copy answers its
+/// address whatever length was asked, `crate::shadow::found`), as a view
+/// longer than its buffer is invalid on the host. 0: nothing to read.
+#[inline]
+fn backed_view_size(size: u32, left: u64) -> u32 {
+    u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
+/// The size an index buffer view of `size` bytes is bound with ([`backed_view_size`]), or
+/// `None`: the copy has no bytes at its address (whatever size the title set: the address may
+/// lie past the copy's end), which no indexed draw can read. A view the title set to no bytes
+/// at an address inside the copy stays one.
+#[inline]
+fn index_view_size(size: u32, left: u64) -> Option<u32> {
+    if left == 0 {
+        return None;
+    }
+    Some(backed_view_size(size, left))
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -6342,6 +6381,62 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// Records the expansion of a checked range of whole rectangles.
+/// Returns false for a piece address with no live piece at recording time.
+///
+/// # Safety
+/// The list must own writable scratch at `to` for twice `vertex_len` bytes
+/// through every submission. A non-piece source must be a checked title buffer.
+unsafe fn defer_rect_read(
+    list: &HostList,
+    from: u64,
+    vertex_len: u64,
+    to: usize,
+    stride: usize,
+    elements: Vec<(u32, u32)>,
+) -> bool {
+    let (from, piece) = crate::pieces::readable_piece(from, vertex_len, crate::pieces::Reader::Rects);
+    if crate::pieces::holds(from, 1) {
+        return false;
+    }
+    let (from, len) = (from as usize, vertex_len as usize);
+    list.defer_host_read(from as *const u8, len, move || {
+        // Wait for mapping changes before taking the pieces lock.
+        let _mapped = crate::watch::title_memory_reading(from, len);
+        // SAFETY: the caller checked the doubled size and owns the scratch through submission.
+        let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len * 2) };
+        if let Some(piece) = piece {
+            // Deferred reads execute serially on the submitting thread. Grow its
+            // snapshot outside STATE, then recheck ownership under the copy lock.
+            thread_local! {
+                static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let copied = SNAPSHOT.with_borrow_mut(|src| {
+                if src.len() < len {
+                    // A stale or padded range must not grow the snapshot.
+                    piece.with_source(from, len, || Some(()))?;
+                    src.resize(len, 0);
+                }
+                piece.with_source(from, len, || {
+                    crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
+                })?;
+                // Expansion only needs the snapshot, so release can proceed now.
+                crate::primitive::expand_rects(&src[..len], dst, stride, &elements);
+                Some(())
+            });
+            if copied.is_none() {
+                dst.fill(0);
+                crate::pieces::rects_gone();
+            }
+            return;
+        }
+        // SAFETY: the caller checked the title buffer and its mapping is held.
+        let src = unsafe { std::slice::from_raw_parts(from as *const u8, len) };
+        crate::primitive::expand_rects(src, dst, stride, &elements);
+    });
+    true
 }
 
 /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
@@ -8012,13 +8107,32 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    // No bytes of the copy at the address: left unbound, asked again by the next
+                    // draw.
+                    once!(
+                        "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                    );
+                    whole = false;
+                    continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
+                }
+                shadow.refresh(
+                    list,
+                    v.address,
+                    u64::from(size),
+                    Ask::sized(Who::Vertex, u64::from(size)),
+                );
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies
+                    .push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -8037,15 +8151,32 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            // An indexed draw needs its index buffer, so a copy with no bytes there drops the draw
+            // (a vertex slot, above, is left unbound).
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                once!(
+                    "index buffer view: dropped the draw, its host copy has no bytes at the view's address"
+                );
+                return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
+            }
+            shadow.refresh(
+                list,
+                v.address,
+                u64::from(size),
+                Ask::sized(Who::Index, u64::from(size)),
+            );
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies
+                .push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -8884,6 +9015,10 @@ impl State {
                     for &(slot, param) in &stage.root_cbvs {
                         let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
                             once!(slot, "root view: a shader reads one the title did not set");
+                            // A root view left unset is undefined: zeros.
+                            if !root_at(&mut self.sent, list, Arg::Cbv, None, param, compute) {
+                                return false;
+                            }
                             continue;
                         };
                         let block = if self.upload_blocks.is_empty() {
@@ -8893,17 +9028,24 @@ impl State {
                                 .map(|(_, _, gpu, _)| gpu)
                                 .filter(|gpu| gpu % 256 == 0)
                         };
-                        let Some(gpu) = block.or_else(|| {
+                        let gpu = block.or_else(|| {
                             root_view(list, &mut self.memo, &mut self.fed_held_list, &mut self.refresh_cache, address, size, Some(&mut root_views_steady))
-                        }) else {
-                            continue;
-                        };
+                        });
                         if mesh_rest_on && list.rests() != rests_before && !retried {
                             retried = true;
                             continue 'bind;
                         }
-                        // SAFETY: an open list; the address is in live memory.
-                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        if gpu.is_none() {
+                            // No host copy of the address, or no scratch memory for its bytes.
+                            root_views_steady = false;
+                            once!(
+                                slot,
+                                "root view: a constant buffer view reads memory with no host copy"
+                            );
+                        }
+                        if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                            return false;
+                        }
                     }
                     for &(slot, param) in &stage.root_srvs {
                         if slot == xiaohu_shader::emit::SLOT_TABLES {
@@ -8919,14 +9061,28 @@ impl State {
                         if slot == xiaohu_shader::emit::SLOT_STRIDES {
                             match self.heap_buffers(list) {
                                 Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                                None => once!("view heap: a shader picks buffers from one that is not set"),
+                                None => {
+                                    once!("view heap: a shader picks buffers from one that is not set");
+                                    // A root view left unset is undefined: zeros.
+                                    if !self.bind_heap_table_zeros(list, param, compute) {
+                                        return false;
+                                    }
+                                }
                             }
                             continue;
                         }
                         if slot == xiaohu_shader::emit::SLOT_SHIFTS {
                             match self.view_shifts(list) {
                                 Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                                None => once!("view heap: a shader reads buffers through one that is not set"),
+                                None => {
+                                    once!(
+                                        "view heap: a shader reads buffers through one that is not set"
+                                    );
+                                    // A root view left unset is undefined: zeros.
+                                    if !self.bind_heap_table_zeros(list, param, compute) {
+                                        return false;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -8949,7 +9105,7 @@ impl State {
                         }
                         let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
                             once!(slot, "root view: a shader reads one the title did not set");
-                            if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                            if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
                                 return false;
                             }
                             continue;
@@ -8960,7 +9116,7 @@ impl State {
                             root_views_steady = false;
                         }
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -9010,7 +9166,13 @@ impl State {
                                 // SAFETY: an open list; the table lives as long
                                 // as the heap the list holds.
                                 Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                                None => once!("view heap: a shader picks buffers from one that is not set"),
+                                None => {
+                                    once!("view heap: a shader picks buffers from one that is not set");
+                                    // A root view left unset is undefined: zeros.
+                                    if !self.bind_heap_table_zeros(list, param, compute) {
+                                        return false;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -9021,7 +9183,15 @@ impl State {
                             match self.view_shifts(list) {
                                 // SAFETY: an open list; the list holds the table.
                                 Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                                None => once!("view heap: a shader reads buffers through one that is not set"),
+                                None => {
+                                    once!(
+                                        "view heap: a shader reads buffers through one that is not set"
+                                    );
+                                    // A root view left unset is undefined: zeros.
+                                    if !self.bind_heap_table_zeros(list, param, compute) {
+                                        return false;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -9029,7 +9199,8 @@ impl State {
                         else {
                             once!(slot, "root view: a shader reads one the title did not set");
                             // A root view left unset is undefined: zeros.
-                            if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                            let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                            if !root_at(&mut self.sent, list, kind, None, param, compute) {
                                 return false;
                             }
                             continue;
@@ -9042,7 +9213,7 @@ impl State {
                             }
                             // The shader adds the bytes a raw view begins early by.
                             let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                            if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                            if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                                 return false;
                             }
                             #[cfg(feature = "diagnostics")]
@@ -9058,17 +9229,24 @@ impl State {
                                 .map(|(_, _, gpu, _)| gpu)
                                 .filter(|gpu| gpu % 256 == 0)
                         };
-                        let Some(gpu) = block.or_else(|| {
+                        let gpu = block.or_else(|| {
                             root_view(list, &mut self.memo, &mut self.fed_held_list, &mut self.refresh_cache, address, size, Some(&mut root_views_steady))
-                        }) else {
-                            continue;
-                        };
+                        });
                         if mesh_rest_on && list.rests() != rests_before && !retried {
                             retried = true;
                             continue 'bind;
                         }
-                        // SAFETY: an open list; the address is in live memory.
-                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        if gpu.is_none() {
+                            // No host copy of the address, or no scratch memory for its bytes.
+                            root_views_steady = false;
+                            once!(
+                                slot,
+                                "root view: a constant buffer view reads memory with no host copy"
+                            );
+                        }
+                        if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                            return false;
+                        }
                     }
                 }
                 }
@@ -9278,7 +9456,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -9405,6 +9583,21 @@ impl State {
                 None
             }
         }
+    }
+
+    /// Binds the buffer of zeros of a view heap's tables
+    /// (`crate::shadow::heap_table_zeros`) as the root SRV at `param`, for a
+    /// shader that reads buffers through a view heap when none is set: every
+    /// stride and shift reads 0 (no buffer). False if there is nothing to
+    /// bind.
+    #[cold]
+    fn bind_heap_table_zeros(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+        let Some(gpu) = crate::shadow::heap_table_zeros() else {
+            return false;
+        };
+        // SAFETY: an open list; the buffer of zeros lives as long as the process.
+        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+        true
     }
 
     /// `XIAOHU_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
@@ -14787,7 +14980,7 @@ impl State {
     /// interface is copied in front of the title's interface composite.
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// The copy restores the layout established by draw preparation.
-    fn before_shown_target(&self, list: &HostList, p: &HostPipeline, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, p: &HostPipeline, triangle: bool, editor_frame: u64) {
         if self.depth != 0 {
             return;
         }
@@ -14797,7 +14990,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle, || {
+        crate::hudless::before_target_draw(list, target as This, p, triangle, editor_frame, || {
             if crate::cardzones::is_on() {
                 self.mark_draw_zone(list, p, false);
             }
@@ -14842,8 +15035,10 @@ impl State {
             }
             true
         }, |state| {
-            if crate::hudless::wanted() {
-                state.before_shown_target(list, &p, triangle && !expand);
+            let tri = triangle && !expand;
+            let editor_frame = if CAMERA && tri { crate::queue::presented().saturating_add(1) } else { 0 };
+            if crate::hudless::wanted() || (CAMERA && crate::hudless::requested(editor_frame)) {
+                state.before_shown_target(list, &p, tri, editor_frame);
             }
         })
     }
@@ -14908,7 +15103,9 @@ impl State {
         }
         if let Some(pairs) = self.pairs.0.as_deref_mut() {
             let possible_hud_copy = vertices == 3 && self.depth == 0
-                && self.targets.len() == 1 && crate::hudless::wanted();
+                && self.targets.len() == 1
+                && (crate::hudless::wanted()
+                    || (CAMERA && crate::hudless::requested(crate::queue::presented().saturating_add(1))));
             let current = crate::drawpairs::Draw::candidate(
                 self.topology, vertices, instances, first, None, first_instance,
                 self.host_pipeline, list.refresh_key(),
@@ -15044,49 +15241,11 @@ impl State {
             let Some((gpu, to)) = list.scratch(scratch_len) else {
                 return false;
             };
-            // A piece's address is not memory: its system copy is read
-            // (`crate::pieces`).
-            let address = from;
-            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
-            // No live piece behind a piece's address: nothing to read.
-            if crate::pieces::holds(from, 1) {
+            // SAFETY: the list owns the scratch allocation for all submissions.
+            if !unsafe { defer_rect_read(list, from, vertex_len, to as usize, stride as usize, elements) } {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
                 return false;
             }
-            // A piece's system copy lies in the streaming allocator's arena,
-            // whose blocks' pages are decommitted at their release
-            // (`crate::pager`), which nothing orders with the submission
-            // that reads them.
-            let system_copy = from != address;
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from as *const u8, n * 3 * stride, move || {
-                // The vertices are read in place, at submission: no change
-                // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
-                // SAFETY: the scratch memory is the list's.
-                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
-                    } else {
-                        dst.fill(0);
-                        crate::pieces::rects_gone();
-                    }
-                    return;
-                }
-                // SAFETY: the vertices lie in a title buffer (checked when
-                // recorded).
-                let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
-            });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
                 SizeInBytes: scratch_len as u32,
@@ -15550,8 +15709,15 @@ impl State {
                             Some((b, a)) => (Some(b), a, true),
                             None => (None, offset, false),
                         }
+                    } else if let Some((b, a, dispatched)) =
+                        batch_clamped(list, (kind, stride, max), (args_arc, offset), p, &self.index)
+                    {
+                        (Some(b), a, dispatched)
                     } else {
-                        (None, offset, false)
+                        match cpu_gated(list, (kind, stride, max), arguments, counter_slot.is_some(), args_arc, p) {
+                            Some((b, a)) => (Some(b), a, false),
+                            None => (None, offset, false),
+                        }
                     };
                     #[cfg(feature = "diagnostics")]
                     note_based(exempt, parts.is_some().then_some(p));
@@ -15612,6 +15778,7 @@ impl State {
                         let counter = counter_slot.as_ref().map(|(s, _, _)| (&s.as_arc(&self.indirect_ranges).buffer, counter_offset));
                         describe_indirect_resources(&mut text, (kind, stride, max), arguments, (buffer, at), counter, parts.is_some());
                     }
+                    describe_guest(&mut text, (kind, stride, max), arguments, count);
                     text
                 });
                 #[cfg(feature = "diagnostics")]
@@ -15799,8 +15966,15 @@ impl State {
                     Some((b, a)) => (Some(b), a, true),
                     None => (None, offset, false),
                 }
+            } else if let Some((b, a, dispatched)) =
+                batch_clamped(list, (kind, stride, max), (&args, offset), p, &self.index)
+            {
+                (Some(b), a, dispatched)
             } else {
-                (None, offset, false)
+                match cpu_gated(list, (kind, stride, max), arguments, counter.is_some(), &args, p) {
+                    Some((b, a)) => (Some(b), a, false),
+                    None => (None, offset, false),
+                }
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -15845,6 +16019,7 @@ impl State {
                     let counter = counter.as_ref().map(|(s, addr, _)| (&s.buffer, s.offset(*addr)));
                     describe_indirect_resources(&mut text, (kind, stride, max), arguments, (buffer, at), counter, parts.is_some());
                 }
+                describe_guest(&mut text, (kind, stride, max), arguments, count);
                 text
             });
             #[cfg(feature = "diagnostics")]
@@ -16075,8 +16250,15 @@ impl State {
                     Some((b, a)) => (b, a, true),
                     None => (args.buffer.clone(), offset, false),
                 }
+            } else if let Some((b, a, dispatched)) =
+                batch_clamped(list, (kind, stride, max), (&args, offset), p, &self.index)
+            {
+                (b, a, dispatched)
             } else {
-                (args.buffer.clone(), offset, false)
+                match cpu_gated(list, (kind, stride, max), arguments, counter.is_some(), &args, p) {
+                    Some((b, a)) => (b, a, false),
+                    None => (args.buffer.clone(), offset, false),
+                }
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -16124,6 +16306,7 @@ impl State {
                 let counter = counter.as_ref().map(|(s, addr)| (&s.buffer, s.offset(*addr)));
                 describe_indirect_resources(&mut text, (kind, stride, max), arguments, (buffer, at), counter, parts.is_some());
             }
+            describe_guest(&mut text, (kind, stride, max), arguments, count);
             text
         });
         #[cfg(feature = "diagnostics")]
@@ -16203,10 +16386,78 @@ impl State {
     }
 }
 
+/// With `XIAOHU_INDIRECT_CPU_GATE` on: the place in the list's scratch an
+/// execution of draw records reads instead of their host copy, filled and
+/// checked on the CPU at submission (`crate::indirect_gate`); `None` (the
+/// switch off, or records it does not take) keeps the host copy.
+fn cpu_gated(
+    list: &HostList,
+    (kind, stride, max): (u32, u32, u32),
+    arguments: u64,
+    has_count: bool,
+    args: &crate::shadow::Shadow,
+    p: &HostPipeline,
+) -> Option<(ID3D12Resource, u64)> {
+    if !crate::indirect_gate::on() || (kind == crate::indirect_gate::MESH && !crate::indirect_gate::mesh_on()) {
+        return None;
+    }
+    let len = u64::from(stride) * u64::from(max);
+    // Records the card may hold other bytes of than title memory: the
+    // layer's own copy, the fed heap, a copy shaders write in card memory
+    // or may still be writing.
+    let shader_written = args.fed() || args.carded() || args.writes_pending();
+    if !crate::indirect_gate::eligible(kind, stride, max, has_count, len, args.only_held(), shader_written) {
+        return None;
+    }
+    let tag = p.stages.first().map_or(u32::MAX, |s| crate::indirect_gate::tag_of(&s.shader.hash));
+    crate::indirect_gate::gate(list, kind, stride, max, arguments, tag)
+}
+
+/// With `XIAOHU_INDIRECT_BATCH_CLAMP` on: for records in the fed graphics
+/// heap (which title shaders may write in the card), the place in the
+/// list's indirect scratch the execution reads instead, copied and checked
+/// by the stretch's one dispatch (`crate::indirect_batch`), and whether that
+/// dispatch was recorded here (the caller binds again). `None` keeps the
+/// old path.
+fn batch_clamped(
+    list: &HostList,
+    (kind, stride, max): (u32, u32, u32),
+    (args, offset): (&crate::shadow::Shadow, u64),
+    p: &HostPipeline,
+    index: &IndexView,
+) -> Option<(ID3D12Resource, u64, bool)> {
+    if !crate::indirect_batch::on() || !args.fed() {
+        return None;
+    }
+    let limit = if kind == 1 {
+        crate::indirect_batch::index_limit(index.size, index.format)
+    } else {
+        crate::indirect_batch::NO_LIMIT
+    };
+    let tag = p.stages.first().map_or(u32::MAX, |s| crate::indirect_gate::tag_of(&s.shader.hash));
+    crate::indirect_batch::take(list, (kind, stride, max), (&args.buffer, offset), limit, tag)
+}
+
 #[cfg(not(feature = "diagnostics"))]
 fn dred_indirect_resources() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::perf_flags::env_bool_default_off(&ON, "XIAOHU_DRED_INDIRECT_RESOURCES", "DRED indirect resource markers")
+}
+
+/// With device-removed data on, in every ExecuteIndirect's note: its title
+/// operands (` kind= stride= max= guest_args=`, and ` guest_count=` with a
+/// title count buffer), after [`describe_indirect_resources`]' text when that
+/// is on: the removal report reads the records there
+/// (`crate::indirect_gate::record_at_removal`). Text only.
+#[cfg(not(feature = "diagnostics"))]
+fn describe_guest(text: &mut String, (kind, stride, max): (u32, u32, u32), guest_args: u64, guest_count: Option<u64>) {
+    use std::fmt::Write;
+    if !text.contains(" guest_args=") {
+        let _ = write!(text, " kind={kind} stride={stride} max={max} guest_args={guest_args:#x}");
+    }
+    if let Some(at) = guest_count {
+        let _ = write!(text, " guest_count={at:#x}");
+    }
 }
 
 /// Describe the actual ExecuteIndirect operands while their resources are alive.
@@ -18275,6 +18526,9 @@ fn record_global_barrier(list: &HostList, barrier: D3D12_GLOBAL_BARRIER) {
     };
     // SAFETY: `list.list7` is an open enhanced-barrier list and `barrier` outlives the call.
     unsafe { list.list7.Barrier(&[group]) };
+    // Its sync after may take in execute-indirect: the batch clamp's open
+    // stretch ends here (`crate::indirect_batch`).
+    crate::indirect_batch::ordered(list);
     #[cfg(feature = "diagnostics")]
     crate::barriers::other_barrier(list);
 }
@@ -18416,6 +18670,151 @@ mod reflect_ambient_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view the copy backs whole keeps its size; one the copy ends inside
+    /// is cut to the copy's end; one at the end reads nothing. The sizes
+    /// are the title's, the room is the copy's: `left` above `u32::MAX`
+    /// must not wrap to a small one.
+    #[test]
+    fn a_vertex_or_index_view_is_cut_to_its_host_copy() {
+        // (size the title set, bytes the copy has from the address, the view's size)
+        for (size, left, expected) in [
+            (64, 4096, 64),
+            (64, 65, 64),
+            (64, 64, 64),
+            (64, 63, 63),
+            (64, 1, 1),
+            (64, 0, 0),
+            (0, 4096, 0),
+            (u32::MAX, u64::from(u32::MAX), u32::MAX),
+            (u32::MAX, u64::from(u32::MAX) - 1, u32::MAX - 1),
+            (u32::MAX, u64::from(u32::MAX) + 1, u32::MAX),
+            (64, 1 << 40, 64),
+            (64, u64::MAX, 64),
+        ] {
+            assert_eq!(
+                backed_view_size(size, left),
+                expected,
+                "size {size}, left {left}"
+            );
+        }
+    }
+
+    /// An index view the copy backs is bound cut to it; one at the copy's
+    /// end drops the draw; one the title set to no bytes is kept as it is.
+    #[test]
+    fn an_index_view_with_no_bytes_behind_it_drops_the_draw() {
+        assert_eq!(index_view_size(64, 4096), Some(64));
+        assert_eq!(index_view_size(64, 10), Some(10));
+        assert_eq!(index_view_size(64, 0), None);
+        // No bytes of the copy at the address, whatever size the title set: an address past
+        // the copy's end makes `Shadow::owned_use` compute `start + len - address` below zero.
+        assert_eq!(index_view_size(0, 0), None);
+        assert_eq!(index_view_size(u32::MAX, 0), None);
+        assert_eq!(index_view_size(0, 4096), Some(0));
+        assert_eq!(index_view_size(0, 1), Some(0));
+    }
+
+    /// What `root_at` and `bind_heap_table_zeros` send the host list: an unresolved view of
+    /// either kind the buffer of zeros (the heap tables bind their own,
+    /// `heap_table_zeros`), a resolved one its address.
+    #[test]
+    #[ignore = "requires D3D12; a real list, no title"]
+    fn unresolved_root_views_and_heap_tables_bind_their_buffers_of_zeros() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 device");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        // Root parameters 0 to 4: a constant buffer view or a shader resource view each.
+        let kinds = [
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+        ];
+        let mut register = 0;
+        let params = kinds.map(|kind| D3D12_ROOT_PARAMETER {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    // One register each: declarations of a kind may not overlap.
+                    ShaderRegister: {
+                        register += 1;
+                        register
+                    },
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the description points at the live parameters; the blob's bytes are used
+        // before it is dropped; the list is open and keeps the signature it is set.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+            list.list.SetGraphicsRootSignature(&root);
+            list.keep(&root);
+        }
+        let zeros = crate::shadow::zeros().expect("a buffer of zeros");
+        let tables = crate::shadow::heap_table_zeros().expect("a buffer of table zeros");
+        assert_ne!(zeros, tables);
+        let mut state = Box::<State>::default();
+        let bound = |state: &State, param: usize| {
+            let had = &state.sent.had[0][param];
+            (had.kind, had.value)
+        };
+        assert!(root_at(&mut state.sent, &list, Arg::Cbv, None, 1, false));
+        assert_eq!(bound(&state, 1), (Arg::Cbv as u8, zeros));
+        assert!(root_at(&mut state.sent, &list, Arg::Srv, None, 2, false));
+        assert_eq!(bound(&state, 2), (Arg::Srv as u8, zeros));
+        // A resolved view: an address in a live buffer, on 256 bytes (inside the buffer of zeros).
+        let resolved = zeros + 256;
+        assert!(root_at(
+            &mut state.sent,
+            &list,
+            Arg::Cbv,
+            Some(resolved),
+            3,
+            false
+        ));
+        assert_eq!(bound(&state, 3), (Arg::Cbv as u8, resolved));
+        assert!(state.bind_heap_table_zeros(&list, 4, false));
+        assert_eq!(bound(&state, 4), (Arg::Srv as u8, tables));
+    }
+
+    /// A root view the title's address does not resolve reads the buffer of
+    /// zeros; one it resolves keeps its address and never makes the buffer
+    /// of zeros.
+    #[test]
+    fn an_unresolved_root_view_reads_zeros_and_a_resolved_one_does_not() {
+        const ZEROS: u64 = 0xDEAD_0000;
+        const RESOLVED: u64 = 0x1_2345_6700;
+        assert_eq!(root_source(None, || Some(ZEROS)), Some(ZEROS));
+        assert_eq!(root_source(Some(RESOLVED), || Some(ZEROS)), Some(RESOLVED));
+        // No buffer of zeros to be had: nothing to bind.
+        assert_eq!(root_source(None, || None), None);
+        // A resolved view does not ask for the buffer of zeros.
+        assert_eq!(
+            root_source(Some(RESOLVED), || unreachable!(
+                "a resolved view needs no zeros"
+            )),
+            Some(RESOLVED)
+        );
+    }
 
     /// Run separately because the three renderer switches are cached for the process lifetime.
     #[cfg(not(feature = "diagnostics"))]
@@ -18639,6 +19038,89 @@ mod tests {
         assert_eq!(counts(&[Err(Masked)]), (0, 0));
         assert_eq!(counts(&[Err(Dropped), Err(Masked)]), (1, 0));
         assert_eq!(counts(&[Ok(()), Err(Masked)]), (1, 1));
+    }
+
+    /// cargo test --locked -p xiaohu-gpu --lib deferred_rect_release_cost -- --ignored --nocapture
+    /// The other range stays disjoint so every submission copies a live source.
+    /// Include the release lookup and any lock wait, excluding sample collection.
+    #[test]
+    #[ignore = "CPU benchmark with a concurrent piece release"]
+    fn deferred_rect_release_cost() {
+        use crate::host::pix_test_support::{mock_host_list, submit_deferred};
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        for (len, runs) in [(48, 30_000), (4096 * 48, 200)] {
+            let src = vec![0x37; len];
+            let mut dst = vec![0u8; len * 2];
+            let range = PieceRange::new();
+            range.place(&src);
+            let (list, _log) = mock_host_list();
+            // SAFETY: both buffers outlive the list and the destination has six vertices per rect.
+            assert!(unsafe { defer_rect_read(&list, ADDRESS, len as u64, dst.as_mut_ptr() as usize, 16, vec![]) });
+            for _ in 0..100 {
+                submit_deferred(&list);
+            }
+            let start = Barrier::new(2);
+            let done = AtomicBool::new(false);
+            let (per_read, mut waits) = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let mut waits = Vec::new();
+                    start.wait();
+                    while !done.load(Ordering::Relaxed) {
+                        let at = Instant::now();
+                        crate::pieces::released(0, 1);
+                        waits.push(at.elapsed().as_nanos() as u64);
+                    }
+                    waits
+                });
+                start.wait();
+                let at = Instant::now();
+                for _ in 0..runs {
+                    submit_deferred(&list);
+                }
+                let ns = at.elapsed().as_nanos() / runs;
+                done.store(true, Ordering::Relaxed);
+                (ns, waiter.join().unwrap())
+            });
+            assert!(dst.iter().all(|&b| b == 0x37));
+            assert!(!waits.is_empty());
+            waits.sort_unstable();
+            let n = waits.len();
+            eprintln!("bytes={len} read_ns={per_read} releases={n} p99_ns={} p999_ns={} max_ns={}",
+                waits[n * 99 / 100], waits[n * 999 / 1000], waits[n - 1]);
+        }
+    }
+
+    #[test]
+    fn deferred_rect_read_checks_the_recorded_owner_on_each_submission() {
+        use crate::host::pix_test_support::{mock_host_list, submit_deferred};
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let mut src = [0x11u8; 64];
+        let mut dst = [0xAAu8; 96];
+        let range = PieceRange::new();
+        range.place(&src);
+        let (list, _log) = mock_host_list();
+        // SAFETY: the destination outlives the list and holds six 16-byte vertices.
+        assert!(unsafe { defer_rect_read(&list, ADDRESS + 16, 48, dst.as_mut_ptr() as usize, 16, vec![]) });
+        src[16..].fill(0x33);
+        submit_deferred(&list);
+        assert_eq!(dst, [0x33; 96], "live vertices are read at submission");
+
+        crate::pieces::released(src.as_ptr() as usize, src.len());
+        submit_deferred(&list);
+        assert_eq!(dst, [0; 96], "released but readable bytes must be ignored");
+
+        src.fill(0x55);
+        range.place(&src);
+        dst.fill(0xAA);
+        submit_deferred(&list);
+        assert_eq!(dst, [0; 96], "both addresses now belong to another piece");
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(range.gone(), 2);
     }
 
     /// Valid draws keep the exact products the unchecked code computed:

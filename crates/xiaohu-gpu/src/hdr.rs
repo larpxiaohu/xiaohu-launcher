@@ -44,18 +44,15 @@ fn first_set_in(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<Stri
         .find_map(|prefix| get(&format!("{prefix}{name}")).filter(|v| !v.trim().is_empty()))
 }
 
-/// Whether HDR10 output was opted in via `XIAOHU_HDR=1` (or `VICTORY_HDR=1`,
-/// `DARNER_HDR=1`; the first set of the three decides, [`first_set`]).
+/// Whether HDR10 output was opted in via `XIAOHU_HDR` (or `VICTORY_HDR`,
+/// `DARNER_HDR`; the first set of the three decides, [`first_set`]).
+/// Accepts the shared switch on-words (`xiaohu_core::switch::explicit_on`: `1`,
+/// `on`, `true`, `yes`, any case, surrounding spaces left out).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| first_set("HDR").is_some_and(|v| asked_on(&v)))
-}
-
-/// Whether a `XIAOHU_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set XIAOHU_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `XIAOHU_HDR_PAPER_WHITE` is read.
-fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    *ON.get_or_init(|| {
+        first_set("HDR").is_some_and(|v| xiaohu_core::switch::explicit_on(Some(v.as_ref())))
+    })
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -230,7 +227,7 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_on, first_set_in, max_nits_of, paper_white_of, pick_output};
+    use super::{first_set_in, max_nits_of, paper_white_of, pick_output};
 
     #[test]
     fn the_xiaohu_name_decides_over_older_aliases() {
@@ -263,12 +260,18 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+    fn hdr_is_asked_for_by_1_or_a_switch_on_word() {
+        // Through the shared switch reader `hdr_enabled` uses.
+        let asked_on = |v: &str| xiaohu_core::switch::explicit_on(Some(v.as_ref()));
         // `set XIAOHU_HDR=1 && victory.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+        for v in [
+            "1", "1 ", " 1", "\t1\r\n", "on", "ON", " on ", "true", "TRUE", " true ", "yes", "YES",
+        ] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in [
+            "", "0", " 0 ", "10", "2", "off", "OFF", "false", "no", "garbage",
+        ] {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }

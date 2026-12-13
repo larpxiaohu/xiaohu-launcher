@@ -1827,6 +1827,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     xiaohu_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = xiaohu_tracy::zone!("list: reset");
     if crate::perf_flags::list_hot_inline() && crate::perf_flags::list_state_unlocked() {
         crate::dlssfg::discard_recording(this);
@@ -1946,6 +1947,179 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// The title's recording threads (`XIAOHU_OPT_RECORD_PRIORITY`, opt-in): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads
+/// that record its lists at `NORMAL`. On the console each has a processor
+/// of its own; on a host with fewer cores than the title keeps busy (an
+/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
+/// in the city) the scheduler lets any ready job thread go first, and the
+/// long recording tasks at the end of a frame wait. Measured there
+/// (RTX 3080), two distinct runs: an A/B/A/B run reading frame time
+/// against draws gave 2.3 ms less a frame (+-0.45), and the later city
+/// `ab`-mode run gave -3.6 ms (+-0.5) on 8 cores and -6.1 ms (+-0.5) on
+/// 6 cores. Different scenes and protocols, same direction: the gain is
+/// in the holes between submissions, with GPU busy unchanged. Only the recording threads are touched: a thread already at
+/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
+/// ever lowered below where it was.
+///
+/// `1` (or `on`) raises them for the run; `ab` switches the setting at
+/// every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; unset, `0` or anything
+/// else leaves every thread as the title made it.
+///
+/// The `ab` switch is lazy per thread, like the raise itself: a thread
+/// follows at its next list reset, so one that stops recording while
+/// raised stays at `HIGHEST` into the next (`off`) segment until it next
+/// resets a list. The segments are therefore not perfectly clean — a
+/// thread that went quiet mid-segment carries its raised priority over
+/// the boundary — and an `ab` table should be read with that in mind
+/// (the same caveat #3751 documented for its off windows).
+///
+/// Off Windows this is a silent no-op: the setting is never read there
+/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
+/// raised, named or logged.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread (eight at most): which threads these
+                    // are, for a trace of the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `XIAOHU_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
+/// phase `phase`. Pure — the caller loads the phase from
+/// `RECORD_PRIORITY_PHASE` — so the tests below pass a phase instead of
+/// mutating shared state and cannot race each other under the parallel
+/// test runner.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    #[test]
+    fn unset_never_raises() {
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
+
+    /// Off Windows the setting is inert end to end: the read seams report 0
+    /// without reading it, `record_priority_wanted` is false at both `ab`
+    /// phases, and `record_priority_line()` returns before it can flip
+    /// `RECORD_PRIORITY_PHASE`. With the setting unset the inert and the
+    /// live paths would look alike anyway (mode 0 either way); this pins the
+    /// gate so a later change cannot make the mode nonzero off Windows, or
+    /// let the line flip the phase unconditionally.
+    #[cfg(not(windows))]
+    #[test]
+    fn inert_off_windows() {
+        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
+        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        super::record_priority_line();
+        assert!(
+            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+            "the `ab` phase starts raised; an inert line must leave it"
+        );
+    }
+}
+
+/// At each frame-rate line of the log: with `XIAOHU_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset). Off Windows the
+/// mode is always 0, so this never switches and never says anything.
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (XIAOHU_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -2038,16 +2212,19 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let (copy, twin) = crate::resource::host_side(r)?;
-        if prefer_twin
-            && let Some(twin) = twin
-        {
-            #[cfg(feature = "diagnostics")]
-            let _ = crate::resource::twin_resource(r);
-            return Some(LegacyBarrierHost::Twin(
-                twin.colour.texture.as_raw().cast_const().cast(),
-                twin,
-            ));
+        let (copy, mut twin) = crate::resource::host_side(r)?;
+        if prefer_twin {
+            if twin.is_none() && crate::perf_flags::lazy_depth_twins() {
+                twin = crate::resource::ensure_twin(r);
+            }
+            if let Some(twin) = twin {
+                #[cfg(feature = "diagnostics")]
+                let _ = crate::resource::twin_resource(r);
+                return Some(LegacyBarrierHost::Twin(
+                    twin.colour.texture.as_raw().cast_const().cast(),
+                    twin,
+                ));
+            }
         }
         if copy.rest().is_some() {
             Some(LegacyBarrierHost::Owned(
@@ -2221,7 +2398,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             let bounce = if crate::perf_flags::reuse_copy_bounce() {
                 list.copy_bounce(host, len)
             } else {
-                host.uav_buffer(crate::hostmem::Pool::Bind, len).map(|buffer| (buffer, false))
+                host.uav_buffer_scratch(crate::hostmem::Pool::Bind, len).map(|buffer| (buffer, false))
             };
             let Some((through, was_source)) = bounce else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
@@ -2504,7 +2681,7 @@ fn stage_same_subresource_copy(
     if total == 0 {
         return;
     }
-    let Some(scratch) = host.uav_buffer(crate::hostmem::Pool::Textures, total) else {
+    let Some(scratch) = host.uav_buffer_scratch(crate::hostmem::Pool::Textures, total) else {
         return;
     };
     let sub_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -2990,7 +3167,7 @@ fn owned_footprint_source(
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+    let Some(through) = host.uav_buffer_scratch(crate::hostmem::Pool::Bind, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
@@ -3245,11 +3422,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -3261,14 +3435,14 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -3276,7 +3450,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -4225,6 +4399,17 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        Self {
+            address,
+            comparison,
+            reference,
+            mask: mask.map_or(u64::MAX, u64::from),
+            wide: mask.is_none(),
+        }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -4372,6 +4557,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
+        // The batch clamp's open stretch ends at a barrier that orders
+        // execute-indirect (`crate::indirect_batch`).
+        if _orders {
+            crate::indirect_batch::ordered(list);
+        }
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
@@ -4717,17 +4907,61 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
+/// How a list records draws and dispatches: ordinary, for the editor (mod host
+/// on: camera overrides apply), or with the camera constant-buffer dump as well.
+/// The list tables and the thin lists' immediate fallback both take their
+/// mode-dependent entry points from here, so a thin list that records inline
+/// (after a late submit) draws exactly as a list of the same mode would.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ListMode {
+    Normal,
+    Editor,
+    Dump,
+}
+
+type DrawFn = extern "system" fn(This, u32, u32, u32, u32);
+type DrawIndexedFn = extern "system" fn(This, u32, u32, u32, i32, u32);
+type DispatchFn = extern "system" fn(This, u32, u32, u32);
+type DispatchXFn = extern "system" fn(This, u32, u32, u32, u32);
+type MeshXFn = extern "system" fn(This, u32, u64, u64, u64);
+type IndirectFn = extern "system" fn(This, This, u32, This, u64, This, u64);
+
+impl ListMode {
+    pub(super) const fn draw(self) -> DrawFn {
+        match self { Self::Normal => state::draw, Self::Editor | Self::Dump => state::draw_mode::<true> }
+    }
+    pub(super) const fn draw_indexed(self) -> DrawIndexedFn {
+        match self { Self::Normal => state::draw_indexed, Self::Editor | Self::Dump => state::draw_indexed_mode::<true> }
+    }
+    pub(super) const fn dispatch(self) -> DispatchFn {
+        match self { Self::Normal => state::dispatch, Self::Editor | Self::Dump => state::dispatch_mode::<true> }
+    }
+    pub(super) const fn dispatch_x(self) -> DispatchXFn {
+        match self { Self::Normal => dispatch_x, Self::Editor | Self::Dump => dispatch_x_mode::<true> }
+    }
+    pub(super) const fn execute_indirect(self) -> IndirectFn {
+        match self { Self::Normal => execute_indirect, Self::Editor => execute_indirect_mode::<true>, Self::Dump => camera_indirect }
+    }
+    pub(super) const fn dispatch_mesh_x(self) -> MeshXFn {
+        match self { Self::Normal => state::dispatch_mesh_x, Self::Editor => state::dispatch_mesh_x_mode::<true>, Self::Dump => camera_mesh_x }
+    }
+    pub(super) const fn dispatch_mesh(self) -> DispatchFn {
+        match self { Self::Normal => state::dispatch_mesh, Self::Editor => state::dispatch_mesh_mode::<true>, Self::Dump => camera_mesh }
+    }
+}
+
 // Select the diagnostic entry points at list creation. Ordinary dispatches keep
 // their original function pointers and do no additional per-draw work.
 const fn camera_table(newer: bool, dump: bool) -> Table<160> {
+    let mode = if dump { ListMode::Dump } else { ListMode::Editor };
     let mut entries = list_table(newer);
-    entries[if newer { newer_slot(12) } else { 12 }] = state::draw_mode::<true> as *const ();
-    entries[if newer { newer_slot(13) } else { 13 }] = state::draw_indexed_mode::<true> as *const ();
-    entries[if newer { newer_slot(14) } else { 14 }] = state::dispatch_mode::<true> as *const ();
-    entries[if newer { newer_slot(78) } else { 78 }] = dispatch_x_mode::<true> as *const ();
-    entries[if newer { newer_slot(59) } else { 59 }] = if dump { camera_indirect as *const () } else { execute_indirect_mode::<true> as *const () };
-    entries[if newer { newer_slot(98) } else { 98 }] = if dump { camera_mesh_x as *const () } else { state::dispatch_mesh_x_mode::<true> as *const () };
-    entries[if newer { newer_slot(127) } else { 127 }] = if dump { camera_mesh as *const () } else { state::dispatch_mesh_mode::<true> as *const () };
+    entries[if newer { newer_slot(12) } else { 12 }] = mode.draw() as *const ();
+    entries[if newer { newer_slot(13) } else { 13 }] = mode.draw_indexed() as *const ();
+    entries[if newer { newer_slot(14) } else { 14 }] = mode.dispatch() as *const ();
+    entries[if newer { newer_slot(78) } else { 78 }] = mode.dispatch_x() as *const ();
+    entries[if newer { newer_slot(59) } else { 59 }] = mode.execute_indirect() as *const ();
+    entries[if newer { newer_slot(98) } else { 98 }] = mode.dispatch_mesh_x() as *const ();
+    entries[if newer { newer_slot(127) } else { 127 }] = mode.dispatch_mesh() as *const ();
     Table(entries)
 }
 static CAMERA_LIST: Table<160> = camera_table(false, true);
@@ -4739,15 +4973,30 @@ static NEWER_EDITOR_LIST: Table<160> = camera_table(true, false);
 static CAMERA_DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
         *xiaohu_core::mod_api::ENABLED && std::env::var("XIAOHU_CAMERA_CB_DUMP").as_deref() == Ok("1"));
 
-fn camera_or_normal_table(newer: bool) -> &'static Table<160> {
-    match (*CAMERA_DUMP, newer) {
-        (true, true) => &NEWER_CAMERA_LIST,
-        (true, false) => &CAMERA_LIST,
-        (false, true) if *xiaohu_core::mod_api::ENABLED => &NEWER_EDITOR_LIST,
-        (false, false) if *xiaohu_core::mod_api::ENABLED => &EDITOR_LIST,
-        (false, true) => &NEWER_LIST_FUNCTIONS,
-        (false, false) => &LIST_FUNCTIONS,
+/// The mode every list of this process records in.
+pub(super) static LIST_MODE: std::sync::LazyLock<ListMode> = std::sync::LazyLock::new(|| {
+    if *CAMERA_DUMP {
+        ListMode::Dump
+    } else if *xiaohu_core::mod_api::ENABLED {
+        ListMode::Editor
+    } else {
+        ListMode::Normal
     }
+});
+
+fn mode_table(mode: ListMode, newer: bool) -> &'static Table<160> {
+    match (mode, newer) {
+        (ListMode::Dump, true) => &NEWER_CAMERA_LIST,
+        (ListMode::Dump, false) => &CAMERA_LIST,
+        (ListMode::Editor, true) => &NEWER_EDITOR_LIST,
+        (ListMode::Editor, false) => &EDITOR_LIST,
+        (ListMode::Normal, true) => &NEWER_LIST_FUNCTIONS,
+        (ListMode::Normal, false) => &LIST_FUNCTIONS,
+    }
+}
+
+fn camera_or_normal_table(newer: bool) -> &'static Table<160> {
+    mode_table(*LIST_MODE, newer)
 }
 
 extern "system" fn camera_mesh(this: This, x: u32, y: u32, z: u32) {
@@ -4776,6 +5025,34 @@ mod tests {
             assert!(is_recording_table(table.0.as_ptr().cast()));
         }
         assert!(!is_recording_table(std::ptr::null()));
+    }
+
+    // z-rev-combine9 P2: after a late submit a thin list records inline through
+    // its immediate fallbacks. In every mode those must be the entry points a
+    // list of that mode has, so an editor camera override (or the dump's
+    // sampling) also applies to that recording's draws.
+    #[test]
+    fn thin_immediate_fallback_matches_the_list_table_of_every_mode() {
+        for mode in [ListMode::Normal, ListMode::Editor, ListMode::Dump] {
+            for newer in [false, true] {
+                let table = &mode_table(mode, newer).0;
+                let at = |slot: usize| table[if newer { newer_slot(slot) } else { slot }];
+                assert_eq!(at(12), mode.draw() as *const (), "{mode:?} draw");
+                assert_eq!(at(13), mode.draw_indexed() as *const (), "{mode:?} indexed draw");
+                assert_eq!(at(14), mode.dispatch() as *const (), "{mode:?} dispatch");
+                assert_eq!(at(78), mode.dispatch_x() as *const (), "{mode:?} dispatch x");
+                assert_eq!(at(59), mode.execute_indirect() as *const (), "{mode:?} indirect");
+                assert_eq!(at(98), mode.dispatch_mesh_x() as *const (), "{mode:?} mesh x");
+                assert_eq!(at(127), mode.dispatch_mesh() as *const (), "{mode:?} mesh");
+            }
+        }
+        // Mod host off: the fallbacks are the ordinary handlers they were before.
+        assert_eq!(ListMode::Normal.draw() as *const (), state::draw as *const ());
+        assert_eq!(ListMode::Normal.execute_indirect() as *const (), execute_indirect as *const ());
+        // Editor only (no dump): camera-aware, not the ordinary handlers.
+        assert_eq!(ListMode::Editor.draw() as *const (), state::draw_mode::<true> as *const ());
+        assert_eq!(ListMode::Editor.dispatch_mesh() as *const (), state::dispatch_mesh_mode::<true> as *const ());
+        assert_ne!(ListMode::Editor.dispatch_mesh() as *const (), state::dispatch_mesh as *const ());
     }
 
     #[test]

@@ -14,6 +14,10 @@
 /// PCs with less than 20 GiB physical RAM automatically enable safe 16 GB RAM defaults.
 pub const RAM_16GB_BELOW_MB: u64 = 20_480;
 
+/// GPUs with less than 7,000 MiB dedicated VRAM (~6.8 GiB) are in the 6 GB class
+/// (e.g. RTX 4050 / 3060 / 2060 6 GB, GTX 1660), distinct from 8 GB cards (~7.8-8.0 GiB).
+pub const VRAM_6GB_BELOW_MB: u64 = 7_000;
+
 /// GPUs with less than 8.5 GiB dedicated VRAM (6 GB / 8 GB cards) enable 8 GB safe defaults.
 pub const VRAM_8GB_BELOW_MB: u64 = 8_704;
 
@@ -73,6 +77,94 @@ pub fn vram_tier(force_8gb: bool, force_off: bool, vram_mb: Option<u64>) -> Vram
     }
 }
 
+/// Parses the opt-in `XIAOHU_CARD6_PROFILE` / `VICTORY_CARD6_PROFILE` switch value.
+/// Default is OFF (`false`); only `1`, `on`, `true`, `yes` enable it.
+pub fn parse_card6_profile_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Resolves `XIAOHU_CARD6_PROFILE` (alias `VICTORY_CARD6_PROFILE`) from an env map.
+pub fn card6_profile_from_map(env: &std::collections::BTreeMap<String, String>) -> bool {
+    let raw = env
+        .get("XIAOHU_CARD6_PROFILE")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env.get("VICTORY_CARD6_PROFILE")
+                .filter(|v| !v.trim().is_empty())
+        })
+        .map(String::as_str);
+    parse_card6_profile_value(raw)
+}
+
+/// Reads `XIAOHU_CARD6_PROFILE` (alias `VICTORY_CARD6_PROFILE`) once at startup
+/// and logs its state once. Default OFF; nothing changes when unset or off.
+pub fn card6_profile_enabled() -> bool {
+    static CARD6_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CARD6_PROFILE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_CARD6_PROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_CARD6_PROFILE")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let enabled = parse_card6_profile_value(raw.as_deref());
+        tracing::info!(
+            "card6_profile: {} (XIAOHU_CARD6_PROFILE)",
+            if enabled { "on" } else { "off" }
+        );
+        enabled
+    })
+}
+
+/// Recommended NVIDIA driver shader heap (`0x001ABC0F`) in MiB:
+/// `1024` MiB on 6 GB cards (`< 7000 MB` dedicated VRAM) to avoid wasting ~1 GiB
+/// of scarce VRAM/commit while still preventing 512 MiB `0x887A0005` crashes;
+/// `2048` MiB on 8 GB+ or unknown cards.
+pub fn recommended_nv_heap_mb(vram_mb: Option<u64>) -> u32 {
+    if vram_mb.is_some_and(|mb| mb > 0 && mb < VRAM_6GB_BELOW_MB) {
+        1024
+    } else {
+        2048
+    }
+}
+
+/// Actionable VRAM advice for 6 GB (`< 7,000 MB`) and 8 GB (`7,000..8,704 MB`) cards.
+/// Returns `None` for 10 GB+ / 12 GB+ or unknown VRAM.
+pub fn vram_tier_advice(vram_mb: Option<u64>, card6_profile: bool) -> Option<String> {
+    let mb = vram_mb?;
+    if mb == 0 || mb >= VRAM_8GB_BELOW_MB {
+        return None;
+    }
+    if mb < VRAM_6GB_BELOW_MB {
+        if card6_profile {
+            return Some(format!(
+                "6 GB VRAM ({mb} MB): opt-in 6 GB card profile active (Series S, ray tracing off, \
+                 frame generation off, texture detail 1 level down, stream budget 2500 MB, \
+                 Performance scale 0.5). Use 1024 MiB NVIDIA shader heap (not 2048 MiB)."
+            ));
+        }
+        return Some(format!(
+            "6 GB VRAM ({mb} MB): turn ray tracing off first, turn frame generation off, step \
+             texture detail down 1 level (XIAOHU_TEXTURE_DETAIL=1) if VRAM fills, keep stream \
+             budget at 2500 MB (never below 2500), and use 1024 MiB NVIDIA shader heap. \
+             Opt in with XIAOHU_CARD6_PROFILE=1 or the launcher's 6 GB VRAM profile button."
+        ));
+    }
+    Some(format!(
+        "8 GB VRAM ({mb} MB): turn ray tracing off first if VRAM fills or stutters, keep frame \
+         generation at 2x max (or off if VRAM stays tight), step texture detail down 1 level \
+         (F1 > Picture / XIAOHU_TEXTURE_DETAIL=1) if textures sharpen late, and keep stream \
+         budget at 2500 MB or default."
+    ))
+}
+
 /// Returns an actionable startup warning when Windows has less than 2 GiB of available
 /// commit headroom (`ullAvailPageFile`), or `None` when headroom is sufficient (or unknown).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -94,7 +186,7 @@ pub fn commit_headroom_warning(avail_commit_bytes: Option<u64>) -> Option<String
 pub fn detect_hardware() -> HardwareInfo {
     let ram_mb = query_total_ram_mb();
     let (gpu_name, vram_mb) = query_primary_gpu()
-        .map(|(n, mb)| (Some(n), Some(mb)))
+        .map(|(n, mb)| (Some(n), Some(xiaohu_gpu::dxgi::cap_dedicated_mb(mb))))
         .unwrap_or((None, None));
     HardwareInfo {
         ram_mb,
@@ -262,7 +354,12 @@ fn nvidia_shader_heap_line(read: Option<Option<u32>>) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn check(read: Option<(Option<u32>, bool)>, own_exe: Option<&std::path::Path>) {
+pub fn check(
+    read: Option<(Option<u32>, bool)>,
+    own_exe: Option<&std::path::Path>,
+    vram_mb: Option<u64>,
+) {
+    let card6_on = card6_profile_enabled();
     let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
     if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
         return;
@@ -277,7 +374,7 @@ pub fn check(read: Option<(Option<u32>, bool)>, own_exe: Option<&std::path::Path
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
-        eprintln!("[Xiaohu advisor] {}", heap_fix_for(own_exe));
+        eprintln!("[Xiaohu advisor] {}", heap_fix_for_vram(own_exe, vram_mb));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -293,12 +390,26 @@ pub fn check(read: Option<(Option<u32>, bool)>, own_exe: Option<&std::path::Path
         tracing::warn!("{warning}");
         eprintln!("[Xiaohu advisor] {warning}");
     }
+
+    // 4. 6 GB / 8 GB VRAM guidance (advice only; never changes settings unless opted in)
+    if let Some(advice) = vram_tier_advice(vram_mb, card6_on) {
+        tracing::info!("advisor: {advice}");
+        eprintln!("[Xiaohu advisor] {advice}");
+    }
 }
 
 /// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
 /// captured before `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
 #[cfg(any(windows, test))]
 pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    heap_fix_for_vram(own_exe, None)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for_vram(
+    own_exe: Option<&std::path::Path>,
+    vram_mb: Option<u64>,
+) -> String {
     let fallback;
     let exe = match own_exe {
         Some(path) => Some(path),
@@ -307,18 +418,29 @@ pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
             fallback.as_deref()
         }
     };
-    nv_heap_fix(exe)
+    nv_heap_fix_for_mb(exe, recommended_nv_heap_mb(vram_mb))
 }
 
 /// The shader heap fix with this `victory.exe` named in full (plus the
 /// one-click `Fix-NVIDIA-ShaderHeap.cmd` helper). An administrator
 /// PowerShell starts in `System32`, where a bare `victory.exe` is not found.
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    nv_heap_fix_for_mb(exe, 2048)
+}
+
+#[cfg(any(windows, test))]
+fn nv_heap_fix_for_mb(exe: Option<&std::path::Path>, mb: u32) -> String {
     let exe = exe.map_or_else(|| "victory.exe".to_owned(), |path| path.display().to_string());
+    let helper = if mb == 1024 {
+        "Fix-NVIDIA-ShaderHeap.cmd -MB 1024"
+    } else {
+        "Fix-NVIDIA-ShaderHeap.cmd"
+    };
     let cmd = format!(
-        "{} (or double-click Fix-NVIDIA-ShaderHeap.cmd)",
-        nv_heap_command(&exe)
+        "{} (or double-click {helper})",
+        nv_heap_command_for_mb(&exe, mb)
     );
     xiaohu_core::i18n::format("advisor.nv_heap_fix", &[&cmd])
 }
@@ -328,12 +450,18 @@ fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
 /// with the path as a literal single-quoted string (quotes doubled), so `$`
 /// and backticks in a folder name are not expanded.
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn nv_heap_command(exe: &str) -> String {
+    nv_heap_command_for_mb(exe, 2048)
+}
+
+#[cfg(any(windows, test))]
+fn nv_heap_command_for_mb(exe: &str, mb: u32) -> String {
     let bare = exe
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
     if bare {
-        return format!("{exe} nv-profile --mb 2048");
+        return format!("{exe} nv-profile --mb {mb}");
     }
     let mut quoted = String::with_capacity(exe.len() + 2);
     for c in exe.chars() {
@@ -343,11 +471,17 @@ fn nv_heap_command(exe: &str) -> String {
         }
         quoted.push(c);
     }
-    format!("& '{quoted}' nv-profile --mb 2048")
+    format!("& '{quoted}' nv-profile --mb {mb}")
 }
 
 #[cfg(not(windows))]
-pub fn check(_read: Option<(Option<u32>, bool)>, _own_exe: Option<&std::path::Path>) {}
+pub fn check(
+    _read: Option<(Option<u32>, bool)>,
+    _own_exe: Option<&std::path::Path>,
+    _vram_mb: Option<u64>,
+) {
+    let _ = card6_profile_enabled();
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -608,5 +742,69 @@ mod tests {
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn card6_profile_parser_defaults_off_and_accepts_opt_in_words() {
+        assert!(!parse_card6_profile_value(None));
+        assert!(!parse_card6_profile_value(Some("")));
+        assert!(!parse_card6_profile_value(Some("0")));
+        assert!(!parse_card6_profile_value(Some("off")));
+        assert!(!parse_card6_profile_value(Some("false")));
+        assert!(parse_card6_profile_value(Some("1")));
+        assert!(parse_card6_profile_value(Some(" on ")));
+        assert!(parse_card6_profile_value(Some("TRUE")));
+        assert!(parse_card6_profile_value(Some("yes")));
+
+        let mut env = std::collections::BTreeMap::new();
+        assert!(!card6_profile_from_map(&env));
+        env.insert("VICTORY_CARD6_PROFILE".to_owned(), "1".to_owned());
+        assert!(card6_profile_from_map(&env));
+        env.insert("XIAOHU_CARD6_PROFILE".to_owned(), "0".to_owned());
+        assert!(!card6_profile_from_map(&env));
+    }
+
+    #[test]
+    fn recommended_nv_heap_mb_scales_for_6gb_and_keeps_2048_for_8gb_plus() {
+        assert_eq!(recommended_nv_heap_mb(Some(6_144)), 1024);
+        assert_eq!(recommended_nv_heap_mb(Some(6_999)), 1024);
+        assert_eq!(recommended_nv_heap_mb(Some(7_000)), 2048);
+        assert_eq!(recommended_nv_heap_mb(Some(8_192)), 2048);
+        assert_eq!(recommended_nv_heap_mb(Some(12_288)), 2048);
+        assert_eq!(recommended_nv_heap_mb(Some(0)), 2048);
+        assert_eq!(recommended_nv_heap_mb(None), 2048);
+
+        let own = std::path::Path::new(r"D:\Games\Xiaohu\bin\victory.exe");
+        let cmd6 = heap_fix_for_vram(Some(own), Some(6_144));
+        assert!(cmd6.contains("--mb 1024"), "{cmd6}");
+        assert!(cmd6.contains("Fix-NVIDIA-ShaderHeap.cmd -MB 1024"), "{cmd6}");
+        let cmd8 = heap_fix_for_vram(Some(own), Some(8_192));
+        assert!(cmd8.contains("--mb 2048"), "{cmd8}");
+    }
+
+    #[test]
+    fn vram_tier_advice_covers_6gb_and_8gb_and_leaves_10gb_plus_silent() {
+        let a6_off = vram_tier_advice(Some(6_144), false).expect("6 GB advice");
+        assert!(a6_off.contains("ray tracing off first"), "{a6_off}");
+        assert!(a6_off.contains("frame generation off"), "{a6_off}");
+        assert!(a6_off.contains("XIAOHU_TEXTURE_DETAIL=1"), "{a6_off}");
+        assert!(a6_off.contains("2500 MB"), "{a6_off}");
+        assert!(a6_off.contains("1024 MiB"), "{a6_off}");
+        assert!(a6_off.contains("XIAOHU_CARD6_PROFILE=1"), "{a6_off}");
+
+        let a6_on = vram_tier_advice(Some(6_144), true).expect("6 GB active advice");
+        assert!(a6_on.contains("opt-in 6 GB card profile active"), "{a6_on}");
+
+        let a8 = vram_tier_advice(Some(8_151), false).expect("8 GB advice");
+        assert!(a8.contains("8 GB VRAM"), "{a8}");
+        assert!(a8.contains("ray tracing off first"), "{a8}");
+        assert!(a8.contains("2x max"), "{a8}");
+        assert!(a8.contains("XIAOHU_TEXTURE_DETAIL=1"), "{a8}");
+        assert!(a8.contains("2500 MB"), "{a8}");
+
+        assert_eq!(vram_tier_advice(Some(10_240), false), None);
+        assert_eq!(vram_tier_advice(Some(12_010), false), None);
+        assert_eq!(vram_tier_advice(Some(0), false), None);
+        assert_eq!(vram_tier_advice(None, false), None);
     }
 }

@@ -40,12 +40,19 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn xiaohu_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, prioritize: i32, heaps: *mut *mut c_void) -> HRESULT;
+    fn xiaohu_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        prioritize: i32,
+        track_streamed_heaps: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn xiaohu_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -60,6 +67,8 @@ unsafe extern "C" {
     fn xiaohu_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn xiaohu_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn xiaohu_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32, grew: *mut i32) -> HRESULT;
+    fn xiaohu_d3d12ma_demote_cold_heaps(heaps: *mut c_void, cold_ms: u64, out: *mut *mut c_void, cap: u32) -> u32;
+    fn xiaohu_d3d12ma_restore_demoted_heaps(heaps: *mut c_void, out: *mut *mut c_void, cap: u32) -> u32;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -133,7 +142,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    let dedicated = crate::dxgi::cap_dedicated_bytes(
+                        adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64),
+                    );
                     // XIAOHU_SMALL_TEXTURE_HEAPS=1 takes the small heaps on any card.
                     let block = if std::env::var("XIAOHU_SMALL_TEXTURE_HEAPS").as_deref() == Ok("1") {
                         SMALL_CARD_BLOCK
@@ -145,7 +156,16 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let prioritize = std::env::var("XIAOHU_PLACED_TARGET_PRIORITY").as_deref() == Ok("1")
                         && crate::residency::enabled();
                     tracing::info!(prioritize, "placed textures: XIAOHU_PLACED_TARGET_PRIORITY");
-                    xiaohu_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, i32::from(prioritize), &mut allocator).ok()?;
+                    let track_streamed = crate::vram_governor::enabled();
+                    xiaohu_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block,
+                        i32::from(prioritize),
+                        i32::from(track_streamed),
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
@@ -166,11 +186,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             }
         })
         .as_ref()?;
-    if crate::perf_flags::alloc_off_frame() {
+    if crate::perf_flags::alloc_off_frame() || crate::perf_flags::buf_commit_pool() {
         static PREWARM_ONCE: std::sync::Once = std::sync::Once::new();
         PREWARM_ONCE.call_once(|| {
-            crate::heaps::prewarm(&host.device);
-            if alloc.block >= BLOCK {
+            crate::heaps::prewarm(&host.device, host.gpu_upload_supported());
+            if crate::perf_flags::alloc_off_frame() && alloc.block >= BLOCK {
                 crate::alloc_bg::enqueue_tex_pregrow(0);
                 crate::alloc_bg::enqueue_tex_pregrow(2);
             }
@@ -206,6 +226,8 @@ pub(crate) fn pregrow_pool_from_bg(pool_index: usize) -> bool {
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
 /// it.
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
@@ -302,6 +324,63 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         xiaohu_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Demotes up to `max_heaps` cold non-target streamed-texture D3D12MA heaps
+/// (idle for at least `cold_ms`) to WDDM `Priority::Low` so VidMm trims cold
+/// streamed textures before render targets, depth, or card buffer heaps.
+/// Never touches target pools (`pools[1]`).
+pub(crate) fn demote_cold_heaps(device: &ID3D12Device, cold_ms: u64, max_heaps: usize) -> usize {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    let cap = max_heaps.min(64);
+    if cap == 0 {
+        return 0;
+    }
+    let mut raw = [std::ptr::null_mut::<c_void>(); 64];
+    // SAFETY: `allocator.raw` is live for the process; `raw` has length >= `cap`.
+    let count = unsafe {
+        xiaohu_d3d12ma_demote_cold_heaps(allocator.raw, cold_ms, raw.as_mut_ptr(), cap as u32)
+    } as usize;
+    let mut demoted = 0usize;
+    for ptr in raw.into_iter().take(count.min(cap)) {
+        if !ptr.is_null() {
+            // SAFETY: `xiaohu_d3d12ma_demote_cold_heaps` AddRef'd each returned `ID3D12Heap*`.
+            let heap = unsafe { ID3D12Heap::from_raw(ptr) };
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+            demoted += 1;
+        }
+    }
+    demoted
+}
+
+/// Restores previously demoted non-target streamed-texture D3D12MA heaps back
+/// to WDDM `Priority::Normal` once VRAM pressure has cleared.
+pub(crate) fn restore_demoted_heaps(device: &ID3D12Device) -> usize {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for _ in 0..8 {
+        let mut raw = [std::ptr::null_mut::<c_void>(); 64];
+        // SAFETY: `allocator.raw` is live for the process; `raw` has length 64.
+        let count = unsafe {
+            xiaohu_d3d12ma_restore_demoted_heaps(allocator.raw, raw.as_mut_ptr(), raw.len() as u32)
+        } as usize;
+        for ptr in raw.into_iter().take(count.min(raw.len())) {
+            if !ptr.is_null() {
+                // SAFETY: `xiaohu_d3d12ma_restore_demoted_heaps` AddRef'd each returned `ID3D12Heap*`.
+                let heap = unsafe { ID3D12Heap::from_raw(ptr) };
+                crate::residency::set_heap(device, &heap, crate::residency::Priority::Normal);
+                total += 1;
+            }
+        }
+        if count < raw.len() {
+            break;
+        }
+    }
+    total
 }
 
 #[cfg(test)]

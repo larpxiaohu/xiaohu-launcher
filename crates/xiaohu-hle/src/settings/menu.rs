@@ -86,7 +86,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -746,6 +748,31 @@ fn keep_in_view_display(entries: &[DisplayEntry], flat_idx: usize, top: &mut usi
     }
 }
 
+fn control_bind_label(key: &str, fallback: &'static str) -> &'static str {
+    let lookup_key = format!("controls.bind.{key}.label");
+    xiaohu_core::i18n::lookup(&lookup_key).unwrap_or(fallback)
+}
+
+fn control_bind_about(key: &str, fallback: &'static str) -> &'static str {
+    let lookup_key = format!("controls.bind.{key}.about");
+    xiaohu_core::i18n::lookup(&lookup_key).unwrap_or(fallback)
+}
+
+fn control_profile_label(profile: crate::modules::gameinput::mouse::Profile) -> &'static str {
+    use crate::modules::gameinput::mouse::Profile;
+    let key = match profile {
+        Profile::Suggested => "controls.profile.suggested",
+        Profile::Modern => "controls.profile.modern",
+        Profile::Classic => "controls.profile.classic",
+        Profile::Custom => "controls.profile.custom",
+    };
+    xiaohu_core::i18n::lookup(key).unwrap_or_else(|| profile.label())
+}
+
+fn control_on_off_label(on: bool) -> &'static str {
+    xiaohu_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" })
+}
+
 fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]) -> bool {
     use crate::modules::gameinput::mouse;
     let Some(ed) = s.menu.controls_editor.as_mut() else {
@@ -761,17 +788,22 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
         mouse::set_capturing_rebind(false);
         ed.capturing = None;
         let meta = &mouse::CONTROLS[ctrl_idx];
+        let label = control_bind_label(meta.key, meta.label);
         match mouse::rebind_control(meta.key, mouse_vk) {
             Ok((name, path)) => {
                 let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
-                s.menu.note = Some(format!(
-                    "{} -> {} (saved to {})",
-                    meta.label,
-                    mouse::shown_key(&name),
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+                let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini");
+                s.menu.note = Some(xiaohu_core::i18n::format(
+                    "controls.note.bound",
+                    &[&label, &mouse::shown_key(&name), &file],
                 ));
             }
-            Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+            Err(e) => {
+                s.menu.note = Some(xiaohu_core::i18n::format(
+                    "controls.note.bound_failed",
+                    &[&label, &e],
+                ));
+            }
         }
         return true;
     }
@@ -785,21 +817,26 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
         mouse::set_capturing_rebind(false);
         ed.capturing = None;
         if vk == 0x1B /* Esc */ {
-            s.menu.note = Some("Rebind cancelled.".to_owned());
+            s.menu.note = Some(xiaohu_core::i18n::text("controls.note.rebind_cancelled").to_owned());
             return true;
         }
         let meta = &mouse::CONTROLS[ctrl_idx];
+        let label = control_bind_label(meta.key, meta.label);
         match mouse::rebind_control(meta.key, vk) {
             Ok((name, path)) => {
                 let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
-                s.menu.note = Some(format!(
-                    "{} -> {} (saved to {})",
-                    meta.label,
-                    mouse::shown_key(&name),
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+                let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini");
+                s.menu.note = Some(xiaohu_core::i18n::format(
+                    "controls.note.bound",
+                    &[&label, &mouse::shown_key(&name), &file],
                 ));
             }
-            Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+            Err(e) => {
+                s.menu.note = Some(xiaohu_core::i18n::format(
+                    "controls.note.bound_failed",
+                    &[&label, &e],
+                ));
+            }
         }
         return true;
     }
@@ -817,16 +854,22 @@ fn try_clear_selected_control(s: &mut State) -> bool {
         return false;
     }
     let meta = &mouse::CONTROLS[ed.cursor - ctrl_start];
+    let label = control_bind_label(meta.key, meta.label);
     match mouse::clear_control(meta.key) {
         Ok(path) => {
             let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
-            s.menu.note = Some(format!(
-                "{} cleared (saved to {})",
-                meta.label,
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+            let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini");
+            s.menu.note = Some(xiaohu_core::i18n::format(
+                "controls.note.cleared",
+                &[&label, &file],
             ));
         }
-        Err(e) => s.menu.note = Some(format!("Clear failed: {e}")),
+        Err(e) => {
+            s.menu.note = Some(xiaohu_core::i18n::format(
+                "controls.note.cleared_failed",
+                &[&label, &e],
+            ));
+        }
     }
     true
 }
@@ -1065,10 +1108,7 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                     ed.capturing = Some(ctrl_idx);
                     ed.capture_ignore = s.menu.prev_vks.clone();
                     mouse::set_capturing_rebind(true);
-                    s.menu.note = Some(format!(
-                        "Press any key or mouse button for {} (Esc cancels)...",
-                        mouse::CONTROLS[ctrl_idx].label
-                    ));
+                    s.menu.note = Some(xiaohu_core::i18n::text("controls.note.press_key").to_owned());
                 }
             }
             r if r == reset_row => {
@@ -1625,6 +1665,34 @@ fn fg_needs_upscaler_note(
     None
 }
 
+/// Returns an immediate F1/F10 menu hint when Native / DLAA is picked on
+/// Series S, where Xiaohu clamps it to Quality (+0x2219650).
+fn series_s_native_clamped_note(
+    key: &str,
+    pick_text: Option<&str>,
+    series_s: bool,
+) -> Option<&'static str> {
+    if series_s && key == "upscaler_mode" && pick_text == Some("native") {
+        Some(xiaohu_core::i18n::text("status.series_s_native_clamped"))
+    } else {
+        None
+    }
+}
+
+/// Whether `opt` (`upscaler_mode`) currently asks for native/DLAA while running
+/// under the Series S profile, where it is clamped to quality (2/3).
+fn series_s_native_clamped_for_opt(opt: &super::Opt, series_s: bool) -> bool {
+    if opt.def.target != Target::UpscalerScale || !series_s {
+        return false;
+    }
+    let requested_scale = opt
+        .env
+        .as_ref()
+        .map(|e| e.1)
+        .or_else(|| opt.wanted.map(|i| opt.def.choices[i].value));
+    requested_scale.is_some_and(|v| super::is_series_s_native_clamped(v, series_s))
+}
+
 fn change_opt(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     opt.env = None;
@@ -1673,6 +1741,12 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         .find(|x| x.def.key == "frame_generation")
         .is_some_and(|x| x.wanted.is_some_and(|i| x.def.choices[i].text != "off"));
     if let Some(note) = fg_needs_upscaler_note(def.key, pick_text, upscaler_is_off, fg_is_on) {
+        s.menu.note = Some(note.to_owned());
+    } else if let Some(note) = series_s_native_clamped_note(
+        def.key,
+        pick_text,
+        crate::console::current() == crate::console::Console::SeriesS,
+    ) {
         s.menu.note = Some(note.to_owned());
     }
 
@@ -2317,9 +2391,9 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         let (icon, label, control) = match idx {
             0 => (
                 MenuIcon::Keyboard,
-                "Controls profile".to_owned(),
+                xiaohu_core::i18n::text("controls.profile.label").to_owned(),
                 RowControl::Choice {
-                    value: mouse::profile().label().to_owned(),
+                    value: control_profile_label(mouse::profile()).to_owned(),
                     live: true,
                     amber_dot: false,
                     pending_tag: None,
@@ -2327,7 +2401,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
             ),
             1 => (
                 MenuIcon::Mouse,
-                "Mouse sensitivity".to_owned(),
+                xiaohu_core::i18n::text("controls.sensitivity.label").to_owned(),
                 RowControl::Choice {
                     value: format!("{:.3}", mouse::saved_sensitivity()),
                     live: true,
@@ -2339,10 +2413,10 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                 let on = mouse::look_invert_y();
                 (
                     MenuIcon::Mouse,
-                    "Invert Y axis".to_owned(),
+                    xiaohu_core::i18n::text("controls.invert_y.label").to_owned(),
                     RowControl::Toggle {
                         on,
-                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        state_label: control_on_off_label(on).to_owned(),
                         live: true,
                         amber_dot: false,
                         pending_tag: None,
@@ -2353,10 +2427,10 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                 let on = mouse::wheel_invert();
                 (
                     MenuIcon::Mouse,
-                    "Invert mouse wheel".to_owned(),
+                    xiaohu_core::i18n::text("controls.invert_wheel.label").to_owned(),
                     RowControl::Toggle {
                         on,
-                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        state_label: control_on_off_label(on).to_owned(),
                         live: true,
                         amber_dot: false,
                         pending_tag: None,
@@ -2365,12 +2439,14 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
             }
             4 => (
                 MenuIcon::Eye,
-                "Vehicle camera auto-center".to_owned(),
+                xiaohu_core::i18n::text("controls.vehicle_auto_center.label").to_owned(),
                 RowControl::Choice {
                     value: match mouse::vehicle_auto_center_mode() {
-                        mouse::AutoCenterMode::On => "On (stock)".to_owned(),
-                        mouse::AutoCenterMode::Auto => "Auto (1.5 s)".to_owned(),
-                        mouse::AutoCenterMode::Off => "Off (free)".to_owned(),
+                        mouse::AutoCenterMode::On => control_on_off_label(true).to_owned(),
+                        mouse::AutoCenterMode::Auto => {
+                            xiaohu_core::i18n::text("controls.auto_1_5s").to_owned()
+                        }
+                        mouse::AutoCenterMode::Off => control_on_off_label(false).to_owned(),
                     },
                     live: true,
                     amber_dot: false,
@@ -2381,10 +2457,10 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                 let on = mouse::keyboard_driving_wanted();
                 (
                     MenuIcon::Keyboard,
-                    "Keyboard driving (W/S)".to_owned(),
+                    xiaohu_core::i18n::text("controls.keyboard_driving.label").to_owned(),
                     RowControl::Toggle {
                         on,
-                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        state_label: control_on_off_label(on).to_owned(),
                         // Never pending a restart: it applies at once, or this build does not have it.
                         live: true,
                         amber_dot: false,
@@ -2478,13 +2554,18 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                 let ctrl_idx = r - CTRL_OPT_ROWS;
                 let meta = &mouse::CONTROLS[ctrl_idx];
                 let val = if ed.capturing == Some(ctrl_idx) {
-                    "Press key...".to_owned()
+                    xiaohu_core::i18n::text("controls.press_key").to_owned()
                 } else {
-                    mouse::format_binding(meta.key)
+                    let bound = mouse::format_binding(meta.key);
+                    if bound == "(unbound)" {
+                        xiaohu_core::i18n::text("controls.unbound").to_owned()
+                    } else {
+                        bound
+                    }
                 };
                 (
                     MenuIcon::KeyList,
-                    meta.label.to_owned(),
+                    control_bind_label(meta.key, meta.label).to_owned(),
                     RowControl::Choice {
                         value: val,
                         live: true,
@@ -2539,7 +2620,9 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         12 => "Scale WASD left-stick speed on the world map and in menus (0.50x in Suggested, 1.00x full speed in Default).".to_owned(),
         r if r >= CTRL_OPT_ROWS && r < reset_row => {
             let meta = &mouse::CONTROLS[r - CTRL_OPT_ROWS];
-            format!("{} Enter: rebind key/mouse button. Del/Backspace: unbind.", meta.about)
+            let about = control_bind_about(meta.key, meta.about);
+            let hint = xiaohu_core::i18n::text("controls.effect.rebind");
+            format!("{about} {hint}")
         }
         r if r == reset_row => "Reset all M&K keybinds and options back to the defaults (Suggested preset).".to_owned(),
         _ => "Return to main Xiaohu settings menu.".to_owned(),
@@ -2577,6 +2660,13 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
 }
 
 fn build_menu_view(s: &State) -> MenuView {
+    build_menu_view_for_console(
+        s,
+        crate::console::current() == crate::console::Console::SeriesS,
+    )
+}
+
+fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
     if let Some(ed) = s.menu.controls_editor.as_ref() {
         return build_controls_editor_view(s, ed);
     }
@@ -2664,15 +2754,24 @@ fn build_menu_view(s: &State) -> MenuView {
                         pending_tag,
                     }
                 } else {
-                    let value = if let Some((text, _)) = &opt.env {
+                    let native_clamped = series_s_native_clamped_for_opt(opt, is_series_s);
+                    let base_value = if let Some((text, _)) = &opt.env {
                         super::title_case_choice(text)
                     } else {
                         opt.display_text(opt.wanted)
                     };
+                    let value = if native_clamped {
+                        format!(
+                            "{base_value} -> {}",
+                            super::display_choice(Target::UpscalerScale, "quality")
+                        )
+                    } else {
+                        base_value
+                    };
                     RowControl::Choice {
                         value,
                         live,
-                        amber_dot: pending_restart || opt.env.is_some(),
+                        amber_dot: pending_restart || opt.env.is_some() || native_clamped,
                         pending_tag,
                     }
                 };
@@ -2761,6 +2860,7 @@ fn build_menu_view(s: &State) -> MenuView {
                 let no_hooks = s.manager.is_none() && opt.def.target.in_block();
                 let when = opt.when(s.live);
                 let pending = opt.pending_restart(s.live);
+                let native_clamped = series_s_native_clamped_for_opt(opt, is_series_s);
                 if no_hooks {
                     (
                         format!(
@@ -2771,23 +2871,27 @@ fn build_menu_view(s: &State) -> MenuView {
                         true,
                     )
                 } else if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
-                    (
-                        format!(
-                            "{} {}",
-                            setting_about(opt.def),
-                            xiaohu_core::i18n::format("menu.effect.env", &[&var, text])
-                        ),
-                        true,
-                    )
+                    let mut msg = format!(
+                        "{} {}",
+                        setting_about(opt.def),
+                        xiaohu_core::i18n::format("menu.effect.env", &[&var, text])
+                    );
+                    if native_clamped {
+                        msg.push(' ');
+                        msg.push_str(xiaohu_core::i18n::text("status.series_s_native_clamped"));
+                    }
+                    (msg, true)
                 } else if pending {
-                    (
-                        format_pending_about(
-                            setting_about(opt.def),
-                            &opt.in_effect_display(),
-                            &opt.saved_display(),
-                        ),
-                        true,
-                    )
+                    let mut msg = format_pending_about(
+                        setting_about(opt.def),
+                        &opt.in_effect_display(),
+                        &opt.saved_display(),
+                    );
+                    if native_clamped {
+                        msg.push(' ');
+                        msg.push_str(xiaohu_core::i18n::text("status.series_s_native_clamped"));
+                    }
+                    (msg, true)
                 } else {
                     let fg_needs_upscaler = opt.def.key == "frame_generation"
                         && opt.wanted.is_some_and(|i| opt.def.choices[i].text != "off")
@@ -2797,6 +2901,14 @@ fn build_menu_view(s: &State) -> MenuView {
                             }));
                     let status = if fg_needs_upscaler {
                         xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned()
+                    } else if native_clamped {
+                        let base_status = super::ours_status(opt.def.target);
+                        let clamp_msg = xiaohu_core::i18n::text("status.series_s_native_clamped");
+                        if base_status.is_empty() {
+                            clamp_msg.to_owned()
+                        } else {
+                            format!("{clamp_msg} {base_status}")
+                        }
                     } else {
                         super::ours_status(opt.def.target)
                     };
@@ -2805,7 +2917,10 @@ fn build_menu_view(s: &State) -> MenuView {
                     } else {
                         file::when_localized(when)
                     };
-                    (format!("{} {}", setting_about(opt.def), suffix), fg_needs_upscaler)
+                    (
+                        format!("{} {}", setting_about(opt.def), suffix),
+                        fg_needs_upscaler || native_clamped,
+                    )
                 }
             }
             Some(Entry::Extra(ex_i)) => {
@@ -4567,5 +4682,206 @@ mod swallow_tests {
         assert_eq!(pending[0].key, "mfg_unlocker");
         assert_eq!(pending[0].in_effect_canonical, "off");
         assert_eq!(pending[0].saved_canonical, "on");
+    }
+
+    #[test]
+    fn controls_bindings_are_covered_by_compiled_i18n_catalog() {
+        let _lang_guard = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(t, _)| t).collect();
+        for &lang in &langs {
+            xiaohu_core::i18n::set_language(Some(lang));
+            for meta in crate::modules::gameinput::mouse::CONTROLS {
+                let label_key = format!("controls.bind.{}.label", meta.key);
+                let about_key = format!("controls.bind.{}.about", meta.key);
+                assert!(
+                    xiaohu_core::i18n::lookup(&label_key).is_some_and(|s| !s.is_empty()),
+                    "{lang}: missing i18n key {label_key}"
+                );
+                assert!(
+                    xiaohu_core::i18n::lookup(&about_key).is_some_and(|s| !s.is_empty()),
+                    "{lang}: missing i18n key {about_key}"
+                );
+            }
+        }
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn controls_editor_localizes_rows_and_bindings_in_non_english_locale() {
+        let _lang_guard = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: xiaohu_game::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: crate::settings::EXTRAS
+                .iter()
+                .map(|def| crate::settings::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        s.menu.controls_editor = Some(ControlsEditor {
+            cursor: CTRL_OPT_ROWS,
+            top: 0,
+            capturing: None,
+            capture_ignore: Vec::new(),
+            confirm_reset: false,
+        });
+        xiaohu_core::i18n::set_language(Some("de"));
+        let view_top = build_menu_view(&s);
+        assert!(view_top.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { label, .. } if label == xiaohu_core::i18n::text("controls.profile.label")
+        )));
+        assert!(view_top.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { label, .. } if label == xiaohu_core::i18n::text("controls.sensitivity.label")
+        )));
+        s.menu.controls_editor.as_mut().unwrap().top = CTRL_OPT_ROWS;
+        let view_binds = build_menu_view(&s);
+        let first_key = crate::modules::gameinput::mouse::CONTROLS[0].key;
+        let expected_label = control_bind_label(first_key, "");
+        assert!(view_binds.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { label, .. } if label == expected_label
+        )));
+        assert!(view_binds
+            .info_text
+            .contains(control_bind_about(first_key, "")));
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn f10_upscaler_mode_lists_native_and_ultra_quality_and_shows_series_s_clamp() {
+        let _lang_lock = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::file::File::parse(""),
+            opts: crate::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    title: None,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: Vec::new(),
+            unknown_keys: Vec::new(),
+            manager: None,
+            live: true,
+            menu: Menu::default(),
+            applied: false,
+        };
+        let up_idx = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "upscaler_mode")
+            .expect("upscaler_mode option exists");
+        let native_choice = s.opts[up_idx]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "native")
+            .expect("native selectable in F10");
+        let uq_choice = s.opts[up_idx]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "ultra quality")
+            .expect("ultra quality selectable in F10");
+
+        // Locate upscaler_mode's selectable row index on page 0.
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+        let row_cursor = sel
+            .iter()
+            .position(|&idx| entries[idx] == Entry::Opt(up_idx))
+            .expect("upscaler_mode on page 0");
+        s.menu.page = 0;
+        s.menu.cursor[0] = row_cursor;
+
+        // Ultra Quality is NOT clamped on Series S.
+        s.opts[up_idx].wanted = Some(uq_choice);
+        s.opts[up_idx].running = Some(uq_choice);
+        let v_uq = build_menu_view_for_console(&s, true);
+        assert!(!v_uq.info_amber, "ultra quality should not show Series S clamp warning: {}", v_uq.info_text);
+        assert!(v_uq.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item {
+                control: RowControl::Choice { value, amber_dot, .. },
+                ..
+            } if value == "Ultra Quality" && !amber_dot
+        )));
+
+        // Native on Series S shows the clamp in both the row value and amber footer with Series X hint.
+        s.opts[up_idx].wanted = Some(native_choice);
+        s.opts[up_idx].running = Some(native_choice);
+        let v_ss = build_menu_view_for_console(&s, true);
+        assert!(v_ss.info_amber, "native on Series S must highlight info amber");
+        assert!(
+            v_ss.info_text.contains("Quality") && v_ss.info_text.contains("Series X"),
+            "unexpected Series S clamp text: {}",
+            v_ss.info_text
+        );
+        assert!(v_ss.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item {
+                control: RowControl::Choice { value, amber_dot, .. },
+                ..
+            } if value.contains("Native / DLAA") && value.contains("Quality") && *amber_dot
+        )));
+
+        // Native set via env on Series S still shows the clamp notice.
+        s.opts[up_idx].env = Some(("dlaa".to_owned(), 1.0));
+        let v_ss_env = build_menu_view_for_console(&s, true);
+        assert!(v_ss_env.info_amber);
+        assert!(
+            v_ss_env.info_text.contains("Quality") && v_ss_env.info_text.contains("Series X"),
+            "unexpected Series S env clamp text: {}",
+            v_ss_env.info_text
+        );
+        s.opts[up_idx].env = None;
+
+        // Native on Series X is NOT clamped.
+        let v_sx = build_menu_view_for_console(&s, false);
+        assert!(!v_sx.info_amber, "native on Series X must not warn about clamp: {}", v_sx.info_text);
+        assert!(v_sx.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item {
+                control: RowControl::Choice { value, amber_dot, .. },
+                ..
+            } if value == "Native / DLAA" && !amber_dot
+        )));
     }
 }

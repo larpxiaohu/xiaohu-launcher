@@ -766,6 +766,8 @@ extern "system" fn enum_get_default_endpoint(
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, u32, u32, *mut *mut Host) -> HRESULT =
         unsafe { Host::method(host, 4) };
+    let _hitch = xiaohu_gpu::hitch_audio();
+    let _open = xiaohu_gpu::hitch_audio_open();
     let mut raw: *mut Host = std::ptr::null_mut();
     let hr = f(host, flow, role, &mut raw);
     if hr < 0 || raw.is_null() {
@@ -795,6 +797,8 @@ extern "system" fn enum_get_device(
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *const u16, *mut *mut Host) -> HRESULT =
         unsafe { Host::method(host, 5) };
+    let _hitch = xiaohu_gpu::hitch_audio();
+    let _open = xiaohu_gpu::hitch_audio_open();
     let mut raw: *mut Host = std::ptr::null_mut();
     let hr = f(host, id, &mut raw);
     if hr < 0 || raw.is_null() {
@@ -814,12 +818,14 @@ extern "system" fn enum_get_device(
 }
 
 extern "system" fn enum_register_cb(this: *mut EnumeratorProxy, cb: *mut c_void) -> HRESULT {
+    let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut c_void) -> HRESULT = unsafe { Host::method(host, 6) };
     f(host, cb)
 }
 
 extern "system" fn enum_unregister_cb(this: *mut EnumeratorProxy, cb: *mut c_void) -> HRESULT {
+    let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut c_void) -> HRESULT = unsafe { Host::method(host, 7) };
     f(host, cb)
@@ -1957,6 +1963,8 @@ extern "system" fn sac_activate_stream(
 
     let f: extern "system" fn(*mut Host, *const PropVariant, *const [u8; 16], *mut *mut Host) -> HRESULT =
         unsafe { Host::method(host, 10) };
+    let _hitch = xiaohu_gpu::hitch_audio();
+    let _open = xiaohu_gpu::hitch_audio_open();
     let mut raw: *mut Host = std::ptr::null_mut();
     let hr = f(host, pass_params, riid, &mut raw);
     if hr < 0 || raw.is_null() {
@@ -2069,6 +2077,7 @@ extern "system" fn ss_add_ref(this: *mut SpatialStreamProxy) -> u32 {
 extern "system" fn ss_release(this: *mut SpatialStreamProxy) -> u32 {
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
+        let _hitch = xiaohu_gpu::hitch_audio();
         let proxy = unsafe { Box::from_raw(this) };
         {
             let st = lock(&proxy.state);
@@ -2144,6 +2153,7 @@ extern "system" fn ss_stop(this: *mut SpatialStreamProxy) -> HRESULT {
     if bypass {
         return S_OK;
     }
+    let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, 6) };
     f(host)
@@ -2157,6 +2167,7 @@ extern "system" fn ss_reset(this: *mut SpatialStreamProxy) -> HRESULT {
     if bypass {
         return S_OK;
     }
+    let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, 7) };
     f(host)

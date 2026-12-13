@@ -32,6 +32,30 @@ pub struct PresentV2 {
 pub type PresentV2Fn = extern "C" fn(*const PresentV2);
 pub static PRESENT_V2: Subscribers<PresentV2Fn> = Subscribers::new();
 pub type ViewPose = [f32; 13];
+pub fn valid_view_pose(p: &ViewPose) -> bool {
+    p.iter().all(|x| x.is_finite())
+        && (1.0..179.0).contains(&p[12])
+        && (0..3).all(|i| {
+            (0..3).all(|j| {
+                let dot: f32 = (0..3).map(|k| p[i * 3 + k] * p[j * 3 + k]).sum();
+                (dot - if i == j { 1.0 } else { 0.0 }).abs() < 0.002
+            })
+        })
+        && (p[0] * (p[4] * p[8] - p[5] * p[7])
+            + p[1] * (p[5] * p[6] - p[3] * p[8])
+            + p[2] * (p[3] * p[7] - p[4] * p[6]))
+            > 0.998
+}
+
+/// Set only after the optional title publisher has been installed successfully.
+pub static TITLE_CAMERA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static WITHOUT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub extern "C" fn present_without_title_ui() { WITHOUT_UI.set(true); }
+
 pub type PreViewFn = extern "C" fn(u64, *mut ViewPose) -> i32;
 pub static PRE_VIEW: Subscribers<PreViewFn> = Subscribers::new();
 // Installed by the title owner. Zero revokes both the edit and its temporal history.

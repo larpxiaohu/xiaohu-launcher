@@ -278,7 +278,12 @@ pub(crate) fn open(dir: PathBuf) {
 fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&FORMAT.to_le_bytes());
-    for part in xiaohu_formats::bcpack::IDENTITY {
+    let parts: [&[u8]; 2] = if super::bcpack_crate_enabled() {
+        xiaohu_formats::bcpack_crate::IDENTITY
+    } else {
+        xiaohu_formats::bcpack::IDENTITY
+    };
+    for part in parts {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
@@ -598,6 +603,16 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    /// The title's path as it opened the file (lower case).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The file's size in bytes.
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -607,10 +622,6 @@ impl FileId {
             size: meta.file_size(),
             time: meta.last_write_time(),
         })
-    }
-
-    pub(crate) fn size(&self) -> u64 {
-        self.size
     }
 }
 

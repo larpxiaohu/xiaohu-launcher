@@ -163,6 +163,8 @@ function Format-FlipCoverStatus([string]$EnvVal) {
     return "on (XIAOHU_FLIP_COVER=$raw)"
 }
 
+# Below this much of the card's own memory (MB) the card is in the 6 GB tier (<= ~6.8 GiB, e.g. RTX 4050/3060/2060 6 GB, GTX 1660).
+$card6BelowMB = 7000
 # Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8). The same limit
 # is CARD8_BELOW_MB in apps\victory\src\play.rs (a test there reads this file).
 $card8BelowMB = 10000
@@ -319,6 +321,25 @@ function Select-BestCard($Candidates, [string]$Named = '', [int64]$SmiMB = 0) {
     }
 }
 
+# Parses XIAOHU_SIMULATE_VRAM_MB / VICTORY_SIMULATE_VRAM_MB (1024..=1048576 MiB; 0/off/default -> 0).
+function Get-SimulatedVramMB([string]$Raw = '') {
+    $v = if ($Raw) { $Raw }
+         elseif ($env:XIAOHU_SIMULATE_VRAM_MB) { $env:XIAOHU_SIMULATE_VRAM_MB }
+         elseif ($env:VICTORY_SIMULATE_VRAM_MB) { $env:VICTORY_SIMULATE_VRAM_MB }
+         else { '' }
+    $v = "$v".Trim()
+    if (-not $v -or $v -in '0', 'off', 'false', 'no', 'default') { return [int64]0 }
+    $n = [int64]0
+    if ([int64]::TryParse($v, [ref]$n) -and $n -ge 1024 -and $n -le 1048576) { return $n }
+    return [int64]0
+}
+
+# Caps a real dedicated-VRAM MiB reading by a simulated card ceiling (only lowers positive values).
+function Get-EffectiveCardMB([int64]$RealMB, [int64]$SimMB) {
+    if ($SimMB -gt 0 -and $RealMB -gt 0 -and $SimMB -lt $RealMB) { return $SimMB }
+    return $RealMB
+}
+
 # Atomically resolves (Name, DedicatedMB, DriverVersion, HasMonitor, IsIntegrated) for the single card the game
 # will run on. Reads the display adapter registry keys and Win32_VideoController once so callers never mix one
 # adapter's name/driver with another adapter's VRAM on hybrid iGPU + dGPU systems.
@@ -366,10 +387,16 @@ function Get-SelectedCard([string]$Named = '') {
         }
         $needSmi = ($candidates.Count -eq 0) -or (@($candidates | Where-Object { $_.Name -match 'NVIDIA|GeForce|Quadro|RTX|TITAN' -and $_.DedicatedMB -le 0 }).Count -gt 0)
         $smi = if ($needSmi) { Get-SmiMB } else { [int64]0 }
+        $simMB = Get-SimulatedVramMB
         $selected = Select-BestCard $candidates $Named $smi
-        if ($selected) { return $selected }
+        if ($selected) {
+            if ($simMB -gt 0 -and $selected.DedicatedMB -gt 0) {
+                $selected.DedicatedMB = Get-EffectiveCardMB $selected.DedicatedMB $simMB
+            }
+            return $selected
+        }
         if ($smi -gt 0) {
-            return [pscustomobject]@{ Name = ''; DedicatedMB = $smi; DriverVersion = ''; HasMonitor = $false; IsIntegrated = $false }
+            return [pscustomobject]@{ Name = ''; DedicatedMB = (Get-EffectiveCardMB $smi $simMB); DriverVersion = ''; HasMonitor = $false; IsIntegrated = $false }
         }
     }
     catch { }
@@ -771,9 +798,54 @@ function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     return $r
 }
 
+# Parses XIAOHU_CARD6_PROFILE / VICTORY_CARD6_PROFILE (opt-in 6 GB card profile; default OFF).
+function Test-Card6ProfileSwitch([string]$Raw = '') {
+    $v = if ($Raw) { $Raw }
+         elseif ($env:XIAOHU_CARD6_PROFILE) { $env:XIAOHU_CARD6_PROFILE }
+         elseif ($env:VICTORY_CARD6_PROFILE) { $env:VICTORY_CARD6_PROFILE }
+         else { '' }
+    $t = "$v".Trim().ToLowerInvariant()
+    return ($t -in @('1', 'on', 'true', 'yes'))
+}
+
+# Recommended NVIDIA driver shader heap (0x001ABC0F) size in MiB:
+# 1024 MiB on 6 GB cards (< 7000 MB dedicated VRAM) to avoid wasting 1 GiB of scarce VRAM/commit,
+# 2048 MiB on 8 GB+ or unknown cards (exact existing default).
+function Get-RecommendedNvidiaShaderHeapMB([int64]$CardMB = 0) {
+    if ($CardMB -gt 0 -and $CardMB -lt $card6BelowMB) { return 1024 }
+    return 2048
+}
+
+# Canonical opt-in 6 GB VRAM profile settings bundle (applied ONLY when the player opts in via
+# the launcher's 6 GB card profile button or XIAOHU_CARD6_PROFILE=1 / VICTORY_CARD6_PROFILE=1).
+# Nothing changes for players who do not opt in.
+function Get-Card6ProfileSettings {
+    return [ordered]@{
+        XIAOHU_CARD6_PROFILE  = '1'
+        VICTORY_MENU_CONSOLE  = 'series-s'
+        VICTORY_HW_RT         = '0'
+        VICTORY_MENU_FRAMEGEN = '0'
+        XIAOHU_TEXTURE_DETAIL = '1'
+        XIAOHU_STREAM_BUDGET  = '2500'
+        VICTORY_MENU_DLSS     = 'performance'
+    }
+}
+
+# Dedicated VRAM advice for 6 GB (< 7000 MB) and 8 GB (7000..9999 MB) cards; returns '' for 10 GB+ or unknown.
+function Get-VramCardAdvice([int64]$CardMB, [bool]$Card8On, [string]$Card8How, [bool]$Card6On = $false) {
+    if ($CardMB -le 0 -or $CardMB -ge $card8BelowMB) { return '' }
+    $budget = [int64][math]::Floor($CardMB * 7 / 8)
+    $c8State = if ($Card8On) { 'on' } else { 'off' }
+    if ($CardMB -lt $card6BelowMB) {
+        $c6State = if ($Card6On) { 'on' } else { 'off (opt-in: 6 GB VRAM profile button in launcher, or XIAOHU_CARD6_PROFILE=1)' }
+        return "The card has $CardMB MB of its own memory (6 GB class, under 10 GB; game budget about $budget MB, less what other programs hold). For 6 GB stability: turn ray tracing off first, turn frame generation off, use Series S 1080p with Performance scale (0.5), step Texture Detail down 1 level (XIAOHU_TEXTURE_DETAIL=1) if VRAM still fills, keep stream budget at 2500 MB (XIAOHU_STREAM_BUDGET=2500; never below 2500), and set NVIDIA shader heap to 1024 MiB (not 2048 MiB). 6 GB card profile: $c6State. The 8 GB profile is $c8State $Card8How."
+    }
+    return "The card has $CardMB MB of its own memory (8 GB class, under 10 GB; game budget about $budget MB, less what other programs hold). Close other GPU apps, prefer Series S 1080p with Performance scale (0.5), turn ray tracing off first if VRAM fills or stutters, keep frame generation at 2x max (or off if VRAM stays tight), step Texture Detail down 1 level (F1 > Picture / XIAOHU_TEXTURE_DETAIL=1) if textures sharpen late, and keep stream budget at 2500 MB or default. The 8 GB profile is $c8State $Card8How."
+}
+
 # The lines to show (none when all is well). $R: Get-LaunchReadings. $CardMB: the card's own memory (0 not read).
 # $Card8On, $Card8How: whether the 8 GB profile is on and how to change that, e.g. '(-NoCard8GB turns it off)'.
-function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On, [string]$Card8How) {
+function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On, [string]$Card8How, [bool]$Card6ProfileOn = $false) {
     $lines = @()
     try {
         $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
@@ -805,8 +877,11 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
             $lines += "Drive $($d.TrimEnd('\')) has only $(& $gb $mb) GB free, under 10 GB, and holds $($what -join ' and '): free at least 10 GB there."
         }
         if ($CardMB -gt 0 -and $CardMB -lt $card8BelowMB) {
-            # The budget: about seven eighths of the card (Windows gave the game 10.5 GB of a 12 GB card here).
-            $lines += "The card has $CardMB MB of its own memory, under 10 GB: the game's budget on it is about $([int64][math]::Floor($CardMB * 7 / 8)) MB, less what other programs hold. Expect textures to sharpen later and short stutters in busy scenes; close other programs that use the card, and DLSS Performance or the Series S profile (F1 menu) leave more room. The 8 GB profile is $(if ($Card8On) { 'on' } else { 'off' }) $Card8How."
+            $vramAdvice = Get-VramCardAdvice $CardMB $Card8On $Card8How $Card6ProfileOn
+            if ($vramAdvice) { $lines += $vramAdvice }
+            if ($CardMB -lt $card6BelowMB -and $FrameGen -and -not $Card6ProfileOn) {
+                $lines += '6 GB card + frame generation: turn ray tracing off first and turn frame generation off to avoid VRAM overflow stutter or crashes (use the opt-in 6 GB VRAM profile button in This PC / Settings, or set XIAOHU_CARD6_PROFILE=1).'
+            }
         }
         if ($FrameGen -and $R.Hags -eq 'off') {
             $lines += 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on (Settings > System > Display > Graphics).'
@@ -1149,27 +1224,29 @@ function Get-NvDxcacheProfileArgs($Map) {
     $out = @()
     if ($null -eq $Map) { return $out }
     $pick = {
-        param($name)
-        foreach ($k in @("XIAOHU_$name", "VICTORY_$name")) {
+        param([string[]]$keys)
+        foreach ($k in $keys) {
             if ($Map.Contains($k) -and "$($Map[$k])".Trim().Length -gt 0) { return "$($Map[$k])".Trim() }
         }
         return ''
     }
-    $dir = & $pick 'NV_DXCACHE_DIR'
+    $dir = & $pick @('XIAOHU_NV_DXCACHE_DIR', 'VICTORY_NV_DXCACHE_DIR')
     if ($dir -ieq 'auto') { $out += '--isolate-dxcache' }
     elseif ($dir) { $out += @('--dxcache-dir', $dir) }
-    $mb = & $pick 'NV_DXCACHE_MB'
+    $mb = & $pick @('XIAOHU_NV_DXCACHE_MB', 'VICTORY_NV_DXCACHE_MB')
     if ($mb) { $out += @('--dxcache-mb', $mb) }
     return $out
 }
 
 # Pure parser for `victory.exe nv-profile` stdout/stderr. Never throws.
-function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true) {
-    $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; Detail = '' }
+function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true, [int64]$CardMB = 0) {
+    $targetMB = Get-RecommendedNvidiaShaderHeapMB $CardMB
+    $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
+    $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
     try {
         if (-not $Text) { return $notChecked }
         if ($Text -match '(?i)nvapi64\.dll is not on this PC|no NVIDIA driver|no NVIDIA card in use') {
-            return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; Detail = '' }
+            return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
         }
         $victoryVals = New-Object System.Collections.Generic.List[int]
         $xiaohuVals = New-Object System.Collections.Generic.List[int]
@@ -1206,21 +1283,23 @@ function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint =
                 IsNvidia = $true
                 NeedsFix = $false
                 HeapMB = $minMB
+                TargetMB = $targetMB
                 Detail = "NVIDIA shader heap is set to $minMB MiB."
             }
         }
         $wasNotSet = if ($useVictory) { $victoryNotSet } else { $xiaohuNotSet }
         $reportedMB = if ($minMB -gt 0) { $minMB } else { 512 }
         $detail = if ($wasNotSet -or $reportedMB -eq 512) {
-            'NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes) - click Fix Shader Heap (2 GB) once.'
+            "NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes) - click Fix Shader Heap ($targetLabel) once."
         } else {
-            "NVIDIA shader heap is set to $reportedMB MiB (under 1024 MiB; can cause 0x887A0005 crashes) - click Fix Shader Heap (2 GB) once."
+            "NVIDIA shader heap is set to $reportedMB MiB (under 1024 MiB; can cause 0x887A0005 crashes) - click Fix Shader Heap ($targetLabel) once."
         }
         return @{
             Checked = $true
             IsNvidia = $true
             NeedsFix = $true
             HeapMB = $reportedMB
+            TargetMB = $targetMB
             Detail = $detail
         }
     }
@@ -1231,13 +1310,14 @@ function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint =
 
 # Checks the NVIDIA driver shader heap (0x001ABC0F) via `<victory.exe> nv-profile` (read-only, no admin).
 # Never throws; immediately returns IsNvidia=$false on AMD/Intel GPUs without spawning a process.
-function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '') {
+function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '', [int64]$CardMB = 0) {
+    $targetMB = Get-RecommendedNvidiaShaderHeapMB $CardMB
     $nvRegex = 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN'
     $isNv = if ($GpuName) { [bool]($GpuName -match $nvRegex) } else { $true }
     if ($GpuName -and -not $isNv) {
-        return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; Detail = '' }
+        return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
     }
-    $fallback = @{ Checked = $false; IsNvidia = $isNv; NeedsFix = $false; HeapMB = 0; Detail = '' }
+    $fallback = @{ Checked = $false; IsNvidia = $isNv; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
             return $fallback
@@ -1255,7 +1335,7 @@ function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '') 
             return $fallback
         }
         $combined = "$($stdoutTask.Result)`n$($stderrTask.Result)"
-        return (ConvertFrom-NvidiaShaderHeapOutput -Text $combined -IsNvidiaHint:$isNv)
+        return (ConvertFrom-NvidiaShaderHeapOutput -Text $combined -IsNvidiaHint:$isNv -CardMB $CardMB)
     }
     catch {
         return $fallback
@@ -1460,15 +1540,300 @@ function Test-GameCommandLine([string]$CommandLine, [switch]$IncludeBuilds) {
     return $true
 }
 
+# Checks game_scarlett_master.exe in $Dir: distinguishes 'ok' from 'missing',
+# 'cloud' (offline/recall placeholder not downloaded to this PC) and 'incomplete'
+# (under 1 MB; the real executable is ~117 MB, while a cut-short copy leaves 0 bytes).
+function Get-GameExeHealth([string]$Dir) {
+    try {
+        if (-not $Dir) { return @{ State = 'missing'; Bytes = [int64]0; Path = '' } }
+        $exe = Join-Path $Dir 'game_scarlett_master.exe'
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            return @{ State = 'missing'; Bytes = [int64]0; Path = $exe }
+        }
+        $item = Get-Item -LiteralPath $exe -Force -ErrorAction Stop
+        # FILE_ATTRIBUTE_OFFLINE (0x1000), RECALL_ON_OPEN (0x40000), RECALL_ON_DATA_ACCESS (0x400000).
+        if (([int64]$item.Attributes -band (0x1000 -bor 0x40000 -bor 0x400000)) -ne 0) {
+            return @{ State = 'cloud'; Bytes = [int64]$item.Length; Path = $exe }
+        }
+        if ($item.Length -lt 1MB) {
+            return @{ State = 'incomplete'; Bytes = [int64]$item.Length; Path = $exe }
+        }
+        return @{ State = 'ok'; Bytes = [int64]$item.Length; Path = $exe }
+    } catch {
+        return @{ State = 'missing'; Bytes = [int64]0; Path = '' }
+    }
+}
+
+function Format-ShortBytes([int64]$Bytes) {
+    if ($Bytes -lt 1KB) { return "$Bytes bytes" }
+    return ('{0:N0} KB' -f ($Bytes / 1KB))
+}
+
 # The running game processes (see Test-GameCommandLine). -IncludeBuilds: shader builds count too.
 function Get-GameProcesses([switch]$IncludeBuilds) {
     if (-not (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)) { return @() }
     try {
         $procs = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='xiaohu.exe'" -ErrorAction Stop)
     } catch {
-        return @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
+        # Fallback when CIM/WMI is unavailable: mark CommandLineUnknown so callers
+        # fail safe (never classify an unfiltered process such as a shader build
+        # as a killable windowless leftover).
+        return @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue | ForEach-Object {
+            $_ | Add-Member -NotePropertyName CommandLineUnknown -NotePropertyValue $true -Force -PassThru
+        })
     }
     return @($procs | Where-Object { Test-GameCommandLine ([string]$_.CommandLine) -IncludeBuilds:$IncludeBuilds })
+}
+
+# Pure classifier for running game processes: separates active windowed sessions,
+# starting-up local processes (< $StartupGraceSeconds old, unknown/negative age,
+# or unknown command line/window state), windowless leftover processes belonging
+# to this install folder, and other folders.
+function Split-RunningGameProcesses {
+    param(
+        [object[]]$Processes = @(),
+        [string]$RepoRoot = '',
+        [double]$StartupGraceSeconds = 20.0
+    )
+    $normRepo = ''
+    if ($RepoRoot) {
+        $normRepo = $RepoRoot.Trim().Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    }
+    $windowed = New-Object 'System.Collections.Generic.List[object]'
+    $startingUpLocal = New-Object 'System.Collections.Generic.List[object]'
+    $windowlessLocal = New-Object 'System.Collections.Generic.List[object]'
+    $windowlessOther = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($p in @($Processes)) {
+        if ($null -eq $p) { continue }
+        $hasWin = $false
+        if ($p.PSObject.Properties['HasWindow']) {
+            $hasWin = [bool]$p.HasWindow
+        } elseif ($p.PSObject.Properties['MainWindowHandle']) {
+            $mh = $p.MainWindowHandle
+            if ($mh -is [IntPtr]) { $hasWin = ($mh -ne [IntPtr]::Zero) }
+            else { $hasWin = ([int64]$mh -ne 0) }
+        }
+        if ($hasWin) {
+            [void]$windowed.Add($p)
+            continue
+        }
+        $exePath = ''
+        if ($p.PSObject.Properties['ExecutablePath'] -and $p.ExecutablePath) {
+            $exePath = [string]$p.ExecutablePath
+        } elseif ($p.PSObject.Properties['Path'] -and $p.Path) {
+            $exePath = [string]$p.Path
+        }
+        $normExe = $exePath.Trim().Replace('/', '\').ToLowerInvariant()
+        $isLocal = $false
+        if ($normRepo -and $normExe) {
+            $isLocal = ($normExe -eq $normRepo) -or $normExe.StartsWith($normRepo + '\')
+        }
+        if ($isLocal) {
+            $cmdUnknown = $false
+            if ($p.PSObject.Properties['CommandLineUnknown'] -and $p.CommandLineUnknown) {
+                $cmdUnknown = $true
+            }
+            $ageSec = -1.0
+            if ($p.PSObject.Properties['AgeSeconds'] -and $null -ne $p.AgeSeconds) {
+                try { $ageSec = [double]$p.AgeSeconds } catch { $ageSec = -1.0 }
+            }
+            # Fail safe: unknown/negative/NaN start time or unknown command line
+            # is treated as starting up (never offered to kill).
+            if ($cmdUnknown -or [double]::IsNaN($ageSec) -or $ageSec -lt $StartupGraceSeconds) {
+                [void]$startingUpLocal.Add($p)
+            } else {
+                [void]$windowlessLocal.Add($p)
+            }
+        } else {
+            [void]$windowlessOther.Add($p)
+        }
+    }
+    return @{
+        Windowed        = $windowed.ToArray()
+        StartingUpLocal = $startingUpLocal.ToArray()
+        WindowlessLocal = $windowlessLocal.ToArray()
+        WindowlessOther = $windowlessOther.ToArray()
+    }
+}
+
+# Enriches Get-GameProcesses output with live MainWindowHandle, ExecutablePath, and AgeSeconds,
+# then classifies into Windowed / StartingUpLocal / WindowlessLocal / WindowlessOther.
+function Resolve-RunningGameProcesses {
+    param(
+        [object[]]$Processes = @(),
+        [string]$RepoRoot = '',
+        [double]$StartupGraceSeconds = 20.0
+    )
+    $nowUtc = [datetime]::UtcNow
+    $enriched = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($gp in @($Processes)) {
+        if ($null -eq $gp) { continue }
+        $procId = 0
+        if ($gp.PSObject.Properties['ProcessId']) { $procId = [int]$gp.ProcessId }
+        elseif ($gp.PSObject.Properties['Id']) { $procId = [int]$gp.Id }
+        $exePath = ''
+        if ($gp.PSObject.Properties['ExecutablePath'] -and $gp.ExecutablePath) {
+            $exePath = [string]$gp.ExecutablePath
+        }
+        $cmdUnknown = $false
+        if ($gp.PSObject.Properties['CommandLineUnknown'] -and $gp.CommandLineUnknown) {
+            $cmdUnknown = $true
+        }
+        $hasWin = $false
+        $winCheckFailed = $false
+        $ageSec = -1.0
+        if ($procId -gt 0) {
+            $live = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if (-not $live) { continue }
+            try { $live.Refresh() } catch { }
+            try { $hasWin = ($live.MainWindowHandle -ne [IntPtr]::Zero) } catch { $winCheckFailed = $true }
+            if (-not $exePath) {
+                try { $exePath = [string]$live.MainModule.FileName } catch { }
+            }
+            if (-not $winCheckFailed) {
+                try { $ageSec = ($nowUtc - $live.StartTime.ToUniversalTime()).TotalSeconds } catch { $ageSec = -1.0 }
+            }
+        }
+        [void]$enriched.Add([pscustomobject]@{
+            ProcessId          = $procId
+            ExecutablePath     = $exePath
+            HasWindow          = $hasWin
+            AgeSeconds         = $ageSec
+            CommandLineUnknown = $cmdUnknown
+        })
+    }
+    return (Split-RunningGameProcesses -Processes $enriched.ToArray() -RepoRoot $RepoRoot -StartupGraceSeconds $StartupGraceSeconds)
+}
+
+# Sleeps for $Milliseconds in short slices, invoking $Pump (WPF Dispatcher pump
+# in the GUI) between slices so status text repaints and the window stays responsive.
+function Wait-LeftoverPollSlice {
+    param(
+        [int]$Milliseconds = 250,
+        [int]$SliceMs = 50,
+        [scriptblock]$Pump = $null
+    )
+    if ($Pump) { & $Pump }
+    $remaining = $Milliseconds
+    while ($remaining -gt 0) {
+        $step = [Math]::Min($SliceMs, $remaining)
+        Start-Sleep -Milliseconds $step
+        $remaining -= $step
+        if ($Pump) { & $Pump }
+    }
+}
+
+# Returns $true when an XGameSave commit appears to be actively writing in $SavesDir
+# (a `v<N>.new` staging directory or file inside it modified within $FreshSeconds seconds).
+function Test-SaveCommitInFlight {
+    param(
+        [string]$SavesDir = '',
+        [int]$FreshSeconds = 30,
+        [object]$NowUtc = $null
+    )
+    if (-not $SavesDir -or -not (Test-Path -LiteralPath $SavesDir -PathType Container)) { return $false }
+    $now = if ($NowUtc -is [datetime]) { $NowUtc.ToUniversalTime() } else { [datetime]::UtcNow }
+    try {
+        $dirs = @(Get-ChildItem -LiteralPath $SavesDir -Directory -Recurse -Filter 'v*.new' -ErrorAction SilentlyContinue)
+        foreach ($d in $dirs) {
+            if ($d.Name -notmatch '^v\d+\.new$') { continue }
+            if (($now - $d.LastWriteTimeUtc).TotalSeconds -le $FreshSeconds) { return $true }
+            $files = @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue)
+            foreach ($f in $files) {
+                if (($now - $f.LastWriteTimeUtc).TotalSeconds -le $FreshSeconds) { return $true }
+            }
+        }
+    } catch { }
+    return $false
+}
+
+# Pure decision helper for the leftover-process check before PLAY.
+# Never returns 'prompt-leftover' if a game is windowed, still starting up, or
+# has an XGameSave commit in flight.
+function Get-LeftoverGameDecision {
+    param(
+        [hashtable]$Split,
+        [bool]$SaveInFlight = $false
+    )
+    $win = @(if ($Split -and $Split.ContainsKey('Windowed')) { $Split.Windowed })
+    $start = @(if ($Split -and $Split.ContainsKey('StartingUpLocal')) { $Split.StartingUpLocal })
+    $local = @(if ($Split -and $Split.ContainsKey('WindowlessLocal')) { $Split.WindowlessLocal })
+    $other = @(if ($Split -and $Split.ContainsKey('WindowlessOther')) { $Split.WindowlessOther })
+    $localPids = @($local | ForEach-Object { [int]$_.ProcessId } | Where-Object { $_ -gt 0 })
+    if ($win.Count -gt 0) {
+        return @{ Action = 'block-windowed'; Reason = 'windowed game is already running'; LocalPids = $localPids }
+    }
+    if ($start.Count -gt 0) {
+        return @{ Action = 'block-starting'; Reason = 'game process is still starting up (window not shown yet)'; LocalPids = $localPids }
+    }
+    if ($local.Count -gt 0 -and $SaveInFlight) {
+        return @{ Action = 'wait-save'; Reason = 'XGameSave commit is in flight; waiting for save to finish before prompting'; LocalPids = $localPids }
+    }
+    if ($local.Count -gt 0) {
+        return @{ Action = 'prompt-leftover'; Reason = 'windowless local victory.exe still running after grace wait with no save in flight'; LocalPids = $localPids }
+    }
+    if ($other.Count -gt 0) {
+        return @{ Action = 'block-other'; Reason = 'background game process from another folder is running'; LocalPids = @() }
+    }
+    return @{ Action = 'allow'; Reason = 'no running game processes'; LocalPids = @() }
+}
+
+# Appends one timestamped UTC decision line to launcher-leftover.log and flushes immediately.
+function Write-LeftoverDecisionLog {
+    param(
+        [string]$Decision,
+        [string]$Detail = '',
+        [int[]]$ProcessIds = @(),
+        [bool]$SaveInFlight = $false,
+        [string]$LogsDir = ''
+    )
+    try {
+        $dir = if ($LogsDir) { $LogsDir } elseif (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { '' }
+        if (-not $dir) { return '' }
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            [void](New-Item -ItemType Directory -Force -Path $dir -ErrorAction SilentlyContinue)
+        }
+        $logPath = Join-Path $dir 'launcher-leftover.log'
+        $stamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+        $pidList = if ($ProcessIds -and $ProcessIds.Count -gt 0) { ($ProcessIds -join ',') } else { 'none' }
+        $line = "$stamp decision=$Decision pids=$pidList save_in_flight=$($SaveInFlight.ToString().ToLowerInvariant()) detail=$Detail" + [Environment]::NewLine
+        $enc = New-Object System.Text.UTF8Encoding($false)
+        [IO.File]::AppendAllText($logPath, $line, $enc)
+        return $logPath
+    } catch {
+        return ''
+    }
+}
+
+# Ends leftover background game processes and waits up to $TimeoutMs ms each.
+# Returns the PIDs that could not be ended (empty array means all exited cleanly).
+function Stop-LeftoverGameProcesses {
+    param(
+        [int[]]$ProcessIds = @(),
+        [int]$TimeoutMs = 5000
+    )
+    $remaining = New-Object 'System.Collections.Generic.List[int]'
+    foreach ($pidVal in @($ProcessIds)) {
+        if ($pidVal -le 0) { continue }
+        try {
+            $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+            if (-not $proc) { continue }
+            Stop-Process -Id $pidVal -Force -ErrorAction Stop
+            $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+            while ((Get-Date) -lt $deadline) {
+                if (-not (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (Get-Process -Id $pidVal -ErrorAction SilentlyContinue) {
+                [void]$remaining.Add($pidVal)
+            }
+        } catch {
+            if (Get-Process -Id $pidVal -ErrorAction SilentlyContinue) {
+                [void]$remaining.Add($pidVal)
+            }
+        }
+    }
+    return $remaining.ToArray()
 }
 
 # Reading a child process' output from a window's timer, without event handlers: a script block as an

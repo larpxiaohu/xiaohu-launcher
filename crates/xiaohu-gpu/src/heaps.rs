@@ -88,6 +88,11 @@ fn total_physical_ram() -> u64 {
 /// Smaller card heap block size under the 12 GB Series X profile (`32 MiB` vs
 /// `128 MiB`) to cut empty heap stranding and spare size in VRAM.
 const CARD_HEAP_CARD12: u64 = 32 << 20;
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` pool block size (`64 MiB` normal, `32 MiB` under
+/// the 12 GB profile) to keep peak spare VRAM bounded while covering 256 KiB / 1 MiB /
+/// 4 MiB scratch and window buffers without per-buffer committed resources.
+const GPU_UPLOAD_HEAP: u64 = 64 << 20;
+const GPU_UPLOAD_HEAP_CARD12: u64 = 32 << 20;
 
 /// Optional environment override (`XIAOHU_CARD_HEAP_MB` / `VICTORY_CARD_HEAP_MB`,
 /// in MiB, 16..=512) for `Kind::Card` heap block size.
@@ -114,29 +119,37 @@ fn card_heap_size_for_profile(len: u64, env_override: Option<u64>, card12: bool)
     base.max(len)
 }
 
+fn gpu_upload_heap_size_for_profile(len: u64, card12: bool) -> u64 {
+    let base = if card12 { GPU_UPLOAD_HEAP_CARD12 } else { GPU_UPLOAD_HEAP };
+    base.max(len)
+}
+
 /// Heap size for `kind`, ensuring at least `len` bytes fit even for oversized
 /// single allocations: `64 MiB` for PC heaps (`Upload`/`ReadBack`/`Shared`) on
 /// `< 20 GiB` RAM hosts, `128 MiB` otherwise (`32 MiB` for `Card` under the
-/// 12 GB Series X profile, overridable via `XIAOHU_CARD_HEAP_MB`).
+/// 12 GB Series X profile, overridable via `XIAOHU_CARD_HEAP_MB`; `64 MiB` /
+/// `32 MiB` for `GpuUpload`).
 fn heap_size_for(kind: Kind, len: u64) -> u64 {
-    if kind != Kind::Card {
-        static PC_BLOCK: OnceLock<u64> = OnceLock::new();
-        let base = *PC_BLOCK.get_or_init(|| {
-            let small = std::env::var("XIAOHU_SMALL_PC_HEAPS").as_deref() == Ok("1");
-            let total = total_physical_ram();
-            let block = if small {
-                32 << 20
-            } else if total > 0 && total < SMALL_RAM_THRESHOLD {
-                PC_HEAP_SMALL_RAM
-            } else {
-                HEAP
-            };
-            tracing::info!(small, mib = block >> 20, "PC heap block size (XIAOHU_SMALL_PC_HEAPS)");
-            block
-        });
-        base.max(len)
-    } else {
-        card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile())
+    match kind {
+        Kind::Card => card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile()),
+        Kind::GpuUpload => gpu_upload_heap_size_for_profile(len, crate::cardmem::card12_profile()),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            static PC_BLOCK: OnceLock<u64> = OnceLock::new();
+            let base = *PC_BLOCK.get_or_init(|| {
+                let small = std::env::var("XIAOHU_SMALL_PC_HEAPS").as_deref() == Ok("1");
+                let total = total_physical_ram();
+                let block = if small {
+                    32 << 20
+                } else if total > 0 && total < SMALL_RAM_THRESHOLD {
+                    PC_HEAP_SMALL_RAM
+                } else {
+                    HEAP
+                };
+                tracing::info!(small, mib = block >> 20, "PC heap block size (XIAOHU_SMALL_PC_HEAPS)");
+                block
+            });
+            base.max(len)
+        }
     }
 }
 
@@ -172,13 +185,56 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Card memory the CPU maps (write-combined, `D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    GpuUpload = 4,
 }
+
+const KIND_COUNT: usize = 5;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.is_card_side() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+
+    #[inline]
+    fn is_card_side(self) -> bool {
+        matches!(self, Kind::Card | Kind::GpuUpload)
+    }
+
+    #[inline]
+    fn residency_priority(self) -> crate::residency::Priority {
+        match self {
+            Kind::Card => crate::residency::Priority::Critical,
+            Kind::GpuUpload => crate::residency::Priority::Elevated,
+            Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
+        }
+    }
+}
+
+/// Pure policy check: whether `kind` participates in background prewarm,
+/// proactive refill, and headroom-gated single-spare retention.
+#[inline]
+fn bg_refill_enabled_for(kind: Kind, alloc_off_frame: bool, buf_commit_pool: bool) -> bool {
+    match kind {
+        Kind::Card => alloc_off_frame || buf_commit_pool,
+        Kind::Upload => alloc_off_frame,
+        Kind::Shared | Kind::GpuUpload => buf_commit_pool,
+        Kind::ReadBack => false,
+    }
+}
+
+/// Whether `alloc_bg::enqueue_heap_refill` may accept `kind_idx` under the
+/// active startup switches.
+#[inline]
+pub(crate) fn bg_refill_allowed(kind_idx: usize) -> bool {
+    kind_from_index(kind_idx).is_some_and(|kind| {
+        bg_refill_enabled_for(
+            kind,
+            crate::perf_flags::alloc_off_frame(),
+            crate::perf_flags::buf_commit_pool(),
+        )
+    })
 }
 
 /// A returned piece waiting for its retiring submission (`until`) to finish
@@ -248,16 +304,48 @@ impl HeapSlots {
         self.free.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
     }
 
+    /// Finds a free sub-range starting at or above `self.fresh_from` of at least
+    /// `len` bytes, even when the untouched tail was coalesced with a reused
+    /// free range below `self.fresh_from`. Returns `(entry_at, entry_n, cut_at)`.
+    fn find_fresh_fit(&self, len: u64) -> Option<(u64, u64, u64)> {
+        if let Some((&at, &n)) = self.free.range(..=self.fresh_from).next_back()
+            && let Some(end) = at.checked_add(n)
+            && end > self.fresh_from
+        {
+            let cut_at = self.fresh_from;
+            if end - cut_at >= len {
+                return Some((at, n, cut_at));
+            }
+        }
+        self.free
+            .range(self.fresh_from..)
+            .find(|&(_, &n)| n >= len)
+            .map(|(&at, &n)| (at, n, at))
+    }
+
     /// Cuts `len` bytes at `at` (which must be an existing free entry of length `n >= len`).
     /// Returns `fresh = true` iff `[at, at + len)` has never been allocated before.
     fn cut(&mut self, at: u64, n: u64, len: u64) -> bool {
-        self.free.remove(&at);
-        if n > len {
-            self.free.insert(at + len, n - len);
+        self.cut_at(at, n, at, len)
+    }
+
+    /// Cuts `len` bytes at `cut_at` inside existing free entry `(entry_at, entry_n)`.
+    /// Preserves any free prefix `[entry_at, cut_at)` and suffix `[cut_at + len, entry_at + entry_n)`.
+    /// Returns `fresh = true` iff `cut_at >= self.fresh_from`.
+    fn cut_at(&mut self, entry_at: u64, entry_n: u64, cut_at: u64, len: u64) -> bool {
+        debug_assert!(cut_at >= entry_at && cut_at + len <= entry_at + entry_n);
+        self.free.remove(&entry_at);
+        if cut_at > entry_at {
+            self.free.insert(entry_at, cut_at - entry_at);
+        }
+        let end = cut_at + len;
+        let entry_end = entry_at + entry_n;
+        if entry_end > end {
+            self.free.insert(end, entry_end - end);
         }
         self.free_bytes -= len;
-        let fresh = at >= self.fresh_from;
-        self.fresh_from = self.fresh_from.max(at + len);
+        let fresh = cut_at >= self.fresh_from;
+        self.fresh_from = self.fresh_from.max(end);
         fresh
     }
 
@@ -399,8 +487,14 @@ impl<T: Clone> Pool<T> {
             .fold(0u64, u64::saturating_add)
     }
 
-    fn needs_refill(&self, kind: Kind, block_size: u64) -> bool {
-        matches!(kind, Kind::Card | Kind::Upload)
+    fn needs_refill(
+        &self,
+        kind: Kind,
+        block_size: u64,
+        alloc_off_frame: bool,
+        buf_commit_pool: bool,
+    ) -> bool {
+        bg_refill_enabled_for(kind, alloc_off_frame, buf_commit_pool)
             && !self.refill_in_flight
             && matches!(self.creation, HeapCreation::Ready(_))
             && self.total_free_bytes() < block_size
@@ -424,9 +518,7 @@ impl<T: Clone> Pool<T> {
         }
     }
 
-    /// Take an existing fit (pieces whose retiring submission finished are
-    /// reclaimed first) before consulting the growth cooldown.
-    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+    fn reclaim_retired(&mut self) {
         let mut finished = None;
         for h in self.heaps.iter_mut().flatten() {
             if h.slots.has_retired() {
@@ -434,6 +526,30 @@ impl<T: Clone> Pool<T> {
                 h.slots.reclaim(done);
             }
         }
+    }
+
+    fn take_empty_heaps(&mut self, safe_retire: bool, finished: u64) -> Vec<Heap<T>> {
+        let mut out = Vec::new();
+        for slot in &mut self.heaps {
+            if safe_retire
+                && let Some(h) = slot.as_mut()
+                && h.slots.has_retired()
+            {
+                h.slots.reclaim(finished);
+            }
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// Take an existing fit (pieces whose retiring submission finished are
+    /// reclaimed first) before consulting the growth cooldown.
+    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        self.reclaim_retired();
         let fullest = self
             .heaps
             .iter()
@@ -453,17 +569,47 @@ impl<T: Clone> Pool<T> {
         }
         self.creation.begin(now).map(HeapRequest::Grow)
     }
+
+    /// Take a never-previously-allocated (guaranteed D3D12-zeroed) slice from an
+    /// existing heap. Only requests a new heap if the pool has less than `len`
+    /// total free bytes so reused pools never waste extra VRAM.
+    fn request_fresh(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        self.reclaim_retired();
+        let fullest = self
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                let (entry_at, entry_n, cut_at) = h.slots.find_fresh_fit(len)?;
+                Some((h.slots.free_bytes, i, entry_at, entry_n, cut_at))
+            })
+            .min_by_key(|&(free, ..)| free);
+        if let Some((_, i, entry_at, entry_n, cut_at)) = fullest
+            && let Some(h) = self.heaps[i].as_mut()
+        {
+            let fresh = h.slots.cut_at(entry_at, entry_n, cut_at, len);
+            debug_assert!(fresh);
+            h.empty_since = None;
+            return Some(HeapRequest::Existing(h.heap.clone(), i, cut_at, true));
+        }
+        if self.total_free_bytes() < len {
+            self.creation.begin(now).map(HeapRequest::Grow)
+        } else {
+            None
+        }
+    }
 }
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), refill_in_flight: false } }; 4],
+static POOLS: Mutex<[Pool; KIND_COUNT]> = Mutex::new(
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), refill_in_flight: false } }; KIND_COUNT],
 );
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KIND_COUNT]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -473,6 +619,7 @@ fn kind_from_index(idx: usize) -> Option<Kind> {
         1 => Some(Kind::Upload),
         2 => Some(Kind::ReadBack),
         3 => Some(Kind::Shared),
+        4 => Some(Kind::GpuUpload),
         _ => None,
     }
 }
@@ -495,6 +642,7 @@ fn create_heap_raw(
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
+            Kind::GpuUpload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -512,18 +660,18 @@ fn dispatch_refill(device: &ID3D12Device, kind: Kind) {
     }
 }
 
-/// Schedules initial background pre-allocation of one `Card` and one `Upload`
-/// heap when `XIAOHU_ALLOC_OFF_FRAME=1`.
-pub(crate) fn prewarm(device: &ID3D12Device) {
-    if !crate::perf_flags::alloc_off_frame() {
-        return;
-    }
-    for kind in [Kind::Card, Kind::Upload] {
+fn prewarm_kinds(device: &ID3D12Device, kinds: &[Kind]) {
+    let alloc_off_frame = crate::perf_flags::alloc_off_frame();
+    let buf_commit_pool = crate::perf_flags::buf_commit_pool();
+    for &kind in kinds {
+        if !bg_refill_enabled_for(kind, alloc_off_frame, buf_commit_pool) {
+            continue;
+        }
         let block = heap_size_for(kind, STEP);
         let trigger = {
             let mut p = pools();
             let pool = &mut p[kind as usize];
-            if pool.needs_refill(kind, block) {
+            if pool.needs_refill(kind, block, alloc_off_frame, buf_commit_pool) {
                 pool.refill_in_flight = true;
                 true
             } else {
@@ -536,21 +684,55 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
     }
 }
 
+/// Schedules initial background pre-allocation of enabled buffer heap pools
+/// (`Card`/`Upload` when `XIAOHU_ALLOC_OFF_FRAME=1`; `Card`/`Shared`/`GpuUpload`
+/// when `XIAOHU_BUF_COMMIT_POOL=1`).
+pub(crate) fn prewarm(device: &ID3D12Device, gpu_upload_supported: bool) {
+    let alloc_off_frame = crate::perf_flags::alloc_off_frame();
+    let buf_commit_pool = crate::perf_flags::buf_commit_pool();
+    if !alloc_off_frame && !buf_commit_pool {
+        return;
+    }
+    if gpu_upload_supported {
+        prewarm_kinds(device, &[Kind::Card, Kind::Upload, Kind::Shared, Kind::GpuUpload]);
+    } else {
+        prewarm_kinds(device, &[Kind::Card, Kind::Upload, Kind::Shared]);
+    }
+}
+
+/// Idempotent one-time prewarm trigger for `XIAOHU_BUF_COMMIT_POOL=1`, called
+/// when the first buffer-commit pool allocation runs (in case it precedes `texheap`).
+pub(crate) fn prewarm_buf_commit_once(device: &ID3D12Device, gpu_upload_supported: bool) {
+    if !crate::perf_flags::buf_commit_pool() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if gpu_upload_supported {
+            prewarm_kinds(device, &[Kind::Card, Kind::Shared, Kind::GpuUpload]);
+        } else {
+            prewarm_kinds(device, &[Kind::Card, Kind::Shared]);
+        }
+    });
+}
+
 /// Called on the background allocation worker to create and install one fresh
 /// empty spare heap ahead of pool exhaustion.
 pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     let Some(kind) = kind_from_index(kind_idx) else {
         return false;
     };
-    if !matches!(kind, Kind::Card | Kind::Upload) {
+    let alloc_off_frame = crate::perf_flags::alloc_off_frame();
+    let buf_commit_pool = crate::perf_flags::buf_commit_pool();
+    if !bg_refill_enabled_for(kind, alloc_off_frame, buf_commit_pool) {
         pools()[kind_idx].refill_in_flight = false;
         return false;
     }
     let heap_size = heap_size_for(kind, STEP);
-    let headroom_ok = match kind {
-        Kind::Card => crate::cardmem::may_grow(heap_size) && crate::alloc_bg::vram_headroom_allows(heap_size),
-        Kind::Upload => !low_physical_ram() && crate::alloc_bg::ram_headroom_allows(heap_size),
-        _ => false,
+    let headroom_ok = if kind.is_card_side() {
+        crate::cardmem::may_grow(heap_size) && crate::alloc_bg::vram_headroom_allows(heap_size)
+    } else {
+        !low_physical_ram() && crate::alloc_bg::ram_headroom_allows(heap_size)
     };
     if !headroom_ok {
         pools()[kind_idx].refill_in_flight = false;
@@ -597,11 +779,7 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     };
     crate::made::at("heap of placed buffers", heap_size);
     crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
+    crate::residency::set_heap(device, &heap, kind.residency_priority());
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let recovered = {
         let mut p = pools();
@@ -631,18 +809,31 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, bool)> {
-    let off_frame = crate::perf_flags::alloc_off_frame();
-    let block = if off_frame && matches!(kind, Kind::Card | Kind::Upload) {
-        heap_size_for(kind, STEP)
-    } else {
-        0
-    };
+    take_inner(device, kind, len, false)
+}
+
+#[track_caller]
+fn take_inner(
+    device: &ID3D12Device,
+    kind: Kind,
+    len: u64,
+    fresh_only: bool,
+) -> Option<(ID3D12Heap, usize, u64, bool)> {
+    let alloc_off_frame = crate::perf_flags::alloc_off_frame();
+    let buf_commit_pool = crate::perf_flags::buf_commit_pool();
+    let refill_on = bg_refill_enabled_for(kind, alloc_off_frame, buf_commit_pool);
+    let block = if refill_on { heap_size_for(kind, STEP) } else { 0 };
     let attempt = {
         let mut p = pools();
         let pool = &mut p[kind as usize];
-        match pool.request(len, Instant::now)? {
+        let req = if fresh_only {
+            pool.request_fresh(len, Instant::now)?
+        } else {
+            pool.request(len, Instant::now)?
+        };
+        match req {
             HeapRequest::Existing(heap, number, at, fresh) => {
-                let trigger = if off_frame && pool.needs_refill(kind, block) {
+                let trigger = if refill_on && pool.needs_refill(kind, block, alloc_off_frame, buf_commit_pool) {
                     pool.refill_in_flight = true;
                     true
                 } else {
@@ -679,11 +870,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", heap_size);
     crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
+    crate::residency::set_heap(device, &heap, kind.residency_priority());
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut slots = HeapSlots::new(heap_size);
     let fresh = slots.cut(0, heap_size, len);
@@ -705,7 +892,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     };
     let recovered = pool.creation.succeeded(attempt);
-    let trigger_next = if off_frame && pool.needs_refill(kind, block) {
+    let trigger_next = if refill_on && pool.needs_refill(kind, block, alloc_off_frame, buf_commit_pool) {
         pool.refill_in_flight = true;
         true
     } else {
@@ -727,26 +914,31 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_release_empty_spare(
     kind: usize,
     idle: Option<Duration>,
     low_ram: bool,
-    off_frame: bool,
+    alloc_off_frame: bool,
+    buf_commit_pool: bool,
     kept_one: bool,
     vram_headroom_ok: bool,
     ram_headroom_ok: bool,
 ) -> bool {
-    let pc_under_pressure = kind != Kind::Card as usize && low_ram;
-    if !off_frame {
+    let parsed = kind_from_index(kind);
+    let card_side = parsed.is_some_and(Kind::is_card_side);
+    let pc_under_pressure = !card_side && low_ram;
+    let managed = parsed.is_some_and(|k| bg_refill_enabled_for(k, alloc_off_frame, buf_commit_pool));
+    if !managed {
         return pc_under_pressure || idle.is_some_and(|d| d >= SPARE_IDLE);
     }
     if kept_one {
         return true;
     }
-    match kind {
-        k if k == Kind::Card as usize => !vram_headroom_ok,
-        k if k == Kind::Upload as usize => low_ram || !ram_headroom_ok,
-        _ => pc_under_pressure || idle.is_some_and(|d| d >= SPARE_IDLE),
+    if card_side {
+        !vram_headroom_ok
+    } else {
+        low_ram || !ram_headroom_ok
     }
 }
 
@@ -757,7 +949,9 @@ fn should_release_empty_spare(
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let now = Instant::now();
     let low_ram = low_physical_ram();
-    let off_frame = crate::perf_flags::alloc_off_frame();
+    let alloc_off_frame = crate::perf_flags::alloc_off_frame();
+    let buf_commit_pool = crate::perf_flags::buf_commit_pool();
+    let any_managed = alloc_off_frame || buf_commit_pool;
     let safe_retire = crate::intelgen::intel_heap_retire();
     let (started, finished) = if safe_retire {
         crate::host::submissions()
@@ -773,7 +967,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                 .compare_exchange(prev, now_us.max(1), Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     };
-    let (vram_headroom_ok, ram_headroom_ok) = if do_sweep && off_frame {
+    let (vram_headroom_ok, ram_headroom_ok) = if do_sweep && any_managed {
         (
             crate::alloc_bg::vram_headroom_allows(0),
             !low_ram && crate::alloc_bg::ram_headroom_allows(0),
@@ -807,7 +1001,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                     .iter()
                     .enumerate()
                     .any(|(i, slot)| i != heap && slot.as_ref().is_some_and(Heap::empty));
-                let release_now = other_empty || (kind != Kind::Card as usize && low_ram);
+                let card_side = kind_from_index(kind).is_some_and(Kind::is_card_side);
+                let release_now = other_empty || (!card_side && low_ram);
                 if release_now && let Some(h) = pool.heaps[heap].take() {
                     out.push((kind, h));
                 }
@@ -835,7 +1030,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                             k,
                             idle,
                             low_ram,
-                            off_frame,
+                            alloc_off_frame,
+                            buf_commit_pool,
                             kept_one,
                             vram_headroom_ok,
                             ram_headroom_ok,
@@ -855,11 +1051,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of each heap.
     for (k, h) in released {
-        let place = if k == Kind::Card as usize {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        };
+        let place = kind_from_index(k).map_or(crate::hostmem::Place::Pc, Kind::place);
         crate::hostmem::heap_of_pieces_gone(place, h.slots.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         if safe_retire {
@@ -875,6 +1067,68 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             drop(h);
         }
     }
+}
+
+/// Immediately releases all completely empty spare heaps across every placed-buffer
+/// pool (called by `vram_governor` under memory pressure). Never touches heaps with
+/// live or still-retiring pieces. Returns `(heaps_released, bytes_released)`.
+pub(crate) fn release_empty_spares() -> (usize, u64) {
+    let safe_retire = crate::intelgen::intel_heap_retire();
+    let (started, finished) = if safe_retire {
+        crate::host::submissions()
+    } else {
+        (0, 0)
+    };
+    let released: Vec<(usize, Heap)> = {
+        let mut pools = pools();
+        let mut out = Vec::new();
+        for (k, pool) in pools.iter_mut().enumerate() {
+            for h in pool.take_empty_heaps(safe_retire, finished) {
+                out.push((k, h));
+            }
+        }
+        out
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for (k, h) in released {
+        let size = h.slots.size;
+        let place = kind_from_index(k).map_or(crate::hostmem::Place::Pc, Kind::place);
+        crate::hostmem::heap_of_pieces_gone(place, size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        count += 1;
+        bytes = bytes.saturating_add(size);
+        if safe_retire {
+            if started > finished {
+                crate::host::retire(h);
+            } else {
+                crate::host::drop_later(h);
+            }
+        } else {
+            drop(h);
+        }
+    }
+    (count, bytes)
+}
+
+/// Re-applies `Priority::Critical` to every live `Kind::Card` heap after an
+/// over-budget spike clears, asking WDDM VidMm to promote any heaps demoted to
+/// system RAM back into local VRAM. Returns the number of heaps queued.
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) -> usize {
+    let live: Vec<ID3D12Heap> = {
+        let pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter()
+            .flatten()
+            .map(|h| h.heap.clone())
+            .collect()
+    };
+    let count = live.len();
+    for heap in live {
+        crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
+    }
+    count
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -969,11 +1223,43 @@ pub(crate) fn buffer_tracked(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<(ID3D12Resource, bool)> {
+    buffer_placed(device, kind, pool, size, state, flags, false)
+}
+
+/// Like [`buffer`], but only allocates from a never-previously-allocated
+/// (guaranteed D3D12-zeroed) tail of a heap. Returns `None` if no fresh slice
+/// is available and reused free space already exists, letting the caller fall
+/// back without extra VRAM fragmentation.
+#[track_caller]
+pub(crate) fn buffer_fresh(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    buffer_placed(device, kind, pool, size, state, flags, true).map(|(buffer, fresh)| {
+        debug_assert!(fresh);
+        buffer
+    })
+}
+
+#[track_caller]
+fn buffer_placed(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    fresh_only: bool,
+) -> Option<(ID3D12Resource, bool)> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
     }
-    let (heap, number, at, fresh) = take(device, kind, len)?;
+    let (heap, number, at, fresh) = take_inner(device, kind, len, fresh_only)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1389,30 +1675,31 @@ mod card12_tests {
             creation: HeapCreation::Ready(0),
             refill_in_flight: false,
         };
-        assert!(pool.needs_refill(Kind::Card, HEAP));
-        assert!(pool.needs_refill(Kind::Upload, HEAP));
-        assert!(!pool.needs_refill(Kind::ReadBack, HEAP));
-        assert!(!pool.needs_refill(Kind::Shared, HEAP));
+        assert!(pool.needs_refill(Kind::Card, HEAP, true, false));
+        assert!(pool.needs_refill(Kind::Upload, HEAP, true, false));
+        assert!(!pool.needs_refill(Kind::ReadBack, HEAP, true, false));
+        assert!(!pool.needs_refill(Kind::Shared, HEAP, true, false));
+        assert!(!pool.needs_refill(Kind::GpuUpload, HEAP, true, false));
 
         pool.refill_in_flight = true;
-        assert!(!pool.needs_refill(Kind::Card, HEAP));
+        assert!(!pool.needs_refill(Kind::Card, HEAP, true, false));
         pool.refill_in_flight = false;
 
         let idx = pool.install_empty(1, HEAP, now);
         assert_eq!(idx, 0);
         assert_eq!(pool.total_free_bytes(), HEAP);
-        assert!(!pool.needs_refill(Kind::Card, HEAP));
+        assert!(!pool.needs_refill(Kind::Card, HEAP, true, false));
 
         // Cutting one 64 KiB piece drops total free below one block -> refill due.
         assert_eq!(pool.request(STEP, || now), Some(HeapRequest::Existing(1, 0, 0, true)));
         assert_eq!(pool.total_free_bytes(), HEAP - STEP);
-        assert!(pool.needs_refill(Kind::Card, HEAP));
+        assert!(pool.needs_refill(Kind::Card, HEAP, true, false));
 
         // Installing the background spare restores free bytes >= 1 block.
         let spare = pool.install_empty(2, HEAP, now);
         assert_eq!(spare, 1);
         assert_eq!(pool.total_free_bytes(), 2 * HEAP - STEP);
-        assert!(!pool.needs_refill(Kind::Card, HEAP));
+        assert!(!pool.needs_refill(Kind::Card, HEAP, true, false));
     }
 
     #[test]
@@ -1420,21 +1707,119 @@ mod card12_tests {
         let long_idle = Some(SPARE_IDLE + Duration::from_secs(5));
         let fresh = Some(Duration::from_secs(1));
 
-        // Switch OFF: exact old behavior (release after SPARE_IDLE or low RAM).
-        assert!(should_release_empty_spare(Kind::Card as usize, long_idle, false, false, false, true, true));
-        assert!(!should_release_empty_spare(Kind::Card as usize, fresh, false, false, false, true, true));
+        // Both switches OFF: exact old behavior (release after SPARE_IDLE or low RAM).
+        assert!(should_release_empty_spare(Kind::Card as usize, long_idle, false, false, false, false, true, true));
+        assert!(!should_release_empty_spare(Kind::Card as usize, fresh, false, false, false, false, true, true));
 
-        // Switch ON with ample headroom: keep 1 Card and 1 Upload spare past SPARE_IDLE.
-        assert!(!should_release_empty_spare(Kind::Card as usize, long_idle, false, true, false, true, true));
-        assert!(!should_release_empty_spare(Kind::Upload as usize, long_idle, false, true, false, true, true));
+        // ALLOC_OFF_FRAME ON with ample headroom: keep 1 Card and 1 Upload spare past SPARE_IDLE.
+        assert!(!should_release_empty_spare(Kind::Card as usize, long_idle, false, true, false, false, true, true));
+        assert!(!should_release_empty_spare(Kind::Upload as usize, long_idle, false, true, false, false, true, true));
         // Second empty spare is always released.
-        assert!(should_release_empty_spare(Kind::Card as usize, fresh, false, true, true, true, true));
-        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, false, true, true, true, true));
+        assert!(should_release_empty_spare(Kind::Card as usize, fresh, false, true, false, true, true, true));
+        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, false, true, false, true, true, true));
         // Tight VRAM or RAM immediately evicts the spare even before SPARE_IDLE.
-        assert!(should_release_empty_spare(Kind::Card as usize, fresh, false, true, false, false, true));
-        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, false, true, false, true, false));
-        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, true, true, false, true, true));
-        // Non-hot kinds keep old SPARE_IDLE rule.
-        assert!(should_release_empty_spare(Kind::ReadBack as usize, long_idle, false, true, false, true, true));
+        assert!(should_release_empty_spare(Kind::Card as usize, fresh, false, true, false, false, false, true));
+        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, false, true, false, false, true, false));
+        assert!(should_release_empty_spare(Kind::Upload as usize, fresh, true, true, false, false, true, true));
+        // Non-hot kinds keep old SPARE_IDLE rule when buf_commit_pool is off.
+        assert!(should_release_empty_spare(Kind::ReadBack as usize, long_idle, false, true, false, false, true, true));
+        assert!(should_release_empty_spare(Kind::Shared as usize, long_idle, false, true, false, false, true, true));
+        assert!(should_release_empty_spare(Kind::GpuUpload as usize, long_idle, false, true, false, false, true, true));
+    }
+
+    #[test]
+    fn buf_commit_pool_enables_card_shared_and_gpu_upload_refill_and_spares() {
+        let long_idle = Some(SPARE_IDLE + Duration::from_secs(5));
+        let fresh = Some(Duration::from_secs(1));
+        let pool = Pool::<u8> {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+            refill_in_flight: false,
+        };
+
+        // When only BUF_COMMIT_POOL is ON: Card, Shared, GpuUpload refill; Upload and ReadBack do not.
+        assert!(pool.needs_refill(Kind::Card, HEAP, false, true));
+        assert!(!pool.needs_refill(Kind::Upload, HEAP, false, true));
+        assert!(!pool.needs_refill(Kind::ReadBack, HEAP, false, true));
+        assert!(pool.needs_refill(Kind::Shared, HEAP, false, true));
+        assert!(pool.needs_refill(Kind::GpuUpload, GPU_UPLOAD_HEAP, false, true));
+
+        // GpuUpload accounts on the card side and uses bounded 64 / 32 MiB blocks.
+        assert_eq!(Kind::GpuUpload.place(), crate::hostmem::Place::Card);
+        assert_eq!(gpu_upload_heap_size_for_profile(4 << 20, false), GPU_UPLOAD_HEAP);
+        assert_eq!(gpu_upload_heap_size_for_profile(4 << 20, true), GPU_UPLOAD_HEAP_CARD12);
+        assert_eq!(gpu_upload_heap_size_for_profile(96 << 20, true), 96 << 20);
+
+        // BUF_COMMIT_POOL retains 1 spare each of Card, Shared, GpuUpload while headroom holds.
+        assert!(!should_release_empty_spare(Kind::Card as usize, long_idle, false, false, true, false, true, true));
+        assert!(!should_release_empty_spare(Kind::Shared as usize, long_idle, false, false, true, false, true, true));
+        assert!(!should_release_empty_spare(Kind::GpuUpload as usize, long_idle, false, false, true, false, true, true));
+        // Evicted immediately on pressure or second spare.
+        assert!(should_release_empty_spare(Kind::GpuUpload as usize, fresh, false, false, true, false, false, true));
+        assert!(should_release_empty_spare(Kind::Shared as usize, fresh, false, false, true, false, true, false));
+        assert!(should_release_empty_spare(Kind::Shared as usize, fresh, true, false, true, false, true, true));
+        assert!(should_release_empty_spare(Kind::GpuUpload as usize, fresh, false, false, true, true, true, true));
+    }
+
+    #[test]
+    fn request_fresh_slices_coalesced_tail_without_wasting_reused_prefix() {
+        let now = Instant::now();
+        let mut pool = Pool::<u8> {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+            refill_in_flight: false,
+        };
+        pool.install_empty(7, 3 * STEP, now);
+
+        // Allocate first slice [0, STEP) and free it: it coalesces with untouched [STEP, 3*STEP).
+        assert_eq!(pool.request(STEP, || now), Some(HeapRequest::Existing(7, 0, 0, true)));
+        pool.heaps[0].as_mut().unwrap().slots.give(0, STEP);
+        assert_eq!(pool.total_free_bytes(), 3 * STEP);
+
+        // request_fresh must cut from fresh_from (STEP), NOT 0, preserving [0, STEP) as reusable free space.
+        assert_eq!(pool.request_fresh(STEP, || now), Some(HeapRequest::Existing(7, 0, STEP, true)));
+        assert_eq!(pool.request_fresh(STEP, || now), Some(HeapRequest::Existing(7, 0, 2 * STEP, true)));
+        // Now only reused [0, STEP) remains: request_fresh returns None (does NOT force a heap grow).
+        assert_eq!(pool.total_free_bytes(), STEP);
+        assert_eq!(pool.request_fresh(STEP, || now), None);
+        // Normal request still reuses [0, STEP) cleanly.
+        assert_eq!(pool.request(STEP, || now), Some(HeapRequest::Existing(7, 0, 0, false)));
+        // With 0 free bytes left, request_fresh can begin a Grow.
+        assert_eq!(pool.request_fresh(STEP, || now), Some(HeapRequest::Grow(0)));
+    }
+
+    #[test]
+    fn take_empty_heaps_releases_only_fully_empty_heaps_and_respects_retired_pieces() {
+        let now = Instant::now();
+        let mut pool = Pool::<u8> {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+            refill_in_flight: false,
+        };
+        let empty_idx = pool.install_empty(1, 2 * STEP, now);
+        let live_idx = pool.install_empty(2, 2 * STEP, now);
+        let retiring_idx = pool.install_empty(3, 2 * STEP, now);
+
+        // Take a live slice from heap 2 and a retiring slice from heap 3.
+        pool.heaps[live_idx].as_mut().unwrap().slots.cut(0, 2 * STEP, STEP);
+        {
+            let slots = &mut pool.heaps[retiring_idx].as_mut().unwrap().slots;
+            slots.cut(0, 2 * STEP, STEP);
+            slots.retire(0, STEP, 10, 5);
+        }
+
+        // Before submission 10 finishes, only heap 1 is empty.
+        let got = pool.take_empty_heaps(true, 5);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].heap, 1);
+        assert!(pool.heaps[empty_idx].is_none());
+        assert!(pool.heaps[live_idx].is_some());
+        assert!(pool.heaps[retiring_idx].is_some());
+
+        // Once submission 10 finishes, heap 3's retired piece is reclaimed and it releases too.
+        let got2 = pool.take_empty_heaps(true, 10);
+        assert_eq!(got2.len(), 1);
+        assert_eq!(got2[0].heap, 3);
+        assert!(pool.heaps[live_idx].is_some());
     }
 }

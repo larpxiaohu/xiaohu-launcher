@@ -142,12 +142,13 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
 }
 
 /// Redirects the `call target` at `site` to a thunk that runs `before`,
-/// then `target`. Refuses (and changes nothing) unless the 5 bytes there
-/// are that call.
+/// then `target`, returning the thunk's address so another hook at `site`
+/// can verify and chain to it. Refuses (and changes nothing) unless the 5
+/// bytes there are that call.
 ///
 /// # Safety
 /// `site` is mapped title code that no thread runs yet.
-pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
+pub unsafe fn redirect_call_thunk(site: usize, target: usize, before: Before) -> Result<usize> {
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     if !is_call_to(found, site, target) {
@@ -157,7 +158,19 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
-    unsafe { write_code(site, &call) }
+    unsafe { write_code(site, &call)? };
+    Ok(thunk)
+}
+
+/// Redirects the `call target` at `site` to a thunk that runs `before`,
+/// then `target`. Refuses (and changes nothing) unless the 5 bytes there
+/// are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's promise.
+    unsafe { redirect_call_thunk(site, target, before) }.map(|_| ())
 }
 
 /// Turns the function entry at `entry`, whose first bytes must be

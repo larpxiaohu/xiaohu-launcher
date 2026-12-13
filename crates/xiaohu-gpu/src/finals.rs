@@ -774,6 +774,8 @@ pub(crate) enum Path {
 /// in order, for the caller to bring up to date as before, and what `copy`
 /// returned in all. `None` if no final range meets `[from, to)`: nothing
 /// was done.
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 pub(crate) fn refresh(
     held: &Held,
     from: usize,

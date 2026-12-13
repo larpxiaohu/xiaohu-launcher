@@ -446,6 +446,10 @@ mod tests {
                         push_fn(&mut other_patches, "global_tables.bind", f);
                     }
                 }
+                if let Some(bp) = h.boot_pool_guard {
+                    push_fn(&mut other_patches, "boot_pool_guard.pools_init", bp.pools_init);
+                    push_fn(&mut other_patches, "boot_pool_guard.overlay_flush", bp.overlay_flush);
+                }
                 if let Some(dt) = h.descriptor_tables {
                     for f in dt.fills {
                         push_fn(&mut other_patches, "descriptor_tables.fill", f);

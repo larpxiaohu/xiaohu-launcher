@@ -491,7 +491,7 @@ fn publish_with(this: This, value: u64, observed: Option<u64>, direct: bool) {
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(crate::queue::Releaser::Fence);
     S_OK
 }
 

@@ -65,12 +65,12 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x3e42541],
         cause: "the game folder has no data\\ttdb\\graphics\\ttdb_graphics.ttpf (34,411,776 bytes), so the title's lookup in the graphics texture database fails as it enters the world",
-        what_helps: "restore that file from a complete game package, and check that game-dir.txt names the complete game folder",
+        what_helps: "restore that file from a complete game package, and check that game_dir.txt names the complete game folder",
     },
     KnownEnd {
         rvas: &[0x247af2d],
         cause: "the title's check of its UI render-target pool, after `resolution` was set to an output size this build has no pool for",
-        what_helps: "delete the `resolution` line from data\\7952987A\\settings.ini, or pick one of the sizes F10 lists under Picture, Resolution",
+        what_helps: "delete the `resolution` line from data\\7952987A\\settings.ini, or pick one of the sizes F1 lists under Picture, Resolution",
     },
     KnownEnd {
         rvas: &[0x2473e88],
@@ -80,12 +80,12 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2219650],
         cause: "when rdx and rdi are 0x882000: the Series S profile has no room for native 1920x1080 DLAA (`upscaler_mode = native`)",
-        what_helps: "set `upscaler_mode` to `quality` or `performance` in data\\7952987A\\settings.ini, or start with series-x.cmd",
+        what_helps: "set `upscaler_mode` to `quality` or `performance` in data\\7952987A\\settings.ini, or pick Mode 1 (Series X) in Xiaohu-Launcher.cmd",
     },
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
         cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe is not in the folder of the .rpf files",
-        what_helps: "keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
+        what_helps: "keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then pick the game folder again in Xiaohu-Launcher.cmd",
     },
     KnownEnd {
         rvas: &[0x1ce6e13, 0x29defb1],
@@ -100,7 +100,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2279daa],
         cause: "the title's own streaming deadlock check: it was paused for a scripted prestream while its stream pool was full, which happens when the pool's budget is far below what the title is sized for (6 GB and 8 GB cards, or a low `stream_budget`)",
-        what_helps: "set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
+        what_helps: "set `stream_budget = default` in settings.ini (never below the automatic value); on 6 GB and 8 GB cards pick Mode 3 or Mode 7 (Series S) in Xiaohu-Launcher.cmd and lower Texture Detail in F1 instead",
     },
     KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
@@ -204,5 +204,18 @@ mod tests {
             known, documented,
             "an address is in KNOWN_ENDS or in docs/troubleshooting-and-crashes.md (section 3) but not in both"
         );
+    }
+
+    #[test]
+    fn known_end_advice_only_names_shipped_files() {
+        for end in KNOWN_ENDS {
+            for stale in ["series-x.cmd", "series-s.cmd", "configure.cmd", "options.ini", "game-dir.txt"] {
+                assert!(
+                    !end.what_helps.contains(stale),
+                    "stale file reference {stale:?} in what_helps: {}",
+                    end.what_helps
+                );
+            }
+        }
     }
 }

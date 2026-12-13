@@ -15,7 +15,7 @@
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -47,6 +47,8 @@ const EASE_SECONDS: f32 = 0.15;
 
 /// The horizontal degrees chosen for each view, `f32` bits; 0 the title's.
 static CHOSEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Address of the `callhook` thunk installed at [`VIEWPORT_CALL_SITE`], or 0.
+static VIEWPORT_THUNK: AtomicUsize = AtomicUsize::new(0);
 
 fn slot(view: FovView) -> usize {
     match view {
@@ -167,6 +169,26 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     }
 }
 
+/// The thunk installed at `0x04a2_4896` by [`install`], or 0 if not hooked.
+pub fn viewport_hook_thunk() -> usize {
+    VIEWPORT_THUNK.load(Ordering::Acquire)
+}
+
+/// The vertical field of view that [`making_viewport`] would currently
+/// produce for `fov`, without advancing the easing timer. Used when the
+/// opt-in editor title camera chains in front of this hook so its native
+/// pose check matches the widened viewport CBV.
+pub fn peek_widened(fov: f32) -> f32 {
+    if CHOSEN.iter().all(|choice| choice.load(Ordering::Acquire) == 0) {
+        return fov;
+    }
+    let mut eased = EASED.get();
+    let view = current_view(eased.view);
+    let wanted = view.map_or(1.0, |v| factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire))));
+    let factor = eased.step(view, wanted, 0.0);
+    widened(fov, factor)
+}
+
 /// Redirects the call that makes the main viewport, if the image is build
 /// 1.0.2.1 (`blake3_hex`).
 ///
@@ -178,8 +200,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
-    match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
-        Ok(()) => {
+    match unsafe { callhook::redirect_call_thunk(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
+        Ok(thunk) => {
+            VIEWPORT_THUNK.store(thunk, Ordering::Release);
             // SAFETY: the caller's image, of the build checked above.
             unsafe { vehicle::enable_telemetry(blake3_hex, base) };
             tracing::info!("field of view: hook installed (F10, the four FOV rows)");
@@ -246,5 +269,12 @@ mod tests {
         assert_eq!(view_of(true, Seat::AircraftPilot), FovView::FirstVehicle);
         let slots = [FovView::ThirdOnFoot, FovView::ThirdVehicle, FovView::FirstOnFoot, FovView::FirstVehicle].map(slot);
         assert_eq!(slots, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn peek_widened_leaves_default_fov_unchanged_without_mutating_eased_state() {
+        assert_eq!(viewport_hook_thunk(), 0);
+        assert_eq!(peek_widened(49.55), 49.55);
+        assert!(EASED.get().at.is_none());
     }
 }

@@ -493,12 +493,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -1032,7 +1039,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_defer_discards(None).0
+    }
+
+    fn finish_with_defer_discards(mut self, defer_override: Option<bool>) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1379,8 +1390,15 @@ impl Shader {
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        if kind == 0 && super::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
+        // Tests can exercise both discard policies without changing process-wide switches.
+        let defer = defer_override.unwrap_or_else(super::defer_pixel_discards);
+        let moved = if kind == 0 && defer {
+            self.m.unify_pixel_discards()
+        } else {
+            0
+        };
+        if moved != 0 {
+            xiaohu_tracy::message!("XIAOHU_DEFER_DISCARDS moved {} discard calls", moved);
         }
         self.m.single_latches();
         let bitcode = self.m.write();
@@ -1458,7 +1476,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), moved)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1642,6 +1660,32 @@ mod tests {
         });
         assert!(ops.iter().any(|o| o.contains("0x500b")), "expected coherent UAV bit 0x4000 in {ops:?}");
         assert!(!ops.iter().any(|o| o.contains("0x400b")), "SRV must not get coherent bit in {ops:?}");
+    }
+
+    #[test]
+    fn translation_finalization_defers_discard_for_multi_return_pixel_shader() {
+        fn shader() -> Shader {
+            let mut shader = Shader::new(true);
+            let discard = shader.m.new_block();
+            let normal = shader.m.new_block();
+            let condition = shader.m.undef(shader.t.i1);
+            shader
+                .m
+                .terminate(shader.entry, Term::CondBr(condition, discard, normal));
+            let kill = shader.m.bool(true);
+            shader.op(discard, "discard", Attr::NoUnwind, shader.t.void, 82, &[kill]);
+            shader.m.terminate(discard, Term::Ret);
+            shader.m.terminate(normal, Term::Ret);
+            shader
+        }
+
+        let (off, off_moved) = shader().finish_with_defer_discards(Some(false));
+        let (again, _) = shader().finish_with_defer_discards(Some(false));
+        let (on, on_moved) = shader().finish_with_defer_discards(Some(true));
+        assert_eq!(off_moved, 0);
+        assert_eq!(off, again, "disabled output changed");
+        assert_eq!(on_moved, 1);
+        assert_ne!(off, on, "discard did not change DXIL");
     }
 }
 

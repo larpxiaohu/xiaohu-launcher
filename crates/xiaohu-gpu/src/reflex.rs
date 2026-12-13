@@ -479,10 +479,12 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::hitch_more::title_thread(crate::hitch_more::Role::Update);
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
         let _zone = xiaohu_tracy::zone!("Reflex: the driver's sleep before the game tick");
+        let _hitch = crate::hitch::Kind::ReflexSleep.enter();
         let before = Instant::now();
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
@@ -531,6 +533,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::hitch_more::title_thread(crate::hitch_more::Role::Render);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

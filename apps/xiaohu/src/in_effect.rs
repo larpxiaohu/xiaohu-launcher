@@ -516,6 +516,8 @@ pub fn format_block(i: &InEffectInput) -> Vec<String> {
 fn scale_label(scale: f64) -> &'static str {
     if scale >= 0.95 {
         "native/DLAA"
+    } else if scale >= 0.74 {
+        "ultra quality"
     } else if scale >= 0.63 {
         "quality"
     } else if scale >= 0.54 {
@@ -524,6 +526,19 @@ fn scale_label(scale: f64) -> &'static str {
         "performance"
     } else {
         "ultra performance"
+    }
+}
+
+fn upscaler_quality_summary(console: Console, up_mode_val: &str, scale: f64) -> String {
+    let native_requested = up_mode_val.eq_ignore_ascii_case("native")
+        || up_mode_val.eq_ignore_ascii_case("dlaa")
+        || up_mode_val.parse::<f64>().ok().is_some_and(|v| v > 0.99);
+    if console == Console::SeriesS && native_requested && scale < 0.99 {
+        "quality (native clamped on Series S; Series X allows native)".to_owned()
+    } else if up_mode_val != "default" {
+        up_mode_val.to_owned()
+    } else {
+        scale_label(scale).to_owned()
     }
 }
 
@@ -627,11 +642,7 @@ pub fn log_startup(
                 _ => "auto",
             }
         };
-        let quality = if up_mode_val != "default" {
-            up_mode_val.clone()
-        } else {
-            scale_label(scale).to_owned()
-        };
+        let quality = upscaler_quality_summary(console, &up_mode_val, scale);
         if kind == "FSR" || kind == "XeSS" {
             format!("{kind} {quality}")
         } else {
@@ -809,6 +820,8 @@ pub fn log_startup(
         Some((tier, _)) => {
             let src = if hardware.is_some_and(|h| h.card_8gb_forced) {
                 "forced by profile (--card-8gb)"
+            } else if xiaohu_gpu::dxgi::simulated_vram_mb().is_some() {
+                "simulated (SIMULATE_VRAM_MB)"
             } else if xiaohu_gpu::dxgi::vram_budget_override_mb().is_some() {
                 "environment (VRAM_BUDGET_MB)"
             } else {
@@ -839,6 +852,10 @@ pub fn log_startup(
     };
     let card_budget = if let Some(mb) = card_budget.or_else(xiaohu_gpu::cardmem::asked_budget_mb) {
         format!("{mb} MB (CLI --card-budget)")
+    } else if let Some(sim_mb) = xiaohu_gpu::dxgi::simulated_vram_mb() {
+        let cap_mb = xiaohu_gpu::dxgi::simulated_dxgi_budget_mb_for(sim_mb);
+        let eff_mb = xiaohu_gpu::dxgi_budget_mb().map_or(cap_mb, |b| b.min(cap_mb));
+        format!("{eff_mb} MB (simulated {sim_mb} MiB)")
     } else if let Some(mb) = xiaohu_gpu::dxgi::vram_budget_override_mb() {
         format!("{mb} MB (environment)")
     } else if let Some(mb) = xiaohu_gpu::dxgi_budget_mb() {
@@ -1259,6 +1276,26 @@ mod tests {
                 "settings.ini"
             ),
             "varied asked (settings.ini); in_effect=game (title bytes differ)"
+        );
+    }
+
+    #[test]
+    fn scale_label_and_series_s_native_clamp_summary_cover_new_modes() {
+        assert_eq!(scale_label(1.0), "native/DLAA");
+        assert_eq!(scale_label(0.77), "ultra quality");
+        assert_eq!(scale_label(2.0 / 3.0), "quality");
+        assert_eq!(scale_label(0.58), "balanced");
+        assert_eq!(scale_label(0.5), "performance");
+        assert_eq!(scale_label(1.0 / 3.0), "ultra performance");
+
+        let clamped = upscaler_quality_summary(Console::SeriesS, "native", 2.0 / 3.0);
+        assert!(clamped.contains("quality") && clamped.contains("Series X"), "{clamped}");
+        let clamped_num = upscaler_quality_summary(Console::SeriesS, "1.0", 2.0 / 3.0);
+        assert!(clamped_num.contains("quality") && clamped_num.contains("Series X"), "{clamped_num}");
+        assert_eq!(upscaler_quality_summary(Console::SeriesX, "native", 1.0), "native");
+        assert_eq!(
+            upscaler_quality_summary(Console::SeriesS, "ultra quality", 0.77),
+            "ultra quality"
         );
     }
 }

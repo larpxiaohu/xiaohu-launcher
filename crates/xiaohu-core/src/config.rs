@@ -171,6 +171,27 @@ fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
 
+/// A non-negative decimal integer, saturating at `u128::MAX`: a positive
+/// value past the width is still an enormous value (callers cap it to
+/// their own bound), not malformed input. Malformed (empty, negative,
+/// non-digit) reads as `None`, so the caller falls back to its default.
+/// Surrounding whitespace and one leading `+` go, as elsewhere.
+pub fn parse_saturating_u128(raw: &str) -> Option<u128> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u128::from(b - b'0'));
+    }
+    Some(acc)
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -624,6 +645,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_HW_RT_DEFAULT", "XIAOHU_HW_RT_DEFAULT"),
         ("VICTORY_HW_RT_FORCE_RTX50", "XIAOHU_HW_RT_FORCE_RTX50"),
         ("VICTORY_CARD_BUDGET", "XIAOHU_CARD_BUDGET"),
+        ("VICTORY_SIMULATE_VRAM_MB", "XIAOHU_SIMULATE_VRAM_MB"),
         ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
         ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
         ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
@@ -690,6 +712,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_STREAM_BUDGET", "XIAOHU_STREAM_BUDGET"),
         ("VICTORY_RT_COUNTERS", "XIAOHU_RT_COUNTERS"),
         ("VICTORY_WEATHER", "XIAOHU_WEATHER"),
+        ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
+        ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
+        ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
     ];
     for &(src, dst) in DIRECT_ALIASES {
         if explicit_tearing_env
@@ -712,6 +737,7 @@ pub fn resolve_settings_updates(
     // 2. Upscaler & DLSS (`VICTORY_PC_FSR`, `VICTORY_DLSS`, `VICTORY_MENU_DLSS`, `VICTORY_DLSS_MODE`).
     let dlss_scale_for = |raw: &str| -> Option<&'static str> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "ultraquality" | "ultra_quality" | "ultra quality" | "ultra-quality" => Some("0.77"),
             "quality" => Some("0.6667"),
             "balanced" => Some("0.58"),
             "performance" => Some("0.5"),
@@ -1244,6 +1270,25 @@ mod tests {
         assert_eq!(u_fsr.get("XIAOHU_UPSCALER").map(String::as_str), Some("fsr"));
         assert_eq!(u_fsr.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.3333"));
 
+        for alias in ["ultraquality", "ultra_quality", "ultra quality", "ultra-quality", "Ultra-Quality"] {
+            let dlss_uq = parse_settings_file(&format!("VICTORY_MENU_DLSS={alias}\n"));
+            let u_dlss_uq = resolve_settings_updates(&empty, &dlss_uq);
+            assert_eq!(u_dlss_uq.get("XIAOHU_UPSCALER").map(String::as_str), Some("dlss"), "{alias}");
+            assert_eq!(u_dlss_uq.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.77"), "{alias}");
+
+            let fsr_uq = parse_settings_file(&format!("VICTORY_PC_FSR=1\nVICTORY_DLSS_MODE={alias}\n"));
+            let u_fsr_uq = resolve_settings_updates(&empty, &fsr_uq);
+            assert_eq!(u_fsr_uq.get("XIAOHU_UPSCALER").map(String::as_str), Some("fsr"), "{alias}");
+            assert_eq!(u_fsr_uq.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.77"), "{alias}");
+        }
+
+        for alias in ["dlaa", "native", "DLAA"] {
+            let dlss_nat = parse_settings_file(&format!("VICTORY_MENU_DLSS={alias}\n"));
+            let u_dlss_nat = resolve_settings_updates(&empty, &dlss_nat);
+            assert_eq!(u_dlss_nat.get("XIAOHU_UPSCALER").map(String::as_str), Some("dlss"), "{alias}");
+            assert_eq!(u_dlss_nat.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("1.0"), "{alias}");
+        }
+
         let reflex_on = parse_settings_file("VICTORY_REFLEX=on\nVICTORY_REFLEX_BOOST=1\n");
         let u_reflex = resolve_settings_updates(&empty, &reflex_on);
         assert_eq!(u_reflex.get("XIAOHU_REFLEX").map(String::as_str), Some("on"));
@@ -1402,6 +1447,26 @@ mod pipeline_dir_tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn saturating_decimal_parse_saturates_and_rejects_malformed() {
+        assert_eq!(parse_saturating_u128("0"), Some(0));
+        assert_eq!(parse_saturating_u128("  +42 "), Some(42));
+        assert_eq!(parse_saturating_u128("18446744073709551615"), Some(u64::MAX as u128));
+        // Past the width is still enormous, never a fallback.
+        assert_eq!(parse_saturating_u128("18446744073709551616"), Some(18446744073709551616));
+        assert_eq!(
+            parse_saturating_u128("340282366920938463463374607431768211455"),
+            Some(u128::MAX)
+        );
+        assert_eq!(
+            parse_saturating_u128("340282366920938463463374607431768211456"),
+            Some(u128::MAX)
+        );
+        for bad in ["", " ", "+", "-1", "1.5", "12x", "x12"] {
+            assert_eq!(parse_saturating_u128(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1749,5 +1814,49 @@ mod pipeline_dir_tests {
         let updates = resolve_settings_updates(&explicit, &entries);
         assert_eq!(updates.get("XIAOHU_CONTROLS"), None);
         assert_eq!(updates.get("XIAOHU_HW_RT"), None);
+    }
+
+    #[test]
+    fn victory_dred_after_hang_aliases_to_xiaohu() {
+        let entries = parse_settings_file("VICTORY_DRED_AFTER_HANG=0\n");
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(
+            updates.get("XIAOHU_DRED_AFTER_HANG").map(String::as_str),
+            Some("0")
+        );
+
+        let explicit = BTreeMap::from([("XIAOHU_DRED_AFTER_HANG".to_owned(), "1".to_owned())]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_DRED_AFTER_HANG"), None);
+    }
+
+    #[test]
+    fn victory_indirect_cpu_gate_aliases_to_xiaohu() {
+        let entries = parse_settings_file("VICTORY_INDIRECT_CPU_GATE=0\n");
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(
+            updates.get("XIAOHU_INDIRECT_CPU_GATE").map(String::as_str),
+            Some("0")
+        );
+
+        let explicit = BTreeMap::from([("XIAOHU_INDIRECT_CPU_GATE".to_owned(), "1".to_owned())]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_INDIRECT_CPU_GATE"), None);
+    }
+
+    #[test]
+    fn victory_indirect_batch_clamp_aliases_to_xiaohu() {
+        let entries = parse_settings_file("VICTORY_INDIRECT_BATCH_CLAMP=0\n");
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(
+            updates
+                .get("XIAOHU_INDIRECT_BATCH_CLAMP")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let explicit = BTreeMap::from([("XIAOHU_INDIRECT_BATCH_CLAMP".to_owned(), "1".to_owned())]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_INDIRECT_BATCH_CLAMP"), None);
     }
 }

@@ -3,17 +3,26 @@
 use std::cell::Cell;
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use crate::slowtrace::Total;
 
+const DEFAULT_THRESHOLD_MS: u64 = 33;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static THRESHOLD_MS: AtomicU64 = AtomicU64::new(DEFAULT_THRESHOLD_MS);
 
 #[inline]
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+fn parse_threshold_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1, 10_000))
+        .unwrap_or(DEFAULT_THRESHOLD_MS)
 }
 
 thread_local! {
@@ -48,20 +57,28 @@ pub(crate) enum AllocKind {
     HeapGrow,
     BufPlace,
     TexObj,
-    BufCommit,
+    BufCommitShared,
+    BufCommitCardMap,
+    BufCommitUav,
+    BufCommitOwned,
 }
 
-const ALLOC_KINDS: usize = AllocKind::BufCommit as usize + 1;
+const ALLOC_KINDS: usize = AllocKind::BufCommitOwned as usize + 1;
 pub(crate) fn init() {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    ENABLED.store(
-        crate::perf_flags::env_bool_default_off(
-            &FLAG,
-            "XIAOHU_HITCH_EXPLAIN",
-            "explain title frames over 50 ms",
-        ),
-        Ordering::Relaxed,
+    let on = crate::perf_flags::env_bool_default_off(
+        &FLAG,
+        "XIAOHU_HITCH_EXPLAIN",
+        "explain title frames over 33 ms",
     );
+    ENABLED.store(on, Ordering::Relaxed);
+    if on {
+        let raw = std::env::var("XIAOHU_HITCH_EXPLAIN_MS").ok();
+        let ms = parse_threshold_ms(raw.as_deref());
+        THRESHOLD_MS.store(ms, Ordering::Relaxed);
+        tracing::info!(threshold_ms = ms, "hitch explainer: cutoff threshold (XIAOHU_HITCH_EXPLAIN_MS)");
+        crate::hitch_more::init();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,9 +92,13 @@ pub(crate) enum Kind {
     Present,
     FenceWait,
     RelayWait,
+    Submit,
+    ReflexSleep,
+    CmdAlloc,
+    Audio,
 }
 
-const KINDS: usize = Kind::RelayWait as usize + 1;
+const KINDS: usize = Kind::Audio as usize + 1;
 
 #[derive(Clone, Copy)]
 pub enum FileReadSource {
@@ -182,7 +203,7 @@ impl Window {
         }
     }
 
-    fn finish(&mut self, now: Instant) -> Option<Sample> {
+    fn finish(&mut self, now: Instant, threshold: Duration) -> Option<Sample> {
         let elapsed = self.since.replace(now).map(|last| now - last);
         let us = self.totals.each_mut().map(|total| {
             total.advance(now);
@@ -207,7 +228,7 @@ impl Window {
             std::mem::take(&mut total.ns) / 1000
         });
         elapsed
-            .filter(|dt| *dt > Duration::from_millis(50))
+            .filter(|dt| *dt > threshold)
             .map(|elapsed| Sample {
                 elapsed,
                 us,
@@ -348,16 +369,25 @@ pub fn fence_wait() -> impl Sized {
     Kind::FenceWait.enter()
 }
 
+/// Keep the returned guard across a host WASAPI / spatial audio endpoint or stream call.
+#[inline]
+#[must_use]
+pub fn audio() -> impl Sized {
+    Kind::Audio.enter()
+}
+
 pub(crate) fn present(frame: u64) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let now = Instant::now();
+    let threshold = Duration::from_millis(THRESHOLD_MS.load(Ordering::Relaxed));
     let sample = {
         let mut window = WINDOW.lock().unwrap();
-        window.finish(now)
+        window.finish(now, threshold)
     };
     let detail = crate::pipeline::hitch_detail::finish(now);
+    let hitch_len = sample.as_ref().map(|s| s.elapsed);
     if let Some(Sample {
         elapsed,
         us: [
@@ -370,8 +400,21 @@ pub(crate) fn present(frame: u64) {
             dxgi_present_us,
             fence_wait_us,
             relay_wait_us,
+            submit_us,
+            reflex_us,
+            cmd_alloc_us,
+            audio_us,
         ],
-        alloc_us: [tex_us, heap_grow_us, buf_place_us, tex_obj_us, buf_commit_us],
+        alloc_us: [
+            tex_us,
+            heap_grow_us,
+            buf_place_us,
+            tex_obj_us,
+            buf_shared_us,
+            buf_cardmap_us,
+            buf_uav_us,
+            buf_owned_us,
+        ],
         alloc_lanes: [fg_us, bg_us],
         file_source_us: [readfile_us, fread_us, dstorage_us, store_us],
         file_calls: [readfile_n, fread_n, dstorage_n, store_n],
@@ -388,6 +431,10 @@ pub(crate) fn present(frame: u64) {
         ],
     }) = sample
     {
+        let buf_commit_us = buf_shared_us
+            .saturating_add(buf_cardmap_us)
+            .saturating_add(buf_uav_us)
+            .saturating_add(buf_owned_us);
         tracing::info!(
             frame,
             frame_us = elapsed.as_micros() as u64,
@@ -400,6 +447,10 @@ pub(crate) fn present(frame: u64) {
             dxgi_present_us,
             fence_wait_us,
             relay_wait_us,
+            submit_us,
+            reflex_us,
+            cmd_alloc_us,
+            audio_us,
             "hitch explainer: title present interval, overlapping host thread-microseconds"
         );
         if allocation_us > 0 {
@@ -412,6 +463,10 @@ pub(crate) fn present(frame: u64) {
                 buf_place_us,
                 tex_obj_us,
                 buf_commit_us,
+                buf_shared_us,
+                buf_cardmap_us,
+                buf_uav_us,
+                buf_owned_us,
                 "hitch explainer alloc: allocation_us breakdown by lane and site"
             );
         }
@@ -466,6 +521,7 @@ pub(crate) fn present(frame: u64) {
             );
         }
     }
+    crate::hitch_more::present(frame, now, hitch_len);
 }
 
 #[cfg(test)]
@@ -476,32 +532,44 @@ mod tests {
     fn time_between_file_calls_is_excluded() {
         let mut window = Window::new();
         let start = Instant::now();
-        assert!(window.finish(start).is_none());
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
         let file = Kind::FileRead as usize;
         for (ms, active) in [(5, 1), (10, 0), (70, 1), (72, 0)] {
             window.totals[file].advance(start + Duration::from_millis(ms));
             window.totals[file].active = active;
         }
-        let sample = window.finish(start + Duration::from_millis(100)).unwrap();
+        let sample = window.finish(start + Duration::from_millis(100), cutoff).unwrap();
         assert_eq!(sample.us[file], 7_000);
     }
 
     #[test]
-    fn hitch_window_splits_open_calls_and_excludes_exactly_50_ms() {
+    fn hitch_window_splits_open_calls_and_excludes_exact_cutoff() {
         let mut window = Window::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
         let file = Kind::FileRead as usize;
-        assert!(window.finish(start).is_none());
-        window.totals[file].advance(at(40));
+        assert!(window.finish(start, cutoff).is_none());
+        window.totals[file].advance(at(23));
         window.totals[file].active = 2;
-        assert!(window.finish(at(50)).is_none());
-        window.totals[file].advance(at(60));
+        assert!(window.finish(at(33), cutoff).is_none());
+        window.totals[file].advance(at(43));
         window.totals[file].active = 1;
-        let sample = window.finish(at(101)).unwrap();
-        assert_eq!(sample.elapsed, Duration::from_millis(51));
-        assert_eq!(sample.us[file], 61_000);
+        let sample = window.finish(at(67), cutoff).unwrap();
+        assert_eq!(sample.elapsed, Duration::from_millis(34));
+        assert_eq!(sample.us[file], 44_000);
         assert_eq!(sample.us[Kind::HeapPass as usize], 0);
+    }
+
+    #[test]
+    fn threshold_defaults_to_33_ms_and_clamps_override() {
+        assert_eq!(parse_threshold_ms(None), 33);
+        assert_eq!(parse_threshold_ms(Some("")), 33);
+        assert_eq!(parse_threshold_ms(Some("bogus")), 33);
+        assert_eq!(parse_threshold_ms(Some("0")), 1);
+        assert_eq!(parse_threshold_ms(Some(" 50 ")), 50);
+        assert_eq!(parse_threshold_ms(Some("99999")), 10_000);
     }
 
     #[test]
@@ -509,7 +577,8 @@ mod tests {
         let mut window = Window::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(window.finish(start).is_none());
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
         let rf = FileReadSource::ReadFile as usize;
         let ds = FileReadSource::Dstorage as usize;
         window.file_sources[rf].advance(at(10));
@@ -525,7 +594,7 @@ mod tests {
         window.file_sources[ds].advance(at(40));
         window.file_sources[ds].active = 0;
 
-        let sample = window.finish(at(60)).unwrap();
+        let sample = window.finish(at(60), cutoff).unwrap();
         assert_eq!(sample.file_source_us[rf], 15_000);
         assert_eq!(sample.file_calls[rf], 1);
         assert_eq!(sample.file_source_us[ds], 20_000);
@@ -535,7 +604,7 @@ mod tests {
         assert_eq!(sample.file_max_us, 15_000);
 
         // Next window starts clean.
-        let next = window.finish(at(120)).unwrap();
+        let next = window.finish(at(120), cutoff).unwrap();
         assert_eq!(next.file_source_us, [0; FILE_READ_SOURCES]);
         assert_eq!(next.file_calls, [0; FILE_READ_SOURCES]);
         assert_eq!(next.file_max_us, 0);
@@ -546,7 +615,8 @@ mod tests {
         let mut window = Window::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(window.finish(start).is_none());
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
         let alloc_idx = Kind::Allocation as usize;
         let tex_idx = AllocKind::TexHeap as usize;
         let heap_idx = AllocKind::HeapGrow as usize;
@@ -578,7 +648,7 @@ mod tests {
         window.alloc_lanes[1].advance(at(50));
         window.alloc_lanes[1].active = 0;
 
-        let sample = window.finish(at(60)).unwrap();
+        let sample = window.finish(at(60), cutoff).unwrap();
         assert_eq!(sample.us[alloc_idx], 55_000);
         assert_eq!(sample.alloc_us[tex_idx], 25_000);
         assert_eq!(sample.alloc_us[heap_idx], 30_000);
@@ -606,7 +676,8 @@ mod tests {
         let mut window = Window::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(window.finish(start).is_none());
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
 
         assert!(PagingSub::Commit.counts_in_paging_api());
         assert!(PagingSub::Decommit.counts_in_paging_api());
@@ -635,7 +706,7 @@ mod tests {
         window.paging_subs[budget].advance(at(35));
         window.paging_subs[budget].active = 0;
 
-        let sample = window.finish(at(60)).unwrap();
+        let sample = window.finish(at(60), cutoff).unwrap();
         assert_eq!(sample.us[paging], 12_000);
         assert_eq!(sample.paging_us[decommit], 12_000);
         assert_eq!(sample.paging_us[budget], 5_000);
@@ -646,7 +717,8 @@ mod tests {
         let mut window = Window::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(window.finish(start).is_none());
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
         let fence = Kind::FenceWait as usize;
         let relay = Kind::RelayWait as usize;
         window.totals[fence].advance(at(10));
@@ -657,8 +729,57 @@ mod tests {
         window.totals[relay].active = 0;
         window.totals[fence].advance(at(55));
         window.totals[fence].active = 0;
-        let sample = window.finish(at(60)).unwrap();
+        let sample = window.finish(at(60), cutoff).unwrap();
         assert_eq!(sample.us[fence], 45_000);
         assert_eq!(sample.us[relay], 15_000);
+    }
+
+    #[test]
+    fn hitch_window_tracks_submit_reflex_cmdalloc_audio_and_bufcommit_subsites() {
+        let mut window = Window::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
+
+        for (kind, t0, t1) in [
+            (Kind::Submit, 0, 12),
+            (Kind::ReflexSleep, 5, 11),
+            (Kind::CmdAlloc, 12, 16),
+            (Kind::Audio, 16, 26),
+        ] {
+            let idx = kind as usize;
+            window.totals[idx].advance(at(t0));
+            window.totals[idx].active = 1;
+            window.totals[idx].advance(at(t1));
+            window.totals[idx].active = 0;
+        }
+        for (alloc, t0, t1) in [
+            (AllocKind::BufCommitShared, 0, 4),
+            (AllocKind::BufCommitCardMap, 4, 9),
+            (AllocKind::BufCommitUav, 9, 15),
+            (AllocKind::BufCommitOwned, 15, 22),
+        ] {
+            let idx = alloc as usize;
+            window.alloc_totals[idx].advance(at(t0));
+            window.alloc_totals[idx].active = 1;
+            window.alloc_totals[idx].advance(at(t1));
+            window.alloc_totals[idx].active = 0;
+        }
+
+        let sample = window.finish(at(35), cutoff).unwrap();
+        assert_eq!(sample.us[Kind::Submit as usize], 12_000);
+        assert_eq!(sample.us[Kind::ReflexSleep as usize], 6_000);
+        assert_eq!(sample.us[Kind::CmdAlloc as usize], 4_000);
+        assert_eq!(sample.us[Kind::Audio as usize], 10_000);
+        assert_eq!(sample.alloc_us[AllocKind::BufCommitShared as usize], 4_000);
+        assert_eq!(sample.alloc_us[AllocKind::BufCommitCardMap as usize], 5_000);
+        assert_eq!(sample.alloc_us[AllocKind::BufCommitUav as usize], 6_000);
+        assert_eq!(sample.alloc_us[AllocKind::BufCommitOwned as usize], 7_000);
+
+        let next = window.finish(at(70), cutoff).unwrap();
+        assert_eq!(next.us[Kind::Submit as usize], 0);
+        assert_eq!(next.us[Kind::Audio as usize], 0);
+        assert_eq!(next.alloc_us[AllocKind::BufCommitUav as usize], 0);
     }
 }

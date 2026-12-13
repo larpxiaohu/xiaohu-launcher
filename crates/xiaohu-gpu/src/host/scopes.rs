@@ -11,6 +11,16 @@ impl Scopes {
         self.named.clear();
     }
 
+    /// Forces a new `ExecuteCommandLists` call at `at` and clears tracked
+    /// per-scope uses so a mid-submission alias-pool discard-init list never
+    /// shares an execution scope with earlier lists in the submission.
+    pub(super) fn cut(&mut self, at: usize) {
+        if at > 0 && self.cuts.last().copied() != Some(at) {
+            self.cuts.push(at);
+        }
+        self.named.clear();
+    }
+
     pub(super) fn title(
         &mut self,
         first: usize,
@@ -169,6 +179,29 @@ mod tests {
                     Execute(vec!["value write", "prelude", "discard"]),
                     Execute(vec!["readback"]),
                     Signal(41)
+                ],
+                vec![],
+                41,
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_cut_separates_mid_submission_init_list_from_prior_readers() {
+        use Event::*;
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false; 2])]);
+        scopes.cut(1);
+        scopes.cut(2);
+        scopes.title(2, [(2, [true, false])]);
+        assert_eq!(
+            submit(&scopes, &["read_A", "discard_B", "use_B"], &[]),
+            (
+                vec![
+                    Execute(vec!["read_A"]),
+                    Execute(vec!["discard_B"]),
+                    Execute(vec!["use_B"]),
+                    Signal(41),
                 ],
                 vec![],
                 41,

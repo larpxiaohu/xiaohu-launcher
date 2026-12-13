@@ -210,3 +210,180 @@ fn partial_wave_allocation_is_dense_for_any_wave_layout() {
         }
     }
 }
+
+/// VOP1 `op vdst, src0` (`src0`: 0..105 an SGPR, 256.. a VGPR).
+const fn permlane_vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | vdst << 17 | op << 9 | src0
+}
+
+/// VOP3 `op vdst, src0, src1, src2`.
+const fn permlane_vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+    [0xD400_0000 | op << 16 | vdst, src0 | src1 << 9 | src2 << 18]
+}
+
+/// MUBUF `buffer_store_dword v<vdata>, off, s[srsrc:srsrc+3], 0`.
+const fn permlane_buffer_store_dword(vdata: u32, srsrc: u32) -> [u32; 2] {
+    [
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | (srsrc >> 2 & 0x1F) << 16 | vdata << 8,
+    ]
+}
+
+/// The DXIL operations (`dx.op.*`) a translation calls.
+fn permlane_dxil_ops(dxil: &[u8]) -> Vec<String> {
+    let start = dxil
+        .windows(4)
+        .position(|w| w == b"BC\xc0\xde")
+        .expect("BC magic in DXIL");
+    let bc = &dxil[start + 4..];
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> u64 {
+            let mut v = 0u64;
+            for i in 0..n {
+                let byte = self.data[self.pos / 8];
+                let bit = (byte >> (self.pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            v
+        }
+        fn vbr(&mut self, width: usize) -> u64 {
+            let mask = (1u64 << (width - 1)) - 1;
+            let mut v = 0u64;
+            let mut shift = 0;
+            loop {
+                let chunk = self.read(width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.pos % 32;
+            if rem != 0 {
+                self.pos += 32 - rem;
+            }
+        }
+    }
+    let mut b = Bits { data: bc, pos: 0 };
+    let mut stack: Vec<(u64, usize)> = Vec::new();
+    let mut names = Vec::new();
+    while b.pos + 2 <= bc.len() * 8 {
+        let width = stack.last().map_or(2, |s| s.1);
+        let abbrev = b.read(width);
+        match abbrev {
+            0 => {
+                b.align32();
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            1 => {
+                let id = b.vbr(8);
+                let new_width = b.vbr(4) as usize;
+                b.align32();
+                let _len_words = b.read(32);
+                stack.push((id, new_width));
+            }
+            3 => {
+                let code = b.vbr(6);
+                let n = b.vbr(6) as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(b.vbr(6));
+                }
+                if stack.last().map(|s| s.0) == Some(14) && code == 1 && ops.len() > 1 {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    if s.starts_with("dx.op.") {
+                        names.push(s);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The wave size range `PSV0` declares (its info block, offsets 16 and 20): the wave size the
+/// shader requires of the host's waves, or 0 and the maximum where it requires none. Unlike the
+/// debug assert in the cross-lane lowering, a release build keeps this.
+fn wave_size_range(dxil: &[u8]) -> (u32, u32) {
+    let psv = Container::parse(dxil)
+        .expect("the translation emits a DXBC container")
+        .part(FourCC::PSV0)
+        .expect("the container declares its pipeline state")
+        .data;
+    (
+        u32::from_le_bytes(psv[20..24].try_into().expect("PSV0 holds the minimum")),
+        u32::from_le_bytes(psv[24..28].try_into().expect("PSV0 holds the maximum")),
+    )
+}
+
+/// Translates a wave64 64-thread compute body on a host of 32-lane or 64-lane waves.
+fn translate_wave64_on(body: &[u32], host_wave32: bool) -> Result<HostShader, ShaderError> {
+    let mut full = body.to_vec();
+    full.extend_from_slice(&permlane_buffer_store_dword(1, 8));
+    let native = native_of(&full, true, 64);
+    let bytes = container::build(&[]);
+    let container = Container::parse(&bytes).unwrap();
+    let program = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+    let result = translate_built(&container, &native, &program);
+    lower::TEST_HOST_WAVE32.set(was);
+    result
+}
+
+/// The permlane-only body: a move, the two permlane instructions, and the move of the result.
+/// Nothing else in it touches lanes: no DPP row, no `v_readlane_b32`, no mask read as a number.
+fn permlane_only() -> Vec<u32> {
+    let mut body = vec![permlane_vop1(0x01, 6, 256)]; // v_mov_b32 v6, v0
+    body.extend_from_slice(&permlane_vop3(0x377, 7, 256 + 6, 128, 128)); // v_permlane16_b32 v7, v6, 0, 0
+    body.extend_from_slice(&permlane_vop3(0x378, 8, 256 + 7, 128, 128)); // v_permlanex16_b32 v8, v7, 0, 0
+    body.push(permlane_vop1(0x01, 1, 256 + 8)); // v_mov_b32 v1, v8
+    body
+}
+
+/// The two permlane instructions read lanes of their own 32-lane half, and nothing else in the
+/// body touches lanes, so the classification of `v_permlane16_b32` / `v_permlanex16_b32` alone
+/// decides the wave size: on a host of 32-lane waves the wave64 program runs as waves of 32,
+/// each host wave one half of a console wave, reading the lane index.
+#[test]
+fn a_permlane_only_wave64_program_translates_on_a_host_of_32_lane_waves() {
+    let shader = translate_wave64_on(&permlane_only(), true).expect("the permlane-only program");
+    let names = permlane_dxil_ops(&shader.dxil);
+    assert!(
+        names.iter().any(|o| o.starts_with("dx.op.waveGetLaneIndex")),
+        "{names:?}"
+    );
+    assert_eq!(
+        wave_size_range(&shader.dxil),
+        (32, 32),
+        "the wave size the container declares"
+    );
+}
+
+/// The same program where the host's waves have 64 lanes: it runs as the console wrote it, and
+/// the classification makes it declare the wave size of 64.
+#[test]
+fn a_permlane_only_wave64_program_translates_on_a_host_of_64_lane_waves() {
+    let shader = translate_wave64_on(&permlane_only(), false).expect("the permlane-only program");
+    let names = permlane_dxil_ops(&shader.dxil);
+    assert!(
+        names.iter().any(|o| o.starts_with("dx.op.waveGetLaneIndex")),
+        "{names:?}"
+    );
+    assert_eq!(
+        wave_size_range(&shader.dxil),
+        (64, 64),
+        "the wave size the container declares"
+    );
+}

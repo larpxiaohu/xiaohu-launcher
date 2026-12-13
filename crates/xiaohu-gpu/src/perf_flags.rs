@@ -184,6 +184,219 @@ pub fn init_pipeline_ahead() {
 pub fn pipeline_ahead() -> bool {
     PIPELINE_AHEAD.get().copied().unwrap_or(false)
 }
+
+/// Minimum reported DXGI dedicated VRAM in MiB (`7 GiB`) for enabling strict
+/// alias-pool sharing by default.
+///
+/// Covers real 8 GB+ GPUs whose DXGI `DedicatedVideoMemory` reports slightly
+/// below `8,192 MiB` after WDDM reservation (e.g. ~7,899–8,016 MiB on NVIDIA
+/// 8 GB cards, ~8,151 MiB on AMD 8 GB cards), while keeping <= 6 GB GPUs
+/// (at most `6,144 MiB`) and unknown/UMA adapters on the previous any-page
+/// overlap until tested.
+pub const ALIAS_SHARE_STRICT_MIN_VRAM_MB: u64 = 7_168;
+
+/// Reason the effective `XIAOHU_ALIAS_SHARE_STRICT` setting was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasShareStrictReason {
+    /// Explicitly forced on or off via `XIAOHU_ALIAS_SHARE_STRICT` / `VICTORY_ALIAS_SHARE_STRICT`.
+    EnvOverride,
+    /// Automatically enabled because the host card has >= 8 GB dedicated VRAM.
+    CardVramAtLeast8Gb,
+    /// Automatically kept off because the host card has <= 6 GB dedicated VRAM.
+    CardVramUnder8Gb,
+    /// Automatically kept off because the host card's dedicated VRAM size is unknown.
+    CardVramUnknown,
+}
+
+impl AliasShareStrictReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env override",
+            Self::CardVramAtLeast8Gb => "default on (>= 8 GB dedicated VRAM)",
+            Self::CardVramUnder8Gb => "default off (<= 6 GB dedicated VRAM)",
+            Self::CardVramUnknown => "default off (dedicated VRAM unknown)",
+        }
+    }
+}
+
+/// Pure decision table for `XIAOHU_ALIAS_SHARE_STRICT`:
+/// - `Some(false)` (`=0`/`off`/`false`/`no`) turns strict sharing off everywhere.
+/// - `Some(true)` (`=1`/`on`/`true`/`yes`) forces strict sharing on everywhere.
+/// - `None` (unset / blank / `auto`) enables strict sharing on cards with
+///   >= 8 GB dedicated VRAM (`>= ALIAS_SHARE_STRICT_MIN_VRAM_MB`) and keeps the
+///   3.2.4 any-shared-page behaviour at <= 6 GB or when VRAM is unknown.
+pub const fn decide_alias_share_strict(
+    env_override: Option<bool>,
+    dedicated_vram_mb: Option<u64>,
+) -> (bool, AliasShareStrictReason) {
+    match env_override {
+        Some(on) => (on, AliasShareStrictReason::EnvOverride),
+        None => match dedicated_vram_mb {
+            Some(mb) if mb >= ALIAS_SHARE_STRICT_MIN_VRAM_MB => {
+                (true, AliasShareStrictReason::CardVramAtLeast8Gb)
+            }
+            Some(mb) if mb > 0 => (false, AliasShareStrictReason::CardVramUnder8Gb),
+            _ => (false, AliasShareStrictReason::CardVramUnknown),
+        },
+    }
+}
+
+/// Parses `XIAOHU_ALIAS_SHARE_STRICT` (or legacy `VICTORY_ALIAS_SHARE_STRICT`).
+///
+/// A non-empty primary value takes precedence over the legacy alias. Recognises
+/// `1`/`true`/`on`/`yes` (`Some(true)`), `0`/`false`/`off`/`no` (`Some(false)`),
+/// and `auto` (`None`, without warning). Unset, blank, or unrecognised values
+/// return `None` (with a warning on unrecognised words) so the automatic VRAM
+/// rule applies.
+fn parse_alias_share_strict_override(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Option<bool> {
+    let non_empty = |v: &&std::ffi::OsStr| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let (name, value) = if let Some(v) = primary.filter(non_empty) {
+        ("XIAOHU_ALIAS_SHARE_STRICT", v)
+    } else if let Some(v) = alias.filter(non_empty) {
+        ("VICTORY_ALIAS_SHARE_STRICT", v)
+    } else {
+        return None;
+    };
+    match xiaohu_core::switch::word_in(
+        name,
+        Some(value),
+        &["1", "true", "on", "yes", "0", "false", "off", "no", "auto"],
+    ) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn read_alias_share_strict_override() -> Option<bool> {
+    parse_alias_share_strict_override(
+        std::env::var_os("XIAOHU_ALIAS_SHARE_STRICT").as_deref(),
+        std::env::var_os("VICTORY_ALIAS_SHARE_STRICT").as_deref(),
+    )
+}
+
+static ALIAS_SHARE_STRICT_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+static ALIAS_SHARE_STRICT: OnceLock<bool> = OnceLock::new();
+
+/// Read and latch `XIAOHU_ALIAS_SHARE_STRICT` (alias `VICTORY_ALIAS_SHARE_STRICT`)
+/// on the startup thread so worker threads never touch the process environment.
+///
+/// The final effective decision (and its once-only info log with the card size)
+/// is latched in [`resolve_alias_share_strict`] once the D3D12 host adapter is
+/// created.
+pub fn init_alias_share_strict() {
+    let _ = ALIAS_SHARE_STRICT_OVERRIDE.get_or_init(read_alias_share_strict_override);
+}
+
+/// Latch and log (once, with the card's dedicated VRAM size) the effective
+/// `XIAOHU_ALIAS_SHARE_STRICT` decision for this run.
+///
+/// Default ON for cards with >= 8 GB dedicated VRAM (`>= 7,168 MiB` reported by
+/// DXGI, preventing partial-page clobbering that caused car reflection flicker),
+/// default OFF at <= 6 GB or unknown VRAM until tested; `=0` turns it off
+/// everywhere, `=1` forces it on everywhere.
+pub fn resolve_alias_share_strict(dedicated_vram_mb: Option<u64>) -> bool {
+    *ALIAS_SHARE_STRICT.get_or_init(|| {
+        let env_override = *ALIAS_SHARE_STRICT_OVERRIDE.get_or_init(read_alias_share_strict_override);
+        let (on, reason) = decide_alias_share_strict(env_override, dedicated_vram_mb);
+        tracing::info!(
+            on,
+            reason = reason.as_str(),
+            card_vram_mb = dedicated_vram_mb.unwrap_or(0),
+            min_vram_mb = ALIAS_SHARE_STRICT_MIN_VRAM_MB,
+            "perf: strict alias-pool sharing (all pages of smaller member) (XIAOHU_ALIAS_SHARE_STRICT)"
+        );
+        on
+    })
+}
+
+#[inline]
+pub fn alias_share_strict() -> bool {
+    if let Some(&on) = ALIAS_SHARE_STRICT.get() {
+        return on;
+    }
+    ALIAS_SHARE_STRICT_OVERRIDE
+        .get()
+        .copied()
+        .flatten()
+        .unwrap_or(false)
+}
+
+static ALIAS_SHARE_BY_NEED: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_SHARE_BY_NEED` (alias `VICTORY_ALIAS_SHARE_BY_NEED`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, on a discrete NVIDIA card on native Windows whose budget is
+/// at or above the card rule's line and under 16 GiB (in practice a 16 GB
+/// card), a placement of the alias pool whose members would take over a
+/// quarter of the budget with memory of their own each shares host memory
+/// anyway, always under the strict all-pages rule (as
+/// `XIAOHU_ALIAS_SHARE_STRICT=1`, whatever that switch says). An explicit
+/// `XIAOHU_ALIAS_SHARE` decides first.
+pub fn init_alias_share_by_need() {
+    env_bool_default_off_with_alias(
+        &ALIAS_SHARE_BY_NEED,
+        "XIAOHU_ALIAS_SHARE_BY_NEED",
+        "VICTORY_ALIAS_SHARE_BY_NEED",
+        "alias-pool sharing by need on larger NVIDIA cards (strict all-pages rule)",
+    );
+}
+
+#[inline]
+pub fn alias_share_by_need() -> bool {
+    ALIAS_SHARE_BY_NEED.get().copied().unwrap_or(false)
+}
+
+static ALIAS_INIT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_INIT` (alias `VICTORY_ALIAS_INIT`) on the startup
+/// thread (default OFF).
+///
+/// When enabled and `XIAOHU_ALIAS_SHARE` is active, each texture placed in an
+/// alias-pool heap is discard-initialised (`UNDEFINED` -> initial layout with
+/// `DISCARD`) ahead of its first use, ordered without clobbering overlapping
+/// live pool members and synchronised across graphics/compute queues.
+pub fn init_alias_init() {
+    env_bool_default_off_with_alias(
+        &ALIAS_INIT,
+        "XIAOHU_ALIAS_INIT",
+        "VICTORY_ALIAS_INIT",
+        "discard-initialise placed alias-pool textures before first use",
+    );
+}
+
+#[inline]
+pub fn alias_init() -> bool {
+    ALIAS_INIT.get().copied().unwrap_or(false)
+}
+
+static LAZY_DEPTH_TWINS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_LAZY_DEPTH_TWINS` (alias `VICTORY_LAZY_DEPTH_TWINS`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, depth-stencil textures created with `ALLOW_UNORDERED_ACCESS`
+/// defer allocating their colour/depth-plane UAV twin resources until first
+/// actual UAV view creation, legacy UAV barrier, or transition into
+/// `LAYOUT_UNORDERED_ACCESS`, instead of allocating them eagerly alongside
+/// every host depth texture.
+pub fn init_lazy_depth_twins() {
+    env_bool_default_off_with_alias(
+        &LAZY_DEPTH_TWINS,
+        "XIAOHU_LAZY_DEPTH_TWINS",
+        "VICTORY_LAZY_DEPTH_TWINS",
+        "lazy depth-buffer UAV twin allocation",
+    );
+}
+
+#[inline]
+pub fn lazy_depth_twins() -> bool {
+    LAZY_DEPTH_TWINS.get().copied().unwrap_or(false)
+}
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
 mod startup_test;
@@ -244,7 +457,7 @@ fn block_layout_compare_startup_thread() {
 
 #[test]
 fn async_paging_startup_thread() {
-    startup_test::check("XIAOHU_ASYNC_PAGING", init_async_paging, async_paging);
+    startup_test::check_default_on("XIAOHU_ASYNC_PAGING", init_async_paging, async_paging);
 }
 #[test]
 fn fence_wake_direct_startup_thread() {
@@ -257,6 +470,249 @@ fn fence_wake_direct_startup_thread() {
 #[test]
 fn pipeline_ahead_startup_thread() {
     startup_test::check("XIAOHU_PIPELINE_AHEAD", init_pipeline_ahead, pipeline_ahead);
+}
+#[test]
+fn alias_share_strict_decision_table() {
+    use AliasShareStrictReason as R;
+
+    // Auto (env unset): off for unknown/zero/<=6 GB, on for >=8 GB (real DXGI sizes >= 7,168 MiB).
+    assert_eq!(decide_alias_share_strict(None, None), (false, R::CardVramUnknown));
+    assert_eq!(decide_alias_share_strict(None, Some(0)), (false, R::CardVramUnknown));
+    assert_eq!(decide_alias_share_strict(None, Some(512)), (false, R::CardVramUnder8Gb));
+    assert_eq!(decide_alias_share_strict(None, Some(4_096)), (false, R::CardVramUnder8Gb));
+    assert_eq!(decide_alias_share_strict(None, Some(5_980)), (false, R::CardVramUnder8Gb));
+    assert_eq!(decide_alias_share_strict(None, Some(6_144)), (false, R::CardVramUnder8Gb));
+    assert_eq!(
+        decide_alias_share_strict(None, Some(ALIAS_SHARE_STRICT_MIN_VRAM_MB - 1)),
+        (false, R::CardVramUnder8Gb),
+    );
+    assert_eq!(
+        decide_alias_share_strict(None, Some(ALIAS_SHARE_STRICT_MIN_VRAM_MB)),
+        (true, R::CardVramAtLeast8Gb),
+    );
+    // Real 8 GB cards (NVIDIA ~7,899-8,016 MiB, AMD ~8,151 MiB, exact 8,192 MiB) and larger cards.
+    for mb in [7_899, 7_968, 8_016, 8_151, 8_192, 10_067, 10_240, 12_010, 12_288, 16_384, 24_576] {
+        assert_eq!(
+            decide_alias_share_strict(None, Some(mb)),
+            (true, R::CardVramAtLeast8Gb),
+            "expected strict ON by default for {mb} MiB card"
+        );
+    }
+
+    // Explicit =0 turns strict off everywhere (including 8 GB / 12 GB / 24 GB cards).
+    for vram in [None, Some(0), Some(6_144), Some(7_899), Some(8_192), Some(12_010), Some(24_576)] {
+        assert_eq!(
+            decide_alias_share_strict(Some(false), vram),
+            (false, R::EnvOverride),
+            "expected =0 to force off for {vram:?}"
+        );
+    }
+
+    // Explicit =1 forces strict on everywhere (including <= 6 GB and unknown VRAM).
+    for vram in [None, Some(0), Some(4_096), Some(5_980), Some(6_144), Some(7_899), Some(12_010)] {
+        assert_eq!(
+            decide_alias_share_strict(Some(true), vram),
+            (true, R::EnvOverride),
+            "expected =1 to force on for {vram:?}"
+        );
+    }
+}
+
+#[test]
+fn alias_share_strict_env_parser() {
+    use std::ffi::OsStr;
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_alias_share_strict_override(p.map(OsStr::new), a.map(OsStr::new))
+    };
+
+    assert_eq!(parse(None, None), None);
+    assert_eq!(parse(Some(""), Some("")), None);
+    assert_eq!(parse(Some("   "), Some("auto")), None);
+
+    for on in ["1", "on", "ON", "true", " yes ", " 1 "] {
+        assert_eq!(parse(Some(on), None), Some(true), "primary {on:?}");
+        assert_eq!(parse(None, Some(on)), Some(true), "alias {on:?}");
+    }
+    for off in ["0", "off", "OFF", "false", " no ", " 0 "] {
+        assert_eq!(parse(Some(off), None), Some(false), "primary {off:?}");
+        assert_eq!(parse(None, Some(off)), Some(false), "alias {off:?}");
+    }
+    for auto in ["auto", " AUTO ", "unknown_word"] {
+        assert_eq!(parse(Some(auto), None), None, "primary {auto:?}");
+    }
+
+    // Non-empty primary wins over legacy alias (including explicit off or auto).
+    assert_eq!(parse(Some("0"), Some("1")), Some(false));
+    assert_eq!(parse(Some("1"), Some("0")), Some(true));
+    assert_eq!(parse(Some("auto"), Some("1")), None);
+    assert_eq!(parse(Some("invalid"), Some("1")), None);
+    // Blank primary falls through to legacy alias.
+    assert_eq!(parse(Some("   "), Some("0")), Some(false));
+    assert_eq!(parse(Some(""), Some("1")), Some(true));
+}
+
+#[test]
+fn alias_share_strict_startup_thread() {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    const CHILD: &str = "XIAOHU_TEST_STRICT_CHILD";
+    const VRAM: &str = "XIAOHU_TEST_STRICT_VRAM";
+    const EXPECT: &str = "XIAOHU_TEST_STRICT_EXPECT";
+
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let test = current.name().unwrap();
+        let cases: &[(Option<&str>, Option<&str>, Option<u64>, bool)] = &[
+            (None, None, Some(12_010), true),
+            (None, None, Some(7_899), true),
+            (None, None, Some(6_144), false),
+            (None, None, None, false),
+            (Some("0"), None, Some(12_010), false),
+            (Some("1"), None, Some(6_144), true),
+            (None, Some("0"), Some(12_010), false),
+            (Some("0"), Some("1"), Some(12_010), false),
+        ];
+        for &(primary, alias, vram, expect) in cases {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_ALIAS_SHARE_STRICT")
+                .env_remove("VICTORY_ALIAS_SHARE_STRICT")
+                .env_remove(VRAM);
+            if let Some(v) = primary {
+                child.env("XIAOHU_ALIAS_SHARE_STRICT", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_ALIAS_SHARE_STRICT", v);
+            }
+            if let Some(mb) = vram {
+                child.env(VRAM, mb.to_string());
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "child failed for primary={primary:?} alias={alias:?} vram={vram:?} expect={expect}"
+            );
+        }
+        return;
+    }
+
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    let vram = std::env::var(VRAM).ok().and_then(|v| v.parse::<u64>().ok());
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cap_bytes = bytes.clone();
+    let cap_writes = writes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || {
+            cap_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Capture(cap_bytes.clone())
+        })
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    // Before init/resolve: worker sees false and emits nothing.
+    assert!(!std::thread::spawn(alias_share_strict).join().unwrap());
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Startup thread latches env; resolve latches decision with card size and logs once.
+    init_alias_share_strict();
+    assert_eq!(resolve_alias_share_strict(vram), expect);
+    assert_eq!(std::thread::spawn(alias_share_strict).join().unwrap(), expect);
+
+    // A second resolve with a different card size is a no-op and does not log again.
+    let other_vram = if vram.unwrap_or(0) >= ALIAS_SHARE_STRICT_MIN_VRAM_MB {
+        Some(4_096)
+    } else {
+        Some(16_384)
+    };
+    assert_eq!(resolve_alias_share_strict(other_vram), expect);
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("XIAOHU_ALIAS_SHARE_STRICT"), "missing switch name in log: {logged}");
+    assert!(
+        logged.contains(&format!("card_vram_mb={}", vram.unwrap_or(0))),
+        "missing card size in log: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("on={expect}")),
+        "missing decision in log: {logged}"
+    );
+}
+#[test]
+fn alias_share_by_need_startup_thread() {
+    startup_test::check(
+        "XIAOHU_ALIAS_SHARE_BY_NEED",
+        init_alias_share_by_need,
+        alias_share_by_need,
+    );
+}
+#[test]
+fn alias_init_startup_thread() {
+    startup_test::check("XIAOHU_ALIAS_INIT", init_alias_init, alias_init);
+}
+#[test]
+fn lazy_depth_twins_startup_thread() {
+    startup_test::check(
+        "XIAOHU_LAZY_DEPTH_TWINS",
+        init_lazy_depth_twins,
+        lazy_depth_twins,
+    );
+}
+#[test]
+fn lazy_depth_twins_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_LAZY_DEPTH_TWINS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_LAZY_DEPTH_TWINS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_LAZY_DEPTH_TWINS")
+                .env_remove("VICTORY_LAZY_DEPTH_TWINS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_LAZY_DEPTH_TWINS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_LAZY_DEPTH_TWINS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(lazy_depth_twins).join().unwrap());
+    init_lazy_depth_twins();
+    assert_eq!(std::thread::spawn(lazy_depth_twins).join().unwrap(), expect);
 }
 /// Where a tri-state CPU fast-path switch got its effective value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +996,20 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str
     })
 }
 
+#[inline]
+pub(crate) fn env_bool_default_off_with_alias(
+    cell: &OnceLock<bool>,
+    primary: &str,
+    alias: &str,
+    label: &str,
+) -> bool {
+    *cell.get_or_init(|| {
+        let on = opt_in_with_alias(primary, alias);
+        tracing::info!(on, "perf: {label} ({primary})");
+        on
+    })
+}
+
 /// Request worker placement by role on Intel hybrid hosts.
 pub fn hybrid_workers_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -633,6 +1103,71 @@ pub(crate) fn opt_dedup_fixed_state() -> bool {
         "XIAOHU_OPT_DEDUP_FIXED_STATE",
         "deduplicate redundant fixed-function state calls",
     )
+}
+
+/// `XIAOHU_OPT_RECORD_PRIORITY` (alias `VICTORY_OPT_RECORD_PRIORITY`, opt-in,
+/// unlike the flags above): 1 (`1` or `on`) raises the title's recording
+/// threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s `recording_priority`);
+/// 2 (`ab`) switches that at every frame-rate line, for a measurement in one
+/// run; 0 (unset or anything else) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let value = std::env::var_os("XIAOHU_OPT_RECORD_PRIORITY")
+                .or_else(|| std::env::var_os("VICTORY_OPT_RECORD_PRIORITY"));
+            let mode = record_priority_mode(value.as_deref());
+            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (XIAOHU_OPT_RECORD_PRIORITY)");
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// The mode a value of `XIAOHU_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`xiaohu_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`]. Compiled where it is used: Windows builds
+/// read it; tests anywhere exercise the parser (off Windows no reader calls
+/// it, so a non-Windows build without tests would leave it dead).
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match xiaohu_core::switch::word_in(
+        "XIAOHU_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
+        _ => 0,
+    }
 }
 
 #[inline]
@@ -1771,6 +2306,7 @@ pub(crate) fn stage_reap_weighted() -> bool {
 /// and allocating two `Vec`s per submission landing).
 /// Pure waste removal with identical GPU output; default ON.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn bury_inplace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool_alias(
@@ -2554,6 +3090,18 @@ pub fn alloc_off_frame() -> bool {
     )
 }
 
+/// Pool committed buffer allocations (`Host::shared_buffer`, `Host::card_mapped_buffer_as`,
+/// `Host::uav_buffer`, `shadow::card_for`, and recording-thread copy bounces) in
+/// background-refilled D3D12 heaps (`XIAOHU_BUF_COMMIT_POOL`, default off).
+pub fn buf_commit_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_BUF_COMMIT_POOL",
+        "pool committed buffer allocations off the frame path",
+    )
+}
+
 /// Allocate the private streaming read buffer before locking the shared mip registry
 /// (`XIAOHU_MIP_READ_ALLOC_AHEAD`, default on; `0` turns it off).
 pub(crate) fn mip_read_alloc_ahead() -> bool {
@@ -2567,6 +3115,7 @@ pub(crate) fn log_warm_switches() {
     ONCE.call_once(|| {
         loaded_tex_ahead();
         alloc_off_frame();
+        buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(
@@ -2660,6 +3209,25 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
         }
     }
 

@@ -402,6 +402,8 @@ pub(super) fn try_write_one(address: usize, len: usize, event: Event) -> bool {
 /// disjoint): writes every eligible range into this thread's `ThreadLane` under
 /// one `lane.state` lock and one shared `COPY_SEQ` stamp. Returns `true` if the
 /// entire batch was handled, `false` to fall back to `FEED`.
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 pub(super) fn try_write_batch(ranges: &[(usize, usize)], event: Event) -> bool {
     if ranges.is_empty() || !enabled() {
         return false;
@@ -442,6 +444,8 @@ pub(super) fn try_write_batch(ranges: &[(usize, usize)], event: Event) -> bool {
         .unwrap_or(false)
 }
 
+// Out of line on purpose: see the note on inlining at `[profile.release]` in Cargo.toml.
+#[inline(never)]
 fn write_into_lane(
     lane: &ThreadLane,
     heap_start: usize,
@@ -523,6 +527,7 @@ fn write_into_lane(
     }
     g.event_counts[2 * event as usize] += 1;
     g.event_counts[2 * event as usize + 1] += len_u64;
+    super::QUEUED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
     if !lane.dirty.swap(true, Ordering::AcqRel) {
         ANY_LANE_DIRTY.fetch_add(1, Ordering::Release);
     }
@@ -610,6 +615,7 @@ fn write_batch_into_lane(
         });
         g.event_counts[2 * event as usize] += 1;
         g.event_counts[2 * event as usize + 1] += len_u64;
+        super::QUEUED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
     }
     if let Some(c) = g.chunk.as_mut() {
         c.used = used;

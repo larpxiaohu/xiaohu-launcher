@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
@@ -466,7 +466,180 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("did not finish suspending in time");
     });
+    // Hard watchdog: even if `then` or cleanup blocks on a lock held by a
+    // wedged thread, the process terminates once SUSPEND_DEADLINE + END_DEADLINE
+    // has elapsed — UNLESS an XGameSave commit is in flight, in which case we
+    // wait for the save commit to finish and grant post-save cleanup grace so a
+    // live save is never cut off mid-write.
+    std::thread::spawn(|| {
+        xiaohu_tracy::thread_name("xiaohu: end deadline");
+        let started = Instant::now();
+        run_exit_watchdog_with(
+            SUSPEND_DEADLINE + END_DEADLINE,
+            CLEANUP_DEADLINE,
+            || started.elapsed(),
+            std::thread::sleep,
+            super::xgamesave::in_flight_saves,
+            super::xgamesave::wait_for_in_flight_saves,
+            super::xgamesave::try_lock_saves_for_exit,
+            |decision, elapsed| match decision {
+                WatchdogDecision::WaitGrace => {
+                    tracing::debug!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "title: exit watchdog decision=wait-grace"
+                    );
+                }
+                WatchdogDecision::DeferSaveInFlight { in_flight } => {
+                    tracing::warn!(
+                        in_flight,
+                        seconds = elapsed.as_secs(),
+                        "title: exit watchdog decision=defer (XGameSave commit in flight; waiting for save to finish)"
+                    );
+                    xiaohu_core::logging::flush_on_termination();
+                }
+                WatchdogDecision::SaveFinished => {
+                    tracing::info!(
+                        seconds = elapsed.as_secs(),
+                        "title: exit watchdog decision=save-finished (granting post-save cleanup grace)"
+                    );
+                    xiaohu_core::logging::flush_on_termination();
+                }
+                WatchdogDecision::Terminate => {
+                    tracing::warn!(
+                        seconds = elapsed.as_secs(),
+                        "title: exit watchdog decision=terminate (no XGameSave commit in flight)"
+                    );
+                    xiaohu_core::logging::flush_on_termination();
+                }
+            },
+            |_elapsed, _exit_saves_guard| {
+                // SAFETY: ends this process while `_exit_saves_guard` holds `SAVES`
+                // with `in_flight_saves() == 0` verified after flushing logs above.
+                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            },
+        );
+    });
 }
+
+/// Decision made by the hard exit watchdog on each evaluation step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogDecision {
+    /// Still inside the grace window; sleep until the deadline.
+    WaitGrace,
+    /// At least one `XGameSave` commit is currently in flight; NEVER terminate.
+    /// Wait for the save commit(s) to finish before re-evaluating.
+    DeferSaveInFlight { in_flight: usize },
+    /// An in-flight save commit just completed; grant post-save cleanup grace.
+    SaveFinished,
+    /// Grace window elapsed and no `XGameSave` commit is in flight; terminate now.
+    Terminate,
+}
+
+fn evaluate_watchdog(
+    elapsed: Duration,
+    deadline: Duration,
+    in_flight_saves: usize,
+) -> WatchdogDecision {
+    if in_flight_saves > 0 {
+        WatchdogDecision::DeferSaveInFlight {
+            in_flight: in_flight_saves,
+        }
+    } else if elapsed < deadline {
+        WatchdogDecision::WaitGrace
+    } else {
+        WatchdogDecision::Terminate
+    }
+}
+
+/// Runs the exit watchdog decision loop using injectable clock, sleep,
+/// in-flight-save query, save-wait, exit-lock, decision logger, and terminate
+/// hooks so unit tests can verify every branch (including TOCTOU races) without
+/// real sleeps or `TerminateProcess`.
+#[allow(clippy::too_many_arguments)]
+fn run_exit_watchdog_with<Now, Sleep, InFlight, WaitSaves, TryLockExit, OnDecision, OnTerminate, ExitGuard>(
+    initial_deadline: Duration,
+    post_save_grace: Duration,
+    mut now: Now,
+    mut sleep: Sleep,
+    mut in_flight: InFlight,
+    mut wait_saves: WaitSaves,
+    mut try_lock_exit: TryLockExit,
+    mut on_decision: OnDecision,
+    mut on_terminate: OnTerminate,
+) where
+    Now: FnMut() -> Duration,
+    Sleep: FnMut(Duration),
+    InFlight: FnMut() -> usize,
+    WaitSaves: FnMut(),
+    TryLockExit: FnMut() -> Result<ExitGuard, usize>,
+    OnDecision: FnMut(WatchdogDecision, Duration),
+    OnTerminate: FnMut(Duration, ExitGuard),
+{
+    let mut deadline = initial_deadline;
+    loop {
+        let elapsed = now();
+        let active = in_flight();
+        let decision = evaluate_watchdog(elapsed, deadline, active);
+        match decision {
+            WatchdogDecision::WaitGrace => {
+                on_decision(decision, elapsed);
+                sleep(deadline.saturating_sub(elapsed));
+            }
+            WatchdogDecision::DeferSaveInFlight { .. } => {
+                on_decision(decision, elapsed);
+                wait_saves();
+                let after = now();
+                on_decision(WatchdogDecision::SaveFinished, after);
+                deadline = after.saturating_add(post_save_grace);
+            }
+            WatchdogDecision::Terminate => {
+                // Atomically lock `SAVES` and verify `in_flight_saves() == 0`
+                // before logging/flushing or terminating so a save commit that
+                // started concurrently is never interrupted.
+                let exit_guard = match try_lock_exit() {
+                    Ok(guard) => guard,
+                    Err(active) => {
+                        let deferred = WatchdogDecision::DeferSaveInFlight {
+                            in_flight: active.max(1),
+                        };
+                        on_decision(deferred, now());
+                        wait_saves();
+                        let after = now();
+                        on_decision(WatchdogDecision::SaveFinished, after);
+                        deadline = after.saturating_add(post_save_grace);
+                        continue;
+                    }
+                };
+                on_decision(WatchdogDecision::Terminate, elapsed);
+                // Re-check atomically right after log/flush while holding
+                // `exit_guard`: if a save thread entered `SaveCommitGuard` in
+                // between (blocked on `SAVES`), drop `exit_guard` so it can
+                // finish committing instead of being terminated.
+                let last_check = in_flight();
+                if last_check > 0 {
+                    drop(exit_guard);
+                    let deferred = WatchdogDecision::DeferSaveInFlight {
+                        in_flight: last_check,
+                    };
+                    on_decision(deferred, now());
+                    wait_saves();
+                    let after = now();
+                    on_decision(WatchdogDecision::SaveFinished, after);
+                    deadline = after.saturating_add(post_save_grace);
+                    continue;
+                }
+                on_terminate(elapsed, exit_guard);
+                return;
+            }
+            WatchdogDecision::SaveFinished => unreachable!("only emitted after wait_saves"),
+        }
+    }
+}
+
+/// How long [`end`]'s cleanup may take, and how long after [`SUSPEND_DEADLINE`]
+/// the hard process-exit watchdog waits before forcing termination.
+const CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
+const END_DEADLINE: Duration = Duration::from_secs(14);
 
 /// Set in the environment of a relaunched `xiaohu`: an inherited handle
 /// of the process it replaces.
@@ -532,15 +705,86 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Runs exit cleanup `steps` sequentially on a dedicated thread for at most
+/// `deadline`. Returns `Ok(())` when every step finishes in time, or
+/// `Err(step)` naming the step still executing when `deadline` expired.
+fn run_bounded_cleanup(
+    deadline: Duration,
+    steps: Vec<(&'static str, Box<dyn FnOnce() + Send>)>,
+) -> Result<(), &'static str> {
+    let first = steps.first().map_or("idle", |(name, _)| *name);
+    let current = std::sync::Arc::new(Mutex::new(first));
+    let at = current.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        xiaohu_tracy::thread_name("xiaohu: end cleanup");
+        for (label, work) in steps {
+            *at.lock().unwrap_or_else(|e| e.into_inner()) = label;
+            work();
+        }
+        let _ = done_tx.send(());
+    });
+    match done_rx.recv_timeout(deadline) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(*current.lock().unwrap_or_else(|e| e.into_inner())),
+    }
+}
+
+fn wait_for_saves_before_exit(phase: &'static str) {
+    let active = super::xgamesave::in_flight_saves();
+    if active > 0 {
+        tracing::warn!(
+            phase,
+            in_flight = active,
+            "title: exit decision=wait-save (waiting for in-flight XGameSave commit)"
+        );
+        xiaohu_core::logging::flush_on_termination();
+        super::xgamesave::wait_for_in_flight_saves();
+        tracing::info!(
+            phase,
+            "title: exit decision=save-finished (XGameSave commit completed)"
+        );
+        xiaohu_core::logging::flush_on_termination();
+    }
+}
+
 fn end() {
-    crate::achievements::finish();
-    crate::playtime::checkpoint();
-    // Release any active DualSense adaptive triggers and stop pad rumble before terminating.
-    super::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
-    xiaohu_gpu::pipeline::save_pipeline_cache();
-    xiaohu_core::logging::flush_on_termination();
-    // SAFETY: ends this process, as the console ends a suspended title.
+    // Always wait for any in-flight XGameSave commit before starting exit cleanup.
+    wait_for_saves_before_exit("before cleanup");
+    let steps: Vec<(&'static str, Box<dyn FnOnce() + Send>)> = vec![
+        ("saving achievements", Box::new(crate::achievements::finish)),
+        ("saving playtime", Box::new(crate::playtime::checkpoint)),
+        (
+            "releasing pad triggers and rumble",
+            Box::new(super::gameinput::stop_rumble),
+        ),
+        (
+            "saving the pipeline cache",
+            Box::new(xiaohu_gpu::pipeline::save_pipeline_cache),
+        ),
+        (
+            "flushing logs",
+            Box::new(xiaohu_core::logging::flush_on_termination),
+        ),
+    ];
+    if let Err(step) = run_bounded_cleanup(CLEANUP_DEADLINE, steps) {
+        tracing::warn!(
+            step,
+            seconds = CLEANUP_DEADLINE.as_secs(),
+            "title: exit cleanup did not finish in time; flushing logs before terminating"
+        );
+        xiaohu_core::logging::flush_on_termination();
+    }
+    // Re-check and hold the `XGameSave` lock across `TerminateProcess` so no
+    // save commit can start between cleanup and process termination.
+    let _exit_saves_guard = loop {
+        wait_for_saves_before_exit("before terminate");
+        if let Ok(guard) = super::xgamesave::try_lock_saves_for_exit() {
+            break guard;
+        }
+    };
+    // SAFETY: ends this process while `_exit_saves_guard` holds `SAVES` with
+    // zero in-flight save commits, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
@@ -563,7 +807,13 @@ pub(crate) fn module() -> HleModule {
 }
 #[cfg(test)]
 mod tests {
-    use super::ime_detach_wanted;
+    use super::{
+        WatchdogDecision, evaluate_watchdog, ime_detach_wanted, run_bounded_cleanup,
+        run_exit_watchdog_with,
+    };
+    use std::cell::Cell;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::time::Duration;
 
     #[test]
     fn ime_detach_defaults_to_mnk_only_with_explicit_overrides() {
@@ -573,6 +823,279 @@ mod tests {
         assert!(!ime_detach_wanted(Some("off"), true));
         assert!(ime_detach_wanted(Some("1"), false));
         assert!(ime_detach_wanted(Some("on"), false));
+    }
+
+    #[test]
+    fn bounded_cleanup_returns_ok_when_steps_finish_in_time() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let res = run_bounded_cleanup(
+            Duration::from_secs(2),
+            vec![("step one", Box::new(move || flag.store(true, Ordering::SeqCst)))],
+        );
+        assert_eq!(res, Ok(()));
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bounded_cleanup_times_out_and_names_stuck_step() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let res = run_bounded_cleanup(
+            Duration::from_millis(80),
+            vec![
+                ("fast step", Box::new(|| {})),
+                (
+                    "saving the pipeline cache",
+                    Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    }),
+                ),
+            ],
+        );
+        let _ = entered_rx.recv_timeout(Duration::from_secs(1));
+        let _ = release_tx.send(());
+        assert_eq!(res, Err("saving the pipeline cache"));
+    }
+
+    #[test]
+    fn evaluate_watchdog_never_terminates_while_save_is_in_flight() {
+        let deadline = Duration::from_secs(15);
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(0), deadline, 0),
+            WatchdogDecision::WaitGrace
+        );
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(14), deadline, 0),
+            WatchdogDecision::WaitGrace
+        );
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(15), deadline, 0),
+            WatchdogDecision::Terminate
+        );
+        // Even well past the deadline, any active save MUST defer termination.
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(15), deadline, 1),
+            WatchdogDecision::DeferSaveInFlight { in_flight: 1 }
+        );
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(120), deadline, 2),
+            WatchdogDecision::DeferSaveInFlight { in_flight: 2 }
+        );
+        assert_eq!(
+            evaluate_watchdog(Duration::from_secs(0), deadline, 1),
+            WatchdogDecision::DeferSaveInFlight { in_flight: 1 }
+        );
+    }
+
+    #[test]
+    fn watchdog_defers_during_save_waits_for_finish_and_grants_post_save_grace() {
+        let clock = Cell::new(Duration::ZERO);
+        let saves = Cell::new(0usize);
+        let waited = Cell::new(0usize);
+        let lock_held = Cell::new(false);
+        let terminated_at = Cell::new(None);
+        let mut decisions = Vec::new();
+
+        struct MockGuard<'a>(&'a Cell<bool>);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        run_exit_watchdog_with(
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            || clock.get(),
+            |d| {
+                let next = clock.get() + d;
+                clock.set(next);
+                // Simulate a save commit starting during the initial 15 s wait.
+                if next == Duration::from_secs(15) {
+                    saves.set(1);
+                }
+            },
+            || saves.get(),
+            || {
+                assert!(saves.get() > 0, "wait_saves called only when save active");
+                assert!(!lock_held.get(), "exit save lock must not be held during wait_saves");
+                waited.set(waited.get() + 1);
+                // Save takes 4 more seconds to finish committing.
+                clock.set(clock.get() + Duration::from_secs(4));
+                saves.set(0);
+            },
+            || {
+                let active = saves.get();
+                if active > 0 {
+                    Err(active)
+                } else {
+                    lock_held.set(true);
+                    Ok(MockGuard(&lock_held))
+                }
+            },
+            |decision, elapsed| {
+                // Must NEVER decide Terminate while a save is active.
+                if decision == WatchdogDecision::Terminate {
+                    assert_eq!(saves.get(), 0);
+                }
+                decisions.push((decision, elapsed));
+            },
+            |elapsed, _guard| {
+                assert!(lock_held.get(), "exit save lock must stay held during terminate");
+                assert_eq!(saves.get(), 0, "must never terminate while save in flight");
+                terminated_at.set(Some(elapsed));
+            },
+        );
+
+        assert!(!lock_held.get());
+        assert_eq!(waited.get(), 1);
+        assert_eq!(terminated_at.get(), Some(Duration::from_secs(24)));
+        assert_eq!(
+            decisions,
+            vec![
+                (WatchdogDecision::WaitGrace, Duration::from_secs(0)),
+                (
+                    WatchdogDecision::DeferSaveInFlight { in_flight: 1 },
+                    Duration::from_secs(15),
+                ),
+                (WatchdogDecision::SaveFinished, Duration::from_secs(19)),
+                (WatchdogDecision::WaitGrace, Duration::from_secs(19)),
+                (WatchdogDecision::Terminate, Duration::from_secs(24)),
+            ]
+        );
+    }
+
+    #[test]
+    fn watchdog_rechecks_in_flight_save_immediately_before_terminating() {
+        let clock = Cell::new(Duration::from_secs(15));
+        let lock_attempts = Cell::new(0usize);
+        let saves = Cell::new(0usize);
+        let waited = Cell::new(0usize);
+        let lock_held = Cell::new(false);
+        let mut decisions = Vec::new();
+        let terminated = Cell::new(false);
+
+        struct MockGuard<'a>(&'a Cell<bool>);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        run_exit_watchdog_with(
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            || saves.get(),
+            || {
+                assert!(!lock_held.get(), "exit lock must be released before waiting");
+                waited.set(waited.get() + 1);
+                clock.set(clock.get() + Duration::from_secs(2));
+                saves.set(0);
+            },
+            || {
+                let n = lock_attempts.get();
+                lock_attempts.set(n + 1);
+                if n == 0 {
+                    // Simulate a save starting in the TOCTOU window between
+                    // `evaluate_watchdog == Terminate` and `try_lock_saves_for_exit`.
+                    saves.set(1);
+                    Err(1)
+                } else {
+                    lock_held.set(true);
+                    Ok(MockGuard(&lock_held))
+                }
+            },
+            |d, t| decisions.push((d, t)),
+            |elapsed, _guard| {
+                assert!(lock_held.get(), "exit lock must be held at TerminateProcess");
+                assert_eq!(saves.get(), 0);
+                assert_eq!(elapsed, Duration::from_secs(22));
+                terminated.set(true);
+            },
+        );
+
+        assert!(terminated.get());
+        assert_eq!(waited.get(), 1);
+        assert_eq!(
+            decisions,
+            vec![
+                (
+                    WatchdogDecision::DeferSaveInFlight { in_flight: 1 },
+                    Duration::from_secs(15),
+                ),
+                (WatchdogDecision::SaveFinished, Duration::from_secs(17)),
+                (WatchdogDecision::WaitGrace, Duration::from_secs(17)),
+                (WatchdogDecision::Terminate, Duration::from_secs(22)),
+            ]
+        );
+    }
+
+    #[test]
+    fn watchdog_releases_exit_lock_and_defers_when_save_starts_during_terminate_flush() {
+        let clock = Cell::new(Duration::from_secs(15));
+        let saves = Cell::new(0usize);
+        let flush_calls = Cell::new(0usize);
+        let waited = Cell::new(0usize);
+        let lock_held = Cell::new(false);
+        let terminated = Cell::new(false);
+
+        struct MockGuard<'a>(&'a Cell<bool>);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        run_exit_watchdog_with(
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            || saves.get(),
+            || {
+                // Must have dropped `exit_guard` before calling `wait_saves` so
+                // the title's save thread can acquire `SAVES` and finish.
+                assert!(!lock_held.get(), "exit lock must be dropped before wait_saves");
+                assert_eq!(saves.get(), 1);
+                waited.set(waited.get() + 1);
+                clock.set(clock.get() + Duration::from_secs(3));
+                saves.set(0);
+            },
+            || {
+                let active = saves.get();
+                if active > 0 {
+                    Err(active)
+                } else {
+                    lock_held.set(true);
+                    Ok(MockGuard(&lock_held))
+                }
+            },
+            |decision, _elapsed| {
+                if decision == WatchdogDecision::Terminate {
+                    assert!(lock_held.get(), "exit lock must be held during terminate log flush");
+                    let n = flush_calls.get();
+                    flush_calls.set(n + 1);
+                    if n == 0 {
+                        // Simulate a save starting during `flush_on_termination()` I/O!
+                        saves.set(1);
+                    }
+                }
+            },
+            |elapsed, _guard| {
+                assert!(lock_held.get(), "exit lock must be held at TerminateProcess");
+                assert_eq!(saves.get(), 0, "never terminate when a save started in between");
+                assert_eq!(elapsed, Duration::from_secs(23));
+                terminated.set(true);
+            },
+        );
+
+        assert!(terminated.get());
+        assert_eq!(waited.get(), 1);
+        assert_eq!(flush_calls.get(), 2);
     }
 }
 

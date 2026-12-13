@@ -16,6 +16,7 @@ use xiaohu_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
     fallback_key,
 };
+use xiaohu_formats::abc::{AbcBuilder, ClassSpec, Code, MethodSpec, OBJECT_ANCESTRY, SPRITE_ANCESTRY};
 use xiaohu_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
@@ -46,8 +47,71 @@ pub enum Style {
     PlayStation,
 }
 
+/// Active button-prompt look when live switching (`XIAOHU_LIVE_PROMPTS=1`) is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptLook {
+    Xbox = 0,
+    PlayStation = 1,
+    KeyCaps = 2,
+}
+
+impl PromptLook {
+    /// Converts a startup style (`None` = Xbox) into a live [`PromptLook`].
+    #[must_use]
+    pub const fn from_style(style: Option<Style>) -> Self {
+        match style {
+            None => Self::Xbox,
+            Some(Style::PlayStation) => Self::PlayStation,
+            Some(Style::KeyCaps) => Self::KeyCaps,
+        }
+    }
+
+    /// Converts back to the startup style representation (`None` = Xbox).
+    #[must_use]
+    pub const fn to_style(self) -> Option<Style> {
+        match self {
+            Self::Xbox => None,
+            Self::PlayStation => Some(Style::PlayStation),
+            Self::KeyCaps => Some(Style::KeyCaps),
+        }
+    }
+
+    /// Marker class name returned by the `getDefinition` probe hook.
+    #[must_use]
+    pub const fn marker_name(self) -> &'static str {
+        LOOK_MARKERS[self as usize]
+    }
+
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::PlayStation,
+            2 => Self::KeyCaps,
+            _ => Self::Xbox,
+        }
+    }
+}
+
+/// Probe class name queried by `XhLiveIcon` via `ApplicationDomain.getDefinition`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook intercepts getDefinition")
+)]
+pub(crate) const LOOK_PROBE: &str = "__xiaohu_prompt_probe";
+
+/// Marker classes defined in the injected live-prompt `DoABC` tag.
+pub(crate) const LOOK_MARKERS: [&str; 3] = ["xh_look_xbox", "xh_look_ps", "xh_look_keys"];
+
+#[cfg(test)]
+pub(crate) static LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The prompt style chosen at startup: 0 = unset, 1 = Xbox, 2 = KeyCaps, 3 = PlayStation.
 static CHOSEN_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether live prompt switching (`XIAOHU_LIVE_PROMPTS=1`) is active.
+static LIVE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Current live prompt look (`PromptLook as u8`), updated from input handlers when live mode is on.
+static LIVE_LOOK: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(PromptLook::Xbox as u8);
 
 /// Records the prompt style chosen at startup so other subsystems (such as the
 /// in-game settings overlay) can display matching button labels.
@@ -60,9 +124,56 @@ pub fn set_chosen_style(style: Option<Style>) {
     CHOSEN_STYLE.store(code, std::sync::atomic::Ordering::Release);
 }
 
+/// Returns whether live device-following button prompts are active.
+#[must_use]
+pub fn live_mode_active() -> bool {
+    LIVE_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Enables or disables live prompt tracking.
+pub fn set_live_mode(active: bool) {
+    LIVE_MODE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the active live prompt look.
+#[must_use]
+pub fn live_look() -> PromptLook {
+    PromptLook::from_u8(LIVE_LOOK.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Sets the active live prompt look unconditionally.
+pub fn set_live_look(look: PromptLook) {
+    LIVE_LOOK.store(look as u8, std::sync::atomic::Ordering::Release);
+}
+
+/// Records keyboard or mouse activity for live prompt switching.
+/// No-op unless live prompt mode is active.
+pub fn note_kbm_input() {
+    if LIVE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        LIVE_LOOK.store(PromptLook::KeyCaps as u8, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Records gamepad activity (`playstation == true` for DualSense/DualShock) for
+/// live prompt switching. No-op unless live prompt mode is active.
+pub fn note_pad_input(playstation: bool) {
+    if LIVE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        let look = if playstation {
+            PromptLook::PlayStation
+        } else {
+            PromptLook::Xbox
+        };
+        LIVE_LOOK.store(look as u8, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Returns the prompt style recorded at startup (`Some(None)` = Xbox,
 /// `Some(Some(style))` = KeyCaps or PlayStation, `None` = not yet recorded).
+/// When live prompt mode is active, reflects the last-used device's look.
 pub fn chosen_style() -> Option<Option<Style>> {
+    if live_mode_active() {
+        return Some(live_look().to_style());
+    }
     match CHOSEN_STYLE.load(std::sync::atomic::Ordering::Acquire) {
         1 => Some(None),
         2 => Some(Some(Style::KeyCaps)),
@@ -87,6 +198,11 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// Scaleform `ApplicationDomain.getDefinition` helper detoured when
+    /// `XIAOHU_LIVE_PROMPTS=1` is enabled.
+    pub class_lookup: CodeOffset,
+    /// Expected prologue bytes at `class_lookup`, verified before detouring.
+    pub class_lookup_entry: &'static [u8],
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -714,28 +830,41 @@ pub(crate) enum Refusal {
     NothingDrawn,
 }
 
+/// One recognised icon sprite in the icon movie.
+pub(crate) struct IconInfo {
+    pub(crate) number: u32,
+    pub(crate) sprite_id: u16,
+    pub(crate) class_name: String,
+    pub(crate) shapes: Vec<u16>,
+}
+
 /// The icon movie, read: the movie, and each icon that may be drawn anew,
-/// as its number and its shapes back to front. An icon is left out when a
-/// shape of it is drawn elsewhere too, or is not one shape this module
-/// writes.
-struct Icons<'a> {
-    movie: Movie<'a>,
-    icons: Vec<(u32, Vec<u16>)>,
+/// with its sprite id, exported class name, and shapes back to front. An icon
+/// is left out when a shape of it is drawn elsewhere too, or is not one shape
+/// this module writes.
+pub(crate) struct Icons<'a> {
+    pub(crate) movie: Movie<'a>,
+    pub(crate) icons: Vec<IconInfo>,
 }
 
 /// Reads `movie` as the icon movie.
-fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
+pub(crate) fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     let movie = Movie::parse(movie).ok_or(Refusal::NotIconMovie)?;
     // The class table first: it alone tells most movies apart. The first
     // class of each known number names that icon's sprite.
     let mut numbers = HashSet::new();
-    let mut wanted: HashMap<u16, u32> = HashMap::new();
+    let mut wanted: HashMap<u16, (u32, String)> = HashMap::new();
     for (sprite, name) in movie.classes().ok_or(Refusal::NotIconMovie)? {
         let Some(number) = icon_number(name).filter(|&n| controls(n).is_some()) else {
             continue;
         };
+        let Ok(class_name) = std::str::from_utf8(name) else {
+            continue;
+        };
         if numbers.insert(number) {
-            wanted.entry(sprite).or_insert(number);
+            wanted
+                .entry(sprite)
+                .or_insert_with(|| (number, class_name.to_owned()));
         }
     }
     let has_icon = |button: PadControl| {
@@ -752,16 +881,24 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
     let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
     let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
-    let mut icons: Vec<(u32, Vec<u16>)> = sprites
+    let mut icons: Vec<IconInfo> = sprites
         .iter()
-        .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
+        .filter_map(|sprite| {
+            let (number, class_name) = wanted.remove(&sprite.id)?;
+            Some(IconInfo {
+                number,
+                sprite_id: sprite.id,
+                class_name,
+                shapes: still_shapes(sprite)?,
+            })
+        })
         .collect();
-    if icons.iter().filter(|(_, shapes)| shapes.len() >= 2).count() < FEWEST_ICONS {
+    if icons.iter().filter(|info| info.shapes.len() >= 2).count() < FEWEST_ICONS {
         return Err(Refusal::NotIconMovie);
     }
     let definitions = movie.shape_counts();
-    icons.retain(|(_, shapes)| {
-        shapes
+    icons.retain(|info| {
+        info.shapes
             .iter()
             .all(|shape| uses.get(shape) == Some(&1) && definitions.get(shape) == Some(&1))
     });
@@ -791,11 +928,11 @@ fn key_caps_with_bound(
     draw_caps(movie, &|c| control_label(bound, c), glyph)
 }
 
-fn draw_caps<'a>(
-    movie: &[u8],
+fn keycap_bodies<'a>(
+    parsed: &Icons<'_>,
     label_for: &impl Fn(PadControl) -> Option<&'a str>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<ShapeBody>, Refusal> {
     let labels = |controls: &[PadControl]| {
         controls
             .iter()
@@ -803,13 +940,13 @@ fn draw_caps<'a>(
             .map(label_for)
             .collect::<Option<Vec<_>>>()
     };
-    let Icons { movie, icons } = read_icons(movie)?;
+    let Icons { icons, .. } = parsed;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| labels(controls(number)?))
+        .filter_map(|info| labels(controls(info.number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -820,13 +957,13 @@ fn draw_caps<'a>(
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
-    for (number, shapes) in &icons {
-        let Some(icon_controls) = controls(*number) else {
+    for info in icons {
+        let Some(icon_controls) = controls(info.number) else {
             continue;
         };
         if icon_controls.len() >= 2 {
             if let Some(layout) = multi_layout(icon_controls, label_for)
-                && let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs)
+                && let Some(multi_bodies) = render_multi_icon(layout, &info.shapes, &glyphs)
             {
                 bodies.extend(multi_bodies);
             }
@@ -834,7 +971,7 @@ fn draw_caps<'a>(
         }
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing.
-        let [back, front, rest @ ..] = shapes.as_slice() else {
+        let [back, front, rest @ ..] = info.shapes.as_slice() else {
             continue;
         };
         let Some(keys) = labels(icon_controls) else {
@@ -855,7 +992,491 @@ fn draw_caps<'a>(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    Ok(bodies)
+}
+
+fn draw_caps<'a>(
+    movie: &[u8],
+    label_for: &impl Fn(PadControl) -> Option<&'a str>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let parsed = read_icons(movie)?;
+    let bodies = keycap_bodies(&parsed, label_for, glyph)?;
+    parsed.movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
+/// Output of [`build_live_movie`]: an augmented icon movie holding Xbox
+/// originals alongside PlayStation and key-cap alternates plus live AS3
+/// wrappers, and the `(original_class, live_wrapper_class)` map for the
+/// `getDefinition` hook.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook serves live movies")
+)]
+pub(crate) struct LiveMovie {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) redirects: Vec<(String, String)>,
+}
+
+/// Allocates fresh SWF character ids that collide with none of `used`.
+struct IdPool {
+    used: HashSet<u16>,
+    next: u16,
+}
+
+impl IdPool {
+    fn new(used: HashSet<u16>) -> Self {
+        let start = used.iter().copied().max().unwrap_or(0).saturating_add(1);
+        Self { used, next: start }
+    }
+
+    fn alloc(&mut self) -> Option<u16> {
+        // Try upward from `next`, wrapping around 1..=65534 if the original movie
+        // had high sprite ids (e.g. test fixtures start at 60_000).
+        for _ in 0..u16::MAX {
+            let candidate = self.next;
+            self.next = if self.next >= u16::MAX - 1 {
+                1
+            } else {
+                self.next + 1
+            };
+            if candidate != 0 && self.used.insert(candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+struct LiveWrapperSpec {
+    original_class: String,
+    ps_class: Option<String>,
+    kb_class: Option<String>,
+    live_class: String,
+}
+
+/// Builds the ABC bytecode defining the three look marker classes, alternate
+/// sprite asset classes, the `XhLiveIcon` base switcher, and one thin subclass
+/// per icon.
+fn build_live_abc(
+    sprite_classes: &[String],
+    wrappers: &[LiveWrapperSpec],
+) -> Option<Vec<u8>> {
+    let mut abc = AbcBuilder::new();
+
+    // 1. Marker classes (extend Object): returned by the getDefinition probe.
+    let obj_anc = abc.ancestry(OBJECT_ANCESTRY);
+    let obj_super = *obj_anc.last()?;
+    let mut marker_qnames = [0u32; 3];
+    for (idx, &name) in LOOK_MARKERS.iter().enumerate() {
+        let qn = abc.qname("", name);
+        marker_qnames[idx] = qn;
+        let cinit = abc.add_empty_cinit(1);
+        let iinit = abc.add_empty_iinit(1);
+        abc.add_class(ClassSpec {
+            name: qn,
+            super_name: obj_super,
+            ancestry: obj_anc.clone(),
+            iinit,
+            cinit,
+            slots: Vec::new(),
+            methods: Vec::new(),
+        });
+    }
+
+    // 2. Alternate sprite asset classes (extend flash.display.Sprite).
+    let spr_anc = abc.ancestry(SPRITE_ANCESTRY);
+    let spr_super = *spr_anc.last()?;
+    let spr_len = u32::try_from(spr_anc.len()).ok()?;
+    for class_name in sprite_classes {
+        let qn = abc.qname_dotted(class_name);
+        let cinit = abc.add_empty_cinit(spr_len);
+        let iinit = abc.add_empty_iinit(spr_len);
+        abc.add_class(ClassSpec {
+            name: qn,
+            super_name: spr_super,
+            ancestry: spr_anc.clone(),
+            iinit,
+            cinit,
+            slots: Vec::new(),
+            methods: Vec::new(),
+        });
+    }
+
+    // 3. Base `XhLiveIcon extends flash.display.Sprite`.
+    let base_name = abc.qname("", "XhLiveIcon");
+    let s_cls0 = abc.qname("", "cls0");
+    let s_cls1 = abc.qname("", "cls1");
+    let s_cls2 = abc.qname("", "cls2");
+    let s_c0 = abc.qname("", "c0");
+    let s_c1 = abc.qname("", "c1");
+    let s_c2 = abc.qname("", "c2");
+    let s_active = abc.qname("", "active");
+    let s_shown = abc.qname("", "shown");
+
+    let m_sync_name = abc.qname("", "sync");
+    let m_added_name = abc.qname("", "onAdded");
+    let m_removed_name = abc.qname("", "onRemoved");
+
+    let app_domain = abc.qname("flash.system", "ApplicationDomain");
+    let current_domain = abc.qname("", "currentDomain");
+    let get_definition = abc.qname("", "getDefinition");
+    let add_child = abc.qname("", "addChild");
+    let remove_child = abc.qname("", "removeChild");
+    let add_listener = abc.qname("", "addEventListener");
+    let remove_listener = abc.qname("", "removeEventListener");
+
+    let str_probe = abc.string(LOOK_PROBE);
+    let str_added = abc.string("addedToStage");
+    let str_removed = abc.string("removedFromStage");
+    let str_enter = abc.string("enterFrame");
+
+    // `sync(e)`: probe active look via getDefinition, lazily instantiate child,
+    // swap via removeChild/addChild so bounds always match the visible look.
+    let sync_method = {
+        let mut c = Code::new();
+        let check_keys = c.label();
+        let check_same = c.label();
+        let do_switch = c.label();
+        let try_keys = c.label();
+        let have_c1 = c.label();
+        let have_c2 = c.label();
+        let use_xbox = c.label();
+        let have_c0 = c.label();
+        let apply_target = c.label();
+        let replace_child = c.label();
+        let do_add = c.label();
+
+        c.getlocal(0).pushscope();
+        c.getlex(app_domain)
+            .getproperty(current_domain)
+            .pushstring(str_probe)
+            .callproperty(get_definition, 1)
+            .setlocal(2);
+
+        c.pushbyte(0).setlocal(3);
+
+        c.getlocal(2).getlex(marker_qnames[1]).ifstrictne(check_keys);
+        c.pushbyte(1).setlocal(3).jump(check_same);
+
+        c.bind(check_keys);
+        c.getlocal(2).getlex(marker_qnames[2]).ifstrictne(check_same);
+        c.pushbyte(2).setlocal(3);
+
+        c.bind(check_same);
+        c.getlocal(3)
+            .getlocal(0)
+            .getproperty(s_shown)
+            .ifstrictne(do_switch);
+        c.returnvoid();
+
+        c.bind(do_switch);
+        c.getlocal(0).getlocal(3).setproperty(s_shown);
+
+        // PlayStation (1)
+        c.getlocal(3).pushbyte(1).ifstrictne(try_keys);
+        c.getlocal(0).getproperty(s_cls1).pushnull().ifeq(use_xbox);
+        c.getlocal(0).getproperty(s_c1).pushnull().ifne(have_c1);
+        c.getlocal(0)
+            .getlocal(0)
+            .getproperty(s_cls1)
+            .construct(0)
+            .setproperty(s_c1);
+        c.bind(have_c1);
+        c.getlocal(0).getproperty(s_c1).setlocal(4).jump(apply_target);
+
+        // KeyCaps (2)
+        c.bind(try_keys);
+        c.getlocal(3).pushbyte(2).ifstrictne(use_xbox);
+        c.getlocal(0).getproperty(s_cls2).pushnull().ifeq(use_xbox);
+        c.getlocal(0).getproperty(s_c2).pushnull().ifne(have_c2);
+        c.getlocal(0)
+            .getlocal(0)
+            .getproperty(s_cls2)
+            .construct(0)
+            .setproperty(s_c2);
+        c.bind(have_c2);
+        c.getlocal(0).getproperty(s_c2).setlocal(4).jump(apply_target);
+
+        // Xbox (0) or fallback
+        c.bind(use_xbox);
+        c.getlocal(0).getproperty(s_c0).pushnull().ifne(have_c0);
+        c.getlocal(0)
+            .getlocal(0)
+            .getproperty(s_cls0)
+            .construct(0)
+            .setproperty(s_c0);
+        c.bind(have_c0);
+        c.getlocal(0).getproperty(s_c0).setlocal(4);
+
+        c.bind(apply_target);
+        c.getlocal(4)
+            .getlocal(0)
+            .getproperty(s_active)
+            .ifstrictne(replace_child);
+        c.returnvoid();
+
+        c.bind(replace_child);
+        c.getlocal(0).getproperty(s_active).pushnull().ifeq(do_add);
+        c.getlocal(0)
+            .getlocal(0)
+            .getproperty(s_active)
+            .callpropvoid(remove_child, 1);
+
+        c.bind(do_add);
+        c.getlocal(0).getlocal(4).setproperty(s_active);
+        c.getlocal(0).getlocal(4).callpropvoid(add_child, 1);
+        c.returnvoid();
+
+        abc.add_method(MethodSpec {
+            param_count: 1,
+            max_stack: 4,
+            local_count: 5,
+            init_scope_depth: spr_len + 3,
+            max_scope_depth: spr_len + 4,
+            code: c.finish()?,
+        })
+    };
+
+    // `onAdded(e)`: sync immediately and subscribe to enterFrame while on stage.
+    let added_method = {
+        let mut c = Code::new();
+        c.getlocal(0).pushscope();
+        c.getlocal(0).pushnull().callpropvoid(m_sync_name, 1);
+        c.getlocal(0)
+            .pushstring(str_enter)
+            .getlocal(0)
+            .getproperty(m_sync_name)
+            .callpropvoid(add_listener, 2);
+        c.returnvoid();
+        abc.add_method(MethodSpec {
+            param_count: 1,
+            max_stack: 4,
+            local_count: 2,
+            init_scope_depth: spr_len + 3,
+            max_scope_depth: spr_len + 4,
+            code: c.finish()?,
+        })
+    };
+
+    // `onRemoved(e)`: unsubscribe from enterFrame so off-stage icons cost nothing.
+    let removed_method = {
+        let mut c = Code::new();
+        c.getlocal(0).pushscope();
+        c.getlocal(0)
+            .pushstring(str_enter)
+            .getlocal(0)
+            .getproperty(m_sync_name)
+            .callpropvoid(remove_listener, 2);
+        c.returnvoid();
+        abc.add_method(MethodSpec {
+            param_count: 1,
+            max_stack: 4,
+            local_count: 2,
+            init_scope_depth: spr_len + 3,
+            max_scope_depth: spr_len + 4,
+            code: c.finish()?,
+        })
+    };
+
+    // `XhLiveIcon(cls0, cls1, cls2)`
+    let base_iinit = {
+        let mut c = Code::new();
+        c.getlocal(0).pushscope();
+        c.getlocal(0).constructsuper(0);
+        c.getlocal(0).getlocal(1).setproperty(s_cls0);
+        c.getlocal(0).getlocal(2).setproperty(s_cls1);
+        c.getlocal(0).getlocal(3).setproperty(s_cls2);
+        c.getlocal(0).pushnull().setproperty(s_c0);
+        c.getlocal(0).pushnull().setproperty(s_c1);
+        c.getlocal(0).pushnull().setproperty(s_c2);
+        c.getlocal(0).pushnull().setproperty(s_active);
+        c.getlocal(0).pushbyte(-1).setproperty(s_shown);
+        c.getlocal(0).pushnull().callpropvoid(m_sync_name, 1);
+        c.getlocal(0)
+            .pushstring(str_added)
+            .getlocal(0)
+            .getproperty(m_added_name)
+            .callpropvoid(add_listener, 2);
+        c.getlocal(0)
+            .pushstring(str_removed)
+            .getlocal(0)
+            .getproperty(m_removed_name)
+            .callpropvoid(add_listener, 2);
+        c.returnvoid();
+        abc.add_method(MethodSpec {
+            param_count: 3,
+            max_stack: 4,
+            local_count: 4,
+            init_scope_depth: spr_len + 3,
+            max_scope_depth: spr_len + 4,
+            code: c.finish()?,
+        })
+    };
+    let base_cinit = abc.add_empty_cinit(spr_len);
+    abc.add_class(ClassSpec {
+        name: base_name,
+        super_name: spr_super,
+        ancestry: spr_anc.clone(),
+        iinit: base_iinit,
+        cinit: base_cinit,
+        slots: vec![s_cls0, s_cls1, s_cls2, s_c0, s_c1, s_c2, s_active, s_shown],
+        methods: vec![
+            (m_sync_name, sync_method),
+            (m_added_name, added_method),
+            (m_removed_name, removed_method),
+        ],
+    });
+
+    // 4. Per-icon live wrapper subclasses extending `XhLiveIcon`.
+    let mut wrap_anc = spr_anc;
+    wrap_anc.push(base_name);
+    let wrap_len = u32::try_from(wrap_anc.len()).ok()?;
+    for w in wrappers {
+        let cls_name = abc.qname("", &w.live_class);
+        let orig_qn = abc.qname_dotted(&w.original_class);
+        let ps_qn = w.ps_class.as_deref().map(|s| abc.qname_dotted(s));
+        let kb_qn = w.kb_class.as_deref().map(|s| abc.qname_dotted(s));
+
+        let mut c = Code::new();
+        c.getlocal(0).pushscope();
+        c.getlocal(0).getlex(orig_qn);
+        match ps_qn {
+            Some(qn) => {
+                c.getlex(qn);
+            }
+            None => {
+                c.pushnull();
+            }
+        }
+        match kb_qn {
+            Some(qn) => {
+                c.getlex(qn);
+            }
+            None => {
+                c.pushnull();
+            }
+        }
+        c.constructsuper(3).returnvoid();
+
+        let iinit = abc.add_method(MethodSpec {
+            param_count: 0,
+            max_stack: 4,
+            local_count: 1,
+            init_scope_depth: wrap_len + 3,
+            max_scope_depth: wrap_len + 4,
+            code: c.finish()?,
+        });
+        let cinit = abc.add_empty_cinit(wrap_len);
+        abc.add_class(ClassSpec {
+            name: cls_name,
+            super_name: base_name,
+            ancestry: wrap_anc.clone(),
+            iinit,
+            cinit,
+            slots: Vec::new(),
+            methods: Vec::new(),
+        });
+    }
+
+    abc.emit()
+}
+
+/// Builds a combined live icon movie that keeps the original Xbox sprites
+/// intact, appends cloned PlayStation and KeyCaps sprites + shapes, and injects
+/// an AS3 `DoABC` switcher so icons already on stage follow the last-used
+/// input device immediately.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook builds live icon movies")
+)]
+pub(crate) fn build_live_movie<'a>(
+    movie: &[u8],
+    label_for: &impl Fn(PadControl) -> Option<&'a str>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<LiveMovie, Refusal> {
+    let parsed = read_icons(movie)?;
+    let ps_map: HashMap<u16, ShapeBody> = match playstation::playstation_bodies(&parsed, glyph) {
+        Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
+        Err(Refusal::NothingDrawn) => HashMap::new(),
+        Err(other) => return Err(other),
+    };
+    let kb_map: HashMap<u16, ShapeBody> = match keycap_bodies(&parsed, label_for, glyph) {
+        Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
+        Err(Refusal::NothingDrawn) => HashMap::new(),
+        Err(other) => return Err(other),
+    };
+    if ps_map.is_empty() && kb_map.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+
+    let mut ids = IdPool::new(parsed.movie.used_character_ids());
+    let mut new_shapes: Vec<ShapeBody> = Vec::new();
+    let mut new_sprites: Vec<Vec<u8>> = Vec::new();
+    let mut new_symbol_classes: Vec<(u16, String)> = Vec::new();
+    let mut sprite_asset_classes: Vec<String> = Vec::new();
+    let mut wrappers: Vec<LiveWrapperSpec> = Vec::new();
+    let mut redirects: Vec<(String, String)> = Vec::new();
+
+    for info in &parsed.icons {
+        let mut clone_variant = |prefix: &str,
+                                 map: &HashMap<u16, ShapeBody>|
+         -> Result<Option<String>, Refusal> {
+            if !info.shapes.iter().any(|s| map.contains_key(s)) {
+                return Ok(None);
+            }
+            let mut remap = HashMap::new();
+            for &old_shape in &info.shapes {
+                if let Some(body) = map.get(&old_shape) {
+                    let new_shape_id = ids.alloc().ok_or(Refusal::Unreadable)?;
+                    new_shapes.push(body.with_id(new_shape_id));
+                    remap.insert(old_shape, new_shape_id);
+                }
+            }
+            let new_sprite_id = ids.alloc().ok_or(Refusal::Unreadable)?;
+            let cloned = parsed
+                .movie
+                .clone_sprite(info.sprite_id, new_sprite_id, &remap)
+                .ok_or(Refusal::Unreadable)?;
+            let class_name = format!("{prefix}_{}", info.number);
+            new_sprites.push(cloned);
+            new_symbol_classes.push((new_sprite_id, class_name.clone()));
+            sprite_asset_classes.push(class_name.clone());
+            Ok(Some(class_name))
+        };
+
+        let ps_class = clone_variant("xh_ps", &ps_map)?;
+        let kb_class = clone_variant("xh_kb", &kb_map)?;
+        if ps_class.is_none() && kb_class.is_none() {
+            continue;
+        }
+        let live_class = format!("xh_live_{}", info.number);
+        redirects.push((info.class_name.clone(), live_class.clone()));
+        wrappers.push(LiveWrapperSpec {
+            original_class: info.class_name.clone(),
+            ps_class,
+            kb_class,
+            live_class,
+        });
+    }
+
+    if wrappers.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+
+    let abc_bytes =
+        build_live_abc(&sprite_asset_classes, &wrappers).ok_or(Refusal::Unreadable)?;
+    let bytes = parsed
+        .movie
+        .append_live_assets(
+            &new_shapes,
+            &new_sprites,
+            &new_symbol_classes,
+            Some(("xiaohu/live_prompts", &abc_bytes)),
+        )
+        .ok_or(Refusal::Unreadable)?;
+
+    Ok(LiveMovie { bytes, redirects })
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1643,5 +2264,108 @@ mod tests {
         let redrawn =
             key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square).unwrap();
         redrawn_only(&redrawn, |id| matches!(id / 100, 12 | 13 | 14 | 18));
+    }
+
+    #[test]
+    fn live_movie_keeps_xbox_originals_and_adds_alternates_and_abc_redirects() {
+        use super::{build_live_movie, control_label};
+        use xiaohu_formats::gfx::Movie;
+
+        let original = icon_movie(&known_icons());
+        let live = build_live_movie(&original, &|c| control_label(None, c), &square).unwrap();
+        let parsed = Movie::parse(&live.bytes).unwrap();
+
+        // Every original shape keeps its exact fixture bytes untouched (Xbox look).
+        for (number, shapes) in known_icons() {
+            for id in shapes {
+                let found = shape_bodies(&live.bytes)
+                    .into_iter()
+                    .find(|&(sid, _)| sid == id)
+                    .unwrap_or_else(|| panic!("original shape {id} of icon {number} kept"));
+                assert_eq!(found.1, picture(id));
+            }
+        }
+
+        // Redirects cover the known icons and map to xh_live_<number>.
+        assert_eq!(live.redirects.len(), ICONS.len());
+        assert!(
+            live.redirects
+                .iter()
+                .any(|(orig, wrap)| orig == "icon_30" && wrap == "xh_live_30")
+        );
+
+        // SymbolClass carries original icon_30 AND cloned xh_kb_30 (and xh_ps_30 when shapes look valid).
+        let classes = parsed.classes().unwrap();
+        assert!(classes.iter().any(|(_, n)| *n == b"icon_30"));
+        assert!(classes.iter().any(|(_, n)| *n == b"xh_kb_30"));
+
+        // DoABC tag (82) is present and carries our probe and marker class names.
+        let has_abc = fixture_tags(&live.bytes).into_iter().any(|(code, body)| {
+            code == 82
+                && body.windows(super::LOOK_PROBE.len()).any(|w| w == super::LOOK_PROBE.as_bytes())
+                && body.windows(b"XhLiveIcon".len()).any(|w| w == b"XhLiveIcon")
+                && body.windows(b"xh_look_ps".len()).any(|w| w == b"xh_look_ps")
+        });
+        assert!(has_abc, "live movie must contain DoABC with probe & XhLiveIcon");
+    }
+
+    #[test]
+    fn live_movie_supports_packaged_class_names_and_rebinding() {
+        use super::{build_live_movie, control_label};
+
+        let mut p = parts(&known_icons());
+        for (_, name) in &mut p.classes {
+            *name = format!("ui.hud.{name}");
+        }
+        let movie = p.movie();
+
+        let bound_e = vec![(PadControl::B, vec![b'E'])];
+        let bound_ctrl = vec![(PadControl::B, vec![0x11])]; // "Ctrl" (4 chars vs 1 char)
+        let live_e =
+            build_live_movie(&movie, &|c| control_label(Some(&bound_e), c), &square).unwrap();
+        let live_ctrl =
+            build_live_movie(&movie, &|c| control_label(Some(&bound_ctrl), c), &square).unwrap();
+
+        assert!(
+            live_e
+                .redirects
+                .iter()
+                .any(|(orig, wrap)| orig == "ui.hud.icon_31" && wrap == "xh_live_31")
+        );
+        // Rebinding changes keycap shapes while keeping the redirect map identical.
+        assert_eq!(live_e.redirects, live_ctrl.redirects);
+        assert_ne!(live_e.bytes, live_ctrl.bytes);
+    }
+
+    #[test]
+    fn live_look_notifications_only_mutate_when_live_mode_is_active() {
+        use super::{
+            LIVE_TEST_LOCK, PromptLook, Style, chosen_style, live_look, note_kbm_input,
+            note_pad_input, set_chosen_style, set_live_look, set_live_mode,
+        };
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_live_mode(false);
+        set_chosen_style(Some(Style::PlayStation));
+        set_live_look(PromptLook::Xbox);
+
+        note_kbm_input();
+        assert_eq!(live_look(), PromptLook::Xbox);
+        assert_eq!(chosen_style(), Some(Some(Style::PlayStation)));
+
+        set_live_mode(true);
+        note_kbm_input();
+        assert_eq!(live_look(), PromptLook::KeyCaps);
+        assert_eq!(chosen_style(), Some(Some(Style::KeyCaps)));
+
+        note_pad_input(true);
+        assert_eq!(live_look(), PromptLook::PlayStation);
+        assert_eq!(chosen_style(), Some(Some(Style::PlayStation)));
+
+        note_pad_input(false);
+        assert_eq!(live_look(), PromptLook::Xbox);
+        assert_eq!(chosen_style(), Some(None));
+
+        // Reset live mode off for any other test in the binary.
+        set_live_mode(false);
     }
 }

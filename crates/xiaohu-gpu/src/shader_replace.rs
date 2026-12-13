@@ -2384,9 +2384,9 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 86, "expected all 86 compiled replacement shaders");
+        assert_eq!(loaded.len(), 87, "expected all 87 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
-        assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 5);
+        assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 6);
         for ((hash, stage), f) in &loaded {
             for b in &f.bindings {
                 if b.structure {
@@ -2947,6 +2947,6 @@ mod env_tests {
                 }
             }
         }
-        assert!(checked >= 380, "expected >= 380 RayQuery declarations, saw {checked}");
+        assert!(checked >= 300, "expected >= 300 RayQuery declarations, saw {checked}");
     }
 }

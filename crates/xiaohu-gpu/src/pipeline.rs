@@ -208,11 +208,13 @@ impl Shader {
             || {
                 let zone = xiaohu_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unlifted = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
-                let mut done = if unlifted {
-                    xiaohu_shader::emit::with_hw_rt_lift(false, || translate(&self.container, false))
-                } else {
-                    translate(&self.container, false)
-                };
+                let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    if unlifted {
+                        xiaohu_shader::emit::with_hw_rt_lift(false, || translate(&self.container, false))
+                    } else {
+                        translate(&self.container, false)
+                    }
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -345,7 +347,9 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = xiaohu_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad);
+            let done = catch_translation(self.stage, &self.hash, quad, || {
+                translate(&self.container, quad)
+            });
             drop(zone);
             match done {
                 Ok(t) => {
@@ -420,7 +424,9 @@ impl Shader {
                     return None;
                 }
                 let zone = xiaohu_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = catch_translation(self.stage, &self.hash, true, || {
+                    translate(&self.container, true)
+                });
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -463,7 +469,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -577,6 +583,21 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
         replaced: false,
         plan: OnceLock::new(),
     })
+}
+
+fn catch_translation<T>(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, hash, quad_masked, "shader: translation panicked");
+            Err("shader translation panicked".to_owned())
+        }
+    }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -1249,6 +1270,7 @@ pub(crate) mod hitch_detail;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use blobs::PIPELINE_SOURCES;
 pub(crate) mod samplers;
 
 pub(crate) use make::{
@@ -1304,6 +1326,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether startup pipeline warmup is still running (`make::warming_up`).
+pub fn warming_up() -> bool {
+    make::warming_up()
+}
+
 /// When the title got its input, the hold above over
 /// (`make::input_given_at`); `None` before.
 pub fn input_given_at() -> Option<std::time::Instant> {
@@ -1326,6 +1353,29 @@ pub fn start_listed_early() {
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
+}
+
+/// Whether any pipeline worker, queue, or in-flight D3D12 PSO creation is busy.
+pub(crate) fn is_busy() -> bool {
+    if make::busy() {
+        return true;
+    }
+    let mut in_flight = false;
+    xiaohu_core::pipeline_in_flight::IN_FLIGHT.for_each_active(|_| in_flight = true);
+    in_flight
+}
+
+/// Whether the title has entered the world (`make::world_entered`).
+pub(crate) fn world_entered(presented_frames: u64) -> bool {
+    make::world_entered(presented_frames)
+}
+
+/// Cumulative count of host pipelines created or loaded from cached blobs.
+pub(crate) fn activity_count() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    blobs::MADE
+        .load(Relaxed)
+        .saturating_add(blobs::LOADED.load(Relaxed))
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1524,4 +1574,30 @@ mod stream_tests {
             ]
         ));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn a_translation_panic_is_cached_as_a_failed_shader_once() {
+    let cell = OnceLock::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = timed(&cell, || {
+        Some(
+            catch_translation("pixel", "panic-test", false, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("simulated shader translation panic");
+            })
+            .ok()?,
+        )
+    });
+    assert!(first.is_none());
+
+    let second = timed(&cell, || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(())
+    });
+    assert!(second.is_none());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

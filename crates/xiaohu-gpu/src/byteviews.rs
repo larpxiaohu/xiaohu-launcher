@@ -74,7 +74,9 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if std::env::var("XIAOHU_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            if std::env::var("XIAOHU_BYTE_VIEWS").is_ok_and(|v| {
+                xiaohu_core::switch::match_word(&v, &["0", "off"]).is_some()
+            }) {
                 tracing::info!(
                     "buffer views by byte offset: off (XIAOHU_BYTE_VIEWS=0), every buffer view is made by element"
                 );
@@ -186,5 +188,25 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn byte_views_off_words_are_case_insensitive() {
+        for value in ["0", "off", "OFF", "Off", "oFf", " off ", " 0 "] {
+            assert!(
+                xiaohu_core::switch::match_word(value, &["0", "off"]).is_some(),
+                "{value:?} should switch byte-offset views off"
+            );
+        }
+        // Only `0` and `off` switch them off (the documented `0`, as this
+        // reader has always taken it); `false` and `no` leave them on.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO"] {
+            assert!(
+                xiaohu_core::switch::match_word(value, &["0", "off"]).is_none(),
+                "{value:?} should leave byte-offset views on"
+            );
+        }
     }
 }

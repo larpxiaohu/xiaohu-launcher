@@ -16,7 +16,10 @@ typedef int32_t (*XiaohuPreViewCallback)(uint64_t frame, XiaohuViewPose *pose);
 enum XiaohuViewCapabilities {
     XIAOHU_VIEW_PRE_CULL = 1u,
     /* Culling still uses the game camera, so large moves can show missing objects. */
-    XIAOHU_VIEW_DRAW_CONSTANTS = 2u
+    XIAOHU_VIEW_DRAW_CONSTANTS = 2u,
+    XIAOHU_VIEW_WITHOUT_TITLE_UI = 4u,
+    /* The same on_pre_view callback runs at main viewport publication. */
+    XIAOHU_VIEW_TITLE_PUBLISHER = 8u
 };
 typedef struct XiaohuModApiV3 {
     XiaohuModApiV2 prefix;
@@ -29,6 +32,8 @@ typedef struct XiaohuModApiV3 {
     int32_t (*on_pre_view)(XiaohuPreViewCallback);
     /* Read only if prefix size covers this member. Zero means unavailable. */
     uint32_t view_capabilities;
+    /* Call from on_pre_view before returning 1. Applies only to this edited frame. */
+    void (*present_without_title_ui)(void);
 } XiaohuModApiV3;
 #ifdef __cplusplus
 }

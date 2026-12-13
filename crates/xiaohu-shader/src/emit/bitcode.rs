@@ -2112,3 +2112,11 @@ mod pixel_discard_tests {
         assert!(!module.write().is_empty());
     }
 }
+
+#[cfg(test)]
+impl Module {
+    #[cfg(windows)]
+    pub(crate) fn blocks_and_phis(&self) -> (usize, usize) {
+        (self.blocks.len(), self.blocks.iter().map(|b| b.phis.len()).sum())
+    }
+}

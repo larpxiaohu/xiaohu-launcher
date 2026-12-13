@@ -7474,7 +7474,7 @@ impl<'a> Lower<'a> {
                     }
                     self.float_mode = float_mode;
                     for i in *start..*end {
-                        self.inst(*block, i)?;
+                        self.inst(*block, i, 1)?;
                         self.float_mode = self.float_mode.after(&p.blocks[*block].insts[i]);
                     }
                     self.close_span();
@@ -7542,7 +7542,7 @@ impl<'a> Lower<'a> {
                         self.float_mode = self.float_modes[b];
                         let mut i = 0;
                         while i < p.blocks[b].insts.len() {
-                            self.inst(b, i)?;
+                            self.inst(b, i, 1)?;
                             self.float_mode = self.float_mode.after(&p.blocks[b].insts[i]);
                             if let Some(end) =
                                 self.sections.get(b).and_then(|s| s.get(&i)).map(|s| s.end)

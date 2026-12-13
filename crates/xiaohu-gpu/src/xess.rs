@@ -707,11 +707,14 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// Maps Xiaohu's render-to-output scale ratio to Intel's `XessQualitySetting`.
-/// Matches `dlss::perf_quality` thresholds so Quality / Balanced / Performance /
-/// Ultra Performance keep identical render resolutions and comparable GPU cost.
+/// Matches `dlss::perf_quality` thresholds so Native / Ultra Quality / Quality /
+/// Balanced / Performance / Ultra Performance keep identical render resolutions
+/// and comparable GPU cost.
 pub(crate) fn quality_for_ratio(ratio: f32) -> XessQualitySetting {
     if ratio >= 0.98 {
         XessQualitySetting::Aa
+    } else if ratio >= 0.74 {
+        XessQualitySetting::UltraQuality
     } else if ratio >= 0.65 {
         XessQualitySetting::Quality
     } else if ratio >= 0.57 {
@@ -1080,7 +1083,7 @@ pub(crate) const CARD_UPSCALING: &str = "layer: XeSS upscaling";
 /// `NON_PIXEL_SHADER_RESOURCE` (or output not in `UNORDERED_ACCESS`), runs
 /// `xessD3D12Execute`, restores transitions, runs optional NIS sharpening, and
 /// feeds frame-generation inputs.
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, force_reset: bool) -> u32 {
     let _zone = xiaohu_tracy::zone!("upscaler: XeSS dispatch");
     // SAFETY: the title's description of this type (`ffxDispatchDescUpscale`).
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -1167,6 +1170,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         || title.render[1] < inner.generation.min_input[1]
                         || quality_for_ratio(ratio) != inner.generation.quality));
             let asked_key = (title.upscale, desired_flags, desired_quality);
+            let mut reinitialized = false;
             if needs_reinit && inner.refused != Some(asked_key) {
                 match make_generation(loaded, title.render, title.upscale, desired_flags, desired_quality) {
                     Ok(gen_new) => {
@@ -1174,6 +1178,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         inner.last_mv_scale = None;
                         inner.last_exp_mult = None;
                         inner.refused = None;
+                        reinitialized = true;
                     }
                     Err(why) => {
                         REFUSED.fetch_add(1, Relaxed);
@@ -1190,7 +1195,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             inner.last_exp_mult = Some(exp_mult);
             drop(inner);
 
-            let reset = ctx.history.needs_reset(dispatch_id, title.reset != 0);
+            let reset = ctx.history.needs_reset(
+                dispatch_id,
+                title.reset != 0
+                    || force_reset
+                    || (reinitialized && crate::dlss::upscaler_reset_enabled()),
+            );
             let exec = SdkExecute(XessD3d12ExecuteParams {
                 color_texture: color.as_raw(),
                 velocity_texture: vectors.as_raw(),
@@ -1339,6 +1349,8 @@ mod tests {
     fn quality_mapping_matches_xiaohu_scale_presets() {
         assert_eq!(quality_for_ratio(1.0), XessQualitySetting::Aa);
         assert_eq!(quality_for_ratio(0.98), XessQualitySetting::Aa);
+        assert_eq!(quality_for_ratio(0.77), XessQualitySetting::UltraQuality);
+        assert_eq!(quality_for_ratio(1968.0 / 2560.0), XessQualitySetting::UltraQuality);
         assert_eq!(quality_for_ratio(2.0 / 3.0), XessQualitySetting::Quality);
         assert_eq!(quality_for_ratio(0.58), XessQualitySetting::Balanced);
         assert_eq!(quality_for_ratio(0.5), XessQualitySetting::Performance);

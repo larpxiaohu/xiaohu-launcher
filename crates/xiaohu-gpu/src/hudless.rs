@@ -37,6 +37,25 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+static EDITED_FRAME: AtomicU64 = AtomicU64::new(0);
+static EDITED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn request(frame: u64, epoch: u64) {
+    EDITED_EPOCH.store(epoch, Ordering::Relaxed);
+    EDITED_FRAME.store(frame, Ordering::Release);
+}
+
+pub(crate) fn requested(frame: u64) -> bool {
+    frame != 0 && EDITED_FRAME.load(Ordering::Acquire) == frame
+}
+
+pub(crate) fn eligible(frame: u64) -> bool {
+    requested(frame) && xiaohu_core::mod_api::VIEW_EPOCH.get().is_some_and(|query| {
+        let epoch = query();
+        epoch != 0 && epoch == EDITED_EPOCH.load(Ordering::Relaxed)
+    })
+}
+
 /// Returns `Some((var, off))` for the highest-priority HUDless env var set:
 /// `XIAOHU_FG_HUDLESS` > `VICTORY_FG_HUDLESS` > `VICTORY_FRAMEGEN_HUDLESS`.
 fn parse_hudless_off(
@@ -50,8 +69,7 @@ fn parse_hudless_off(
         ("VICTORY_FRAMEGEN_HUDLESS", victory_framegen),
     ] {
         let Some(raw) = val.map(str::trim).filter(|v| !v.is_empty()) else { continue };
-        let lc = raw.to_ascii_lowercase();
-        let off = matches!(lc.as_str(), "0" | "off" | "false" | "no");
+        let off = xiaohu_core::switch::match_word(raw, &["0", "off", "false", "no"]).is_some();
         return Some((var, off));
     }
     None
@@ -77,7 +95,7 @@ pub(crate) fn wanted() -> bool {
         }
         off
     });
-    !off && crate::dlssfg::generated_each() != 0
+    !off && (crate::dlssfg::generated_each() != 0 || crate::slfg::title_hudless_now())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -88,6 +106,7 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
     id: u64,
+    editor_frame: u64,
     /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
@@ -143,7 +162,7 @@ pub(crate) const CARD_COPY: &str =
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
 pub(crate) fn before_target_draw(
-    list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool, resume_draw_zone: impl FnOnce(),
+    list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool, editor_frame: u64, resume_draw_zone: impl FnOnce(),
 ) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
@@ -210,7 +229,7 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, editor_frame, target: shown, texture: copy });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -313,13 +332,13 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource, editor_frame: Option<u64>) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let first = submitted.iter().position(|c| c.target == shown_addr && editor_frame.is_none_or(|f| c.editor_frame == f)).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
@@ -349,6 +368,15 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 }
 
 #[cfg(test)]
+#[test]
+fn editor_capture_expires_with_the_frame() {
+    request(836, 17);
+    assert!(requested(836));
+    assert!(!requested(837));
+    assert!(!requested(0));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -362,5 +390,27 @@ mod tests {
         assert_eq!(parse_hudless_off(Some("1"), Some("0"), Some("0")), Some(("XIAOHU_FG_HUDLESS", false)));
         // VICTORY_FG_HUDLESS=1 overrides VICTORY_FRAMEGEN_HUDLESS=0.
         assert_eq!(parse_hudless_off(None, Some("1"), Some("0")), Some(("VICTORY_FG_HUDLESS", false)));
+    }
+
+    #[test]
+    fn hudless_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            " FALSE ", "no", "NO", "No", "nO",
+        ] {
+            assert_eq!(
+                parse_hudless_off(Some(value), None, None),
+                Some(("XIAOHU_FG_HUDLESS", true)),
+                "{value:?} should switch the capture off"
+            );
+        }
+        assert_eq!(parse_hudless_off(Some(""), None, None), None);
+        for value in ["1", "on", "true", "yes", "offf", "nop"] {
+            assert_eq!(
+                parse_hudless_off(Some(value), None, None),
+                Some(("XIAOHU_FG_HUDLESS", false)),
+                "{value:?} should leave the capture on"
+            );
+        }
     }
 }

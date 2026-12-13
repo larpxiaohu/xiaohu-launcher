@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -51,6 +51,9 @@ pub(crate) enum Priority {
     /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
     /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
     Elevated,
+    /// Default WDDM `NORMAL` residency tier (used when restoring previously
+    /// demoted cold streamed-texture heaps after VRAM pressure clears).
+    Normal,
     /// System-memory upload, read-back, and shared staging allocations
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
@@ -62,6 +65,7 @@ impl Priority {
         match self {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
+            Self::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
         }
     }
@@ -72,12 +76,13 @@ impl Priority {
             Self::Critical => 0,
             Self::Elevated => 1,
             Self::Low => 2,
+            Self::Normal => 4,
         }
     }
 }
 
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low, Err, Normal]`).
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -189,7 +194,7 @@ fn set_pageable_sync(device: &ID3D12Device, pageable: &ID3D12Pageable, priority:
 fn record_result(result: windows::core::Result<()>, tiers: &[Priority]) {
     match result {
         Ok(()) => {
-            let mut per_tier = [0u64; 3];
+            let mut per_tier = [0u64; 5];
             for &p in tiers {
                 per_tier[p.bucket()] += 1;
             }
@@ -444,12 +449,13 @@ mod tests {
     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
         let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
         let low = Priority::Low.raw().0 as u32;
-        let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+        let normal = Priority::Normal.raw().0 as u32;
         let elevated = Priority::Elevated.raw().0 as u32;
         let critical = Priority::Critical.raw().0 as u32;
         let max = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
 
         assert_eq!(low, D3D12_RESIDENCY_PRIORITY_LOW.0 as u32);
+        assert_eq!(normal, D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32);
         assert_eq!(critical, D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
         assert!(min < low);
         assert!(low < normal);

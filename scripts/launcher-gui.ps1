@@ -756,6 +756,44 @@ function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [strin
     return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; FlipCover = $fc; PipelineLruCap = $pc; Env = $envMap }
 }
 
+# Whether the opt-in 6 GB card profile switch (XIAOHU_CARD6_PROFILE / VICTORY_CARD6_PROFILE) is enabled
+# in the settings map or process environment. Default OFF; nothing changes unless explicitly opted in.
+function Test-Card6ProfileInMap([hashtable]$Map) {
+    $raw = ''
+    if ($Map -and $Map.ContainsKey('XIAOHU_CARD6_PROFILE') -and "$($Map['XIAOHU_CARD6_PROFILE'])".Trim() -ne '') {
+        $raw = [string]$Map['XIAOHU_CARD6_PROFILE']
+    } elseif ($Map -and $Map.ContainsKey('VICTORY_CARD6_PROFILE') -and "$($Map['VICTORY_CARD6_PROFILE'])".Trim() -ne '') {
+        $raw = [string]$Map['VICTORY_CARD6_PROFILE']
+    } elseif ($env:XIAOHU_CARD6_PROFILE) {
+        $raw = [string]$env:XIAOHU_CARD6_PROFILE
+    } elseif ($env:VICTORY_CARD6_PROFILE) {
+        $raw = [string]$env:VICTORY_CARD6_PROFILE
+    }
+    return ("$raw".Trim().ToLowerInvariant() -in @('1', 'on', 'true', 'yes'))
+}
+
+# Writes the opt-in 6 GB card profile bundle into $Entries while preserving all unrelated lines and comments.
+function Apply-Card6ProfileToEntries($Entries, [string]$Header = '') {
+    $bundle = if (Get-Command Get-Card6ProfileSettings -ErrorAction SilentlyContinue) {
+        Get-Card6ProfileSettings
+    } else {
+        [ordered]@{
+            XIAOHU_CARD6_PROFILE  = '1'
+            VICTORY_MENU_CONSOLE  = 'series-s'
+            VICTORY_HW_RT         = '0'
+            VICTORY_MENU_FRAMEGEN = '0'
+            XIAOHU_TEXTURE_DETAIL = '1'
+            XIAOHU_STREAM_BUDGET  = '2500'
+            VICTORY_MENU_DLSS     = 'performance'
+        }
+    }
+    Ensure-SettingsHeader $Entries $Header
+    foreach ($k in $bundle.Keys) {
+        [void](Set-SettingEntry $Entries ([string]$k) ([string]$bundle[$k]))
+    }
+    return $bundle
+}
+
 # Reconciles launcher Play-page controls (Mode, RenderScale, FlipCover, PipelineLruCap) with victory-settings.txt
 # before launching. Documented precedence rule:
 #   1. Unknown / hand-added KEY=VALUE lines (e.g. XIAOHU_RT_COUNTERS=1, XIAOHU_STREAM_BUDGET=2200,
@@ -862,6 +900,20 @@ function Resolve-LauncherPlayLaunch {
             # Player's hand-added line wins when the checkbox was not changed in this session.
             if ($envOut.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $envOut.Remove('XIAOHU_PIPELINE_LRU_CAP') }
         }
+    }
+
+    # 5. Opt-in 6 GB card profile (XIAOHU_CARD6_PROFILE / VICTORY_CARD6_PROFILE; default OFF).
+    # When off, nothing is added or changed. When opted in, supplies 6 GB safe defaults for keys
+    # not explicitly overridden in victory-settings.txt.
+    if (Test-Card6ProfileInMap $map) {
+        $envOut['XIAOHU_CARD6_PROFILE'] = '1'
+        $hasKey = { param([string[]]$Keys) foreach ($k in $Keys) { if ($map.ContainsKey($k) -and "$($map[$k])".Trim() -ne '') { return $true } }; return $false }
+        if (-not (& $hasKey @('XIAOHU_CONSOLE', 'VICTORY_CONSOLE', 'VICTORY_MENU_CONSOLE'))) { $envOut['XIAOHU_CONSOLE'] = 'series-s' }
+        if (-not (& $hasKey @('XIAOHU_HW_RT', 'VICTORY_HW_RT'))) { $envOut['XIAOHU_HW_RT'] = '0' }
+        if (-not (& $hasKey @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAMEGEN'))) { $envOut['XIAOHU_FRAME_GENERATION'] = 'off' }
+        if (-not (& $hasKey @('XIAOHU_TEXTURE_DETAIL', 'VICTORY_TEXTURE_DETAIL'))) { $envOut['XIAOHU_TEXTURE_DETAIL'] = '1' }
+        if (-not (& $hasKey @('XIAOHU_STREAM_BUDGET', 'VICTORY_STREAM_BUDGET'))) { $envOut['XIAOHU_STREAM_BUDGET'] = '2500' }
+        if (-not (& $hasKey @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE', 'VICTORY_MENU_DLSS'))) { $envOut['GTA6_RENDER_SCALE'] = '0.5' }
     }
 
     $wrote = $false
@@ -1183,11 +1235,29 @@ function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
 
 # A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
 # that streamed textures could use. $CardMB 0 = not known yet (no hint).
-function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000) {
+function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000, [int64]$Card6BelowMB = 7000) {
     if ($RtId -ieq 'on' -and $CardMB -gt 0 -and $CardMB -lt $BelowMB) {
-        return 'This card has under 10 GB of memory: turning ray tracing off frees card memory for textures (sharper, fewer late textures).'
+        if ($CardMB -lt $Card6BelowMB) {
+            return 'This 6 GB card (under 10 GB) has a tight memory budget: turn ray tracing off first (turning ray tracing off frees card memory for textures and avoids out-of-VRAM crashes), turn frame generation off, and consider Texture Detail 1 level down.'
+        }
+        return 'This 8 GB card (under 10 GB): turning ray tracing off frees card memory for textures (sharper, fewer late textures); if you keep ray tracing on, prefer Series S 1080p, Performance scale, and step Texture Detail down 1 level if VRAM fills.'
     }
     return ''
+}
+
+# A hint only (no setting changes): on 6 GB cards, frame generation overhead (300-512 MB) risks VRAM overflow;
+# on 8 GB cards, 3x+ caps to 2x and 2x fits best with ray tracing off and Series S 1080p. $CardMB 0 = no hint.
+function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6BelowMB = 7000, [int64]$Card8BelowMB = 10000) {
+    if (-not $FrameGenId -or $FrameGenId -imatch '^(off|default|0)$' -or $CardMB -le 0 -or $CardMB -ge $Card8BelowMB) {
+        return ''
+    }
+    if ($CardMB -lt $Card6BelowMB) {
+        return '6 GB card: turn ray tracing off first and turn frame generation off to avoid VRAM overflow stutter or crashes (or use the opt-in 6 GB VRAM profile).'
+    }
+    if ($FrameGenId -imatch '^[3-6]x?$') {
+        return '8 GB card: frame generation is capped at 2x to stay inside VRAM budget (turn frame generation off if VRAM stays tight).'
+    }
+    return '8 GB card: 2x frame generation fits best on Series S 1080p with ray tracing off; if VRAM fills, turn frame generation off or step Texture Detail down 1 level.'
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
@@ -1294,7 +1364,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $fgCurId = if ($itemsById.ContainsKey('frame_generation')) { [string]$itemsById['frame_generation'].CurrentId } else { '' }
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
     if ($itemsById.ContainsKey('frame_generation')) {
-        $itemsById['frame_generation'].Hint = $fgNeedsUpscalerHint
+        $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB }
     }
     if ($itemsById.ContainsKey('ray_tracing')) {
         $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB
@@ -1420,10 +1490,12 @@ function Get-SelfTestSchemaFixture {
       "kind": "choice", "default": "default", "restart_needed": false,
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.performance", "label_detail_fallback": "Performance", "label_fallback": "Default (Performance)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": ""}]},
-        {"id": "quality", "value": "quality", "label_key": "menu.choice.quality", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Quality", "aliases": ["quality", "0.6667"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "quality"}]},
+        {"id": "native", "value": "dlaa", "label_key": "menu.choice.native", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Native / DLAA", "aliases": ["dlaa", "native", "1.0", "1"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "dlaa"}]},
+        {"id": "ultra quality", "value": "ultraquality", "label_key": "menu.choice.ultra_quality", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Ultra Quality", "aliases": ["ultraquality", "ultra quality", "ultra_quality", "ultra-quality", "0.77"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "ultraquality"}]},
+        {"id": "quality", "value": "quality", "label_key": "menu.choice.quality", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Quality", "aliases": ["quality", "0.6667", "0.667"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "quality"}]},
         {"id": "balanced", "value": "balanced", "label_key": "menu.choice.balanced", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Balanced", "aliases": ["balanced", "0.58"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "balanced"}]},
         {"id": "performance", "value": "performance", "label_key": "menu.choice.performance", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Performance", "aliases": ["performance", "0.5"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "performance"}]},
-        {"id": "ultra performance", "value": "ultraperformance", "label_key": "menu.choice.ultra_performance", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Ultra Performance", "aliases": ["ultraperformance", "ultra performance", "ultra_performance"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "ultraperformance"}]}
+        {"id": "ultra performance", "value": "ultraperformance", "label_key": "menu.choice.ultra_performance", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Ultra Performance", "aliases": ["ultraperformance", "ultra performance", "ultra_performance", "ultra-performance", "0.3333", "0.333"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "ultraperformance"}]}
       ]
     },
     {
@@ -3131,6 +3203,55 @@ function Invoke-SelfTestHeadless {
             (-not $mRt12.ItemsById['ray_tracing'].Hint) -and (-not $mRtUnknown.ItemsById['ray_tracing'].Hint) -and
             ($rtEntriesBefore -ceq $rtEntriesAfter)) 'ray-tracing small-card hint on the 8 GB model row only, entries untouched'
         & $check (((Get-FgNeedsUpscalerHint 'off' '2x') -match 'frame generation needs an upscaler') -and (-not (Get-FgNeedsUpscalerHint 'off' 'off')) -and (-not (Get-FgNeedsUpscalerHint 'off' 'default')) -and (-not (Get-FgNeedsUpscalerHint 'fsr' '2x'))) 'Get-FgNeedsUpscalerHint fires only when upscaler=off and frame_generation is enabled'
+        # Dedicated 6 GB card profile (opt-in, default OFF) + better 6 GB / 8 GB advice tests.
+        & $check (((Get-RtSmallCardHint 'on' 6144) -match 'turn ray tracing off first') -and ((Get-RtSmallCardHint 'on' 6144) -match 'frame generation off') -and ((Get-RtSmallCardHint 'on' 8188) -match 'Texture Detail')) 'Get-RtSmallCardHint differentiates 6 GB (RT off first + FG off) and 8 GB advice'
+        & $check (((Get-FgSmallCardHint '2x' 6144) -match 'turn ray tracing off first') -and ((Get-FgSmallCardHint '2x' 6144) -match 'turn frame generation off') -and ((Get-FgSmallCardHint '4x' 8188) -match 'capped at 2x') -and ((Get-FgSmallCardHint '2x' 8188) -match 'Series S 1080p') -and (-not (Get-FgSmallCardHint 'off' 6144)) -and (-not (Get-FgSmallCardHint '2x' 12288)) -and (-not (Get-FgSmallCardHint '2x' 0))) 'Get-FgSmallCardHint warns 6 GB cards, notes 8 GB 2x cap, and leaves 12 GB+ / off / unknown empty'
+        $fgHintEntries = Read-SettingsFile (Join-Path $tmp 'fg-hint-6gb.txt')
+        Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec '2x' $fgHintEntries $model0.Header
+        $mFg6 = New-F1SettingsModel $schema $fgHintEntries $locEn @{} 'NVIDIA GeForce RTX 4050 Laptop GPU' -CardMB 6144
+        $mFg12 = New-F1SettingsModel $schema $fgHintEntries $locEn @{} 'NVIDIA GeForce RTX 4070' -CardMB 12282
+        & $check (($mFg6.ItemsById['frame_generation'].Hint -match '6 GB card') -and (-not $mFg12.ItemsById['frame_generation'].Hint)) 'F1 model surfaces 6 GB frame-generation hint on 6 GB card only'
+        & $check ((-not (Test-Card6ProfileSwitch '0')) -and (-not (Test-Card6ProfileSwitch 'off')) -and (Test-Card6ProfileSwitch '1') -and (Test-Card6ProfileSwitch 'on')) 'Test-Card6ProfileSwitch parses opt-in values and defaults off'
+        & $check ((Get-RecommendedNvidiaShaderHeapMB 6144) -eq 1024 -and (Get-RecommendedNvidiaShaderHeapMB 8192) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 12288) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 0) -eq 2048) 'Get-RecommendedNvidiaShaderHeapMB selects 1024 MiB for 6 GB cards and 2048 MiB for 8 GB+ / unknown'
+        $adv6Off = Get-VramCardAdvice 6144 $true '(auto)' $false
+        $adv6On = Get-VramCardAdvice 6144 $true '(auto)' $true
+        $adv8 = Get-VramCardAdvice 8188 $true '(auto)' $false
+        $adv12 = Get-VramCardAdvice 12288 $false '' $false
+        & $check (($adv6Off -match 'ray tracing off first') -and ($adv6Off -match 'frame generation off') -and ($adv6Off -match 'XIAOHU_TEXTURE_DETAIL=1') -and ($adv6Off -match '2500 MB') -and ($adv6Off -match '1024 MiB') -and ($adv6Off -match '6 GB card profile: off') -and ($adv6On -match '6 GB card profile: on')) 'Get-VramCardAdvice gives dedicated 6 GB advice and opt-in profile status'
+        & $check (($adv8 -match '8 GB class') -and ($adv8 -match 'ray tracing off first') -and ($adv8 -match '2x max') -and ($adv8 -match 'Texture Detail') -and ($adv8 -match '2500 MB') -and ($adv12 -eq '')) 'Get-VramCardAdvice gives improved 8 GB advice and leaves 12 GB+ untouched'
+        $chk6Read = @{ RamMB = 32768; CommitMB = 65536; TotalCommitMB = 65536; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on'; OnBattery = $false; PowerSaver = $false; Cold = $false; NvHeap = $null; DriverAdvice = $null }
+        $chk6Fg = @(Format-LaunchChecks $chk6Read $true 6144 $true '(auto)' $false)
+        $chk6OptIn = @(Format-LaunchChecks $chk6Read $false 6144 $true '(auto)' $true)
+        & $check (($chk6Fg | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 1 -and ($chk6OptIn | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 0) 'Format-LaunchChecks warns on 6 GB + FG when opt-in 6 GB profile is off'
+        $nv512_6gb = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB)" $true 6144
+        & $check ($nv512_6gb.NeedsFix -and $nv512_6gb.TargetMB -eq 1024 -and $nv512_6gb.Detail -like '*Fix Shader Heap (1 GB)*') 'ConvertFrom-NvidiaShaderHeapOutput recommends 1 GB (1024 MiB) shader heap on 6 GB cards'
+        # Opt-in 6 GB bundle write + Resolve-LauncherPlayLaunch default-off invariance & opt-in behavior.
+        $c6Dir = Join-Path $tmp 'card6'
+        New-Item -ItemType Directory -Force $c6Dir | Out-Null
+        $c6Path = Join-Path $c6Dir $SettingsName
+        [IO.File]::WriteAllText($c6Path, "# user comment`r`nXIAOHU_RT_COUNTERS=1`r`n", (New-Object Text.UTF8Encoding($false)))
+        $prevC6 = $env:XIAOHU_CARD6_PROFILE; $prevVc6 = $env:VICTORY_CARD6_PROFILE
+        $env:XIAOHU_CARD6_PROFILE = ''; $env:VICTORY_CARD6_PROFILE = ''
+        try {
+            $playOff = Resolve-LauncherPlayLaunch -SettingsPath $c6Path -Mode '3' -NoWrite
+            & $check ((-not $playOff.Env.ContainsKey('XIAOHU_CARD6_PROFILE')) -and (-not $playOff.Env.ContainsKey('XIAOHU_STREAM_BUDGET')) -and (-not $playOff.Env.ContainsKey('XIAOHU_TEXTURE_DETAIL'))) 'Resolve-LauncherPlayLaunch changes nothing when XIAOHU_CARD6_PROFILE is off'
+            $c6Entries = Read-SettingsFile $c6Path
+            $null = Apply-Card6ProfileToEntries $c6Entries
+            Write-SettingsFile $c6Path $c6Entries
+            $c6Map = Get-EntriesKeyMap (Read-SettingsFile $c6Path)
+            $c6Raw = [IO.File]::ReadAllText($c6Path)
+            & $check (($c6Map['XIAOHU_CARD6_PROFILE'] -eq '1') -and ($c6Map['VICTORY_MENU_CONSOLE'] -eq 'series-s') -and ($c6Map['VICTORY_HW_RT'] -eq '0') -and ($c6Map['VICTORY_MENU_FRAMEGEN'] -eq '0') -and ($c6Map['XIAOHU_TEXTURE_DETAIL'] -eq '1') -and ($c6Map['XIAOHU_STREAM_BUDGET'] -eq '2500') -and ($c6Map['VICTORY_MENU_DLSS'] -eq 'performance') -and ($c6Map['XIAOHU_RT_COUNTERS'] -eq '1') -and ($c6Raw -match '# user comment')) 'Apply-Card6ProfileToEntries writes full opt-in 6 GB bundle while preserving comments and foreign keys'
+            $env:XIAOHU_CARD6_PROFILE = '1'
+            $c6EnvDir = Join-Path $tmp 'card6-env'
+            New-Item -ItemType Directory -Force $c6EnvDir | Out-Null
+            $c6EnvPath = Join-Path $c6EnvDir $SettingsName
+            [IO.File]::WriteAllText($c6EnvPath, "XIAOHU_STREAM_BUDGET=2800`r`n", (New-Object Text.UTF8Encoding($false)))
+            $playOn = Resolve-LauncherPlayLaunch -SettingsPath $c6EnvPath -Mode '7' -NoWrite
+            & $check (($playOn.Env['XIAOHU_CARD6_PROFILE'] -eq '1') -and ($playOn.Env['XIAOHU_HW_RT'] -eq '0') -and ($playOn.Env['XIAOHU_FRAME_GENERATION'] -eq 'off') -and ($playOn.Env['XIAOHU_TEXTURE_DETAIL'] -eq '1') -and (-not $playOn.Env.ContainsKey('XIAOHU_STREAM_BUDGET'))) 'Resolve-LauncherPlayLaunch applies opt-in XIAOHU_CARD6_PROFILE=1 defaults without overriding explicit user keys'
+        } finally {
+            if ($null -eq $prevC6) { Remove-Item Env:XIAOHU_CARD6_PROFILE -ErrorAction SilentlyContinue } else { $env:XIAOHU_CARD6_PROFILE = $prevC6 }
+            if ($null -eq $prevVc6) { Remove-Item Env:VICTORY_CARD6_PROFILE -ErrorAction SilentlyContinue } else { $env:VICTORY_CARD6_PROFILE = $prevVc6 }
+        }
 
         # 7. Old launcher.ini fallback & one-time migration (keeping mode=7 untouched).
         $migDir = Join-Path $tmp 'migrate'
@@ -3151,6 +3272,7 @@ function Invoke-SelfTestHeadless {
         & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
         & $check ((Get-AutoProfileMode 32768 'GeForce GTX 1660 Ti' 0 8) -eq '7' -and (Get-AutoProfileMode 32768 'Radeon' 8192 8) -eq '7') 'GTX 16 and small dedicated memory recommend the low-spec profile'
         & $check ((Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 6) -eq '3' -and (Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 8) -eq '9' -and (Get-AutoProfileMode 16384 'GeForce RTX 4090' 24576 8) -eq '16') 'Series X 1080p recommendation respects physical core count and the RAM profile'
+        & $check ((Get-SimulatedVramMB '6144') -eq 6144 -and (Get-SimulatedVramMB 'off') -eq 0 -and (Get-SimulatedVramMB '512') -eq 0 -and (Get-EffectiveCardMB 12288 6144) -eq 6144 -and (Get-EffectiveCardMB 6144 12288) -eq 6144 -and (Get-AutoProfileMode 32768 'NVIDIA GeForce RTX 4070' (Get-EffectiveCardMB 12288 (Get-SimulatedVramMB '6144')) 8) -eq '7') 'simulated VRAM cap lowers launcher card size and switches auto-profile to low-spec mode'
         & $check ((-not (Test-SavedModeChoice @{mode='3'})) -and (Test-SavedModeChoice @{mode='3'; mode_chosen='1'}) -and (Test-SavedModeChoice @{mode='2'})) 'a shipped mode=3 permits hardware selection and explicit choices persist'
         $modeDir = Join-Path $tmp 'mode-choice'
         New-Item -ItemType Directory $modeDir | Out-Null
@@ -3267,7 +3389,11 @@ function Invoke-SelfTestHeadless {
                 foreach ($mv in $schemaUpscalerModes) {
                     if ((Resolve-MenuDlssMode $mv 'quality') -ne $mv) { $allOk = $false }
                 }
-                $upAlias = (Resolve-MenuDlssMode 'ultra performance' 'quality') -eq 'ultraperformance'
+                $upAlias = ((Resolve-MenuDlssMode 'ultra performance' 'quality') -eq 'ultraperformance') -and
+                    ((Resolve-MenuDlssMode 'ultra quality' 'quality') -eq 'ultraquality') -and
+                    ((Resolve-MenuDlssMode 'ultra_quality' 'quality') -eq 'ultraquality') -and
+                    ((Resolve-MenuDlssMode 'ultra-quality' 'quality') -eq 'ultraquality') -and
+                    ((Resolve-MenuDlssMode 'native' 'quality') -eq 'dlaa')
                 $upEmpty = (Resolve-MenuDlssMode '' 'performance') -eq 'performance'
 
                 # Reflex: default keeps VICTORY_REFLEX_BOOST=1; explicit VICTORY_REFLEX=on wins over default boost.
@@ -3536,6 +3662,72 @@ function Invoke-SelfTestHeadless {
         $gclBuildAsked = Test-GameCommandLine '"E:\x\victory.exe" preload --used' -IncludeBuilds
         $gclUnknown = (Test-GameCommandLine '') -and (Test-GameCommandLine '"E:\x y\victory.exe"')
         & $check ($gclGame -and -not $gclKey -and -not $gclSchema -and -not $gclBuild -and $gclBuildAsked -and $gclUnknown) 'only the game counts as a running game: helper runs and shader builds of the same program do not'
+
+        # Windowless leftover processes from this folder are separated from starting-up processes, active windowed games, and other folders.
+        $splitProcs = Split-RunningGameProcesses -RepoRoot 'E:\Games\Xiaohu' -StartupGraceSeconds 20 -Processes @(
+            [pscustomobject]@{ ProcessId = 100; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = 4.5 },
+            [pscustomobject]@{ ProcessId = 101; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = 45.0 },
+            [pscustomobject]@{ ProcessId = 102; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $true;  AgeSeconds = 5.0 },
+            [pscustomobject]@{ ProcessId = 103; ExecutablePath = 'D:\Other\victory.exe'; HasWindow = $false; AgeSeconds = 60.0 }
+        )
+        & $check ($splitProcs.Windowed.Count -eq 1 -and $splitProcs.Windowed[0].ProcessId -eq 102 -and $splitProcs.StartingUpLocal.Count -eq 1 -and $splitProcs.StartingUpLocal[0].ProcessId -eq 100 -and $splitProcs.WindowlessLocal.Count -eq 1 -and $splitProcs.WindowlessLocal[0].ProcessId -eq 101 -and $splitProcs.WindowlessOther.Count -eq 1 -and $splitProcs.WindowlessOther[0].ProcessId -eq 103) 'Split-RunningGameProcesses separates windowed games, starting-up processes, local windowless leftovers, and other folders'
+
+        # Leftover decision logic must never prompt to terminate while starting up or while an XGameSave commit is in flight.
+        $decAllow    = Get-LeftoverGameDecision -Split @{ Windowed = @(); StartingUpLocal = @(); WindowlessLocal = @(); WindowlessOther = @() } -SaveInFlight $false
+        $decWin      = Get-LeftoverGameDecision -Split @{ Windowed = @($splitProcs.Windowed); StartingUpLocal = @(); WindowlessLocal = @($splitProcs.WindowlessLocal); WindowlessOther = @() } -SaveInFlight $false
+        $decStart    = Get-LeftoverGameDecision -Split @{ Windowed = @(); StartingUpLocal = @($splitProcs.StartingUpLocal); WindowlessLocal = @($splitProcs.WindowlessLocal); WindowlessOther = @() } -SaveInFlight $false
+        $decWaitSave = Get-LeftoverGameDecision -Split @{ Windowed = @(); StartingUpLocal = @(); WindowlessLocal = @($splitProcs.WindowlessLocal); WindowlessOther = @() } -SaveInFlight $true
+        $decPrompt   = Get-LeftoverGameDecision -Split @{ Windowed = @(); StartingUpLocal = @(); WindowlessLocal = @($splitProcs.WindowlessLocal); WindowlessOther = @() } -SaveInFlight $false
+        $decOther    = Get-LeftoverGameDecision -Split @{ Windowed = @(); StartingUpLocal = @(); WindowlessLocal = @(); WindowlessOther = @($splitProcs.WindowlessOther) } -SaveInFlight $false
+        & $check ($decAllow.Action -eq 'allow' -and $decWin.Action -eq 'block-windowed' -and $decStart.Action -eq 'block-starting' -and $decWaitSave.Action -eq 'wait-save' -and $decPrompt.Action -eq 'prompt-leftover' -and $decOther.Action -eq 'block-other') 'Get-LeftoverGameDecision blocks starting-up games and waits on in-flight saves before ever prompting'
+
+        # Unknown/negative/NaN process age and unfiltered CIM fallback must fail safe into StartingUpLocal (never offer to kill).
+        $splitUnknown = Split-RunningGameProcesses -RepoRoot 'E:\Games\Xiaohu' -StartupGraceSeconds 20 -Processes @(
+            [pscustomobject]@{ ProcessId = 201; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = -1.0 },
+            [pscustomobject]@{ ProcessId = 202; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = $null },
+            [pscustomobject]@{ ProcessId = 203; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = [double]::NaN },
+            [pscustomobject]@{ ProcessId = 204; ExecutablePath = 'E:\Games\Xiaohu\target\release\victory.exe'; HasWindow = $false; AgeSeconds = 60.0; CommandLineUnknown = $true }
+        )
+        $decUnknown = Get-LeftoverGameDecision -Split $splitUnknown -SaveInFlight $false
+        & $check ($splitUnknown.StartingUpLocal.Count -eq 4 -and $splitUnknown.WindowlessLocal.Count -eq 0 -and $decUnknown.Action -eq 'block-starting') 'Split-RunningGameProcesses treats unknown/negative/NaN age and unknown command line as starting up (never offers to kill)'
+
+        # Wait-LeftoverPollSlice pumps the UI callback across slices so status text repaints during grace/save waits.
+        $pumpState = @{ Hits = 0 }
+        Wait-LeftoverPollSlice -Milliseconds 60 -SliceMs 25 -Pump { $pumpState.Hits++ }
+        & $check ($pumpState.Hits -ge 3) 'Wait-LeftoverPollSlice pumps UI dispatcher across poll slices'
+
+        # Test-SaveCommitInFlight distinguishes fresh v<N>.new staging dirs from committed v<N> and stale .new dirs, and decision logging writes UTF-8 no-BOM lines.
+        $saveProbeDir = Join-Path $tmp 'save-inflight-probe'
+        $saveSlotDir = Join-Path $saveProbeDir '0000000000000001\default\slot0~1234'
+        New-Item -ItemType Directory -Force -Path (Join-Path $saveSlotDir 'v1') | Out-Null
+        $scCommittedOnly = Test-SaveCommitInFlight -SavesDir $saveProbeDir
+        $newStageDir = Join-Path $saveSlotDir 'v2.new'
+        New-Item -ItemType Directory -Force -Path $newStageDir | Out-Null
+        $scFresh = Test-SaveCommitInFlight -SavesDir $saveProbeDir -FreshSeconds 30
+        $scStale = Test-SaveCommitInFlight -SavesDir $saveProbeDir -FreshSeconds 30 -NowUtc ([datetime]::UtcNow.AddMinutes(5))
+        $logProbeDir = Join-Path $tmp 'leftover-log-probe'
+        $logProbeFile = Write-LeftoverDecisionLog -Decision 'wait-save' -Detail 'unit-test' -ProcessIds @(101) -SaveInFlight $true -LogsDir $logProbeDir
+        $logProbeText = if ($logProbeFile -and (Test-Path -LiteralPath $logProbeFile)) { [IO.File]::ReadAllText($logProbeFile) } else { '' }
+        & $check ((-not $scCommittedOnly) -and $scFresh -and (-not $scStale) -and ($logProbeText -like '*decision=wait-save*pids=101*save_in_flight=true*')) 'Test-SaveCommitInFlight detects active v<N>.new commits (not stale/committed) and Write-LeftoverDecisionLog records decisions'
+
+        # Incomplete/cloud/missing/valid game executable check.
+        $ghMiss = Get-GameExeHealth (Join-Path $tmp 'no-such-game-dir')
+        $ghInc = Get-GameExeHealth $fake
+        $ghOkDir = Join-Path $tmp 'Fake Complete Game'
+        New-Item -ItemType Directory -Force $ghOkDir | Out-Null
+        $ghOkExe = Join-Path $ghOkDir 'game_scarlett_master.exe'
+        $ghFs = [IO.File]::Create($ghOkExe)
+        try { $ghFs.SetLength(1MB + 64) } finally { $ghFs.Dispose() }
+        $ghOk = Get-GameExeHealth $ghOkDir
+        $ghCloudDir = Join-Path $tmp 'Fake Cloud Game'
+        New-Item -ItemType Directory -Force $ghCloudDir | Out-Null
+        $ghCloudExe = Join-Path $ghCloudDir 'game_scarlett_master.exe'
+        $ghCfs = [IO.File]::Create($ghCloudExe)
+        try { $ghCfs.SetLength(1MB + 64) } finally { $ghCfs.Dispose() }
+        [IO.File]::SetAttributes($ghCloudExe, ([IO.File]::GetAttributes($ghCloudExe) -bor [IO.FileAttributes]::Offline))
+        $ghCloud = Get-GameExeHealth $ghCloudDir
+        [IO.File]::SetAttributes($ghCloudExe, [IO.FileAttributes]::Normal)
+        & $check ($ghMiss.State -eq 'missing' -and $ghInc.State -eq 'incomplete' -and $ghInc.Bytes -eq 0 -and $ghCloud.State -eq 'cloud' -and $ghOk.State -eq 'ok' -and (Format-ShortBytes 0) -eq '0 bytes' -and (Format-ShortBytes 2048) -eq '2 KB') 'Get-GameExeHealth distinguishes missing, incomplete (<1 MB), cloud placeholder, and full-size game executables'
 
         # A REAL child process, read the way the shader-build window reads the build (v3.1.0 ended the whole
         # launcher here: its output handler was a script block called on a thread without a runspace).
@@ -4249,25 +4441,33 @@ try {
 $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
-        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
+    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
+        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; GameExeState = ''; GameExeBytes = [int64]0; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
     $o.PhysicalCores = 0
     if ($o.Checks -and $env:XIAOHU_AUTO_PROFILE -eq '1') { $o.PhysicalCores = Get-AutoProfileCores }
-    if ($o.Checks) { $o.Card8BelowMB = $card8BelowMB }
+    if ($o.Checks) {
+        if ($card6BelowMB -gt 0) { $o.Card6BelowMB = $card6BelowMB }
+        $o.Card8BelowMB = $card8BelowMB
+    }
     # The card the game takes: VICTORY_ADAPTER in victory-settings.txt, else this window's (play-gta6-framegen.ps1).
-    $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR
+    $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR; $simVramFile = ''; $card6File = ''
     try {
         if (Test-Path -LiteralPath $SettingsFile) {
             foreach ($line in Get-Content -LiteralPath $SettingsFile -ErrorAction SilentlyContinue) {
                 if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
                 if ($line -match '^\s*VICTORY_CACHE_DIR\s*=(.+)$') { $cacheNamed = $Matches[1].Trim() }
                 if ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') { $v = $Matches[1].Trim(); $slNamed = if ($v) { $v } else { $env:VICTORY_STREAMLINE_DIR } }
+                if ($line -match '^\s*(?:XIAOHU|VICTORY)_SIMULATE_VRAM_MB\s*=(.+)$') { $simVramFile = $Matches[1].Trim() }
+                if ($line -match '^\s*(?:XIAOHU|VICTORY)_CARD6_PROFILE\s*=(.*)$') { $card6File = $Matches[1].Trim() }
             }
         }
     } catch { }
+    if ($o.Checks -and (Get-Command Test-Card6ProfileSwitch -ErrorAction SilentlyContinue)) {
+        $o.Card6ProfileOn = [bool](Test-Card6ProfileSwitch $card6File)
+    }
     if ($o.Checks) {
         try {
             $sel = if (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue) { Get-SelectedCard $adapter } else { $null }
@@ -4278,6 +4478,9 @@ $ReadPc = {
             } else {
                 $o.GpuName = [string](Get-CardOwnMB $adapter -NameOnly)
                 $o.CardMB = [int64](Get-CardOwnMB $adapter)
+            }
+            if ($simVramFile -and $o.CardMB -gt 0 -and (Get-Command Get-SimulatedVramMB -ErrorAction SilentlyContinue)) {
+                $o.CardMB = Get-EffectiveCardMB $o.CardMB (Get-SimulatedVramMB $simVramFile)
             }
         } catch { }
     }
@@ -4341,6 +4544,11 @@ $ReadPc = {
                 if ($line -match "^\s*game_dir\s*=\s*['""]([^'""]+)['""]") { if (Test-GameDir $Matches[1]) { $o.TomlGame = $Matches[1] }; break }
             }
         }
+        if ($o.GameDir -and (Get-Command Get-GameExeHealth -ErrorAction SilentlyContinue)) {
+            $ge = Get-GameExeHealth $o.GameDir
+            $o.GameExeState = [string]$ge.State
+            $o.GameExeBytes = [int64]$ge.Bytes
+        }
     } catch { $o.Errors += "game folder: $($_.Exception.Message)" }
 
     if ($o.Checks) {
@@ -4354,7 +4562,7 @@ $ReadPc = {
             }
             $o.RamMB = [int64]$r.RamMB; $o.CommitMB = [int64]$r.CommitMB; $o.Hags = [string]$r.Hags
             $small = $o.CardMB -gt 0 -and $o.CardMB -lt $card8BelowMB
-            $o.CheckLines = @(Format-LaunchChecks $r $true $o.CardMB $small '(the launcher turns it on by itself)')
+            $o.CheckLines = @(Format-LaunchChecks $r $true $o.CardMB $small '(the launcher turns it on by itself)' ([bool]$o.Card6ProfileOn))
         } catch { $o.Errors += "readings: $($_.Exception.Message)" }
     }
     if (-not $o.RamMB) { try { $o.RamMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { } }
@@ -4408,7 +4616,7 @@ $ReadPc = {
     }
     if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
         try {
-            $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $exePath -GpuName $o.GpuName
+            $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $exePath -GpuName $o.GpuName -CardMB $o.CardMB
             if ($o.NvHeap -and $o.NvHeap.NeedsFix -and $o.NvHeap.Detail) {
                 $o.CheckLines = @($o.CheckLines) + @([string]$o.NvHeap.Detail)
             }
@@ -4505,12 +4713,13 @@ $RunReport = {
     return @{ Out = $out.Result; Err = $err.Result; Code = $p.ExitCode }
 }
 
-# Runs Fix-NVIDIA-ShaderHeap.cmd -NoPause in the background (triggers UAC once, applies --mb 2048, verifies).
+# Runs Fix-NVIDIA-ShaderHeap.cmd -MB <TargetMB> -NoPause in the background (triggers UAC once, applies --mb <TargetMB>, verifies).
 $RunNvHeapFix = {
-    param([string]$CmdPath, [string]$Repo)
+    param([string]$CmdPath, [string]$Repo, [int]$TargetMB = 2048)
     $ErrorActionPreference = 'Continue'
     try {
-        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`" -NoPause`"")
+        $mbArg = if ($TargetMB -eq 1024) { 1024 } else { 2048 }
+        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`" -MB $mbArg -NoPause`"")
         $psi.WorkingDirectory = $Repo
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
@@ -4688,7 +4897,9 @@ $SysRows = @(
 )
 function New-SysRowXaml($r) {
     $extra = ''
-    if ($r.Id -eq 'Game') {
+    if ($r.Id -eq 'Gpu') {
+        $extra = '<WrapPanel x:Name="Card6Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="Card6ApplyBtn" Style="{StaticResource AccentBtn}" Content="Apply 6 GB VRAM profile" Padding="12,5" AutomationProperties.Name="Apply 6 GB VRAM profile" ToolTip="Opt-in 6 GB card profile: Series S 1080p, ray tracing off, frame generation off, Texture Detail 1 level down, stream budget 2500 MB, Performance scale (0.5)"/></WrapPanel>'
+    } elseif ($r.Id -eq 'Game') {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss') {
         $extra = '<WrapPanel x:Name="SdkActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="DlssGet" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 70 MB, once)"/><Button x:Name="FsrGet" Style="{StaticResource AccentBtn}" Content="Get AMD FSR" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-AMD-FSR.cmd to download AMD FidelityFX FSR 3 / FSR 4 files (about 85 MB, once)"/><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
@@ -4712,6 +4923,7 @@ function New-SysRowXaml($r) {
 }
 
 $Presets = @(
+    @{ Id = 'PresetCard6'; Text = '6 GB VRAM profile'; Line = 'XIAOHU_CARD6_PROFILE=1'; Tip = 'Opt-in 6 GB card bundle: Series S 1080p, ray tracing off, frame generation off, Texture Detail 1 level down, stream budget 2500 MB, Performance scale (0.5)' }
     @{ Id = 'PresetRam16'; Text = '16 GB RAM profile'; Line = 'VICTORY_RAM16_PROFILE=1'; Tip = 'Series S, frame generation off, lower memory caps, with every mode' }
     @{ Id = 'PresetSmallRam'; Text = 'Small-RAM windows'; Line = 'VICTORY_SMALL_RAM_WINDOWS=1'; Tip = 'Smaller memory windows on PCs with 16 GB of RAM or less' }
     @{ Id = 'PresetWater'; Text = 'Darker water (faster)'; Line = 'VICTORY_WATER_LIGHT=0'; Tip = 'Darker water, faster on PCs held back by the card' }
@@ -6312,11 +6524,13 @@ function Update-SavesUi {
     $backups = 0
     if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
         try {
-            $backups = @(Get-ChildItem -LiteralPath $p.BackupsDir -File -Filter '*.zip' -ErrorAction SilentlyContinue).Count
+            $zipBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -File -Filter '*.zip' -ErrorAction SilentlyContinue).Count
+            $autoBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -Directory -Filter 'saves-*' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^saves-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
+            $backups = $zipBackups + $autoBackups
         } catch { }
     }
     $saveNote = if ($containers -gt 0) { "$containers save container(s) found" } elseif ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { 'Save folder exists (no containers yet)' } else { 'No saves yet (created at first launch or import)' }
-    $bakNote = if ($backups -gt 0) { "$backups backup archive(s) in save-backups" } else { 'no backups yet' }
+    $bakNote = if ($backups -gt 0) { "$backups backup(s) in save-backups" } else { 'no backups yet' }
     $ui.SavesInfoText.Text = "$saveNote; $bakNote."
 }
 
@@ -7042,7 +7256,16 @@ function Start-ShaderStatusRefresh {
     Start-Background $ReadShaders @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($s, $err) Show-ShaderStatus $s }
 }
 
-function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
+function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
+    $targetMB = if (Get-Command Get-RecommendedNvidiaShaderHeapMB -ErrorAction SilentlyContinue) {
+        Get-RecommendedNvidiaShaderHeapMB $CardMB
+    } elseif ($CardMB -gt 0 -and $CardMB -lt 7000) {
+        1024
+    } else {
+        2048
+    }
+    $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
+    $ui.NvHeapFixBtn.Tag = [string]$targetMB
     if (-not $nv) {
         Set-Row 'NvHeap' 'none' 'Not read' ''
         $ui.NvHeapActions.Visibility = 'Collapsed'
@@ -7057,16 +7280,26 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
     }
     if ($nv.Checked -and $nv.NeedsFix) {
         $mb = if ($nv.HeapMB -gt 0) { [int]$nv.HeapMB } else { 512 }
-        Set-Row 'NvHeap' 'warn' "$mb MiB (default - fix recommended)" 'Can cause 0x887A0005 Device Lost crashes. Click below once (UAC prompt) to raise to 2048 MiB.'
+        $subTxt = if ($targetMB -eq 1024) {
+            'Can cause 0x887A0005 Device Lost crashes. Click below once (UAC prompt) to raise to 1024 MiB (recommended on 6 GB cards to save VRAM/commit).'
+        } else {
+            'Can cause 0x887A0005 Device Lost crashes. Click below once (UAC prompt) to raise to 2048 MiB.'
+        }
+        Set-Row 'NvHeap' 'warn' "$mb MiB (default - fix recommended)" $subTxt
         $ui.NvHeapFixBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
-        $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+        $ui.NvHeapFixBtn.Content = "Fix Shader Heap ($targetLabel)"
         $ui.NvHeapFixBtn.IsEnabled = $true
         $ui.NvHeapActions.Visibility = 'Visible'
         return
     }
     if ($nv.Checked -and -not $nv.NeedsFix -and $nv.HeapMB -ge 1024) {
         $mb = [int]$nv.HeapMB
-        Set-Row 'NvHeap' 'ok' "OK ($mb MiB)" 'NVIDIA driver shader heap is configured (prevents 0x887A0005 crashes).'
+        $okSub = if ($targetMB -eq 1024 -and $mb -gt 1024) {
+            'NVIDIA driver shader heap is configured (prevents 0x887A0005 crashes; 1024 MiB is recommended on 6 GB cards if VRAM/commit is tight).'
+        } else {
+            'NVIDIA driver shader heap is configured (prevents 0x887A0005 crashes).'
+        }
+        Set-Row 'NvHeap' 'ok' "OK ($mb MiB)" $okSub
         $ui.NvHeapActions.Visibility = 'Collapsed'
         $ui.NvHeapFixBtn.IsEnabled = $false
         return
@@ -7077,15 +7310,16 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
         $ui.NvHeapFixBtn.IsEnabled = $false
         return
     }
-    Set-Row 'NvHeap' 'warn' 'Not read' 'Could not read NVIDIA shader heap. Click below to apply 2048 MiB (UAC prompt).'
+    Set-Row 'NvHeap' 'warn' 'Not read' "Could not read NVIDIA shader heap. Click below to apply $targetMB MiB (UAC prompt)."
     $ui.NvHeapFixBtn.Style = $ui.RootBorder.FindResource('Btn')
-    $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+    $ui.NvHeapFixBtn.Content = "Fix Shader Heap ($targetLabel)"
     $ui.NvHeapFixBtn.IsEnabled = $true
     $ui.NvHeapActions.Visibility = 'Visible'
 }
 
 function Start-Readings {
     foreach ($r in $SysRows) { Set-Row $r.Id 'none' 'reading...' '' }
+    $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false
     $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
     $ui.SdkActions.Visibility = 'Collapsed'; $ui.DlssGet.Visibility = 'Collapsed'; $ui.FsrGet.Visibility = 'Collapsed'; $ui.VfgGet.Visibility = 'Collapsed'
     $ui.D3d12Actions.Visibility = 'Collapsed'
@@ -7102,16 +7336,33 @@ function Start-Readings {
 }
 
 function Show-Readings($r, $err) {
-    if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false; return }
+    if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false; $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false; return }
     $script:Readings = $r
     $limit = [int64]$r.Card8BelowMB
+    $card6Limit = if ($r.Card6BelowMB -gt 0) { [int64]$r.Card6BelowMB } else { [int64]7000 }
     # Card
     $gpuSub = @()
     $gpuState = 'ok'
+    $isCard6 = ($r.CardMB -gt 0 -and $r.CardMB -lt $card6Limit)
     if ($r.CardMB -gt 0) {
         $gpuSub += "$(Format-GB $r.CardMB) of its own memory"
-        if ($r.CardMB -lt $limit) { $gpuSub += 'under 10 GB: the 8 GB profile turns itself on'; $gpuState = 'warn' }
+        if ($isCard6) {
+            $gpuSub += '6 GB class: turn ray tracing off first, turn frame gen off, step Texture Detail down 1 level if needed, stream budget 2500 MB (opt-in 6 GB profile below)'
+            $gpuState = 'warn'
+        } elseif ($r.CardMB -lt $limit) {
+            $gpuSub += '8 GB class (under 10 GB): the 8 GB profile turns itself on; turn ray tracing off first if VRAM fills, keep frame gen at 2x max, step Texture Detail down 1 level if textures stay soft'
+            $gpuState = 'warn'
+        }
     } else { $gpuSub += 'its own memory not read' }
+    if ($isCard6 -or $r.Card6ProfileOn) {
+        $ui.Card6ApplyBtn.Content = if ($r.Card6ProfileOn) { 'Re-apply 6 GB VRAM profile (active)' } else { 'Apply 6 GB VRAM profile' }
+        $ui.Card6ApplyBtn.Style = if ($r.Card6ProfileOn) { $ui.RootBorder.FindResource('Btn') } else { $ui.RootBorder.FindResource('AccentBtn') }
+        $ui.Card6ApplyBtn.IsEnabled = -not $script:ReadOnlyMode
+        $ui.Card6Actions.Visibility = 'Visible'
+    } else {
+        $ui.Card6Actions.Visibility = 'Collapsed'
+        $ui.Card6ApplyBtn.IsEnabled = $false
+    }
     if ($r.IsIntel) {
         $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
     }
@@ -7119,7 +7370,7 @@ function Show-Readings($r, $err) {
     if ($r.NoRtAdvice) { $gpuSub += $r.NoRtAdvice; $gpuState = 'warn' }
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
     # NVIDIA Shader Heap
-    Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built)
+    Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built) ([int64]$r.CardMB)
     # Pipeline LRU cap eligibility (NVIDIA GPU + SSD shader cache folder)
     $pipeElig = if (Get-Command Get-PipelineLruCapEligibility -ErrorAction SilentlyContinue) {
         Get-PipelineLruCapEligibility -GpuName ([string]$r.GpuName) -CacheSsd $r.CacheSsd
@@ -7151,7 +7402,16 @@ function Show-Readings($r, $err) {
     }
     # Game folder
     $ui.GameOpen.IsEnabled = [bool]$r.GameDir
-    if ($r.GameDir) { Set-Row 'Game' 'ok' $r.GameDir $r.GameFrom }
+    if ($r.GameDir) {
+        if ($r.GameExeState -eq 'incomplete') {
+            $sz = if (Get-Command Format-ShortBytes -ErrorAction SilentlyContinue) { Format-ShortBytes ([int64]$r.GameExeBytes) } else { "$($r.GameExeBytes) bytes" }
+            Set-Row 'Game' 'bad' "Incomplete copy ($sz)" "game_scarlett_master.exe in $($r.GameDir) is $sz (expected ~117 MB): an incomplete copy or interrupted extraction. Copy the game folder again."
+        } elseif ($r.GameExeState -eq 'cloud') {
+            Set-Row 'Game' 'bad' 'Cloud file (not on this PC)' "game_scarlett_master.exe in $($r.GameDir) is a cloud placeholder (OneDrive or similar). Right-click the game folder > Always keep on this device, or copy it outside cloud storage."
+        } else {
+            Set-Row 'Game' 'ok' $r.GameDir $r.GameFrom
+        }
+    }
     else {
         $sub = 'Browse to the folder with game_scarlett_master.exe: it is saved in game_dir.txt, as PLAY_FRAMEGEN.cmd saves it. (Not set, the console window asks for it.)'
         if ($r.GameTxtBad) { $sub = "game_dir.txt names a folder without the game: $($r.GameTxtBad). " + $sub }
@@ -7215,8 +7475,10 @@ function Show-Readings($r, $err) {
     } elseif ($script:Recommended -eq '9') {
         'This RTX card has 16 GB class VRAM and the CPU has more than six physical cores.'
     } else { 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.' })
-    if ($script:Recommended -ne '7' -and $r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
-        $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
+    if ($r.CardMB -gt 0 -and $r.CardMB -lt $card6Limit) {
+        $why += "This 6 GB card has $(Format-GB $r.CardMB) of VRAM: turn ray tracing off first, turn frame generation off, use Series S 1080p with Performance scale, step Texture Detail down 1 level if VRAM fills, and keep stream budget at 2500 MB. Use the opt-in 6 GB VRAM profile button on This PC or Settings."
+    } elseif ($script:Recommended -ne '7' -and $r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
+        $why += "This card has $(Format-GB $r.CardMB) of VRAM (8 GB class, under 10 GB): the 8 GB profile turns on automatically. Turn ray tracing off first if VRAM fills, keep frame generation at 2x max (or off if tight), and step Texture Detail down 1 level in F1 > Picture if textures stay soft. Mode 7 (LOW SPEC) is also available."
     }
     if ($r.IsIntel) {
         $why += if ($r.HasXess) { 'This Intel card uses Series S with Intel XeSS (falls back to AMD FidelityFX FSR 3.1; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' } else { 'This Intel card uses Series S with AMD FidelityFX FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' }
@@ -7931,6 +8193,176 @@ function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
     $ui.PrebuildOverlay.Visibility = 'Visible'
 }
 
+function Invoke-LauncherUiPump {
+    try {
+        if ($window -and $window.Dispatcher) {
+            $window.Dispatcher.Invoke(
+                [Action]{},
+                [System.Windows.Threading.DispatcherPriority]::Background
+            )
+        }
+    } catch { }
+}
+
+# Checks running game processes before starting. Never terminates a game that is
+# still starting up or has an XGameSave commit in flight: waits briefly for normal
+# exit and waits for any active save commit to finish before asking, logging every decision.
+function Confirm-ClearLeftoverGameProcesses {
+    if ($script:LeftoverCheckActive) { return $false }
+    $running = @(Get-GameProcesses)
+    if ($running.Count -eq 0) { return $true }
+    $savesDir = ''
+    try { $savesDir = [string](Get-SavePaths).SavesDir } catch { $savesDir = '' }
+    $split = Resolve-RunningGameProcesses -Processes $running -RepoRoot $repo
+    $saving = Test-SaveCommitInFlight -SavesDir $savesDir
+    $dec = Get-LeftoverGameDecision -Split $split -SaveInFlight $saving
+
+    if ($dec.Action -eq 'allow') {
+        [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail $dec.Reason)
+        return $true
+    }
+    if ($dec.Action -eq 'block-windowed') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-windowed' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'The game is already running. Close it first.'
+        return $false
+    }
+    if ($dec.Action -eq 'block-starting') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-starting' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'The game is still starting up. Wait a moment for its window to appear.'
+        return $false
+    }
+    if ($dec.Action -eq 'block-other') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-other' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'A background game process from another folder is still running. Close it first.'
+        return $false
+    }
+
+    $script:LeftoverCheckActive = $true
+    Set-LaunchButtonsEnabled $false
+    $pump = { Invoke-LauncherUiPump }
+    try {
+        # Brief grace re-poll (2 s) so a game that just closed finishes exit cleanup on its own.
+        [void](Write-LeftoverDecisionLog -Decision 'grace-wait' -Detail 're-polling local windowless process before prompting' -ProcessIds $dec.LocalPids -SaveInFlight $saving)
+        Set-Status 'Waiting for previous game process to finish closing...'
+        Invoke-LauncherUiPump
+        $graceUntil = (Get-Date).AddMilliseconds(2000)
+        while ((Get-Date) -lt $graceUntil) {
+            Wait-LeftoverPollSlice -Milliseconds 250 -SliceMs 50 -Pump $pump
+            if ($window -and -not $window.IsLoaded) { return $false }
+            $running = @(Get-GameProcesses)
+            if ($running.Count -eq 0) {
+                [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail 'local process exited cleanly during grace wait')
+                return $true
+            }
+            $split = Resolve-RunningGameProcesses -Processes $running -RepoRoot $repo
+            $saving = Test-SaveCommitInFlight -SavesDir $savesDir
+            $dec = Get-LeftoverGameDecision -Split $split -SaveInFlight $saving
+            if ($dec.Action -eq 'allow') {
+                [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail 'local process exited cleanly during grace wait')
+                return $true
+            }
+            if ($dec.Action -eq 'block-windowed' -or $dec.Action -eq 'block-starting' -or $dec.Action -eq 'block-other') { break }
+        }
+
+        # If an XGameSave commit is in flight, wait for it to finish before ever asking to close.
+        if ($dec.Action -eq 'wait-save') {
+            [void](Write-LeftoverDecisionLog -Decision 'wait-save' -Detail $dec.Reason -ProcessIds $dec.LocalPids -SaveInFlight $true)
+            Set-Status 'Game is finishing a save; waiting for the save to complete...'
+            Invoke-LauncherUiPump
+            $saveUntil = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $saveUntil -and $dec.Action -eq 'wait-save') {
+                Wait-LeftoverPollSlice -Milliseconds 250 -SliceMs 50 -Pump $pump
+                if ($window -and -not $window.IsLoaded) { return $false }
+                $running = @(Get-GameProcesses)
+                if ($running.Count -eq 0) {
+                    [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail 'process exited cleanly after save finished')
+                    return $true
+                }
+                $split = Resolve-RunningGameProcesses -Processes $running -RepoRoot $repo
+                $saving = Test-SaveCommitInFlight -SavesDir $savesDir
+                $dec = Get-LeftoverGameDecision -Split $split -SaveInFlight $saving
+            }
+            if ($dec.Action -eq 'wait-save') {
+                [void](Write-LeftoverDecisionLog -Decision 'block-saving' -Detail 'XGameSave commit still in flight after wait; refusing to terminate' -ProcessIds $dec.LocalPids -SaveInFlight $true)
+                Set-Status 'The game is still writing a save. Wait for it to finish before starting again.'
+                return $false
+            }
+            [void](Write-LeftoverDecisionLog -Decision 'save-finished' -Detail "save completed; next action=$($dec.Action)" -ProcessIds $dec.LocalPids -SaveInFlight $saving)
+        }
+    } finally {
+        $script:LeftoverCheckActive = $false
+        Set-LaunchButtonsEnabled $true
+    }
+
+    if ($dec.Action -eq 'allow') {
+        [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail $dec.Reason)
+        return $true
+    }
+    if ($dec.Action -eq 'block-windowed') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-windowed' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'The game is already running. Close it first.'
+        return $false
+    }
+    if ($dec.Action -eq 'block-starting') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-starting' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'The game is still starting up. Wait a moment for its window to appear.'
+        return $false
+    }
+    if ($dec.Action -eq 'block-other') {
+        [void](Write-LeftoverDecisionLog -Decision 'block-other' -Detail $dec.Reason -SaveInFlight $saving)
+        Set-Status 'A background game process from another folder is still running. Close it first.'
+        return $false
+    }
+
+    $pids = @($dec.LocalPids)
+    [void](Write-LeftoverDecisionLog -Decision 'prompt-leftover' -Detail $dec.Reason -ProcessIds $pids -SaveInFlight $false)
+    $msg = "A previous game process (victory.exe) from this folder is still running in the background with no window and may hold game files open.`n`nNote: if the game just started or just closed, force-closing it could interrupt an in-progress save.`n`nClose it now and start the game?"
+    $answer = [System.Windows.MessageBox]::Show($window, $msg, 'Leftover game process', 'YesNo', 'Warning')
+    if ($answer -ne 'Yes') {
+        [void](Write-LeftoverDecisionLog -Decision 'user-declined' -Detail 'user chose not to close background process' -ProcessIds $pids)
+        Set-Status 'The background game process was left running. Close it first.'
+        return $false
+    }
+
+    # Final safety re-check right before stopping: never kill if a save started, a window appeared, or it exited.
+    $running = @(Get-GameProcesses)
+    if ($running.Count -eq 0) {
+        [void](Write-LeftoverDecisionLog -Decision 'allow' -Detail 'process exited while confirmation dialog was open')
+        return $true
+    }
+    $split = Resolve-RunningGameProcesses -Processes $running -RepoRoot $repo
+    $saving = Test-SaveCommitInFlight -SavesDir $savesDir
+    $finalDec = Get-LeftoverGameDecision -Split $split -SaveInFlight $saving
+    if ($finalDec.Action -ne 'prompt-leftover') {
+        [void](Write-LeftoverDecisionLog -Decision "abort-stop-$($finalDec.Action)" -Detail $finalDec.Reason -ProcessIds $finalDec.LocalPids -SaveInFlight $saving)
+        if ($finalDec.Action -eq 'allow') { return $true }
+        if ($finalDec.Action -eq 'wait-save') {
+            Set-Status 'A save started while waiting; cancelled force-close to protect your save.'
+        } elseif ($finalDec.Action -eq 'block-starting') {
+            Set-Status 'The game is still starting up. Wait a moment for its window to appear.'
+        } else {
+            Set-Status 'The game is already running. Close it first.'
+        }
+        return $false
+    }
+
+    $pids = @($finalDec.LocalPids)
+    $left = @(Stop-LeftoverGameProcesses -ProcessIds $pids -TimeoutMs 5000)
+    if ($left.Count -gt 0) {
+        [void](Write-LeftoverDecisionLog -Decision 'stop-failed' -Detail 'process remained alive after Stop-LeftoverGameProcesses' -ProcessIds $left)
+        Set-Status 'Could not end the leftover victory.exe process. End it in Task Manager or restart Windows.'
+        [void][System.Windows.MessageBox]::Show($window, 'Could not close the leftover victory.exe process. End victory.exe in Task Manager or restart Windows, then try again.', 'Could not close process', 'OK', 'Warning')
+        return $false
+    }
+    [void](Write-LeftoverDecisionLog -Decision 'stop-ok' -Detail 'leftover local process ended cleanly' -ProcessIds $pids)
+    if ($split.WindowlessOther.Count -gt 0) {
+        [void](Write-LeftoverDecisionLog -Decision 'block-other' -Detail 'another folder background process still running after local stop')
+        Set-Status 'A background game process from another folder is still running. Close it first.'
+        return $false
+    }
+    return $true
+}
+
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
     $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
@@ -7941,7 +8373,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         -PipelineLruCapChangedInSession ([bool]$script:PipelineLruCapChangedInSession)
     $c = $launch.Command
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
-    if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
+    if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
     Save-Mode
     Save-RenderScale
     Save-FlipCover
@@ -8229,7 +8661,22 @@ function Start-Game {
     if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader build is already running.'; return }
     $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
-    if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
+    if ($script:Readings -and $script:Readings.GameDir -and (Get-Command Get-GameExeHealth -ErrorAction SilentlyContinue)) {
+        $ge = Get-GameExeHealth ([string]$script:Readings.GameDir)
+        if ($ge.State -eq 'incomplete') {
+            $sz = Format-ShortBytes ([int64]$ge.Bytes)
+            $msg = "game_scarlett_master.exe in $($script:Readings.GameDir) is only $sz (expected ~117 MB): an incomplete copy of the game (a copy or extraction was cut short). Copy the game folder again before playing."
+            Set-Status "Incomplete game copy ($sz). Copy the game folder again."
+            [void][System.Windows.MessageBox]::Show($window, $msg, 'Incomplete copy of the game', 'OK', 'Warning')
+            return
+        } elseif ($ge.State -eq 'cloud') {
+            $msg = "game_scarlett_master.exe in $($script:Readings.GameDir) is a cloud file (OneDrive or similar) that is not downloaded on this PC. Right-click the game folder > Always keep on this device, or copy it to a local folder outside cloud storage."
+            Set-Status 'Game files are cloud placeholders, not on this PC.'
+            [void][System.Windows.MessageBox]::Show($window, $msg, 'Game files in cloud storage', 'OK', 'Warning')
+            return
+        }
+    }
+    if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
     Save-Mode
     Save-RenderScale
     Save-FlipCover
@@ -8597,20 +9044,39 @@ $ui.SavesImportZipBtn.Add_Click({
             Start-SaveImport $dlg.FileName
         }
     })
+$ui.Card6ApplyBtn.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        Invoke-SettingsChange {
+            param($en)
+            $null = Apply-Card6ProfileToEntries $en
+            'Opt-in 6 GB VRAM profile applied (Series S, RT off, frame gen off, Texture Detail -1, stream budget 2500 MB, Performance scale).'
+        }
+        $script:ModeChangedInSession = $true
+        $script:ModeFromUser = $true
+        Select-Mode '7'
+        Save-Mode
+        $script:RenderScaleChangedInSession = $true
+        Select-RenderScale 'medium'
+        $null = Set-SavedRenderScale $script:SettingsDir 'medium'
+        Set-Status '6 GB VRAM profile applied to victory-settings.txt (Mode 7 + Medium 0.5 scale). Refreshing This PC...'
+        Start-Readings
+    })
 $ui.NvHeapFixBtn.Add_Click({
         $cmd = Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'
         if (-not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
             Set-Status 'Fix-NVIDIA-ShaderHeap.cmd is not in this folder.'
             return
         }
+        $targetMB = if ("$($ui.NvHeapFixBtn.Tag)" -eq '1024') { 1024 } else { 2048 }
+        $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
         $ui.NvHeapFixBtn.IsEnabled = $false
         $ui.NvHeapFixBtn.Content = 'Applying...'
-        Set-Status 'Running Fix-NVIDIA-ShaderHeap.cmd (approve the UAC prompt to set 2048 MiB)...'
-        Start-Background $RunNvHeapFix @($cmd, $repo) {
+        Set-Status "Running Fix-NVIDIA-ShaderHeap.cmd (approve the UAC prompt to set $targetMB MiB)..."
+        Start-Background $RunNvHeapFix @($cmd, $repo, $targetMB) {
             param($res, $err)
-            $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+            $ui.NvHeapFixBtn.Content = "Fix Shader Heap ($targetLabel)"
             if ($res -and $res.Ok) {
-                Set-Status 'NVIDIA shader heap updated to 2048 MiB. Refreshing This PC...'
+                Set-Status "NVIDIA shader heap updated to $targetMB MiB. Refreshing This PC..."
             } else {
                 $lastLine = if ($res -and $res.Output) {
                     @("$($res.Output)" -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 1) -join ''
@@ -8661,6 +9127,14 @@ foreach ($pr in $Presets) {
     $ui[$pr.Id].Tag = $pr.Line
     $ui[$pr.Id].Add_Click({
             param($s, $e)
+            if ($s.Name -eq 'PresetCard6') {
+                Invoke-SettingsChange {
+                    param($en)
+                    $null = Apply-Card6ProfileToEntries $en
+                    '6 GB VRAM profile applied (Series S, RT off, frame gen off, Texture Detail -1, stream budget 2500 MB).'
+                }
+                return
+            }
             $r = ConvertFrom-SettingLine ([string]$s.Tag)
             Invoke-SettingsChange { param($en) [void](Set-SettingEntry $en $r.Name $r.Value); "$($r.Name)=$($r.Value) added." }
         })
@@ -8834,7 +9308,7 @@ function Invoke-SelfTest {
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
+        'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
@@ -8902,7 +9376,9 @@ function Invoke-SelfTest {
         $nv512 = ConvertFrom-NvidiaShaderHeapOutput "2026-12-05 INFO victory: loaded settings`nxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB)`nvictory.exe: profile `"The Culling`", shader heap not set (the driver's 512 MiB)"
         & $check ($nv512.Checked -and $nv512.IsNvidia -and $nv512.NeedsFix -and $nv512.HeapMB -eq 512 -and $nv512.Detail -like '*512 MiB*Fix Shader Heap (2 GB)*') 'NVIDIA shader heap parser detects default 512 MiB and flags NeedsFix'
         Show-NvidiaHeapStatus $nv512 $true
-        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapActions.Visibility -eq 'Visible' -and $ui.NvHeapFixBtn.IsEnabled) 'UI shows Fix Shader Heap (2 GB) button when NVIDIA heap is 512 MiB'
+        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapActions.Visibility -eq 'Visible' -and $ui.NvHeapFixBtn.IsEnabled -and $ui.NvHeapFixBtn.Content -eq 'Fix Shader Heap (2 GB)') 'UI shows Fix Shader Heap (2 GB) button when NVIDIA heap is 512 MiB'
+        Show-NvidiaHeapStatus $nv512 $true 6144
+        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapFixBtn.Content -eq 'Fix Shader Heap (1 GB)' -and $ui.NvHeapFixBtn.Tag -eq '1024') 'UI shows Fix Shader Heap (1 GB) and targets 1024 MiB on 6 GB cards'
         $nv2048 = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)"
         & $check ($nv2048.Checked -and $nv2048.IsNvidia -and -not $nv2048.NeedsFix -and $nv2048.HeapMB -eq 2048) 'NVIDIA shader heap parser accepts 2048 MiB as fixed'
         Show-NvidiaHeapStatus $nv2048 $true

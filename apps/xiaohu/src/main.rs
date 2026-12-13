@@ -35,6 +35,7 @@ mod lighting_after_prepass;
 mod host_name;
 mod in_effect;
 mod inspect;
+mod keepawake;
 mod launch_gate;
 mod mips;
 #[cfg(windows)]
@@ -276,8 +277,8 @@ enum Command {
         /// Shorthand for `--console series-s`.
         #[arg(long = "series-s")]
         series_s: bool,
-        /// Upscaler / DLSS mode (`quality`, `balanced`, `performance`,
-        /// `ultraperformance`, `dlaa`, `off`, `fsr`).
+        /// Upscaler / DLSS mode (`dlaa`/`native`, `ultraquality`, `quality`,
+        /// `balanced`, `performance`, `ultraperformance`, `off`, `fsr`).
         #[arg(long, value_name = "MODE")]
         dlss: Option<String>,
         /// Frame generation multiplier (`0`, `2`, `3`, `4`, `5`, `6`).
@@ -427,6 +428,7 @@ pub struct HardwareSummary {
     pub ram_16gb_forced: bool,
     pub vram_tier: VramTier,
     pub card_8gb_forced: bool,
+    pub card_6gb_profile: bool,
     pub applied_env: Vec<(String, String)>,
 }
 
@@ -482,6 +484,9 @@ impl HardwareSummary {
             }
             VramTier::Standard => {}
         }
+        if self.card_6gb_profile {
+            outln!("vram profile   6 GB card profile active (opt-in XIAOHU_CARD6_PROFILE=1)");
+        }
         if !self.applied_env.is_empty() {
             let summary = self
                 .applied_env
@@ -514,7 +519,8 @@ fn compute_hardware_safe_env(
     current_env: &BTreeMap<String, String>,
     explicit_process_env: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    if !ram_16gb && vram_tier == VramTier::Standard {
+    let card6_profile = advisor::card6_profile_from_map(current_env);
+    if !ram_16gb && vram_tier == VramTier::Standard && !card6_profile {
         return Vec::new();
     }
 
@@ -522,6 +528,44 @@ fn compute_hardware_safe_env(
     let is_unset = |k: &str, out: &[(String, String)]| {
         !current_env.get(k).is_some_and(|v| !v.is_empty()) && !out.iter().any(|(ok, _)| ok == k)
     };
+
+    if card6_profile {
+        if is_unset("XIAOHU_CONSOLE", &out) && is_unset("VICTORY_CONSOLE", &out) {
+            out.push(("XIAOHU_CONSOLE".to_owned(), "series-s".to_owned()));
+        }
+        if is_unset("XIAOHU_HW_RT", &out) && is_unset("VICTORY_HW_RT", &out) {
+            out.push(("XIAOHU_HW_RT".to_owned(), "0".to_owned()));
+        }
+        if is_unset("XIAOHU_FRAME_GENERATION", &out)
+            && is_unset("VICTORY_FRAME_GENERATION", &out)
+            && is_unset("VICTORY_MENU_FRAMEGEN", &out)
+            && is_unset("VICTORY_FRAMEGEN", &out)
+        {
+            out.push(("XIAOHU_FRAME_GENERATION".to_owned(), "off".to_owned()));
+        }
+        if is_unset("XIAOHU_TEXTURE_DETAIL", &out) && is_unset("VICTORY_TEXTURE_DETAIL", &out) {
+            out.push(("XIAOHU_TEXTURE_DETAIL".to_owned(), "1".to_owned()));
+        }
+        if is_unset("XIAOHU_STREAM_BUDGET", &out)
+            && is_unset("VICTORY_STREAM_BUDGET", &out)
+            && !explicit_process_env.contains("XIAOHU_STREAM_BUDGET")
+            && !explicit_process_env.contains("VICTORY_STREAM_BUDGET")
+        {
+            out.push((
+                "XIAOHU_STREAM_BUDGET".to_owned(),
+                STREAM_BUDGET_6GB_MB.to_owned(),
+            ));
+        }
+        if is_unset("XIAOHU_UPSCALER_SCALE", &out)
+            && is_unset("VICTORY_UPSCALER_SCALE", &out)
+            && is_unset("VICTORY_MENU_DLSS", &out)
+        {
+            out.push(("XIAOHU_UPSCALER_SCALE".to_owned(), "0.5".to_owned()));
+        }
+        if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
+            out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
+        }
+    }
 
     if ram_16gb {
         if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
@@ -685,6 +729,10 @@ unsafe fn apply_play_cli_overrides(
         match mode.trim().to_ascii_lowercase().as_str() {
             "off" | "0" => set_var("XIAOHU_UPSCALER", "off"),
             "fsr" => set_var("XIAOHU_UPSCALER", "fsr"),
+            "ultraquality" | "ultra_quality" | "ultra quality" | "ultra-quality" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "0.77");
+            }
             "quality" => {
                 set_var("XIAOHU_UPSCALER", "dlss");
                 set_var("XIAOHU_UPSCALER_SCALE", "0.6667");
@@ -697,7 +745,7 @@ unsafe fn apply_play_cli_overrides(
                 set_var("XIAOHU_UPSCALER", "dlss");
                 set_var("XIAOHU_UPSCALER_SCALE", "0.5");
             }
-            "ultraperformance" | "ultra_performance" | "ultra-performance" => {
+            "ultraperformance" | "ultra_performance" | "ultra performance" | "ultra-performance" => {
                 set_var("XIAOHU_UPSCALER", "dlss");
                 set_var("XIAOHU_UPSCALER_SCALE", "0.3333");
             }
@@ -706,7 +754,7 @@ unsafe fn apply_play_cli_overrides(
                 set_var("XIAOHU_UPSCALER_SCALE", "1.0");
             }
             other => anyhow::bail!(
-                "unknown --dlss mode {other:?} (expected quality, balanced, performance, ultraperformance, dlaa, fsr, or off)"
+                "unknown --dlss mode {other:?} (expected dlaa, ultraquality, quality, balanced, performance, ultraperformance, fsr, or off)"
             ),
         }
     }
@@ -873,12 +921,14 @@ unsafe fn prepare_hardware_profile(
         );
     }
 
+    let card_6gb_profile = advisor::card6_profile_from_map(&current_env);
     HardwareSummary {
         info,
         ram_16gb_on,
         ram_16gb_forced: ram_16gb && !no_ram_16gb,
         vram_tier,
         card_8gb_forced: card_8gb && !no_card_8gb,
+        card_6gb_profile,
         applied_env,
     }
 }
@@ -1030,6 +1080,7 @@ fn run_cli() -> Result<()> {
 
     agility::choose();
     xiaohu_core::logging::init();
+    xiaohu_gpu::init_simulate_vram();
     xiaohu_core::host_call::init_layout();
     xiaohu_gpu::init_ambient_gather_tile128();
     xiaohu_gpu::init_skip_unregistered_heap_snapshot();
@@ -1039,6 +1090,12 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_block_layout_compare();
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
+    xiaohu_gpu::init_alias_share_strict();
+    xiaohu_gpu::init_alias_share_by_need();
+    xiaohu_gpu::init_alias_init();
+    xiaohu_gpu::init_lazy_depth_twins();
+    xiaohu_gpu::init_vram_governor();
+    xiaohu_gpu::init_ram_trim();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();
@@ -1149,7 +1206,11 @@ fn run_cli() -> Result<()> {
                 let read = nvprofile::startup_heap(own);
                 #[cfg(not(windows))]
                 let read: Option<(Option<u32>, bool)> = None;
-                advisor::check(read, own_exe.as_deref());
+                advisor::check(
+                    read,
+                    own_exe.as_deref(),
+                    hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
+                );
                 mods::load_all(host);
                 (resolve_stream_budget(stream_budget), resolve_card_budget(card_budget))
             } else {
@@ -1201,7 +1262,11 @@ fn run_cli() -> Result<()> {
             let console = resolve_play_console(console, series_s);
             // The log's first lines: which xiaohu this is and what it runs on.
             header::print(&run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()));
-            advisor::check(read, own_exe.as_deref());
+            advisor::check(
+                read,
+                own_exe.as_deref(),
+                hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
+            );
             mods::load_all(host);
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
@@ -1735,7 +1800,8 @@ mod tests {
         assert!(ram16.contains(&("XIAOHU_PIPELINE_RAM_GUARD".to_owned(), "1".to_owned())));
         assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
 
-        // 6 GB VRAM (<= 6500 MB): the stream budget default is 2500 MB (1500 starved the title).
+        // 6 GB VRAM (<= 6500 MB) without opt-in XIAOHU_CARD6_PROFILE: stream budget default is 2500 MB,
+        // and RT/FG/texture detail are left untouched unless the player opts in.
         let card6 = compute_hardware_safe_env(
             false,
             VramTier::Card8Gb,
@@ -1748,6 +1814,26 @@ mod tests {
             "XIAOHU_STREAM_BUDGET".to_owned(),
             STREAM_BUDGET_6GB_MB.to_owned()
         )));
+        assert!(!card6.iter().any(|(k, _)| k == "XIAOHU_HW_RT" || k == "XIAOHU_TEXTURE_DETAIL"));
+
+        // Opt-in XIAOHU_CARD6_PROFILE=1 applies the 6 GB bundle without overriding explicit user keys.
+        let mut opt6_env = BTreeMap::new();
+        opt6_env.insert("XIAOHU_CARD6_PROFILE".to_owned(), "1".to_owned());
+        opt6_env.insert("XIAOHU_STREAM_BUDGET".to_owned(), "2800".to_owned());
+        let opt6 = compute_hardware_safe_env(
+            false,
+            VramTier::Standard,
+            Some(12_288),
+            16,
+            &opt6_env,
+            &empty_explicit,
+        );
+        assert!(opt6.contains(&("XIAOHU_CONSOLE".to_owned(), "series-s".to_owned())));
+        assert!(opt6.contains(&("XIAOHU_HW_RT".to_owned(), "0".to_owned())));
+        assert!(opt6.contains(&("XIAOHU_FRAME_GENERATION".to_owned(), "off".to_owned())));
+        assert!(opt6.contains(&("XIAOHU_TEXTURE_DETAIL".to_owned(), "1".to_owned())));
+        assert!(opt6.contains(&("XIAOHU_UPSCALER_SCALE".to_owned(), "0.5".to_owned())));
+        assert!(!opt6.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
 
         // 8 GB VRAM (> 6500 MB and < 8704 MB): sets safe 2500 MB stream budget default.
         let card8_default = compute_hardware_safe_env(

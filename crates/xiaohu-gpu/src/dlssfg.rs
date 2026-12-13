@@ -175,7 +175,7 @@ fn dedicated_vram_mb(host: &Host) -> Option<u64> {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(luid).ok()?;
             let desc = adapter.GetDesc1().ok()?;
-            Some((desc.DedicatedVideoMemory as u64) >> 20)
+            Some(crate::dxgi::cap_dedicated_mb((desc.DedicatedVideoMemory as u64) >> 20))
         }
     })
 }
@@ -716,6 +716,15 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
+    if min_fps_paused()
+        && let Some(min_fps) = min_fps_threshold()
+    {
+        return format!(
+            "Frame generation paused: real FPS below {:.0} (resumes above {:.0}; XIAOHU_FG_MIN_FPS).",
+            min_fps,
+            min_fps + MIN_FPS_RESUME_MARGIN,
+        );
+    }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         xiaohu_core::i18n::format("status.fg_next_present", &[&generator.name()])
@@ -819,7 +828,12 @@ pub(crate) fn wanted() -> (Generator, u32) {
     let asked_count = asked();
     let upscaler_on = crate::dlss::on();
     log_stood_down_if_needed(generator, asked_count, upscaler_on);
-    resolve_wanted(generator, offered_most, asked_count, upscaler_on)
+    let (generator, count) = resolve_wanted(generator, offered_most, asked_count, upscaler_on);
+    if min_fps_paused() {
+        (generator, 0)
+    } else {
+        (generator, count)
+    }
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -882,6 +896,7 @@ pub(crate) fn matches_camera_pose(p: &[f32; 13]) -> bool {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let _ = fence_spacing_enabled();
+    let _ = min_fps_threshold();
     if ASKED.load(Relaxed) == 0 {
         let env_fg = env_var("VICTORY_FRAMEGEN", "XIAOHU_FRAMEGEN");
         let env_x = env_var("VICTORY_FRAMEGEN_X", "XIAOHU_FRAMEGEN_X");
@@ -1640,6 +1655,85 @@ struct Inputs {
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
+/// `XIAOHU_FG_INPUT_RING` (alias `VICTORY_FG_INPUT_RING`), default off: the
+/// most input copy pairs kept in a ring, so that a frame's copies are never
+/// written while a list, a present of the pacer or Streamline's frame
+/// generation still reads the pair of an earlier frame. Off (unset, `0`,
+/// `off`): the one pair of before, written every frame. `1` / `on`:
+/// [`INPUT_RING_ON`] pairs at most; a number from 2 to [`INPUT_RING_MOST`]:
+/// that many. Pairs are made only when every pair there is still read, so
+/// the ring holds as many as are read at once (two or three with xiaohu's
+/// own generation, up to the swap chain's buffers plus two with Streamline's).
+fn input_ring_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = parse_input_ring(env_var("VICTORY_FG_INPUT_RING", "XIAOHU_FG_INPUT_RING").as_deref());
+        tracing::info!(
+            most,
+            "frame generation: input copy ring (XIAOHU_FG_INPUT_RING; 0 = one pair written every frame, as before)"
+        );
+        most
+    })
+}
+
+/// Pairs in the ring with `XIAOHU_FG_INPUT_RING=1`.
+const INPUT_RING_ON: usize = 6;
+/// The most pairs `XIAOHU_FG_INPUT_RING` may ask for.
+const INPUT_RING_MOST: usize = 12;
+
+/// `XIAOHU_FG_INPUT_RING`'s value: 0 (off), or the most pairs.
+fn parse_input_ring(raw: Option<&str>) -> usize {
+    let Some(raw) = raw.map(|v| v.trim().to_ascii_lowercase()) else { return 0 };
+    match raw.as_str() {
+        "" | "0" | "off" | "false" | "no" => 0,
+        "1" | "on" | "true" | "yes" => INPUT_RING_ON,
+        n => n.parse::<usize>().map_or(0, |n| n.clamp(2, INPUT_RING_MOST)),
+    }
+}
+
+/// The ring's pairs, and where the search for a pair to write over
+/// starts when every pair is read and the ring is full.
+struct InputRing {
+    slots: Vec<Arc<InputCopies>>,
+    next: usize,
+}
+
+static RING: Mutex<InputRing> = Mutex::new(InputRing { slots: Vec::new(), next: 0 });
+/// Frames whose copies went into a pair still read (the ring was full).
+static RING_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// What the ring does for a frame's copies, given for each pair whether
+/// nothing but the ring holds it (no list, present or Streamline tag reads
+/// it any more).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RingPick {
+    /// Write into this pair, which nothing reads.
+    Reuse(usize),
+    /// Make a pair: every pair is read and the ring has room.
+    Make,
+    /// Every pair is read and the ring is full: write into this one (the
+    /// oldest written), as the single pair always was.
+    Full(usize),
+}
+
+fn ring_pick(idle: &[bool], most: usize, next: usize) -> RingPick {
+    let n = idle.len();
+    if n != 0 {
+        // From the pair after the last written, so that pairs take turns.
+        for k in 0..n {
+            let i = (next + k) % n;
+            if idle[i] {
+                return RingPick::Reuse(i);
+            }
+        }
+    }
+    if n < most.max(1) {
+        RingPick::Make
+    } else {
+        RingPick::Full(next % n)
+    }
+}
+
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
 static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
@@ -1704,12 +1798,26 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+    let most = input_ring_most();
+    if most != 0 {
+        return ring_copies(depth, vectors, most);
+    }
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
     if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
+    let made = make_copies((depth_desc, depth_key), (vectors_desc, vectors_key))?;
+    *slot = Some(made.clone());
+    Some(made)
+}
+
+/// A new pair of copies for textures like these two.
+fn make_copies(
+    (depth_desc, depth_key): (D3D12_RESOURCE_DESC, (u64, u32, i32)),
+    (vectors_desc, vectors_key): (D3D12_RESOURCE_DESC, (u64, u32, i32)),
+) -> Option<Arc<InputCopies>> {
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -1728,8 +1836,53 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
     Some(made)
+}
+
+/// [`input_copies`] with the ring (`XIAOHU_FG_INPUT_RING`): a pair nothing
+/// reads any more, else a new one while the ring has room, else the oldest
+/// written. Pairs for other sizes or formats leave the ring (whoever still
+/// reads one keeps it until done).
+fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, most: usize) -> Option<Arc<InputCopies>> {
+    let depth_d = describe(depth);
+    let vectors_d = describe(vectors);
+    let key = [depth_d.1, vectors_d.1];
+    let mut ring = held(&RING);
+    if ring.slots.iter().any(|c| c.made_for != key) {
+        ring.slots.retain(|c| c.made_for == key);
+        ring.next = 0;
+    }
+    let idle: Vec<bool> = ring.slots.iter().map(|c| Arc::strong_count(c) == 1).collect();
+    let i = match ring_pick(&idle, most, ring.next) {
+        RingPick::Reuse(i) => i,
+        RingPick::Make => {
+            let made = make_copies(depth_d, vectors_d);
+            match made {
+                Some(made) => {
+                    ring.slots.push(made);
+                    let n = ring.slots.len();
+                    if n > 1 {
+                        tracing::debug!(pairs = n, most, "frame generation: input copy ring grew");
+                    }
+                    n - 1
+                }
+                // No room on the card: write over the oldest, if any.
+                None if !ring.slots.is_empty() => {
+                    RING_FULL.fetch_add(1, Relaxed);
+                    ring.next % ring.slots.len()
+                }
+                None => return None,
+            }
+        }
+        RingPick::Full(i) => {
+            if RING_FULL.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(most, "frame generation: input copy ring full; a pair still read is written (said once)");
+            }
+            i
+        }
+    };
+    ring.next = (i + 1) % ring.slots.len();
+    Some(ring.slots[i].clone())
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1815,8 +1968,8 @@ pub(crate) fn discard_recording(list: This) {
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
+/// on the card's queue now, or held by their queue until its waits are met
+/// or that queue presents.
 pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
@@ -2530,7 +2683,7 @@ fn present_swap_chain(host: &Host, swap_chain: &IDXGISwapChain3, interpolated: b
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    if host.present_swap_chain(swap_chain) {
+    if host.present_swap_chain_shown(swap_chain) {
         PRESENTED.fetch_add(1, Relaxed);
     }
 }
@@ -2622,6 +2775,19 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.run_on(host, name, false, record)
+    }
+
+    /// [`Presenting::run`]; `shows_only`: the list only shows a picture of
+    /// ours (`Host::run_own_shown`: with `XIAOHU_FG_PACE_FIX` it does not
+    /// queue behind the title's next frame).
+    fn run_on(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        shows_only: bool,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -2653,7 +2819,11 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                if shows_only {
+                    host.run_own_shown(&own.list, &self.fence, self.sent + 1)
+                } else {
+                    host.run_own(&own.list, &self.fence, self.sent + 1)
+                }
             })()
         };
         match ran {
@@ -2704,7 +2874,9 @@ impl Presenting {
         let mut panel = None;
         let chain = self.swap_chain.as_raw() as usize;
         let mut notification = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        // A mod's present hook may read the buffer from the graphics queue.
+        let shows_only = !crate::presentq::list_waits_for_graphics(true, MODS && shown == Shown::Kept);
+        let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -3443,6 +3615,11 @@ fn forget_inputs() {
     }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
+    {
+        let mut ring = held(&RING);
+        ring.slots.clear();
+        ring.next = 0;
+    }
 }
 
 /// Turns frame generation off under `SWAP_PRESENT` -> `PRESENTING`, returning
@@ -3578,14 +3755,18 @@ pub(crate) fn present<const MODS: bool>(
     plain: bool,
     admitted_target: Option<(Generator, u32)>,
     title_frame: u64,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
-    let target = admitted_target.unwrap_or_else(wanted);
+    let min_fps_changed = observe_min_fps_present(asked() > 0 && crate::dlss::on());
+    let mut target = if min_fps_changed { wanted() } else { admitted_target.unwrap_or_else(wanted) };
+    if min_fps_paused() {
+        target.1 = 0;
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -4753,6 +4934,13 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+    if input_ring_most() != 0 {
+        tracing::debug!(
+            "  frame generation input copy ring: {} pairs, {:.2} frames per frame of the title written into a pair still read",
+            held(&RING).slots.len(),
+            RING_FULL.swap(0, Relaxed) as f64 / frames,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5868,5 +6056,371 @@ mod midframe_tests {
         let deadline = midframe_safety_deadline(since, took, step);
         assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
         assert!(deadline < since + interval.mul_f32(1.5));
+    }
+}
+
+#[cfg(test)]
+mod input_ring_tests {
+    use super::{INPUT_RING_MOST, INPUT_RING_ON, RingPick, parse_input_ring, ring_pick};
+
+    #[test]
+    fn input_ring_switch_is_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some(" no "), Some("rubbish")] {
+            assert_eq!(parse_input_ring(off), 0, "{off:?}");
+        }
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert_eq!(parse_input_ring(Some(on)), INPUT_RING_ON, "{on}");
+        }
+        assert_eq!(parse_input_ring(Some("2")), 2);
+        assert_eq!(parse_input_ring(Some("8")), 8);
+        assert_eq!(parse_input_ring(Some("99")), INPUT_RING_MOST);
+    }
+
+    #[test]
+    fn a_pair_still_read_is_never_written_while_the_ring_has_room() {
+        // Empty ring: make the first pair.
+        assert_eq!(ring_pick(&[], 6, 0), RingPick::Make);
+        // The only pair is idle: reuse it (the old single pair, without the race).
+        assert_eq!(ring_pick(&[true], 6, 0), RingPick::Reuse(0));
+        // The only pair is still read (Streamline tag, a pacer present): make another.
+        assert_eq!(ring_pick(&[false], 6, 0), RingPick::Make);
+        // Turns: the search starts after the pair written last.
+        assert_eq!(ring_pick(&[true, true, true], 6, 1), RingPick::Reuse(1));
+        assert_eq!(ring_pick(&[true, false, false], 6, 1), RingPick::Reuse(0));
+        assert_eq!(ring_pick(&[false, false, true], 6, 0), RingPick::Reuse(2));
+        // All read, room left: grow.
+        assert_eq!(ring_pick(&[false; 5], 6, 3), RingPick::Make);
+    }
+
+    #[test]
+    fn a_full_ring_writes_over_the_oldest_pair() {
+        assert_eq!(ring_pick(&[false; 6], 6, 0), RingPick::Full(0));
+        assert_eq!(ring_pick(&[false; 6], 6, 4), RingPick::Full(4));
+        assert_eq!(ring_pick(&[false; 6], 6, 7), RingPick::Full(1));
+        // A cap of 0 still allows one pair.
+        assert_eq!(ring_pick(&[], 0, 0), RingPick::Make);
+        assert_eq!(ring_pick(&[false], 0, 0), RingPick::Full(0));
+    }
+
+    #[test]
+    fn idle_means_only_the_ring_holds_the_pair() {
+        // The ring's test of "nothing reads it": the strong count of the shared pair.
+        let pair = std::sync::Arc::new(());
+        assert_eq!(std::sync::Arc::strong_count(&pair), 1);
+        let held_by_list = pair.clone();
+        assert_eq!(std::sync::Arc::strong_count(&pair), 2);
+        drop(held_by_list);
+        assert_eq!(std::sync::Arc::strong_count(&pair), 1);
+    }
+}
+
+/// Lowest accepted `XIAOHU_FG_MIN_FPS` threshold.
+const MIN_FPS_FLOOR: f32 = 1.0;
+/// Highest accepted `XIAOHU_FG_MIN_FPS` threshold.
+const MIN_FPS_CEIL: f32 = 240.0;
+/// Hysteresis margin above `XIAOHU_FG_MIN_FPS` required to re-enable frame
+/// generation once paused (avoids ping-ponging when turning FG off frees a few
+/// percent of GPU time).
+pub(crate) const MIN_FPS_RESUME_MARGIN: f32 = 5.0;
+/// Continuous time below `XIAOHU_FG_MIN_FPS` before pausing frame generation.
+const MIN_FPS_PAUSE_HOLD: Duration = Duration::from_secs(3);
+/// Continuous time at or above `XIAOHU_FG_MIN_FPS + MIN_FPS_RESUME_MARGIN`
+/// before resuming frame generation.
+const MIN_FPS_RESUME_HOLD: Duration = Duration::from_secs(3);
+/// Continuous-time EWMA time constant (seconds) for smoothing real frame times.
+const MIN_FPS_EMA_TAU_SECS: f64 = 0.4;
+/// Present gaps longer than this (e.g. loading pauses or Alt-Tab) reset the
+/// smoothing window and pending hold timers without changing the paused state.
+const MIN_FPS_MAX_GAP: Duration = Duration::from_secs(2);
+/// Ignore near-zero duplicate timestamps.
+const MIN_FPS_MIN_DT: Duration = Duration::from_micros(100);
+/// Per-sample upper clamp fed into the EWMA so an isolated hitch does not pin
+/// the average for seconds.
+const MIN_FPS_CLAMP_DT_SECS: f64 = 0.5;
+
+/// `XIAOHU_FG_MIN_FPS` (alias `VICTORY_FG_MIN_FPS`), default off: minimum real
+/// frame rate below which frame generation pauses automatically after
+/// [`MIN_FPS_PAUSE_HOLD`], resuming once the real rate stays at or above
+/// `min_fps + MIN_FPS_RESUME_MARGIN` for [`MIN_FPS_RESUME_HOLD`]. Read once at
+/// startup and logged once.
+pub(crate) fn min_fps_threshold() -> Option<f32> {
+    static THRESHOLD: OnceLock<Option<f32>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let raw = env_var("XIAOHU_FG_MIN_FPS", "VICTORY_FG_MIN_FPS");
+        let parsed = parse_min_fps(raw.as_deref());
+        match parsed {
+            Some(min_fps) => {
+                tracing::info!(
+                    min_fps,
+                    resume_fps = min_fps + MIN_FPS_RESUME_MARGIN,
+                    pause_hold_secs = MIN_FPS_PAUSE_HOLD.as_secs(),
+                    resume_hold_secs = MIN_FPS_RESUME_HOLD.as_secs(),
+                    "frame generation: minimum real-FPS guard enabled (XIAOHU_FG_MIN_FPS)"
+                );
+            }
+            None => {
+                if let Some(bad) = raw.as_deref().filter(|v| !is_min_fps_off_word(v)) {
+                    tracing::warn!(
+                        value = bad.trim(),
+                        "frame generation: ignoring invalid XIAOHU_FG_MIN_FPS value; guard disabled"
+                    );
+                }
+                tracing::info!(
+                    enabled = false,
+                    "frame generation: minimum real-FPS guard disabled (XIAOHU_FG_MIN_FPS)"
+                );
+            }
+        }
+        parsed
+    })
+}
+
+fn is_min_fps_off_word(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "off" | "false" | "no"
+    )
+}
+
+fn parse_min_fps(raw: Option<&str>) -> Option<f32> {
+    let raw = raw?;
+    if is_min_fps_off_word(raw) {
+        return None;
+    }
+    let value = raw.trim().parse::<f32>().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(value.clamp(MIN_FPS_FLOOR, MIN_FPS_CEIL))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MinFpsTransition {
+    Paused { real_fps: f32 },
+    Resumed { real_fps: f32 },
+}
+
+#[derive(Default)]
+struct MinFpsGuard {
+    last: Option<Instant>,
+    ema_secs: Option<f64>,
+    below_since: Option<Instant>,
+    above_since: Option<Instant>,
+    paused: bool,
+}
+
+impl MinFpsGuard {
+    /// Updates the guard with one real title present at `now`. Returns
+    /// `(state_changed, optional_log_transition)`.
+    fn observe(&mut self, now: Instant, min_fps: f32, fg_requested: bool) -> (bool, Option<MinFpsTransition>) {
+        if !fg_requested {
+            let was_paused = self.paused;
+            *self = Self::default();
+            return (was_paused, None);
+        }
+        let Some(prev) = self.last.replace(now) else {
+            return (false, None);
+        };
+        let dt = now.saturating_duration_since(prev);
+        if dt < MIN_FPS_MIN_DT {
+            return (false, None);
+        }
+        if dt > MIN_FPS_MAX_GAP {
+            // Long pause/loading/Alt-Tab gap: drop the stale window without
+            // flipping state on a single huge interval.
+            self.ema_secs = None;
+            self.below_since = None;
+            self.above_since = None;
+            return (false, None);
+        }
+        let dt_s = dt.as_secs_f64().min(MIN_FPS_CLAMP_DT_SECS);
+        let ema = match self.ema_secs {
+            Some(prev_ema) => {
+                let alpha = 1.0 - (-dt_s / MIN_FPS_EMA_TAU_SECS).exp();
+                prev_ema + alpha * (dt_s - prev_ema)
+            }
+            None => dt_s,
+        };
+        self.ema_secs = Some(ema);
+        let real_fps = (1.0 / ema.max(1e-6)) as f32;
+        if !self.paused {
+            if real_fps < min_fps {
+                let since = *self.below_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= MIN_FPS_PAUSE_HOLD {
+                    self.paused = true;
+                    self.below_since = None;
+                    self.above_since = None;
+                    return (true, Some(MinFpsTransition::Paused { real_fps }));
+                }
+            } else {
+                self.below_since = None;
+            }
+        } else {
+            let resume_fps = min_fps + MIN_FPS_RESUME_MARGIN;
+            if real_fps >= resume_fps {
+                let since = *self.above_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= MIN_FPS_RESUME_HOLD {
+                    self.paused = false;
+                    self.below_since = None;
+                    self.above_since = None;
+                    return (true, Some(MinFpsTransition::Resumed { real_fps }));
+                }
+            } else {
+                self.above_since = None;
+            }
+        }
+        (false, None)
+    }
+}
+
+static MIN_FPS_PAUSED: AtomicBool = AtomicBool::new(false);
+static MIN_FPS_GUARD: Mutex<MinFpsGuard> = Mutex::new(MinFpsGuard {
+    last: None,
+    ema_secs: None,
+    below_since: None,
+    above_since: None,
+    paused: false,
+});
+
+/// Whether `XIAOHU_FG_MIN_FPS` has temporarily paused frame generation. Always
+/// `false` when the switch is off.
+#[inline]
+pub(crate) fn min_fps_paused() -> bool {
+    MIN_FPS_PAUSED.load(Acquire)
+}
+
+/// Records one real title present for `XIAOHU_FG_MIN_FPS`. No-op (zero lock,
+/// zero clock read) when `XIAOHU_FG_MIN_FPS` is off. Returns `true` on frames
+/// where [`min_fps_paused`] changed.
+pub(crate) fn observe_min_fps_present(fg_requested: bool) -> bool {
+    let Some(min_fps) = min_fps_threshold() else {
+        return false;
+    };
+    let now = Instant::now();
+    let (changed, paused_now, transition) = {
+        let mut guard = held(&MIN_FPS_GUARD);
+        let (changed, transition) = guard.observe(now, min_fps, fg_requested);
+        (changed, guard.paused, transition)
+    };
+    if changed {
+        MIN_FPS_PAUSED.store(paused_now, Release);
+    }
+    match transition {
+        Some(MinFpsTransition::Paused { real_fps }) => {
+            tracing::info!(
+                real_fps = format_args!("{real_fps:.1}"),
+                min_fps,
+                resume_fps = min_fps + MIN_FPS_RESUME_MARGIN,
+                "frame generation: paused (real FPS stayed below XIAOHU_FG_MIN_FPS)"
+            );
+        }
+        Some(MinFpsTransition::Resumed { real_fps }) => {
+            tracing::info!(
+                real_fps = format_args!("{real_fps:.1}"),
+                min_fps,
+                resume_fps = min_fps + MIN_FPS_RESUME_MARGIN,
+                "frame generation: resumed (real FPS recovered above XIAOHU_FG_MIN_FPS + margin)"
+            );
+        }
+        None => {}
+    }
+    changed
+}
+
+#[cfg(test)]
+mod min_fps_tests {
+    use super::{
+        MIN_FPS_CEIL, MIN_FPS_FLOOR, MIN_FPS_PAUSE_HOLD, MIN_FPS_RESUME_HOLD, MIN_FPS_RESUME_MARGIN,
+        MinFpsGuard, MinFpsTransition, parse_min_fps,
+    };
+    use std::time::{Duration, Instant};
+
+    fn feed(
+        guard: &mut MinFpsGuard,
+        t: &mut Instant,
+        fps: f64,
+        total: Duration,
+        min_fps: f32,
+    ) -> Vec<MinFpsTransition> {
+        let step = Duration::from_secs_f64(1.0 / fps);
+        let end = *t + total;
+        let mut events = Vec::new();
+        while *t < end {
+            *t += step;
+            let (_, tr) = guard.observe(*t, min_fps, true);
+            if let Some(ev) = tr {
+                events.push(ev);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn min_fps_parser_defaults_off_and_clamps_positive_values() {
+        for off in [None, Some(""), Some("0"), Some("0.0"), Some("off"), Some("FALSE"), Some(" no "), Some("-10"), Some("nan"), Some("abc")] {
+            assert_eq!(parse_min_fps(off), None, "{off:?}");
+        }
+        assert_eq!(parse_min_fps(Some("30")), Some(30.0));
+        assert_eq!(parse_min_fps(Some(" 45.5 ")), Some(45.5));
+        assert_eq!(parse_min_fps(Some("0.5")), Some(MIN_FPS_FLOOR));
+        assert_eq!(parse_min_fps(Some("500")), Some(MIN_FPS_CEIL));
+    }
+
+    #[test]
+    fn min_fps_pauses_after_sustained_drop_and_uses_hysteresis_before_resuming() {
+        let mut guard = MinFpsGuard::default();
+        let mut t = Instant::now();
+        let min_fps = 40.0;
+        let _ = guard.observe(t, min_fps, true);
+
+        // Steady 60 fps: never pauses.
+        assert!(feed(&mut guard, &mut t, 60.0, Duration::from_secs(5), min_fps).is_empty());
+        assert!(!guard.paused);
+
+        // Brief dip to 25 fps for 1.5 s (< 3 s hold): does not pause.
+        assert!(feed(&mut guard, &mut t, 25.0, Duration::from_millis(1500), min_fps).is_empty());
+        assert!(!guard.paused);
+
+        // Recover to 55 fps briefly: resets the below timer.
+        assert!(feed(&mut guard, &mut t, 55.0, Duration::from_secs(2), min_fps).is_empty());
+        assert!(!guard.paused);
+
+        // Sustained 30 fps for > hold + settling time: pauses once.
+        let events = feed(&mut guard, &mut t, 30.0, MIN_FPS_PAUSE_HOLD + Duration::from_secs(2), min_fps);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], MinFpsTransition::Paused { .. }));
+        assert!(guard.paused);
+
+        // Inside the hysteresis deadband (42 fps: above 40, below 40 + 5): stays paused!
+        assert!(MIN_FPS_RESUME_MARGIN >= 5.0);
+        assert!(feed(&mut guard, &mut t, 42.0, MIN_FPS_RESUME_HOLD + Duration::from_secs(3), min_fps).is_empty());
+        assert!(guard.paused);
+
+        // Sustained 55 fps (above 40 + 5): resumes cleanly after resume hold.
+        let events = feed(&mut guard, &mut t, 55.0, MIN_FPS_RESUME_HOLD + Duration::from_secs(2), min_fps);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], MinFpsTransition::Resumed { .. }));
+        assert!(!guard.paused);
+    }
+
+    #[test]
+    fn min_fps_ignores_long_pause_gaps_and_resets_when_fg_is_turned_off() {
+        let mut guard = MinFpsGuard::default();
+        let mut t = Instant::now();
+        let min_fps = 40.0;
+        let _ = guard.observe(t, min_fps, true);
+        let _ = feed(&mut guard, &mut t, 60.0, Duration::from_secs(1), min_fps);
+
+        // A 5-second loading/Alt-Tab gap does not pause FG.
+        t += Duration::from_secs(5);
+        assert_eq!(guard.observe(t, min_fps, true), (false, None));
+        assert!(!guard.paused);
+
+        // Force paused state, then user turns FG off in the menu: guard resets cleanly.
+        let _ = feed(&mut guard, &mut t, 25.0, MIN_FPS_PAUSE_HOLD + Duration::from_secs(2), min_fps);
+        assert!(guard.paused);
+        t += Duration::from_millis(16);
+        assert_eq!(guard.observe(t, min_fps, false), (true, None));
+        assert!(!guard.paused);
     }
 }

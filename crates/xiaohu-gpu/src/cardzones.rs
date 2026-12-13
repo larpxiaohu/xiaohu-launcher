@@ -258,6 +258,31 @@ pub(crate) fn discard(list: &HostList) {
     list.zones.reset();
 }
 
+/// Reports the first failure of each timestamp-instrumentation stage.
+fn first_timestamp_failure(reported: &AtomicU8, stage_bit: u8) -> bool {
+    reported.fetch_or(stage_bit, Ordering::Relaxed) & stage_bit == 0
+}
+
+fn stamps_failed(stage: &'static str, stage_bit: u8, error: Option<windows::core::Error>) {
+    static REPORTED: AtomicU8 = AtomicU8::new(0);
+    if !first_timestamp_failure(&REPORTED, stage_bit) {
+        return;
+    }
+    if let Some(error) = error {
+        tracing::warn!(
+            stage,
+            hresult = format_args!("{:#010x}", error.code().0 as u32),
+            error = %error,
+            "card time zones: timestamp instrumentation could not be initialized; per-program timing is unavailable for affected lists (first failure at this stage)"
+        );
+    } else {
+        tracing::warn!(
+            stage,
+            "card time zones: timestamp instrumentation returned no object; per-program timing is unavailable for affected lists (first failure at this stage)"
+        );
+    }
+}
+
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
@@ -279,16 +304,44 @@ fn stamps(count: u32) -> Option<Stamps> {
     let mut at = std::ptr::null_mut();
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
-        device
-            .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
-                &mut heap,
-            )
-            .ok()?;
-        device
-            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
-            .ok()?;
-        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        if let Err(error) = device.CreateQueryHeap(
+            &D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                Count: count,
+                NodeMask: 0,
+            },
+            &mut heap,
+        ) {
+            stamps_failed("CreateQueryHeap", 1, Some(error));
+            return None;
+        }
+        if heap.is_none() {
+            stamps_failed("CreateQueryHeap", 1, None);
+            return None;
+        }
+        if let Err(error) = device.CreateCommittedResource(
+            &readback,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut back,
+        ) {
+            stamps_failed("CreateCommittedResource", 2, Some(error));
+            return None;
+        }
+        let Some(back_resource) = back.as_ref() else {
+            stamps_failed("CreateCommittedResource", 2, None);
+            return None;
+        };
+        if let Err(error) = back_resource.Map(0, None, Some(&mut at)) {
+            stamps_failed("Map", 4, Some(error));
+            return None;
+        }
+        if at.is_null() {
+            stamps_failed("Map", 4, None);
+            return None;
+        }
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
@@ -1499,5 +1552,20 @@ mod phase_tests {
         let expected_ticks = ITERS * (530 - 100);
         assert_eq!(total_mark_ticks, expected_ticks);
         assert_eq!(total_phase_ticks, expected_ticks);
+    }
+}
+
+#[cfg(test)]
+mod timestamp_failure_tests {
+    use super::first_timestamp_failure;
+    use std::sync::atomic::AtomicU8;
+
+    #[test]
+    fn each_timestamp_stage_is_reported_once() {
+        let reported = AtomicU8::new(0);
+        for stage_bit in [1, 2, 4] {
+            assert!(first_timestamp_failure(&reported, stage_bit));
+            assert!(!first_timestamp_failure(&reported, stage_bit));
+        }
     }
 }

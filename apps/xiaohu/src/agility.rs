@@ -37,12 +37,12 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("XIAOHU_AGILITY")
+    let os = std::env::var("XIAOHU_AGILITY")
         .or_else(|_| std::env::var("VICTORY_AGILITY"))
-        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+        .is_ok_and(|v| xiaohu_core::switch::match_word(&v, &["0", "off", "system"]).is_some());
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
+    let (version, why) = match (os, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "XIAOHU_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside xiaohu.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
@@ -201,6 +201,27 @@ mod tests {
         bytes.extend_from_slice(&((major << 16) | minor).to_le_bytes());
         bytes.extend_from_slice(&0x0002_0000_u32.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn agility_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "system", "SYSTEM", "System",
+            "sYsTeM", " SYSTEM ",
+        ] {
+            assert!(
+                xiaohu_core::switch::match_word(value, &["0", "off", "system"]).is_some(),
+                "{value:?} should choose Windows' own runtime"
+            );
+        }
+        // Only `0`, `off` and `system` choose it, as this reader has always
+        // taken them; `false` and `no` keep the bundled Agility SDK.
+        for value in ["", "1", "on", "true", "false", "FALSE", "no", "NO", "systems"] {
+            assert!(
+                xiaohu_core::switch::match_word(value, &["0", "off", "system"]).is_none(),
+                "{value:?} should keep the bundled Agility SDK"
+            );
+        }
     }
 
     #[test]

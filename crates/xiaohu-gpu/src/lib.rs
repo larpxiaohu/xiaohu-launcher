@@ -41,6 +41,10 @@ pub mod framewaits;
 pub mod mainwake;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod affinity;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use affinity::set_preload_cores;
 mod alloc_bg;
 mod allocators;
 mod ambient;
@@ -58,6 +62,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;
@@ -86,6 +91,7 @@ pub mod fsr;
 pub mod xell;
 pub mod xess;
 mod fsrfg;
+mod presentq;
 mod mvfg;
 mod upscaler_prewarm;
 pub mod capture;
@@ -103,18 +109,25 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+pub mod dred_after_hang;
+pub use dred_after_hang::{DredAfterHangOutcome, init as init_dred_after_hang};
 mod draw;
 mod drawpairs;
 mod latency;
 mod slowtrace;
 mod hitch;
+mod hitch_more;
+pub use hitch_more::audio_open as hitch_audio_open;
 pub use hitch::{
-    FileReadSource, fence_wait as hitch_fence_wait, file_read as hitch_file_read,
-    file_read_of as hitch_file_read_of,
+    FileReadSource, audio as hitch_audio, fence_wait as hitch_fence_wait,
+    file_read as hitch_file_read, file_read_of as hitch_file_read_of,
 };
 mod perf_flags;
-pub use perf_flags::{alloc_off_frame, async_paging, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, fence_wake_direct, heap_pass_preresolve, hybrid_workers_requested, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_defer_sampler_padding, init_fence_wake_direct, init_fg_skip_unused_clock, init_pipeline_ahead, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, opt_fence_wait, pipeline_ahead, prewarm_xma_codebooks};
+pub use perf_flags::{alias_init, alias_share_by_need, alias_share_strict, alloc_off_frame, async_paging, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, fence_wake_direct, heap_pass_preresolve, hybrid_workers_requested, init_alias_init, init_alias_share_by_need, init_alias_share_strict, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_defer_sampler_padding, init_fence_wake_direct, init_fg_skip_unused_clock, init_lazy_depth_twins, init_pipeline_ahead, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, lazy_depth_twins, opt_fence_wait, pipeline_ahead, prewarm_xma_codebooks};
 pub mod dxgi;
+pub use dxgi::init_simulate_vram;
+mod vram_governor;
+pub use vram_governor::{init_vram_governor, vram_governor_enabled};
 pub mod fence;
 pub mod frame;
 mod finals;
@@ -129,6 +142,8 @@ pub mod hwrt_policy;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod indirect_batch;
+mod indirect_gate;
 mod indirect_prof;
 mod mesh_rest;
 pub mod list;
@@ -142,6 +157,8 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod ramtrim;
+pub use ramtrim::init_ram_trim;
 mod record_stats;
 mod reflect_fast;
 pub mod reflex;
@@ -151,7 +168,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-mod sampler;
+pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -199,6 +216,11 @@ pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_siz
 pub use planes::present_picture_rect_norm;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+#[doc(hidden)]
+pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::PIPELINE_SOURCES
+}
 /// For the runtime's changes of mapping (`xiaohu-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -264,3 +286,8 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Frame tag used by mod camera callbacks on the title publisher and draw paths.
+pub fn editor_view_frame() -> u64 { queue::presented().saturating_add(1) }
+
+pub use draw::camera_override::title_camera_pose;

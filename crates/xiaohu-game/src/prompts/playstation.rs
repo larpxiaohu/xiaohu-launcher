@@ -725,6 +725,56 @@ fn redrawn(
     })
 }
 
+/// Shape replacements that redraw known icons with PlayStation symbols.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(crate) fn playstation_bodies(
+    parsed: &Icons<'_>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let Icons { movie, icons } = parsed;
+    let glyphs: HashMap<char, Glyph> = "LR123"
+        .chars()
+        .filter_map(|character| Some((character, glyph(character)?)))
+        .collect();
+    // The plain disc of the sticks' own icons (a stick's L or R), for the
+    // clicks' L3 and R3: its back shape's smaller side.
+    let stick_disc = icons
+        .iter()
+        .find(|info| {
+            controls(info.number).is_some_and(|controls| {
+                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
+            })
+        })
+        .and_then(|info| look(movie, *info.shapes.first()?))
+        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
+    let bodies: Vec<ShapeBody> = icons
+        .iter()
+        .filter_map(|info| {
+            let redraw = redraw(controls(info.number)?)?;
+            // What each redrawn icon was made of, once (the title reads the movie once): a
+            // shape drawn in a colour that does not suit it is found from here.
+            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(movie, shape)).map(|(_, rgba)| rgba);
+            tracing::info!(
+                icon = info.number,
+                ?redraw,
+                shapes = info.shapes.len(),
+                back = ?colour(info.shapes.first()),
+                front = ?colour(info.shapes.last()),
+                "prompts: PlayStation icon"
+            );
+            redrawn(movie, redraw, &info.shapes, &glyphs, stick_disc)
+        })
+        .flatten()
+        .collect();
+    if bodies.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+    Ok(bodies)
+}
+
 /// `movie` with PlayStation symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
 #[cfg_attr(
@@ -735,45 +785,9 @@ pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR123"
-        .chars()
-        .filter_map(|character| Some((character, glyph(character)?)))
-        .collect();
-    // The plain disc of the sticks' own icons (a stick's L or R), for the
-    // clicks' L3 and R3: its back shape's smaller side.
-    let stick_disc = icons
-        .iter()
-        .find(|(number, _)| {
-            controls(*number).is_some_and(|controls| {
-                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
-            })
-        })
-        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
-        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
-    let bodies: Vec<ShapeBody> = icons
-        .iter()
-        .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::info!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
-            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
-        })
-        .flatten()
-        .collect();
-    if bodies.is_empty() {
-        return Err(Refusal::NothingDrawn);
-    }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    let parsed = read_icons(movie)?;
+    let bodies = playstation_bodies(&parsed, glyph)?;
+    parsed.movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
 #[cfg(test)]
