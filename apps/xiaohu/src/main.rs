@@ -43,10 +43,12 @@ mod mod_api;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod own_log;
 #[cfg(windows)]
 mod p1_ops;
 mod pieces;
 mod preload;
+mod process_priority;
 mod run;
 mod save_import;
 mod shader;
@@ -1008,6 +1010,13 @@ fn run_cli() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // A `run` started directly from a package `bin` folder without a launcher
+    // redirect keeps stdout and stderr in `<package>\logs\play.log` from its
+    // first line on, before `agility::choose()` and logging startup.
+    if matches!(cli.command, Command::Run { .. }) {
+        own_log::keep();
+    }
+
     if matches!(cli.command, Command::SettingsSchema) {
         use std::io::Write as _;
         let json = xiaohu_hle::settings::menu_schema_json();
@@ -1125,6 +1134,7 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_alias_share_narrow();
     xiaohu_gpu::init_alias_share_by_need();
     xiaohu_gpu::init_alias_init();
+    xiaohu_gpu::init_alias_refresh_epoch();
     xiaohu_gpu::init_pool_pack();
     xiaohu_gpu::init_lazy_depth_twins();
     xiaohu_gpu::init_full_view_clear();
@@ -1158,6 +1168,7 @@ fn run_cli() -> Result<()> {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();
         }
+        process_priority::apply_once();
     }
     xiaohu_tracy::thread_name("xiaohu-main");
     xiaohu_tracy::wait_for_profiler();

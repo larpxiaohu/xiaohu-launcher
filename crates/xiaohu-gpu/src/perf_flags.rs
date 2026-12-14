@@ -417,6 +417,30 @@ pub fn alias_init() -> bool {
     ALIAS_INIT.get().copied().unwrap_or(false)
 }
 
+static ALIAS_REFRESH_EPOCH: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_REFRESH_EPOCH` (alias `VICTORY_ALIAS_REFRESH_EPOCH`)
+/// on the startup thread (default ON).
+///
+/// When enabled, `texture::alias` tracks each source texture's per-list write
+/// generation and refreshes cross-format alias copies even if an intervening
+/// read (or another alias of the same source) reset the source's last-use
+/// class back to read. Set `0` to restore the previous last-use-only refresh
+/// check.
+pub fn init_alias_refresh_epoch() {
+    env_bool_with_alias(
+        &ALIAS_REFRESH_EPOCH,
+        "XIAOHU_ALIAS_REFRESH_EPOCH",
+        "VICTORY_ALIAS_REFRESH_EPOCH",
+        "refresh cross-format texture aliases after source writes (per-list write epoch)",
+    );
+}
+
+#[inline]
+pub fn alias_refresh_epoch() -> bool {
+    ALIAS_REFRESH_EPOCH.get().copied().unwrap_or(true)
+}
+
 static POOL_PACK: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_POOL_PACK` (alias `VICTORY_POOL_PACK`) on the startup
@@ -1173,6 +1197,45 @@ fn alias_share_by_need_startup_thread() {
 #[test]
 fn alias_init_startup_thread() {
     startup_test::check("XIAOHU_ALIAS_INIT", init_alias_init, alias_init);
+}
+#[test]
+fn alias_refresh_epoch_startup_thread() {
+    const CHILD: &str = "XIAOHU_TEST_ALIAS_REFRESH_EPOCH";
+    const EXPECT: &str = "XIAOHU_TEST_ALIAS_REFRESH_EPOCH_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 5] = [
+            (None, None, true),
+            (Some("0"), None, false),
+            (None, Some("0"), false),
+            (Some("1"), Some("0"), true),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_ALIAS_REFRESH_EPOCH")
+                .env_remove("VICTORY_ALIAS_REFRESH_EPOCH");
+            if let Some(v) = primary {
+                child.env("XIAOHU_ALIAS_REFRESH_EPOCH", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_ALIAS_REFRESH_EPOCH", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias_refresh_epoch case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(std::thread::spawn(alias_refresh_epoch).join().unwrap());
+    init_alias_refresh_epoch();
+    assert_eq!(std::thread::spawn(alias_refresh_epoch).join().unwrap(), expect);
 }
 #[test]
 fn pool_pack_startup_thread() {

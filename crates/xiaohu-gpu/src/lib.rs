@@ -134,7 +134,7 @@ pub use hitch::{
     file_read as hitch_file_read, file_read_of as hitch_file_read_of,
 };
 mod perf_flags;
-pub use perf_flags::{alias_init, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, capture_full, compute_spec, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, fence_wake_direct, fg_compact, full_view_clear, heap_pass_preresolve, hitch_subphase, hybrid_workers_requested, init_alias_init, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_capture_full, init_compute_spec, init_defer_sampler_padding, init_direct_bindings_fast, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_full_view_clear, init_hitch_subphase, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mips_wave_barriers, init_pipeline_ahead, init_pool_pack, init_reuse_copy_bounce, init_sampler_sanitize, init_scoped_barriers, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_table_word_intern, init_tex_refill_dedup, init_thin_pool_split, init_twin_scratch, init_vram_watermarks, init_warm_siblings, keep_empty_tex_heaps, lazy_depth_twins, opt_fence_wait, pipeline_ahead, pool_pack, prewarm_xma_codebooks, sampler_sanitize, scoped_barriers, shared_buf_pool, small_card_stream_guard, table_word_intern, tex_refill_dedup, thin_pool_split, twin_scratch, vram_watermarks, warm_siblings, hitch_waits, init_hitch_waits, submit_sweep_budget_us, init_submit_sweep_budget, cmd_alloc_spare, init_cmd_alloc_spare};
+pub use perf_flags::{alias_init, alias_refresh_epoch, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, capture_full, compute_spec, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, fence_wake_direct, fg_compact, full_view_clear, heap_pass_preresolve, hitch_subphase, hybrid_workers_requested, init_alias_init, init_alias_refresh_epoch, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_capture_full, init_compute_spec, init_defer_sampler_padding, init_direct_bindings_fast, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_full_view_clear, init_hitch_subphase, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mips_wave_barriers, init_pipeline_ahead, init_pool_pack, init_reuse_copy_bounce, init_sampler_sanitize, init_scoped_barriers, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_table_word_intern, init_tex_refill_dedup, init_thin_pool_split, init_twin_scratch, init_vram_watermarks, init_warm_siblings, keep_empty_tex_heaps, lazy_depth_twins, opt_fence_wait, pipeline_ahead, pool_pack, prewarm_xma_codebooks, sampler_sanitize, scoped_barriers, shared_buf_pool, small_card_stream_guard, table_word_intern, tex_refill_dedup, thin_pool_split, twin_scratch, vram_watermarks, warm_siblings, hitch_waits, init_hitch_waits, submit_sweep_budget_us, init_submit_sweep_budget, cmd_alloc_spare, init_cmd_alloc_spare};
 mod resident_words;
 pub mod dxgi;
 pub use dxgi::init_simulate_vram;
@@ -226,8 +226,9 @@ pub use perf_flags::{
 };
 pub use host::{
     WindowMessageHandler, alt_enter, apply_window_icon, card_mapped_path,
-    dispatch_presenter_message, dxgi_budget_mb, erase_background, is_borderless, is_title_window,
-    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    dispatch_presenter_message, dxgi_budget_mb, erase_background, forget_title_window,
+    is_borderless, is_noted_title_window, is_title_window, note_title_window, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
     on_window_close, presentation_hwnd, raytracing_tier_current, raytracing_tier_text, report_removed_device,
     set_borderless, set_startup_borderless, window_destroyed,
 };

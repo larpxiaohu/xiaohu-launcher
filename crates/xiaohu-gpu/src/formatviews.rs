@@ -135,6 +135,10 @@ pub(crate) enum N {
     LeftNotCastable,
     /// Per frame: the copies `crate::texture::alias` recorded.
     Copies,
+    /// Per frame: alias copies triggered specifically by a source write-epoch
+    /// advance when the alias was not first-used and `HostList::uses` alone saw
+    /// a read-after-read (`XIAOHU_ALIAS_REFRESH_EPOCH`).
+    EpochRefreshes,
     /// Per frame: commands that write a texture and read it through a cast
     /// view.
     #[cfg(feature = "diagnostics")]
@@ -148,7 +152,7 @@ pub(crate) enum N {
     /// The title's committed resources (device 0x3f8) with a castable list.
     TitleLists,
 }
-const COUNTS: usize = 14;
+const COUNTS: usize = 15;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
@@ -200,7 +204,11 @@ pub(crate) fn same_family(own: u32, view: u32) {
 pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
+    let (copies, epoch_refreshes, both) = (
+        per_frame(N::Copies),
+        per_frame(N::EpochRefreshes),
+        per_frame(N::Both),
+    );
     let programs: Vec<String> = BOTH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -217,7 +225,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
          not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
-         castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
+         castable {}; per frame: alias copies {:.1} (epoch refreshes {:.1}), commands writing a texture and reading its cast view \
          {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
          texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
         at(N::Made),
@@ -230,6 +238,7 @@ pub(crate) fn report(frames: f64) {
         at(N::LeftShape),
         at(N::LeftNotCastable),
         copies,
+        epoch_refreshes,
         both,
         if programs.is_empty() { "none".into() } else { programs.join(", ") },
         at(N::OtherFamily),

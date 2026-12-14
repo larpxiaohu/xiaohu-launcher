@@ -1780,7 +1780,10 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
     };
     storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && (storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            || storage.Flags
+                == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
         && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
 
@@ -3666,5 +3669,62 @@ mod tests {
         simulate_pool(0x1080_5e11_e550_0001, 644, 5760, 1, 1);
         // 1440p scale (768 members, 640 MiB physical arena, ~1.78x texture sizes).
         simulate_pool(0x1440_5e11_e550_0002, 768, 10240, 16, 9);
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+    };
+
+    fn texture(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Flags: flags, ..Default::default() }
+    }
+
+    /// On a host whose heaps hold one kind, a member with the render target
+    /// flag added to its unordered access goes to the targets' heap.
+    #[test]
+    fn a_member_with_the_render_target_flag_goes_to_the_targets_heap() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(kind(&texture(unordered)), 1);
+        assert_eq!(kind(&texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0))), 0);
+        assert_eq!(kind(&buffer_desc(1 << 16)), 2);
+    }
+
+    /// The pool places a copy only where the description it is asked for has
+    /// the flags of the member's, so the flag added to one must be added to
+    /// the other.
+    #[test]
+    fn the_flags_of_a_description_tell_two_members_apart() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let flagged = texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0));
+        assert!(same(&flagged, &flagged));
+        assert!(!same(&flagged, &texture(unordered)));
+    }
+
+    /// Adding `ALLOW_RENDER_TARGET` to clearable UAV alias-pool textures must
+    /// keep `XIAOHU_ALIAS_SHARE_NARROW`'s shoreline float pair isolation intact.
+    #[test]
+    fn narrow_shoreline_pair_stays_isolated_with_clearable_rt_flag() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let storage_promoted = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: rt_uav,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: rt_uav,
+            ..Default::default()
+        };
+        assert!(is_shoreline_float_pair(&storage_promoted, &target));
+        assert!(is_shoreline_float_pair(&target, &storage_promoted));
     }
 }

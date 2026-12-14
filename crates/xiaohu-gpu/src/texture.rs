@@ -89,6 +89,11 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Count of alias copies triggered specifically because the source's per-list
+/// write epoch advanced while `first_use` and `HostList::uses` alone saw a
+/// read-after-read (`XIAOHU_ALIAS_REFRESH_EPOCH`).
+static ALIAS_EPOCH_REFRESHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -208,15 +213,49 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // Refresh on first use and whenever the source's write generation changes.
+    // A source SRV read between a write and this alias copy must not hide it.
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let Some((from_copy, _)) = crate::resource::host_side(source) else {
+        return false;
+    };
+    let source_changed = list.uses(source, &from_copy, COPY_SOURCE);
+    let epoch_on = crate::perf_flags::alias_refresh_epoch();
+    let (alias_dirty, write_epoch) = if epoch_on {
+        list.alias_write_epoch(&to_copy, &from_copy)
+    } else {
+        (false, 0)
+    };
+    if !first && !source_changed && !alias_dirty {
         return true;
+    }
+    if epoch_on && !first && !source_changed && alias_dirty {
+        crate::formatviews::add(crate::formatviews::N::EpochRefreshes, 1);
+        let n = ALIAS_EPOCH_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                times = n,
+                view = ?placed,
+                texture = ?source,
+                width = of_from.Width,
+                height = of_from.Height,
+                written_as = of_from.Format.0,
+                read_as = of_to.Format.0,
+                write_epoch,
+                "alias copies: source write epoch triggered refresh after intervening read (XIAOHU_ALIAS_REFRESH_EPOCH)"
+            );
+        } else if n <= 8 || n.is_power_of_two() {
+            tracing::debug!(
+                times = n,
+                view = ?placed,
+                texture = ?source,
+                write_epoch,
+                "alias copies: source write epoch triggered refresh"
+            );
+        }
     }
     crate::list::uses(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -273,7 +312,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                if first {
+                    "the list's first read of the view"
+                } else if source_changed {
+                    "the source was used another way since the last copy"
+                } else {
+                    "the source write epoch advanced since the last copy"
+                }
             ),
         );
     }
@@ -322,6 +367,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+    }
+    if epoch_on {
+        list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     }
     list.keep(buffer);
     true

@@ -6570,8 +6570,8 @@ fn apply_driving_overrides(
         }
     };
     // While the radial wheel is open, leave the on-foot LT / RT triggers
-    // (RMB / LMB) and Shift / Ctrl intact for the wheel without letting W / S
-    // latch the triggers, LMB / RMB fire RB / LB, or Shift / Ctrl hijack left_y.
+    // (RMB / LMB) intact for the wheel without letting W / S latch the
+    // triggers or LMB / RMB fire RB / LB.
     if !radial_wheel_active {
         if cinematic {
             *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
@@ -6585,8 +6585,18 @@ fn apply_driving_overrides(
             if driving_rmb_lb && (mb & MB_RIGHT) != 0 {
                 *buttons |= LEFT_SHOULDER;
             }
-            *left_y = on(0x10) - on(0x11);
         }
+    }
+    // With the gameplay camera Shift / Ctrl lean, and W / S, being gas / brake,
+    // leave the stick; with the wheel open neither moves it, as Shift / Ctrl
+    // press their bindings there (`eval_buttons_with_wheel`). In a non-gameplay
+    // camera the move keys keep the left stick (menu up / down).
+    if !cinematic {
+        *left_y = if radial_wheel_active {
+            0.0
+        } else {
+            on(0x10) - on(0x11)
+        };
     }
 }
 
@@ -12224,6 +12234,95 @@ mod tests {
             &mut ly,
         );
         assert_eq!(ly, 0.0, "Shift must not lean left_y while weapon wheel is open");
+    }
+
+    /// The left stick at the wheel, as `mnk_pad` hands it in from the move keys
+    /// (W up, S down). Wheel closed: the gameplay camera leans with Shift /
+    /// Ctrl (W / S are gas / brake, not the stick). Wheel open: nothing moves
+    /// the stick, neither the lean keys nor W / S. A non-gameplay camera keeps
+    /// the move keys' stick (menu up / down), wheel open or not.
+    #[test]
+    fn the_radial_wheel_stops_the_lean_and_the_move_keys_on_the_stick() {
+        let (b, _, _) = build_bindings(&preset_entries(Profile::Classic), false, 1.0, None);
+        for (keys, stick, lean) in [
+            ([ks(b'W'), ks(0xA2)], 1.0f32, -1.0f32),
+            ([ks(b'S'), ks(0xA0)], -1.0, 1.0),
+            ([ks(b'W'), ks(b'D')], 1.0, 0.0),
+        ] {
+            for (wheel_open, cinematic, expected) in [
+                (true, false, 0.0),
+                (true, true, stick),
+                (false, false, lean),
+                (false, true, stick),
+            ] {
+                for driving_rmb_lb in [false, true] {
+                    let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0f32, 0.0f32, stick);
+                    apply_driving_overrides(
+                        &b,
+                        &keys,
+                        0,
+                        wheel_open,
+                        cinematic,
+                        driving_rmb_lb,
+                        &mut buttons,
+                        &mut lt,
+                        &mut rt,
+                        &mut ly,
+                    );
+                    assert_eq!(
+                        ly, expected,
+                        "{keys:?}, wheel open {wheel_open}, cinematic {cinematic}, driving_rmb_lb {driving_rmb_lb}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// With the weapon / item wheel open at the wheel (`eval_buttons_with_wheel`),
+    /// the lean keys and the handbrake key press what the profile binds them to,
+    /// as the wheel's prompts name them: Modern PC (the built-in bindings) has
+    /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
+    /// has Shift L3, Ctrl B and Space A. A custom `sprint = RSHIFT` makes right
+    /// Shift A and leaves left Shift unbound. Closed, Shift / Ctrl only lean and
+    /// Space is the handbrake (A). The Cinematic Camera gives them their
+    /// bindings with the wheel open or not.
+    #[test]
+    fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
+        let (modern, _, _) = build_bindings(&HashMap::new(), false, 1.0, None);
+        let (classic, _, _) = build_bindings(&preset_entries(Profile::Classic), false, 1.0, None);
+        let (custom, _, _) = build_bindings(&parse_ini_text("sprint = RSHIFT\n"), false, 1.0, None);
+        for (b, vk, open, closed) in [
+            (&modern, 0xA0u8, A, 0),
+            (&modern, 0xA1, A, 0),
+            (&modern, 0xA2, LEFT_STICK, 0),
+            (&modern, 0x20, X, A),
+            (&classic, 0xA0, LEFT_STICK, 0),
+            (&classic, 0xA3, B, 0),
+            (&classic, 0x20, A, A),
+            (&custom, 0xA1, A, 0),
+            (&custom, 0xA0, 0, 0),
+        ] {
+            for (cinematic, wheel_open, expected) in [
+                (false, true, open),
+                (false, false, closed),
+                (true, true, open),
+                (true, false, open),
+            ] {
+                assert_eq!(
+                    eval_buttons_with_wheel(
+                        b,
+                        &[ks(vk)],
+                        0,
+                        Seat::Driver,
+                        cinematic,
+                        false,
+                        wheel_open,
+                    ),
+                    expected,
+                    "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
+                );
+            }
+        }
     }
 
     #[test]

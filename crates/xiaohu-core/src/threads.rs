@@ -4,10 +4,11 @@
 //! introducing cyclic crate dependencies.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static BACKGROUND_HINT: OnceLock<fn()> = OnceLock::new();
 static HYBRID_FAST_CORES: AtomicUsize = AtomicUsize::new(0);
+static PROCESS_PRIORITY_RAISED: AtomicBool = AtomicBool::new(false);
 
 /// Register the process-wide background-thread placement callback (for example
 /// steering worker threads onto compute-tile E-cores on hybrid Intel CPUs).
@@ -36,4 +37,17 @@ pub fn set_hybrid_fast_cores(count: usize) {
 pub fn hybrid_fast_cores() -> Option<usize> {
     let n = HYBRID_FAST_CORES.load(Ordering::Relaxed);
     (n > 0).then_some(n)
+}
+
+/// Record that startup raised this process's priority class via
+/// `XIAOHU_PROCESS_PRIORITY` (`VICTORY_PROCESS_PRIORITY`), so child processes
+/// we spawn explicitly request `NORMAL_PRIORITY_CLASS` instead of inheriting it.
+pub fn set_process_priority_raised() {
+    PROCESS_PRIORITY_RAISED.store(true, Ordering::Release);
+}
+
+/// Whether startup raised this process's priority class.
+#[inline]
+pub fn process_priority_raised() -> bool {
+    PROCESS_PRIORITY_RAISED.load(Ordering::Acquire)
 }

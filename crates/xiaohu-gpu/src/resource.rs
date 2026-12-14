@@ -2999,6 +2999,26 @@ fn host_desc_with(desc: &ResourceDesc, promote_d16: bool) -> ResourceDesc {
     d
 }
 
+/// `d` with the render target flag added where `rule` (`crate::barriers::clearable`)
+/// says a pooled texture is made clearable so its zeros on discard come from a
+/// clear rather than a copy. Kept separate from [`host_desc`] because that also
+/// describes textures outside the pool, and a texture is made with this
+/// description only where the pool places it ([`host_texture`]): the member
+/// the pool lays out and the copy placed for it must agree on the flags
+/// (`crate::poolheap` compares them).
+fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool) -> ResourceDesc {
+    const TARGET: u32 = 1;
+    if rule(d.flags, d.format, d.sample_count) {
+        d.flags |= TARGET;
+    }
+    d
+}
+
+/// [`clearable_desc_with`] by the host's own rule.
+fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
+    clearable_desc_with(d, crate::barriers::clearable)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3103,7 +3123,19 @@ fn host_texture(
     // One placed in a heap of its own instead of committed
     // (`crate::placedrt`): that heap.
     let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // In the pool the copy is made with the render target flag where the
+    // rule gives it ([`clearable_desc`]), as the member was laid out. Where
+    // the pool gives it no place, the copy is made as ever, without the
+    // flag, and is given its zeros by a copy; so is one the pool's heap
+    // refuses below.
+    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let pool_plain = if flagged {
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
+    } else {
+        plain
+    };
+    let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -3118,7 +3150,7 @@ fn host_texture(
                 device.CreatePlacedResource2(
                     pool_heap,
                     span.offset,
-                    &desc1,
+                    &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
@@ -3654,7 +3686,9 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            // (With the flag [`host_texture`] adds to the copy placed in the
+            // pool: the layout is made for that description.)
+            let d = clearable_desc(host_desc(&desc));
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -6033,5 +6067,47 @@ mod copyable_footprints_tests {
         assert_eq!(depth_view_cast_for(55, true), 40);
         assert_eq!(depth_view_cast_for(57, true), 42);
         assert_eq!(depth_view_cast_for(56, false), 56);
+    }
+}
+
+#[cfg(test)]
+mod clearable_desc_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// Where the rule takes a texture the render target flag is added and
+    /// nothing else changes; where it does not, the description is as it was.
+    #[test]
+    fn the_flag_is_added_only_where_the_rule_takes_the_texture() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let taken = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(taken.flags, TARGET | UNORDERED);
+        let expected = ResourceDesc { flags: TARGET | UNORDERED, ..desc(UNORDERED) };
+        assert_eq!(format!("{taken:?}"), format!("{expected:?}"));
+        let left = clearable_desc_with(desc(UNORDERED), |_, _, _| false);
+        assert_eq!(format!("{left:?}"), format!("{:?}", desc(UNORDERED)));
+        // The rule is given the description's flags, format and samples.
+        let seen = std::cell::Cell::new(None);
+        clearable_desc_with(desc(UNORDERED), |flags, format, samples| {
+            seen.set(Some((flags, format, samples)));
+            false
+        });
+        assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
     }
 }

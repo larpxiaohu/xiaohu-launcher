@@ -1293,10 +1293,21 @@ fn restart_powershell_command(play: &str, args: &str, preload: bool) -> String {
     )
 }
 
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+
+fn restart_creation_flags(priority_raised: bool) -> u32 {
+    if priority_raised {
+        CREATE_NEW_CONSOLE | NORMAL_PRIORITY_CLASS
+    } else {
+        CREATE_NEW_CONSOLE
+    }
+}
+
 fn spawn_launcher_restart(play: String, args: String, preload: bool) {
     use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+    let flags = restart_creation_flags(xiaohu_core::threads::process_priority_raised());
     let ps_cmd = restart_powershell_command(&play, &args, preload);
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
@@ -1306,7 +1317,7 @@ fn spawn_launcher_restart(play: String, args: String, preload: bool) {
         }
         let res = cmd
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NEW_CONSOLE)
+            .creation_flags(flags)
             .spawn();
         if res.is_ok() {
             launched = true;
@@ -4877,5 +4888,14 @@ mod swallow_tests {
                 ..
             } if value == "Native / DLAA" && !amber_dot
         )));
+    }
+
+    #[test]
+    fn restart_creation_flags_only_adds_normal_priority_when_raised() {
+        assert_eq!(restart_creation_flags(false), CREATE_NEW_CONSOLE);
+        assert_eq!(
+            restart_creation_flags(true),
+            CREATE_NEW_CONSOLE | NORMAL_PRIORITY_CLASS
+        );
     }
 }
