@@ -116,16 +116,16 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled()
         && parse_direct_camera(
-            std::env::var("VICTORY_MOUSE_CAMERA")
-                .or_else(|_| std::env::var("XIAOHU_MOUSE_CAMERA"))
+            std::env::var("XIAOHU_MOUSE_CAMERA")
+                .or_else(|_| std::env::var("VICTORY_MOUSE_CAMERA"))
                 .ok()
                 .as_deref(),
         )
 });
-/// Radians per count at `sensitivity = 1.0` (`VICTORY_MOUSE_CAMERA_SENS` / `XIAOHU_MOUSE_CAMERA_SENS`).
+/// Radians per count at `sensitivity = 1.0` (`XIAOHU_MOUSE_CAMERA_SENS` / `VICTORY_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
-    std::env::var("VICTORY_MOUSE_CAMERA_SENS")
-        .or_else(|_| std::env::var("XIAOHU_MOUSE_CAMERA_SENS"))
+    std::env::var("XIAOHU_MOUSE_CAMERA_SENS")
+        .or_else(|_| std::env::var("VICTORY_MOUSE_CAMERA_SENS"))
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))

@@ -94,6 +94,8 @@ mod fsrfg;
 mod presentq;
 mod mvfg;
 mod upscaler_prewarm;
+mod cache_space;
+pub use cache_space::init_cache_disk_reserve;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -117,13 +119,23 @@ mod latency;
 mod slowtrace;
 mod hitch;
 mod hitch_more;
+mod hitch_subphase;
+mod hitch_waits;
 pub use hitch_more::audio_open as hitch_audio_open;
+pub use hitch_subphase::note_guest_thread as hitch_note_guest_thread;
+pub use hitch_waits::{
+    WaitKind, WaitSignaller, lookup_signaller as hitch_wait_signaller,
+    might_be_longest as hitch_waits_might_be_longest, note_signalled as hitch_wait_signalled,
+    record_handle_wait as hitch_wait_handle, record_wait as hitch_wait_record,
+    scope as hitch_wait_scope,
+};
 pub use hitch::{
     FileReadSource, audio as hitch_audio, fence_wait as hitch_fence_wait,
     file_read as hitch_file_read, file_read_of as hitch_file_read_of,
 };
 mod perf_flags;
-pub use perf_flags::{alias_init, alias_share_by_need, alias_share_strict, alloc_off_frame, async_paging, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, fence_wake_direct, heap_pass_preresolve, hybrid_workers_requested, init_alias_init, init_alias_share_by_need, init_alias_share_strict, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_defer_sampler_padding, init_fence_wake_direct, init_fg_skip_unused_clock, init_lazy_depth_twins, init_pipeline_ahead, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, lazy_depth_twins, opt_fence_wait, pipeline_ahead, prewarm_xma_codebooks};
+pub use perf_flags::{alias_init, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, capture_full, compute_spec, critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, fence_wake_direct, fg_compact, full_view_clear, heap_pass_preresolve, hitch_subphase, hybrid_workers_requested, init_alias_init, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_ambient_gather_tile128, init_async_paging, init_block_layout_compare, init_capture_full, init_compute_spec, init_defer_sampler_padding, init_direct_bindings_fast, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_full_view_clear, init_hitch_subphase, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mips_wave_barriers, init_pipeline_ahead, init_pool_pack, init_reuse_copy_bounce, init_sampler_sanitize, init_scoped_barriers, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_table_word_intern, init_tex_refill_dedup, init_thin_pool_split, init_twin_scratch, init_vram_watermarks, init_warm_siblings, keep_empty_tex_heaps, lazy_depth_twins, opt_fence_wait, pipeline_ahead, pool_pack, prewarm_xma_codebooks, sampler_sanitize, scoped_barriers, shared_buf_pool, small_card_stream_guard, table_word_intern, tex_refill_dedup, thin_pool_split, twin_scratch, vram_watermarks, warm_siblings, hitch_waits, init_hitch_waits, submit_sweep_budget_us, init_submit_sweep_budget, cmd_alloc_spare, init_cmd_alloc_spare};
+mod resident_words;
 pub mod dxgi;
 pub use dxgi::init_simulate_vram;
 mod vram_governor;
@@ -159,15 +171,21 @@ pub mod queue;
 mod queues;
 mod ramtrim;
 pub use ramtrim::init_ram_trim;
+mod bgwork;
+pub use bgwork::init_bg_commit;
 mod record_stats;
 mod reflect_fast;
 pub mod reflex;
 pub mod regions;
+pub mod replay;
+pub use replay::init_replay_capture;
 mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rt_flags;
+pub use rt_flags::init_rt_fast_trace;
 pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -193,6 +211,7 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+mod vkqueue;
 mod vmcalls;
 mod watch;
 pub mod wcheap;

@@ -147,12 +147,12 @@ static GIVEN_INTERVAL_US: AtomicU32 = AtomicU32::new(u32::MAX);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
-/// Reads a `VICTORY_*` environment variable first, falling back to `XIAOHU_*`.
+/// Reads a `XIAOHU_*` environment variable first, falling back to its `VICTORY_*` alias.
 fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
-    std::env::var(victory)
+    std::env::var(xiaohu)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var(victory).ok().filter(|v| !v.trim().is_empty()))
 }
 
 /// `VICTORY_REFLEX_BOOST=1` (or `XIAOHU_REFLEX_BOOST=1`): promotes default Reflex

@@ -43,9 +43,10 @@ fn avx2_enabled() -> bool {
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let force_scalar = ["VICTORY_BCPACK_SCALAR", "XIAOHU_BCPACK_SCALAR"]
-                .iter()
-                .any(|k| std::env::var(k).ok().is_some_and(|v| v.trim() == "1"));
+            let force_scalar = std::env::var("XIAOHU_BCPACK_SCALAR")
+                .or_else(|_| std::env::var("VICTORY_BCPACK_SCALAR"))
+                .ok()
+                .is_some_and(|v| v.trim() == "1");
             !force_scalar && avx2::usable()
         })
     }

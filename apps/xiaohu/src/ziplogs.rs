@@ -1019,7 +1019,7 @@ pub fn run() -> Result<()> {
         &pipeline_dirs(
             env.as_deref(),
             setting.as_deref(),
-            cfg.as_ref().map(|c| c.cache_dir.as_path()),
+            cfg.as_ref().map(|c| c.effective_cache_dir()),
             root,
         ),
     );

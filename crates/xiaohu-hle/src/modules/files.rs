@@ -351,7 +351,10 @@ mod title_io {
         explicit_xiaohu: Option<&str>,
         file_read_fast: bool,
     ) -> bool {
-        let explicit = explicit_victory.or(explicit_xiaohu).map(str::trim).filter(|s| !s.is_empty());
+        let explicit = explicit_xiaohu
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| explicit_victory.map(str::trim).filter(|s| !s.is_empty()));
         if !file_read_fast {
             return explicit == Some("1");
         }
@@ -849,6 +852,15 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     xiaohu_gpu::kernel_write_begins(buffer as usize, len as usize);
+    if !overlapped.is_null() && xiaohu_gpu::hitch_waits() {
+        // SAFETY: caller passed a live `OVERLAPPED` structure for overlapped `ReadFile`.
+        let h_event = (unsafe {
+            (*(overlapped as *const windows_sys::Win32::System::IO::OVERLAPPED)).hEvent
+        } as usize)
+            & !1usize;
+        let key = if h_event != 0 { h_event } else { file as usize };
+        xiaohu_gpu::hitch_wait_signalled(key, xiaohu_gpu::WaitSignaller::File);
+    }
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -1264,6 +1276,10 @@ mod tests {
 
     fn from_zutf16(w: &[u16]) -> String {
         assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        assert!(
+            !w[..w.len() - 1].contains(&0),
+            "translated path must contain exactly one NUL, at the end"
+        );
         String::from_utf16_lossy(&w[..w.len() - 1])
     }
 
@@ -1339,6 +1355,24 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_directory_tails_keep_the_separator_and_exact_nul() {
+        let root = utf16(r"C:\");
+        for (tail, expected) in [
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\file.bin", r"\\?\C:\data\file.bin"),
+        ] {
+            let mut expected = utf16(expected);
+            expected.push(0);
+            assert_eq!(
+                rewrite_with_root(&root, true, &utf16(tail)),
+                expected,
+                "tail {tail:?}"
+            );
+        }
+    }
+
+    #[test]
     fn long_path_boundary_accounts_for_inserted_separator() {
         let root = utf16(r"C:\Games\Title");
         // Without a leading separator, rewriting inserts `\`, reaching exactly `LONG`.
@@ -1371,96 +1405,26 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn benchmark_translate_and_narrow_fast_path() {
-        use std::sync::Mutex;
         use std::time::Instant;
 
         mount_at('Q', Path::new(r"C:\XiaohuTestRoot"));
-        let threads = 8usize;
-        let iters = 200_000usize;
+        let iters = 1_000_000u32;
         let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
         let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
         let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
+        let mounted_a = std::ffi::CString::new(r"Q:\data\levels\world\textures.rpf").unwrap();
 
-        // Simulate previous Mutex<Vec<(u16, Vec<u16>)>> lookup for baseline comparison.
-        let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
-            (u16::from(b'G'), utf16(r"C:\XiaohuGame")),
-            (u16::from(b'T'), utf16(r"C:\XiaohuTemp")),
-            (u16::from(b'Q'), utf16(r"C:\XiaohuTestRoot")),
-        ]);
-        let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
-            let &[letter, colon, ..] = path else {
-                return None;
-            };
-            if colon != u16::from(b':') {
-                return None;
+        let time = |name: &str, f: &dyn Fn() -> Option<Vec<u16>>| {
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(f());
             }
-            let letter = u16::from(
-                u8::try_from(letter)
-                    .ok()
-                    .filter(u8::is_ascii_alphabetic)?
-                    .to_ascii_uppercase(),
-            );
-            let drives = old_drives.lock().unwrap();
-            let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-            Some(rewrite_with_root(root, false, &path[2..]))
+            eprintln!("{name}: {:?}", t.elapsed());
         };
-        let old_narrow = |cstr: *const c_char| -> Option<Vec<u16>> {
-            let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
-            match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-                [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
-                _ => return None,
-            }
-            let len = i32::try_from(bytes.len()).ok()?;
-            let wide = unsafe {
-                let n =
-                    MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-                let mut wide = vec![0u16; usize::try_from(n).ok()?];
-                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-                wide
-            };
-            old_translate(&wide)
-        };
-
-        let run_mt = |f: &(dyn Fn() -> usize + Sync)| -> std::time::Duration {
-            let t0 = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut acc = 0usize;
-                        for _ in 0..iters {
-                            acc = acc.wrapping_add(f());
-                        }
-                        std::hint::black_box(acc);
-                    });
-                }
-            });
-            t0.elapsed()
-        };
-
-        let old_unmounted_w = run_mt(&|| usize::from(old_translate(&unmounted_w).is_some()));
-        let new_unmounted_w = run_mt(&|| usize::from(translate(&unmounted_w).is_some()));
-
-        let old_mounted_w = run_mt(&|| old_translate(&mounted_w).map_or(0, |v| v.len()));
-        let new_mounted_w = run_mt(&|| translate(&mounted_w).map_or(0, |v| v.len()));
-
-        let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
-        let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
-
-        eprintln!(
-            "8T x {iters} calls:\n\
-             wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
-             narrow unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_unmounted_w.as_secs_f64() * 1e3,
-            new_unmounted_w.as_secs_f64() * 1e3,
-            old_unmounted_w.as_secs_f64() / new_unmounted_w.as_secs_f64(),
-            old_mounted_w.as_secs_f64() * 1e3,
-            new_mounted_w.as_secs_f64() * 1e3,
-            old_mounted_w.as_secs_f64() / new_mounted_w.as_secs_f64(),
-            old_unmounted_a.as_secs_f64() * 1e3,
-            new_unmounted_a.as_secs_f64() * 1e3,
-            old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
-        );
+        time("wide unmounted", &|| translate(&unmounted_w));
+        time("wide mounted", &|| translate(&mounted_w));
+        time("narrow unmounted", &|| narrow(unmounted_a.as_ptr()));
+        time("narrow mounted", &|| narrow(mounted_a.as_ptr()));
     }
 
     #[test]
@@ -1485,6 +1449,10 @@ mod tests {
         assert!(!title_io::resolve_buffered(Some("0"), None, true));
         assert!(!title_io::resolve_buffered(None, Some("off"), true));
         assert!(!title_io::resolve_buffered(None, Some("false"), true));
+        // XIAOHU_FILE_BUFFERED takes precedence over VICTORY_FILE_BUFFERED when both are set.
+        assert!(!title_io::resolve_buffered(Some("1"), Some("0"), false));
+        assert!(title_io::resolve_buffered(Some("0"), Some("1"), false));
+        assert!(!title_io::resolve_buffered(Some("1"), Some("off"), true));
 
         // Read-only non-overlapped strips NO_BUFFERING | RANDOM_ACCESS; writable and overlapped stay untouched.
         const GENERIC_READ: u32 = 0x8000_0000;

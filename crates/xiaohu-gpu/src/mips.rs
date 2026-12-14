@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -525,6 +525,12 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Before the lock: when `XIAOHU_MIP_HANDLES_AHEAD` is enabled, the thread
+    // that makes textures ahead is started by the run's first call here, not
+    // under the locks at its first texture.
+    if crate::perf_flags::mip_handles_ahead() {
+        ahead_thread();
+    }
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -553,7 +559,108 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    put(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
+}
+
+/// Puts `ops` on the queue `queued` (under its lock) and, when
+/// `XIAOHU_MIP_HANDLES_AHEAD` is enabled, hands the textures they copy into
+/// or show to the thread that makes them ahead of the drain ([`ahead`]).
+fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+    let from = queued.len();
+    queued.extend(ops);
+    if !crate::perf_flags::mip_handles_ahead() {
+        return;
+    }
+    let mut last: Option<&Arc<Hosted>> = None;
+    for op in &queued[from..] {
+        let hosted = match op {
+            Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        // (A change's upload or copies and its showing name one texture.)
+        if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
+            ahead(hosted);
+        }
+        last = Some(hosted);
+    }
+}
+
+/// Places held for the thread that makes textures ahead.
+const AHEAD_PLACES: usize = 16384;
+
+/// Has the thread `xiaohu-mips-ahead` make `hosted`'s texture before the
+/// drain that sends its copies needs it, so the submitting thread finds it
+/// made (`Host::mips_send`). Does not wait for a place in the thread's
+/// queue, nor for the thread to make anything: with no place left
+/// ([`ahead_no_place`] counts it), or no thread, the drain makes it as
+/// before. The hand-over itself is the channel's (`try_send`): it shares
+/// the channel's synchronization with the thread's receive and wakes the
+/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
+/// so a texture let go before the thread reaches it is not made and lives
+/// no longer.
+///
+/// Lock order: called under the handles' lock and the queue's ([`OPS`]);
+/// the channel is used last and only for the hand-over. The thread takes
+/// neither the handles' lock nor the queue's: it holds no lock of this
+/// module while it makes a texture.
+fn ahead(hosted: &Arc<Hosted>) {
+    if hosted.settled() {
+        return;
+    }
+    if let Some(send) = ahead_thread()
+        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
+    {
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+    }
+}
+
+/// The hand-over to the thread `xiaohu-mips-ahead` ([`ahead`]), which the
+/// first call starts: `None` when it could not be started. [`with_mips`]
+/// calls it ahead of the handles' lock (only when `XIAOHU_MIP_HANDLES_AHEAD`
+/// is on), so the start (once a run) is paid by the run's first call into
+/// this module, with no lock of it held, and [`ahead`] finds the thread there.
+fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
+        let work = move || {
+            crate::host::frame_thread();
+            let _bg = crate::hitch::bg_alloc_scope();
+            for hosted in receive {
+                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+            }
+        };
+        match std::thread::Builder::new().name("xiaohu-mips-ahead".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    thread.as_ref()
+}
+
+/// Textures left to the drain because the queue of the thread that makes
+/// them ahead had no place ([`ahead`]). Written under the queue's lock
+/// ([`OPS`]), so by one thread at a time; in every build.
+static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// [`AHEAD_NO_PLACE`] since the start.
+pub(crate) fn ahead_no_place() -> u64 {
+    AHEAD_NO_PLACE.load(Relaxed)
+}
+
+/// One texture for the thread that makes textures ahead: made with `make`
+/// if it still lives and `settled` says none made it yet. Whether `make`
+/// ran.
+fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
+    let Some(item) = item.upgrade() else { return false };
+    if settled(&item) {
+        return false;
+    }
+    make(&item);
+    true
 }
 
 /// What waits for the submission about to start, in order.
@@ -1733,7 +1840,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mip_id = MipIdentity::of_range(&r.range);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted, mip_id);
-    queued.extend(ops);
+    put(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1803,6 +1910,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Gradual kept-cache ceiling stepped down under `XIAOHU_VRAM_WATERMARKS`
+    /// `low_reserve` (`None` when reserve is comfortable or switch is off).
+    watermark_limit: Option<u64>,
 }
 
 impl Store {
@@ -1915,8 +2025,28 @@ impl Store {
         };
         let (cap, override_env) = effective_kept_bytes_cap_info();
         self.limit = kept_limit_for_budget(true, cap, override_env);
+        if let Some(small_cap) = small_target_kept_cap(
+            f.target(),
+            override_env,
+            crate::perf_flags::small_card_stream_guard(),
+        ) {
+            self.limit = self.limit.min(small_cap);
+        }
         if let Some(gov_limit) = crate::vram_governor::kept_limit_override() {
             self.limit = self.limit.min(gov_limit);
+        }
+        let wm_trim = crate::cardmem::trim_pressure();
+        let wm_low = crate::cardmem::low_reserve();
+        let pre_wm_limit = self.limit;
+        let wm_override = step_watermark_kept_limit(
+            &mut self.watermark_limit,
+            self.kept_bytes,
+            self.limit,
+            wm_trim,
+            wm_low,
+        );
+        if let Some(wm_limit) = wm_override {
+            self.limit = self.limit.min(wm_limit);
         }
         let critical = f.used.saturating_add(CRITICAL_BUDGET_HEADROOM) >= f.budget;
         let cap = if critical {
@@ -1924,7 +2054,17 @@ impl Store {
         } else {
             MAX_TRIM_EVICTIONS
         };
+        let kept_before = self.kept_bytes;
         let mut evicted = self.trim_to_limit(frame, cap);
+        if wm_override.is_some() && self.limit < pre_wm_limit {
+            let dropped = kept_before.saturating_sub(self.kept_bytes);
+            if dropped > 0 {
+                crate::cardmem::note_watermark_saved(
+                    crate::cardmem::WatermarkConsumer::Mips,
+                    dropped,
+                );
+            }
+        }
         let asked = sampled_deficit.unwrap_or_else(|| trim_deficit(f));
         if asked == 0 {
             return evicted;
@@ -1972,6 +2112,41 @@ impl Store {
 /// Maximum kept textures evicted in a single `Store::trim` call while still
 /// safely inside the card's hard budget.
 const MAX_TRIM_EVICTIONS: usize = 24;
+/// Gradual per-frame kept-cache step-down (16 MiB) under `low_reserve`.
+const WATERMARK_LOW_STEP_BYTES: u64 = 16 << 20;
+/// Floor kept-cache ceiling (64 MiB) under `low_reserve` (before `trim_pressure`
+/// drops it to `0`), preserving the most recently released textures against
+/// camera-pan re-upload hitches while headroom still exists.
+const WATERMARK_LOW_FLOOR_BYTES: u64 = 64 << 20;
+
+/// Pure decision helper updating `Store::watermark_limit` for one frame given
+/// the lock-free `trim_pressure` and `low_reserve` watermarks:
+/// - `trim_pressure == true`: returns `Some(0)` (shed kept cache down to 0 at
+///   the bounded per-frame eviction cap).
+/// - `low_reserve == true`: steps the kept-cache limit down by 16 MiB/frame
+///   from `kept_bytes.min(base_limit)` down to `64 MiB`.
+/// - Neither active: resets state to `None` and returns `None` (exact old cap).
+fn step_watermark_kept_limit(
+    state: &mut Option<u64>,
+    kept_bytes: u64,
+    base_limit: u64,
+    trim_pressure: bool,
+    low_reserve: bool,
+) -> Option<u64> {
+    if trim_pressure {
+        *state = Some(0);
+        return Some(0);
+    }
+    if low_reserve {
+        let floor = WATERMARK_LOW_FLOOR_BYTES.min(base_limit);
+        let cur = state.unwrap_or_else(|| kept_bytes.min(base_limit));
+        let next = cur.saturating_sub(WATERMARK_LOW_STEP_BYTES).max(floor).min(base_limit);
+        *state = Some(next);
+        return Some(next);
+    }
+    *state = None;
+    None
+}
 /// Headroom below the hard budget within which `Store::trim` raises
 /// [`MAX_TRIM_EVICTIONS`] to the bounded emergency cap to prevent
 /// out-of-budget paging/removal without causing an eviction storm.
@@ -2042,6 +2217,16 @@ fn kept_limit_for_budget(has_budget: bool, cap: u64, override_env: bool) -> u64 
     } else {
         0
     }
+}
+
+/// Tighter default kept-mip ceiling for cards whose memory target is under
+/// `6 GiB` (`XIAOHU_SMALL_CARD_STREAM_GUARD=1`), unless an explicit
+/// `XIAOHU_KEPT_CAP_MB` override is active.
+fn small_target_kept_cap(target: u64, override_env: bool, guard_on: bool) -> Option<u64> {
+    if !guard_on || override_env || target >= (6 << 30) {
+        return None;
+    }
+    Some((target / 48).clamp(64 << 20, 128 << 20))
 }
 
 /// Kept-texture cache cap under the 12 GB Series X profile: `256 MiB` of
@@ -2454,13 +2639,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone(), None);
-            queued.extend(ops);
+            put(&mut queued, ops);
         }
         handle
     });
     if handle != HANDLE {
         if has_upload
             && !crate::perf_flags::loaded_tex_ahead()
+            && !crate::perf_flags::mip_handles_ahead()
             && crate::perf_flags::alloc_off_frame()
             && let Some(hosted) = &hosted
         {
@@ -2767,7 +2953,11 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 if !unlocked {
                     // SAFETY: the upload memory's mapping holds each footprint
                     // (the buffer is kept under the lock held here).
-                    let bytes = unsafe { tight(u.base, &plan.parts, plan.rows, plan.row_bytes) };
+                    let bytes = if crate::perf_flags::mip_read_upload() {
+                        unsafe { tight_upload(u.base, &plan.parts, plan.rows, plan.row_bytes) }
+                    } else {
+                        unsafe { tight(u.base, &plan.parts, plan.rows, plan.row_bytes) }
+                    };
                     add(IMAGES_UPLOAD, 1);
                     return Some(Got::Image(plan.image(bytes)));
                 }
@@ -2786,7 +2976,11 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // SAFETY: the cloned resource keeps the mapping alive even if
             // the handle is sent or released. The footprints name an
             // immutable upload cut; the drain can read it concurrently.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = if crate::perf_flags::mip_read_upload() {
+                unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) }
+            } else {
+                unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) }
+            };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -2941,6 +3135,76 @@ fn upload_footprints(
     Ok(())
 }
 
+/// Packs unsent rows directly from the write-combined upload mapping.
+///
+/// # Safety
+/// `base` holds every footprint in `parts`, the rows are immutable for the
+/// duration of the read, and the upload producer's writes are ordered before
+/// this call.
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
+                && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is available and every row starts on a 32-byte boundary.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    // SAFETY: the caller guarantees every footprint is mapped and immutable.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let capacity = parts
+        .iter()
+        .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
+        .sum();
+    let mut out = Vec::with_capacity(capacity);
+
+    // SAFETY: the MIPS lock hand-off orders the producer's writes; MFENCE
+    // drains pending write-combined stores before MOVNTDQA reads them.
+    // Each aligned vector stays within its row; the scalar tail completes it.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let src = base.add(f.Offset as usize + row * pitch);
+                let end = row_bytes - row_bytes % 32;
+                let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                for at in (0..end).step_by(32) {
+                    _mm256_storeu_si256(
+                        dst.add(at).cast(),
+                        _mm256_stream_load_si256(src.add(at).cast()),
+                    );
+                }
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
+    out
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2958,6 +3222,62 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_row_tests {
+    use super::*;
+
+    #[test]
+    fn upload_rows_keep_slice_order_and_exclude_padding() {
+        #[repr(align(32))]
+        struct Mapped([u8; 512]);
+        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
+        for (offset, pitch) in [(32, 96), (33, 96), (32, 97)] {
+            let footprint = |at| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: at as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch as u32,
+                    Depth: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
+            for width in [31, 32, 49, 64, 81] {
+                // SAFETY: both footprints hold two rows wholly inside the mapping.
+                let got = unsafe { tight_upload(mapped.0.as_ptr(), &parts, 1, width) };
+                let expected: Vec<_> = [
+                    256 + offset,
+                    256 + offset + pitch,
+                    offset,
+                    offset + pitch,
+                ]
+                .into_iter()
+                .flat_map(|at| {
+                    let at = at as usize;
+                    mapped.0[at..at + width as usize].iter().copied()
+                })
+                .collect();
+                assert_eq!(
+                    got,
+                    expected,
+                    "offset={offset}, pitch={pitch}, width={width}"
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                if offset == 32
+                    && pitch == 96
+                    && width == 81
+                    && std::arch::is_x86_feature_detected!("avx2")
+                {
+                    // SAFETY: the CPU supports AVX2 and the mapped rows are 32-byte aligned.
+                    let avx2 = unsafe { tight_upload_avx2(mapped.0.as_ptr(), &parts, 1, width) };
+                    assert_eq!(avx2, expected);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3217,12 +3537,27 @@ pub(crate) fn note_drain_time(ns: u64) {
 /// latency (mean, p99, longest).
 pub(crate) fn tex_ahead_summary_line(at_exit: bool) {
     let on = crate::perf_flags::tex_ahead();
+    let handles_ahead_on = crate::perf_flags::mip_handles_ahead();
     let landing = MIPS_MADE_LANDING.load(Relaxed);
     let complete = MIPS_MADE_COMPLETE.load(Relaxed);
     let submit_mip = MIPS_MADE_SUBMIT_MIP.load(Relaxed);
     let submit_loaded = MIPS_MADE_SUBMIT_LOADED.load(Relaxed);
+    let made_ahead = crate::texevents::made_ahead_count();
+    let ahead_no_place_n = ahead_no_place();
+    let ahead_no_memory = crate::texevents::ahead_failed();
     let drain_n = MIPS_DRAIN_STATS.count();
-    if !at_exit && !on && landing == 0 && complete == 0 && submit_mip == 0 && submit_loaded == 0 && drain_n == 0 {
+    if !at_exit
+        && !on
+        && !handles_ahead_on
+        && landing == 0
+        && complete == 0
+        && submit_mip == 0
+        && submit_loaded == 0
+        && made_ahead == 0
+        && ahead_no_place_n == 0
+        && ahead_no_memory == 0
+        && drain_n == 0
+    {
         return;
     }
     let drain = MIPS_DRAIN_STATS.snapshot();
@@ -3247,6 +3582,10 @@ pub(crate) fn tex_ahead_summary_line(at_exit: bool) {
         drain_mean_us = format_args!("{:.1}", drain.mean_us),
         drain_p99_us = format_args!("{:.1}", drain.p99_us),
         drain_max_us = format_args!("{:.1}", drain.max_us),
+        handles_ahead = handles_ahead_on,
+        made_handles_ahead = made_ahead,
+        handles_ahead_no_place = ahead_no_place_n,
+        handles_ahead_no_memory = ahead_no_memory,
         "mips tex-ahead summary (XIAOHU_TEX_AHEAD)"
     );
 }
@@ -3500,5 +3839,119 @@ mod tests {
             unsafe { copy_linear_2d_to_upload(got.as_mut_ptr(), pitch, &image, rows, row_bytes) };
             assert_eq!(got, want);
         }
+    }
+}
+
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+
+    use super::make_ahead_of;
+
+    #[test]
+    fn makes_a_live_unsettled_texture_once() {
+        let live = Arc::new(5u32);
+        let made = Cell::new(Vec::new());
+        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
+        assert!(ran);
+        assert_eq!(made.take(), vec![5]);
+    }
+
+    #[test]
+    fn skips_a_texture_let_go_or_already_settled() {
+        let calls = Cell::new(0);
+        // Let go before the thread reached it: not upgraded, not made.
+        let gone = Arc::downgrade(&Arc::new(1u32));
+        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let never: Weak<u32> = Weak::new();
+        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
+        // Made (or settled unmade) by another maker first.
+        let settled = Arc::new(2u32);
+        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 0);
+        // Positive control: the same calls on a live, unsettled one make it.
+        let live = Arc::new(3u32);
+        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_weak_does_not_keep_the_texture_alive() {
+        let strong = Arc::new(4u32);
+        let weak = Arc::downgrade(&strong);
+        drop(strong);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+
+    #[test]
+    fn mip_handles_ahead_defaults_off() {
+        assert!(!crate::perf_flags::mip_handles_ahead());
+    }
+
+    #[test]
+    fn watermark_kept_limit_steps_down_gradually_under_low_reserve_and_zeroes_under_trim_pressure() {
+        use super::step_watermark_kept_limit;
+        const MIB: u64 = 1 << 20;
+        let base = 512 * MIB;
+        let mut state = None;
+
+        // Calm: no override, exact old cap.
+        assert_eq!(step_watermark_kept_limit(&mut state, 200 * MIB, base, false, false), None);
+        assert_eq!(state, None);
+
+        // Enter low_reserve with 112 MiB currently kept: steps down by 16 MiB/frame to 64 MiB floor.
+        assert_eq!(step_watermark_kept_limit(&mut state, 112 * MIB, base, false, true), Some(96 * MIB));
+        assert_eq!(step_watermark_kept_limit(&mut state, 96 * MIB, base, false, true), Some(80 * MIB));
+        assert_eq!(step_watermark_kept_limit(&mut state, 80 * MIB, base, false, true), Some(64 * MIB));
+        // Floors at 64 MiB while only low_reserve is active.
+        assert_eq!(step_watermark_kept_limit(&mut state, 64 * MIB, base, false, true), Some(64 * MIB));
+
+        // Escalate to trim_pressure: drops immediately to 0.
+        assert_eq!(step_watermark_kept_limit(&mut state, 64 * MIB, base, true, true), Some(0));
+
+        // Calm returns: clears state cleanly.
+        assert_eq!(step_watermark_kept_limit(&mut state, 0, base, false, false), None);
+        assert_eq!(state, None);
+    }
+
+    #[test]
+    fn small_target_kept_cap_tightens_under_6gib_when_enabled() {
+        use super::{kept_limit_for_budget, small_target_kept_cap, step_watermark_kept_limit};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Off by default or explicit XIAOHU_KEPT_CAP_MB override: no extra cap.
+        assert_eq!(small_target_kept_cap(4006 * MIB, false, false), None);
+        assert_eq!(small_target_kept_cap(4006 * MIB, true, true), None);
+
+        // Targets at or above 6 GiB stay untouched.
+        assert_eq!(small_target_kept_cap(6 * GIB, false, true), None);
+        assert_eq!(small_target_kept_cap(7680 * MIB, false, true), None);
+
+        // Targets under 6 GiB clamp (target / 48) into [64 MiB, 128 MiB].
+        assert_eq!(small_target_kept_cap(0, false, true), Some(64 * MIB));
+        assert_eq!(small_target_kept_cap(2048 * MIB, false, true), Some(64 * MIB));
+        assert_eq!(small_target_kept_cap(3072 * MIB, false, true), Some(64 * MIB));
+        assert_eq!(small_target_kept_cap(4006 * MIB, false, true), Some((4006 * MIB) / 48));
+        assert_eq!(
+            small_target_kept_cap((6 * GIB) - 1, false, true),
+            Some(((6 * GIB) - 1) / 48)
+        );
+
+        // Composes with RAM-scaled cap and XIAOHU_VRAM_WATERMARKS via `.min(...)`:
+        // 4800 MiB target -> 100 MiB static ceiling while calm, then low_reserve steps
+        // down 16 MiB/frame to the 64 MiB floor, trim_pressure drops to 0, calm restores 100 MiB.
+        let base = kept_limit_for_budget(true, 1024 * MIB, false);
+        let guarded = base.min(small_target_kept_cap(4800 * MIB, false, true).unwrap());
+        assert_eq!(guarded, 100 * MIB);
+        let mut wm = None;
+        assert_eq!(step_watermark_kept_limit(&mut wm, 100 * MIB, guarded, false, false), None);
+        assert_eq!(step_watermark_kept_limit(&mut wm, 100 * MIB, guarded, false, true), Some(84 * MIB));
+        assert_eq!(step_watermark_kept_limit(&mut wm, 84 * MIB, guarded, false, true), Some(68 * MIB));
+        assert_eq!(step_watermark_kept_limit(&mut wm, 68 * MIB, guarded, false, true), Some(64 * MIB));
+        assert_eq!(step_watermark_kept_limit(&mut wm, 64 * MIB, guarded, true, true), Some(0));
+        assert_eq!(step_watermark_kept_limit(&mut wm, 0, guarded, false, false), None);
     }
 }

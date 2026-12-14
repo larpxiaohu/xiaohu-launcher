@@ -128,10 +128,10 @@ static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
 static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
 
 fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
-    std::env::var(victory)
+    std::env::var(xiaohu)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var(victory).ok().filter(|v| !v.trim().is_empty()))
 }
 
 fn parse_without_auto_exposure(value: Option<&str>) -> bool {

@@ -503,8 +503,9 @@ pub fn zeroed_bytes() -> u64 {
 fn cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_CLZERO_ASK").is_none_or(|v| v != "1")
-            && std::env::var_os("XIAOHU_CLZERO_ASK").is_none_or(|v| v != "1")
+        std::env::var_os("XIAOHU_CLZERO_ASK")
+            .or_else(|| std::env::var_os("VICTORY_CLZERO_ASK"))
+            .is_none_or(|v| v != "1")
     })
 }
 

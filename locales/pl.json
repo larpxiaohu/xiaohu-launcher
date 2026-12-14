@@ -290,6 +290,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Cienie słońca (ekranowe)",
     "setting.directional_shadow_quality.about": "Jakość cieni słońca.",
     "setting.directional_shadow_quality.label": "Cienie słońca",
+    "setting.draw_scale.about": "Wspólnie skaluje zasięg szczegółów obiektów i trawy. Poniżej 100% małe obiekty są odrzucane agresywniej; powyżej 100% szczegóły obiektów i trawy pozostają widoczne z większej odległości. Jawne ustawienia poszczególnych parametrów mają pierwszeństwo. Przy 100% oryginalne wartości gry pozostają bez zmian.",
+    "setting.draw_scale.label": "Skala zasięgu rysowania",
     "setting.dlss_preset.about": "Model DLSS Super Resolution: AUTO, K (Transformer), E (szybki CNN), F (CNN), J, M lub L.",
     "setting.dlss_preset.label": "Preset DLSS",
     "setting.ds5_icons.about": "Ikony przycisków PlayStation DualSense zamiast Xbox (wył., wł. lub auto).",

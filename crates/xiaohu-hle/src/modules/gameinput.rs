@@ -27,6 +27,7 @@ use crate::HleModule;
 pub mod foxhound;
 pub(crate) mod fox_input;
 pub mod mouse;
+mod drop_pause;
 mod playstation;
 mod script;
 mod sdl;
@@ -293,12 +294,25 @@ const FAST_POLL: Duration = Duration::from_millis(4);
 /// so intra-frame duplicate reads do not double-drain raw mouse deltas.
 const FRESH_FALLBACK_MIN_US: u64 = 4_000;
 
-/// Fast input mode (default ON; `VICTORY_INPUT_FAST=0` reverts to 8 ms polling
-/// and 25 ms FoxHound smoothing): 4 ms poll cadence, on-demand `GetCurrentReading`
-/// refresh, dedicated `victory-rawinput` thread, and 8 ms/12 ms FoxHound smoothing.
+fn default_on_zero_off(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    primary.or(alias).is_none_or(|v| v != "0")
+}
+
+/// Fast input mode (default ON; `XIAOHU_INPUT_FAST=0` / `VICTORY_INPUT_FAST=0`
+/// reverts to 8 ms polling and 25 ms FoxHound smoothing): 4 ms poll cadence,
+/// on-demand `GetCurrentReading` refresh, dedicated `victory-rawinput` thread,
+/// and 8 ms/12 ms FoxHound smoothing.
 pub(super) fn fast_input() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAST.get_or_init(|| std::env::var_os("VICTORY_INPUT_FAST").is_none_or(|v| v != "0"))
+    *FAST.get_or_init(|| {
+        default_on_zero_off(
+            std::env::var_os("XIAOHU_INPUT_FAST").as_deref(),
+            std::env::var_os("VICTORY_INPUT_FAST").as_deref(),
+        )
+    })
 }
 
 fn poll_interval_for(fast: bool) -> Duration {
@@ -307,9 +321,13 @@ fn poll_interval_for(fast: bool) -> Duration {
 
 /// Whether the title sees one pad that is always connected (`FALLBACK`),
 /// merging every host pad and M&K/keyboard input via max-abs [`merged`]
-/// (default ON; `VICTORY_ONE_PAD=0` exposes each host pad slot separately).
+/// (default ON; `XIAOHU_ONE_PAD=0` / `VICTORY_ONE_PAD=0` exposes each host
+/// pad slot separately).
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+    default_on_zero_off(
+        std::env::var_os("XIAOHU_ONE_PAD").as_deref(),
+        std::env::var_os("VICTORY_ONE_PAD").as_deref(),
+    )
 }
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
@@ -352,6 +370,66 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+}
+
+/// The kind of device the player used last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or an unclassified SDL pad.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID or SDL.
+    PlayStationPad,
+    /// A Switch Pro or paired Joy-Con identified by SDL.
+    NintendoPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+            Self::NintendoPad => 4,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            4 => Some(Self::NintendoPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [
+        LastInput::Pad,
+        LastInput::KeyboardMouse,
+        LastInput::PlayStationPad,
+        LastInput::NintendoPad,
+    ] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -415,6 +493,11 @@ impl Packets {
             self.down[slot] = down;
         }
         if pad.pressed() {
+            note_input(if playstation {
+                LastInput::PlayStationPad
+            } else {
+                LastInput::Pad
+            });
             mouse::note_pad_activity();
             if !crate::settings::is_open() && !xiaohu_gpu::pipeline::holding_input() {
                 xiaohu_game::prompts::note_pad_input(playstation);
@@ -968,6 +1051,7 @@ struct Slot {
 }
 
 struct State {
+    drop_pause: drop_pause::DropPause,
     slots: [Slot; DEVICES],
     taps: [taps::Taps; FALLBACK + 1],
     callbacks: Vec<Registration>,
@@ -1065,6 +1149,7 @@ impl Hub {
             one_pad,
             source: Mutex::new(source),
             state: Mutex::new(State {
+                drop_pause: Default::default(),
                 slots: Default::default(),
                 taps: Default::default(),
                 callbacks: Vec::new(),
@@ -1223,6 +1308,8 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        mouse::retake_after_release();
         self.last_pads = pads;
         self.last_fallback_us = now;
 
@@ -1232,6 +1319,14 @@ impl State {
         } else if !keys.is_empty() {
             mouse::note_kbm_activity();
         }
+        let any_pad = pads.iter().any(Option::is_some);
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(drop_pause::Seen {
+            any_pad,
+            last: last_input(),
+            blocked: muted,
+        });
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard â€” unless M&K is explicitly enabled
         // (`VICTORY_MNK=1|foxhound|mapper` / `XIAOHU_CONTROLS=mnk`).
@@ -1251,24 +1346,26 @@ impl State {
             && mouse::mnk_enabled()
             && (mouse::mouse_captured() || mouse::foreground_is_ours());
         if one_pad {
-            let typed_tapped = self.taps[FALLBACK].poll(typed, capture, now);
+            let typed_tapped = self.taps[FALLBACK].poll(typed, capture && !held_back, now);
             for slot in 0..PADS {
                 let _ = self.taps[slot].poll(PadState::default(), false, now);
                 self.update(devices, slot, None, now, &mut events);
             }
-            let pad = pads.into_iter().flatten().fold(typed_tapped, merged);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            let fallback = (!held_back).then(|| {
+                let pad = pads.into_iter().flatten().fold(typed_tapped, merged);
+                Value::Pad(pad)
+            });
+            self.update(devices, FALLBACK, fallback, now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             return events;
         }
-        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let tapped = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| merged(p, tapped));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fb_tapped = self.taps[FALLBACK].poll(typed, capture && !any_pad, now);
-        let fallback = (!any_pad).then_some(Value::Pad(fb_tapped));
+        let fb_tapped = self.taps[FALLBACK].poll(typed, capture && !any_pad && !held_back, now);
+        let fallback = (!any_pad && !held_back).then_some(Value::Pad(fb_tapped));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         events
@@ -2445,5 +2542,88 @@ mod cpug_tests {
             "bench_cpug_hub_index: linear={linear_ns:.2} ns/call -> ptr_math={fast_ns:.2} ns/call ({:.2}x)",
             linear_ns / fast_ns.max(0.01)
         );
+    }
+
+    #[test]
+    fn drop_pause_holds_stand_in_on_active_pad_drop_and_leaves_kbm_only_untouched() {
+        struct ResetLastInput(u8);
+        impl Drop for ResetLastInput {
+            fn drop(&mut self) {
+                LAST_INPUT.store(self.0, Ordering::Relaxed);
+            }
+        }
+
+        let _mouse_guard = mouse::test_lock();
+        let _reset = ResetLastInput(LAST_INPUT.swap(0, Ordering::Relaxed));
+
+        let make_state = || State {
+            drop_pause: Default::default(),
+            slots: Default::default(),
+            taps: Default::default(),
+            callbacks: Vec::new(),
+            pending: Vec::new(),
+            running: Vec::new(),
+            last_pads: [None; PADS],
+            last_fallback_us: 0,
+        };
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let no_pads = [None; PADS];
+        let one_host_pad = [Some(PadState { buttons: A, ..Default::default() }), None, None, None];
+        let key_w = vec![KeyState { virtual_key: b'W', ..Default::default() }];
+
+        for one_pad in [true, false] {
+            // 1. KBM-only player with no pad ever connected: stand-in stays connected, nothing new.
+            LAST_INPUT.store(0, Ordering::Relaxed);
+            let mut st = make_state();
+            st.poll(&devices, one_pad, no_pads, Vec::new());
+            assert!(st.slots[FALLBACK].connected, "one_pad={one_pad}: kbm-only connects stand-in");
+            st.poll(&devices, one_pad, no_pads, key_w.clone());
+            assert!(st.slots[FALLBACK].connected, "one_pad={one_pad}: kbm-only stays connected");
+            st.poll(&devices, one_pad, no_pads, Vec::new());
+            assert!(st.slots[FALLBACK].connected, "one_pad={one_pad}: kbm-only never drops");
+
+            // 2. Active pad drops out: title has no connected gamepad until KBM or pad returns.
+            LAST_INPUT.store(0, Ordering::Relaxed);
+            let mut st = make_state();
+            note_input(LastInput::Pad);
+            st.poll(&devices, one_pad, one_host_pad, Vec::new());
+            assert_eq!(st.slots[0].connected, !one_pad);
+            assert_eq!(st.slots[FALLBACK].connected, one_pad);
+
+            // Pad drops out -> all gamepad slots disconnected.
+            st.poll(&devices, one_pad, no_pads, Vec::new());
+            assert!(!st.slots[0].connected, "one_pad={one_pad}: host slot disconnected");
+            assert!(
+                !st.slots[FALLBACK].connected,
+                "one_pad={one_pad}: stand-in held back so title shows disconnected screen"
+            );
+
+            // Pressing a key restores the stand-in on the same poll.
+            st.poll(&devices, one_pad, no_pads, key_w.clone());
+            assert!(
+                st.slots[FALLBACK].connected,
+                "one_pad={one_pad}: keyboard input brings stand-in back"
+            );
+
+            // 3. Idle pad drops out while KBM was used last: stand-in stays connected.
+            note_input(LastInput::KeyboardMouse);
+            st.poll(&devices, one_pad, one_host_pad, Vec::new());
+            st.poll(&devices, one_pad, no_pads, Vec::new());
+            assert!(
+                st.slots[FALLBACK].connected,
+                "one_pad={one_pad}: idle pad drop while using KBM connects stand-in immediately"
+            );
+        }
+    }
+
+    #[test]
+    fn input_fast_and_one_pad_prefer_xiaohu_over_victory_and_default_on() {
+        use std::ffi::OsStr;
+
+        assert!(default_on_zero_off(None, None));
+        assert!(!default_on_zero_off(Some(OsStr::new("0")), None));
+        assert!(!default_on_zero_off(None, Some(OsStr::new("0"))));
+        assert!(!default_on_zero_off(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+        assert!(default_on_zero_off(Some(OsStr::new("1")), Some(OsStr::new("0"))));
     }
 }

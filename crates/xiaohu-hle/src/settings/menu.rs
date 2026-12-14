@@ -1815,13 +1815,7 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
     );
     s.file.set_in_section(def.key, ini_val, "xiaohu");
     let _ = save(&s.path, &s.file.text());
-    let mut aliases: Vec<&str> = Vec::new();
-    if let Some(xvar) = def.xiaohu_var
-        && !xvar.eq_ignore_ascii_case(def.victory_var)
-    {
-        aliases.push(xvar);
-    }
-    match file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases) {
+    match super::sync_victory_for_extra(def, victory_val) {
         Ok(p) => {
             println!(
                 "settings       menu: {}={} -> {} (synced {})",

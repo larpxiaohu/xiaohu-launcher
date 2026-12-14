@@ -35,7 +35,7 @@ pub const SETTINGS_FILE_NAME: &str = "victory-settings.txt";
 
 /// Resolve the glass prepass override for both pipeline selection and preload readiness.
 pub fn amd_glass_prepass_with(get: impl Fn(&str) -> Option<String>) -> bool {
-    ["VICTORY_AMD_GLASS_PREPASS", "XIAOHU_AMD_GLASS_PREPASS"]
+    ["XIAOHU_AMD_GLASS_PREPASS", "VICTORY_AMD_GLASS_PREPASS"]
         .into_iter()
         .filter_map(get)
         .find(|value| !value.trim().is_empty())
@@ -50,9 +50,16 @@ pub fn amd_glass_prepass() -> bool {
 pub struct Config {
     /// The user's dump of the title (`XIAOHU_GAME_DIR` / `VICTORY_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`XIAOHU_CACHE_DIR` / `VICTORY_CACHE_DIR`).
-    /// Always outside the repository. Defaults to `<home>/cache-v3`.
+    /// Preferred root for all derived data (`XIAOHU_CACHE_DIR` / `VICTORY_CACHE_DIR`).
+    /// Always outside the repository when used. Defaults to `<home>/cache-v3`,
+    /// or `<game>.xiaohu-cache` when `XIAOHU_CACHE_ON_GAME_VOLUME=1` on Windows
+    /// and `<home>/cache-v3` does not already hold a cache.
     pub cache_dir: PathBuf,
+    /// Per-user cache root to fall back to when `cache_dir` is the opt-in
+    /// game-volume path and cannot be created or written. Decided at load:
+    /// `None` by default, when `XIAOHU_CACHE_DIR` chose the cache, when an
+    /// existing per-user cache was kept, or off Windows.
+    pub cache_fallback: Option<PathBuf>,
     /// What titles write and must keep, persistent local storage
     /// (`XIAOHU_DATA_DIR` / `VICTORY_DATA_DIR`). Never inside the cache, which
     /// may be deleted at any time. Defaults to `<home>/data` for full Xiaohu
@@ -87,12 +94,29 @@ impl Config {
                 .and_then(|v| env_path_value(&v))
                 .or_else(|| env(alias).and_then(|v| env_path_value(&v)))
         };
-        let cache_dir = env_path("XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR")
-            .map_or_else(|| default_dir_with("cache-v3", &env), Ok)?;
-        let data_dir = env_path("XIAOHU_DATA_DIR", "VICTORY_DATA_DIR")
-            .map_or_else(|| default_dir_with("data", &env), Ok)?;
-        let logs_dir = env_path("XIAOHU_LOGS_DIR", "VICTORY_LOGS_DIR")
-            .map_or_else(|| default_dir_with("logs", &env), Ok)?;
+        let game_dir = env_path("XIAOHU_GAME_DIR", "VICTORY_GAME_DIR")
+            .as_deref()
+            .map(absolute_root)
+            .transpose()?;
+        let explicit_cache = env_path("XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR");
+        let on_game_volume = cache_on_game_volume_with(&env);
+        let (cache_dir, cache_fallback) = match explicit_cache {
+            Some(path) => (path, None),
+            None => {
+                let user_cache = default_dir_with("cache-v3", &env)?;
+                resolve_default_cache_dir(game_dir.as_deref(), user_cache, on_game_volume)
+            }
+        };
+        let cache_dir = absolute_root(&cache_dir)?;
+        let cache_fallback = cache_fallback.as_deref().map(absolute_root).transpose()?;
+        let data_dir = absolute_root(
+            &env_path("XIAOHU_DATA_DIR", "VICTORY_DATA_DIR")
+                .map_or_else(|| default_dir_with("data", &env), Ok)?,
+        )?;
+        let logs_dir = absolute_root(
+            &env_path("XIAOHU_LOGS_DIR", "VICTORY_LOGS_DIR")
+                .map_or_else(|| default_dir_with("logs", &env), Ok)?,
+        )?;
         if is_within(&data_dir, &cache_dir)? {
             anyhow::bail!(
                 "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
@@ -101,23 +125,59 @@ impl Config {
                 cache_dir.display()
             );
         }
+        if let Some(ref fallback) = cache_fallback
+            && is_within(&data_dir, fallback)?
+        {
+            anyhow::bail!(
+                "data_dir ({}) must not be the fallback cache_dir ({}) or inside it: the cache \
+                 may be deleted at any time",
+                data_dir.display(),
+                fallback.display()
+            );
+        }
         Ok(Config {
-            game_dir: env_path("XIAOHU_GAME_DIR", "VICTORY_GAME_DIR"),
+            game_dir,
             cache_dir,
+            cache_fallback,
             data_dir,
             logs_dir,
         })
     }
 
-    /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
+    /// Returns `<cache>/<sub>`, creating it on first use, after checking that
+    /// it is outside the source tree. Uses only what `load` recorded; falls
+    /// back to `cache_fallback` when the opt-in game-volume root is unavailable.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
-        subdir(&self.cache_dir, sub)
+        subdir_with_fallback(&self.cache_dir, self.cache_fallback.as_deref(), sub)
     }
 
     /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+
+    /// Returns the effective cache root without creating any directory,
+    /// falling back when the opt-in game-volume root is blocked or unwritable.
+    pub fn effective_cache_dir(&self) -> &Path {
+        match self.cache_fallback.as_deref() {
+            Some(fallback) if can_use_dir(&self.cache_dir).is_err() => fallback,
+            _ => &self.cache_dir,
+        }
+    }
+
+    /// Returns the effective `<cache>/<sub>` folder that [`Self::cache_subdir`]
+    /// would open, checking writability without creating any directory.
+    pub fn effective_cache_subdir(&self, sub: &str) -> PathBuf {
+        let preferred = self.cache_dir.join(sub);
+        match self.cache_fallback.as_deref() {
+            Some(fallback) if can_use_dir(&preferred).is_err() => fallback.join(sub),
+            _ => preferred,
+        }
+    }
+}
+
+fn absolute_root(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -125,6 +185,190 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Creates a cache subdirectory, falling back when the preferred root is
+/// inside the source tree, cannot be created, or cannot be written to.
+fn subdir_with_fallback(root: &Path, fallback: Option<&Path>, sub: &str) -> Result<PathBuf> {
+    let Some(fallback) = fallback else {
+        return subdir(root, sub);
+    };
+    let error = match subdir(root, sub).and_then(|dir| probe_writable(&dir).map(|()| dir)) {
+        Ok(dir) => return Ok(dir),
+        Err(error) => error,
+    };
+    tracing::warn!(
+        cache_dir = %root.display(),
+        fallback = %fallback.display(),
+        error = %format!("{error:#}"),
+        "game-volume cache is unavailable; using the per-user cache"
+    );
+    subdir(fallback, sub)
+}
+
+/// Creates and removes a unique probe file in `dir` (`File::create_new`),
+/// ensuring an existing folder is actually writable without ever touching an
+/// existing file or hardlink.
+fn probe_writable(dir: &Path) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut taken = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for _ in 0..8 {
+        let name = format!(
+            ".xiaohu-write-probe-{}-{stamp:x}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed)
+        );
+        let probe = dir.join(name);
+        match std::fs::File::create_new(&probe) {
+            Ok(file) => {
+                drop(file);
+                if let Err(error) = std::fs::remove_file(&probe) {
+                    tracing::warn!(
+                        probe = %probe.display(),
+                        %error,
+                        "the cache folder's write probe was not removed"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => taken = error,
+            Err(error) => return Err(error).with_context(|| format!("writing to {}", dir.display())),
+        }
+    }
+    Err(taken).with_context(|| format!("writing to {}: every probe name taken", dir.display()))
+}
+
+/// Checks whether `dir` is outside the source tree and usable (already a
+/// writable directory, or missing under a writable directory) without creating
+/// any directory.
+fn can_use_dir(dir: &Path) -> Result<()> {
+    ensure_outside_repo(dir)?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {
+            let meta = std::fs::metadata(dir)
+                .with_context(|| format!("inspecting {}", dir.display()))?;
+            anyhow::ensure!(meta.is_dir(), "{} is not a directory", dir.display());
+            probe_writable(dir)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut cur = dir.parent();
+            while let Some(parent) = cur {
+                match std::fs::symlink_metadata(parent) {
+                    Ok(_) => {
+                        let meta = std::fs::metadata(parent)
+                            .with_context(|| format!("inspecting {}", parent.display()))?;
+                        anyhow::ensure!(meta.is_dir(), "{} is not a directory", parent.display());
+                        return probe_writable(parent);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        cur = parent.parent();
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("inspecting {}", parent.display()));
+                    }
+                }
+            }
+            Err(err).with_context(|| format!("finding parent of {}", dir.display()))
+        }
+        Err(err) => Err(err).with_context(|| format!("inspecting {}", dir.display())),
+    }
+}
+
+/// Whether `XIAOHU_CACHE_ON_GAME_VOLUME` (alias `VICTORY_CACHE_ON_GAME_VOLUME`)
+/// opts in to placing new Windows caches on the game volume. Default OFF.
+fn cache_on_game_volume_with(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    let non_empty = |v: &OsString| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let raw = env("XIAOHU_CACHE_ON_GAME_VOLUME")
+        .filter(non_empty)
+        .or_else(|| env("VICTORY_CACHE_ON_GAME_VOLUME").filter(non_empty));
+    flag_on_default_off(raw.as_deref())
+}
+
+/// Returns `true` when `dir` already exists and holds cached data (any file
+/// inside `dir`, or any non-empty cache subdirectory such as `shaders` or
+/// `pipelines`). Used to keep existing per-user caches intact instead of
+/// forcing a shader rebuild when `XIAOHU_CACHE_ON_GAME_VOLUME` is enabled.
+fn holds_existing_cache(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            return true;
+        }
+        if ft.is_dir()
+            && std::fs::read_dir(&path)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the default derived-data root when `XIAOHU_CACHE_DIR` is unset.
+///
+/// By default (`on_game_volume == false`), returns `(user_cache, None)` —
+/// preserving `%LOCALAPPDATA%\victory\cache-v3` unchanged.
+///
+/// When `on_game_volume == true` on Windows:
+/// - If `user_cache` already holds an existing cache, keeps `(user_cache, None)`
+///   so players never rebuild existing shaders.
+/// - Otherwise, when `game_dir` is an existing directory and its sibling
+///   `<game>.xiaohu-cache` is outside the source tree, returns
+///   `(candidate, Some(user_cache))` without creating the folder yet.
+fn resolve_default_cache_dir(
+    game_dir: Option<&Path>,
+    user_cache: PathBuf,
+    on_game_volume: bool,
+) -> (PathBuf, Option<PathBuf>) {
+    #[cfg(not(windows))]
+    let _ = (game_dir, on_game_volume);
+
+    #[cfg(windows)]
+    if on_game_volume {
+        if holds_existing_cache(&user_cache) {
+            tracing::info!(
+                cache_dir = %user_cache.display(),
+                "XIAOHU_CACHE_ON_GAME_VOLUME=1: keeping existing per-user cache"
+            );
+            return (user_cache, None);
+        }
+        if let Some(game_dir) = game_dir.filter(|p| p.is_dir())
+            && let Some(candidate) = game_cache_dir(game_dir)
+        {
+            match ensure_outside_repo(&candidate) {
+                Ok(()) => return (candidate, Some(user_cache)),
+                Err(error) => tracing::warn!(
+                    game_dir = %game_dir.display(),
+                    cache_dir = %candidate.display(),
+                    %error,
+                    "game-volume cache is unavailable; using the per-user cache"
+                ),
+            }
+        }
+    }
+
+    (user_cache, None)
+}
+
+/// A cache sibling named after the game directory, outside the game files.
+#[cfg(windows)]
+fn game_cache_dir(game_dir: &Path) -> Option<PathBuf> {
+    // Resolve junctions/symlinks so the sibling cache follows the volume that actually holds the game.
+    let game_dir = std::fs::canonicalize(game_dir).ok()?;
+    let name = game_dir.file_name()?.to_string_lossy();
+    Some(game_dir.with_file_name(format!("{name}.xiaohu-cache")))
 }
 
 /// What asked for a pipelines folder other than `<cache>/pipelines`.
@@ -193,12 +437,21 @@ pub fn parse_saturating_u128(raw: &str) -> Option<u128> {
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is
-/// outside the source tree: a cache folder kept elsewhere than under the
-/// cache's root.
+/// outside the source tree and writable: a cache folder kept elsewhere than
+/// under the cache's root.
 pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
-    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    let dir = absolute_root(dir)?;
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    probe_writable(&dir)?;
+    Ok(dir)
+}
+
+/// Resolves `dir` as an absolute path and verifies it is outside the source
+/// tree and usable without creating any directory.
+pub fn cache_dir_usable(dir: &Path) -> Result<PathBuf> {
+    let dir = absolute_root(dir)?;
+    can_use_dir(&dir)?;
     Ok(dir)
 }
 
@@ -215,9 +468,9 @@ pub fn home_override() -> Option<PathBuf> {
 }
 
 fn home_override_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    env("VICTORY_HOME")
+    env("XIAOHU_HOME")
         .filter(|v| !v.is_empty())
-        .or_else(|| env("XIAOHU_HOME").filter(|v| !v.is_empty()))
+        .or_else(|| env("VICTORY_HOME").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -521,7 +774,7 @@ pub fn candidate_settings_paths() -> Vec<PathBuf> {
         }
     };
 
-    for var in ["VICTORY_SETTINGS_FILE", "XIAOHU_SETTINGS_FILE", "VICTORY_MENU_FILE"] {
+    for var in ["XIAOHU_SETTINGS_FILE", "VICTORY_SETTINGS_FILE", "VICTORY_MENU_FILE"] {
         if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             push_unique(PathBuf::from(p));
         }
@@ -651,6 +904,11 @@ pub fn resolve_settings_updates(
         ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
         ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
         ("VICTORY_DLSS_PATH", "XIAOHU_DLSS_PATH"),
+        ("VICTORY_STREAMLINE_DIR", "XIAOHU_STREAMLINE_DIR"),
+        // Intentional fallback matching `scripts/launch-checks.ps1` `Get-DlssDir`:
+        // NVIDIA's Streamline bundle folder also holds `nvngx_dlss*.dll`, so
+        // `VICTORY_STREAMLINE_DIR` feeds `XIAOHU_DLSS_PATH` when unset without
+        // overriding an explicit `XIAOHU_DLSS_PATH`.
         ("VICTORY_STREAMLINE_DIR", "XIAOHU_DLSS_PATH"),
         ("VICTORY_ANTILAG2", "XIAOHU_ANTILAG2"),
         ("VICTORY_FSR_PATH", "XIAOHU_FSR_PATH"),
@@ -701,7 +959,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_DS_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
         ("VICTORY_PERF_OVERLAY", "XIAOHU_PERF_OVERLAY"),
         ("VICTORY_PANEL", "XIAOHU_PERF_OVERLAY"),
-        ("VICTORY_DSTORAGE_STAGING_CAP_MB", "XIAOHU_DSTORAGE_STAGING_MB"),
+        ("VICTORY_DSTORAGE_STAGING_MB", "XIAOHU_DSTORAGE_STAGING_MB"),
+        ("VICTORY_DSTORAGE_STAGING_CAP_MB", "XIAOHU_DSTORAGE_STAGING_CAP_MB"),
+        ("VICTORY_DISPLAY_MODE", "XIAOHU_DISPLAY_MODE"),
         ("VICTORY_PIPELINE_WORKERS", "XIAOHU_PRELOAD_THREADS"),
         ("VICTORY_CVV", "XIAOHU_CVV"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
@@ -715,6 +975,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
         ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
         ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
+        ("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT"),
+        ("VICTORY_CACHE_ON_GAME_VOLUME", "XIAOHU_CACHE_ON_GAME_VOLUME"),
+        ("VICTORY_COPY_ENHANCED_BARRIER", "XIAOHU_COPY_ENHANCED_BARRIER"),
     ];
     for &(src, dst) in DIRECT_ALIASES {
         if explicit_tearing_env
@@ -1858,5 +2121,300 @@ mod pipeline_dir_tests {
         let explicit = BTreeMap::from([("XIAOHU_INDIRECT_BATCH_CLAMP".to_owned(), "1".to_owned())]);
         let updates = resolve_settings_updates(&explicit, &entries);
         assert_eq!(updates.get("XIAOHU_INDIRECT_BATCH_CLAMP"), None);
+    }
+
+    #[test]
+    fn victory_indirect_batch_clamp_light_aliases_to_xiaohu() {
+        let entries = parse_settings_file("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT=1\n");
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(
+            updates
+                .get("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let explicit = BTreeMap::from([("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT".to_owned(), "0".to_owned())]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT"), None);
+    }
+
+    fn game_vol_scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-cfg-gamevol-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn cache_on_game_volume_defaults_off_and_respects_alias_precedence() {
+        assert!(!cache_on_game_volume_with(|_| None));
+        assert!(cache_on_game_volume_with(|k| match k {
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        }));
+        assert!(cache_on_game_volume_with(|k| match k {
+            "VICTORY_CACHE_ON_GAME_VOLUME" => Some(OsString::from(" on ")),
+            _ => None,
+        }));
+        assert!(!cache_on_game_volume_with(|k| match k {
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("0")),
+            "VICTORY_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        }));
+        assert!(cache_on_game_volume_with(|k| match k {
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("   ")),
+            "VICTORY_CACHE_ON_GAME_VOLUME" => Some(OsString::from("true")),
+            _ => None,
+        }));
+    }
+
+    #[test]
+    fn victory_cache_on_game_volume_aliases_to_xiaohu() {
+        let entries = parse_settings_file("VICTORY_CACHE_ON_GAME_VOLUME=1\n");
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(
+            updates.get("XIAOHU_CACHE_ON_GAME_VOLUME").map(String::as_str),
+            Some("1")
+        );
+
+        let explicit = BTreeMap::from([("XIAOHU_CACHE_ON_GAME_VOLUME".to_owned(), "0".to_owned())]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_CACHE_ON_GAME_VOLUME"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_off_keeps_per_user_cache_even_with_existing_game_dir() {
+        let root = game_vol_scratch("default-off");
+        let home = root.join("home");
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        let cfg = Config::load_with(|k| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "XIAOHU_GAME_DIR" => Some(game.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.cache_dir, home.join("cache-v3"));
+        assert_eq!(cfg.cache_fallback, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opt_in_game_volume_cache_is_sibling_without_creating_it_and_explicit_cache_wins() {
+        let root = game_vol_scratch("opt-in-sibling");
+        let home = root.join("home");
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        let expected = std::fs::canonicalize(&game)
+            .unwrap()
+            .with_file_name("Game.xiaohu-cache");
+
+        let cfg = Config::load_with(|k| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "XIAOHU_GAME_DIR" => Some(game.clone().into_os_string()),
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.cache_dir, expected);
+        assert_eq!(cfg.cache_fallback, Some(home.join("cache-v3")));
+        assert!(!expected.exists(), "loading configuration must not create the cache");
+
+        // Explicit XIAOHU_CACHE_DIR always wins over XIAOHU_CACHE_ON_GAME_VOLUME.
+        let explicit = root.join("explicit-cache");
+        let cfg_explicit = Config::load_with(|k| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "XIAOHU_GAME_DIR" => Some(game.clone().into_os_string()),
+            "XIAOHU_CACHE_DIR" => Some(explicit.clone().into_os_string()),
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg_explicit.cache_dir, explicit);
+        assert_eq!(cfg_explicit.cache_fallback, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opt_in_game_volume_keeps_existing_per_user_cache_intact() {
+        let root = game_vol_scratch("existing-cache");
+        let home = root.join("home");
+        let game = root.join("Game");
+        let user_cache = home.join("cache-v3");
+        std::fs::create_dir_all(&game).unwrap();
+        // Empty subdir does not count as an existing cache.
+        std::fs::create_dir_all(user_cache.join("shaders")).unwrap();
+        assert!(!holds_existing_cache(&user_cache));
+
+        let expected_game_cache = std::fs::canonicalize(&game)
+            .unwrap()
+            .with_file_name("Game.xiaohu-cache");
+        let cfg_empty = Config::load_with(|k| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "XIAOHU_GAME_DIR" => Some(game.clone().into_os_string()),
+            "VICTORY_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg_empty.cache_dir, expected_game_cache);
+        assert_eq!(cfg_empty.cache_fallback, Some(user_cache.clone()));
+
+        // Once the per-user cache holds a cached file, keep the old place (no rebuild).
+        std::fs::write(user_cache.join("shaders").join("entry.dxil"), b"cached").unwrap();
+        assert!(holds_existing_cache(&user_cache));
+        let cfg_existing = Config::load_with(|k| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "XIAOHU_GAME_DIR" => Some(game.clone().into_os_string()),
+            "XIAOHU_CACHE_ON_GAME_VOLUME" => Some(OsString::from("1")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg_existing.cache_dir, user_cache);
+        assert_eq!(cfg_existing.cache_fallback, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn game_volume_cache_inside_source_tree_falls_back_to_user_cache() {
+        let root = game_vol_scratch("inside-repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(ROOT_MARKER), b"").unwrap();
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        let user_cache = std::env::temp_dir().join(format!(
+            "xiaohu-cfg-gamevol-user-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&user_cache);
+        let (cache, fallback) = resolve_default_cache_dir(Some(&game), user_cache.clone(), true);
+        assert_eq!(cache, user_cache);
+        assert_eq!(fallback, None);
+        assert!(!game.with_file_name("Game.xiaohu-cache").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&user_cache);
+    }
+
+    #[test]
+    fn unwritable_game_volume_cache_falls_back_and_write_probe_leaves_files_alone() {
+        let root = game_vol_scratch("fallback-and-probe");
+        std::fs::create_dir_all(&root).unwrap();
+        let blocked = root.join("Game.xiaohu-cache");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("user-cache");
+        let cfg = Config {
+            game_dir: None,
+            cache_dir: blocked.clone(),
+            cache_fallback: Some(fallback.clone()),
+            data_dir: root.join("data"),
+            logs_dir: root.join("logs"),
+        };
+        assert_eq!(cfg.effective_cache_dir(), fallback.as_path());
+        assert_eq!(cfg.effective_cache_subdir("pipelines"), fallback.join("pipelines"));
+        let opened = cfg.cache_subdir("pipelines").unwrap();
+        assert_eq!(opened, fallback.join("pipelines"));
+        assert!(opened.is_dir());
+
+        // Write probe preserves existing files and hardlinks and leaves no probe behind.
+        let outside = root.join("elsewhere.bin");
+        std::fs::write(&outside, b"kept").unwrap();
+        let link = opened.join(format!(".xiaohu-write-probe-{}", std::process::id()));
+        std::fs::hard_link(&outside, &link).unwrap();
+        probe_writable(&opened).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
+        assert_eq!(std::fs::read(&link).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&opened).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_roots_are_made_absolute_at_load() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel_game = PathBuf::from("relative").join("game");
+        let rel_cache = PathBuf::from("relative").join("cache");
+        let rel_data = PathBuf::from("relative").join("data");
+        let rel_logs = PathBuf::from("relative").join("logs");
+        let cfg = Config::load_with(|k| match k {
+            "XIAOHU_GAME_DIR" => Some(rel_game.clone().into_os_string()),
+            "XIAOHU_CACHE_DIR" => Some(rel_cache.clone().into_os_string()),
+            "XIAOHU_DATA_DIR" => Some(rel_data.clone().into_os_string()),
+            "XIAOHU_LOGS_DIR" => Some(rel_logs.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.game_dir, Some(cwd.join(&rel_game)));
+        assert_eq!(cfg.cache_dir, cwd.join(&rel_cache));
+        assert_eq!(cfg.cache_fallback, None);
+        assert_eq!(cfg.data_dir, cwd.join(&rel_data));
+        assert_eq!(cfg.logs_dir, cwd.join(&rel_logs));
+    }
+
+    #[test]
+    fn dstorage_staging_cap_streamline_dir_and_display_mode_aliases_map_to_right_targets() {
+        let empty = BTreeMap::new();
+        let entries = parse_settings_file(
+            "VICTORY_DSTORAGE_STAGING_CAP_MB=0\n\
+             VICTORY_STREAMLINE_DIR=D:\\nvidia-sdk\\Streamline\n\
+             VICTORY_DISPLAY_MODE=borderless\n",
+        );
+        let updates = resolve_settings_updates(&empty, &entries);
+        // VICTORY_DSTORAGE_STAGING_CAP_MB maps to XIAOHU_DSTORAGE_STAGING_CAP_MB, NOT XIAOHU_DSTORAGE_STAGING_MB.
+        assert_eq!(
+            updates.get("XIAOHU_DSTORAGE_STAGING_CAP_MB").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(updates.get("XIAOHU_DSTORAGE_STAGING_MB"), None);
+        // VICTORY_STREAMLINE_DIR populates both XIAOHU_STREAMLINE_DIR and fallback XIAOHU_DLSS_PATH when unset.
+        assert_eq!(
+            updates.get("XIAOHU_STREAMLINE_DIR").map(String::as_str),
+            Some(r"D:\nvidia-sdk\Streamline")
+        );
+        assert_eq!(
+            updates.get("XIAOHU_DLSS_PATH").map(String::as_str),
+            Some(r"D:\nvidia-sdk\Streamline")
+        );
+        // VICTORY_DISPLAY_MODE maps to XIAOHU_DISPLAY_MODE (windowed/borderless/fullscreen).
+        assert_eq!(
+            updates.get("XIAOHU_DISPLAY_MODE").map(String::as_str),
+            Some("borderless")
+        );
+
+        // Explicit XIAOHU_DLSS_PATH and XIAOHU_STREAMLINE_DIR are never overwritten by VICTORY_STREAMLINE_DIR.
+        let explicit = BTreeMap::from([
+            ("XIAOHU_DLSS_PATH".to_owned(), r"D:\custom-dlss".to_owned()),
+            ("XIAOHU_STREAMLINE_DIR".to_owned(), r"D:\custom-sl".to_owned()),
+        ]);
+        let updates2 = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates2.get("XIAOHU_DLSS_PATH"), None);
+        assert_eq!(updates2.get("XIAOHU_STREAMLINE_DIR"), None);
+
+        // XIAOHU_* takes precedence over VICTORY_* in amd_glass_prepass_with and home_override_with.
+        assert!(!amd_glass_prepass_with(|k| match k {
+            "XIAOHU_AMD_GLASS_PREPASS" => Some("0".to_owned()),
+            "VICTORY_AMD_GLASS_PREPASS" => Some("1".to_owned()),
+            _ => None,
+        }));
+        assert!(amd_glass_prepass_with(|k| match k {
+            "XIAOHU_AMD_GLASS_PREPASS" => Some("1".to_owned()),
+            "VICTORY_AMD_GLASS_PREPASS" => Some("0".to_owned()),
+            _ => None,
+        }));
+        assert_eq!(
+            home_override_with(|k| match k {
+                "XIAOHU_HOME" => Some(OsString::from(r"D:\xiaohu-home")),
+                "VICTORY_HOME" => Some(OsString::from(r"D:\victory-home")),
+                _ => None,
+            }),
+            Some(PathBuf::from(r"D:\xiaohu-home"))
+        );
     }
 }

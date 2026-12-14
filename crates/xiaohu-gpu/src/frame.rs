@@ -59,8 +59,8 @@ pub fn parse_fps_cap(spec: &str) -> Option<Duration> {
 fn asked_ms() -> Option<Duration> {
     static ASKED: OnceLock<Option<Duration>> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS")
-            .or_else(|_| std::env::var("XIAOHU_FRAME_INTERVAL_MS"))
+        let spec = std::env::var("XIAOHU_FRAME_INTERVAL_MS")
+            .or_else(|_| std::env::var("VICTORY_FRAME_INTERVAL_MS"))
             .ok()?;
         let ms = parse_ms(&spec);
         match ms {
@@ -91,8 +91,8 @@ fn asked_ms() -> Option<Duration> {
 fn interval_override_us() -> Option<Duration> {
     static OVERRIDE: OnceLock<Option<Duration>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_FRAME_INTERVAL_US")
-            .or_else(|_| std::env::var("XIAOHU_FRAME_INTERVAL_US"))
+        let raw = std::env::var("XIAOHU_FRAME_INTERVAL_US")
+            .or_else(|_| std::env::var("VICTORY_FRAME_INTERVAL_US"))
             .ok()?;
         let us = raw.trim().parse::<u64>().ok()?;
         let interval = (1_000..=1_000_000)
@@ -155,7 +155,7 @@ static FPS_CAP_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 fn init_fps_cap_from_env() -> u64 {
     static INIT: OnceLock<u64> = OnceLock::new();
     *INIT.get_or_init(|| {
-        let Ok(spec) = std::env::var("VICTORY_FPS_CAP").or_else(|_| std::env::var("XIAOHU_FPS_CAP"))
+        let Ok(spec) = std::env::var("XIAOHU_FPS_CAP").or_else(|_| std::env::var("VICTORY_FPS_CAP"))
         else {
             return 0;
         };
@@ -236,8 +236,8 @@ pub fn set_fps_cap(fps: Option<f64>) {
 fn skip_missed_cap_wait() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = std::env::var("VICTORY_SKIP_MISSED_CAP_WAIT")
-            .or_else(|_| std::env::var("XIAOHU_SKIP_MISSED_CAP_WAIT"))
+        let enabled = std::env::var("XIAOHU_SKIP_MISSED_CAP_WAIT")
+            .or_else(|_| std::env::var("VICTORY_SKIP_MISSED_CAP_WAIT"))
             .is_ok_and(|value| value.trim() == "1");
         tracing::info!(enabled, "present pacing: skip missed FPS cap wait");
         enabled
@@ -407,8 +407,8 @@ fn reserve_even(last: &AtomicU64, now: u64, interval: u64, limit: u64) -> Option
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_EVEN_PACING")
-            .or_else(|_| std::env::var("XIAOHU_EVEN_PACING"))
+        let on = std::env::var("XIAOHU_EVEN_PACING")
+            .or_else(|_| std::env::var("VICTORY_EVEN_PACING"))
             .is_ok_and(|v| v.trim() == "1");
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
@@ -584,8 +584,8 @@ pub(crate) extern "system" fn wait(
     // `VICTORY_LATE_WAITS=1` / `XIAOHU_LATE_WAITS=1` sleeps to the next tick.
     static LATE_WAITS: OnceLock<bool> = OnceLock::new();
     let sleep_late = *LATE_WAITS.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAITS")
-            .or_else(|_| std::env::var("XIAOHU_LATE_WAITS"))
+        std::env::var("XIAOHU_LATE_WAITS")
+            .or_else(|_| std::env::var("VICTORY_LATE_WAITS"))
             .is_ok_and(|v| v.trim() == "1")
     });
     let even = origin && !interval.is_zero() && limit >= interval && even_pacing();
@@ -682,8 +682,8 @@ mod pace {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("VICTORY_TIMER_LOG")
-                .or_else(|_| std::env::var("XIAOHU_TIMER_LOG"))
+            std::env::var("XIAOHU_TIMER_LOG")
+                .or_else(|_| std::env::var("VICTORY_TIMER_LOG"))
                 .is_ok_and(|v| v.trim() == "1")
         })
     }
@@ -784,8 +784,8 @@ pub mod pacing {
     pub fn swap_buffers() -> u32 {
         static COUNT: OnceLock<u32> = OnceLock::new();
         *COUNT.get_or_init(|| {
-            let raw = std::env::var("VICTORY_SWAP_BUFFERS")
-                .or_else(|_| std::env::var("XIAOHU_SWAP_BUFFERS"))
+            let raw = std::env::var("XIAOHU_SWAP_BUFFERS")
+                .or_else(|_| std::env::var("VICTORY_SWAP_BUFFERS"))
                 .ok();
             let count = parse_swap_buffers(raw.as_deref());
             if count != DEFAULT_SWAP_BUFFERS {
@@ -803,8 +803,8 @@ pub mod pacing {
     pub fn meter_async() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let raw = std::env::var("VICTORY_METER_ASYNC")
-                .or_else(|_| std::env::var("XIAOHU_METER_ASYNC"))
+            let raw = std::env::var("XIAOHU_METER_ASYNC")
+                .or_else(|_| std::env::var("VICTORY_METER_ASYNC"))
                 .ok();
             let on = parse_flag(raw.as_deref());
             if on {
@@ -1263,11 +1263,11 @@ pub mod fg_telemetry {
     pub fn rescue_switches() -> &'static RescueSwitches {
         static SWITCHES: OnceLock<RescueSwitches> = OnceLock::new();
         SWITCHES.get_or_init(|| {
-            let on = std::env::var("VICTORY_FG_RESCUE")
-                .or_else(|_| std::env::var("XIAOHU_FG_RESCUE"))
+            let on = std::env::var("XIAOHU_FG_RESCUE")
+                .or_else(|_| std::env::var("VICTORY_FG_RESCUE"))
                 .is_ok_and(|v| v.trim() == "1");
-            let at_ms = seconds_env("VICTORY_FG_RESCUE_AT", "XIAOHU_FG_RESCUE_AT");
-            let at_long_ms = seconds_env("VICTORY_FG_RESCUE_AT_LONG", "XIAOHU_FG_RESCUE_AT_LONG");
+            let at_ms = seconds_env("XIAOHU_FG_RESCUE_AT", "VICTORY_FG_RESCUE_AT");
+            let at_long_ms = seconds_env("XIAOHU_FG_RESCUE_AT_LONG", "VICTORY_FG_RESCUE_AT_LONG");
             let s = |ms: Option<u64>| ms.map(|ms| ms as f64 / 1000.0);
             tracing::info!(
                 on,

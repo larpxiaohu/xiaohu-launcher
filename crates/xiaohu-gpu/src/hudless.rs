@@ -118,15 +118,133 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum number of textures in the title HUD-less ring.
+const HUD_RING_CAP: usize = 4;
+
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    bytes_each: u64,
+    textures: Vec<ID3D12Resource>,
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudlessPick {
+    Reuse(usize),
+    Grow,
+    Full,
+}
+
+/// Pure slot picker for the lazily grown title HUD-less ring under
+/// `XIAOHU_FG_COMPACT`: reuses the first free slot starting at `start`,
+/// grows lazily by one texture up to `cap` when all existing slots are busy,
+/// or reports `Full`.
+fn pick_hudless_slot(busy: &[bool], cap: usize, start: usize) -> HudlessPick {
+    let n = busy.len();
+    for i in 0..n {
+        let pick = (start + i) % n;
+        if !busy[pick] {
+            return HudlessPick::Reuse(pick);
+        }
+    }
+    if n < cap {
+        HudlessPick::Grow
+    } else {
+        HudlessPick::Full
+    }
+}
+
+/// Pure retention mask for compacting `HUD_TEXTURES` under `XIAOHU_FG_COMPACT`:
+/// keeps every busy slot plus up to `keep_idle` idle spares (1 under active
+/// FG pressure, 0 when HUD-less capture is no longer wanted).
+fn plan_hudless_trim(busy: &[bool], keep_idle: usize) -> Vec<bool> {
+    let mut kept_idle = 0usize;
+    busy.iter()
+        .map(|&is_busy| {
+            if is_busy {
+                true
+            } else if kept_idle < keep_idle {
+                kept_idle += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// Compacts idle title HUD-less textures under `XIAOHU_FG_COMPACT`:
+/// - When `!wanted()`, retires all idle slots (`keep_idle = 0`).
+/// - When `wanted() && under_pressure`, trims idle slots down to 1 spare.
+pub(crate) fn compact_under_pressure(under_pressure: bool) {
+    if !crate::perf_flags::fg_compact() {
+        return;
+    }
+    let active = wanted();
+    if active && !under_pressure {
+        return;
+    }
+    let keep_idle = if active { 1 } else { 0 };
+    let (evicted, bytes) = {
+        let Ok(mut slot) = HUD_TEXTURES.try_lock() else {
+            return;
+        };
+        let Some(ring) = slot.as_mut() else {
+            return;
+        };
+        if ring.textures.len() <= keep_idle {
+            return;
+        }
+        let pending = lock(&HUD_PENDING);
+        let submitted = lock(&HUD_SUBMITTED);
+        let busy_flags: Vec<bool> = ring
+            .textures
+            .iter()
+            .map(|t| {
+                let at = t.as_raw() as usize;
+                pending
+                    .iter()
+                    .chain(submitted.iter())
+                    .any(|c| c.texture.as_raw() as usize == at)
+            })
+            .collect();
+        drop((pending, submitted));
+        let keep = plan_hudless_trim(&busy_flags, keep_idle);
+        if keep.iter().all(|&k| k) {
+            return;
+        }
+        let bytes_each = ring.bytes_each;
+        let mut kept = Vec::with_capacity(ring.textures.len());
+        let mut out = Vec::new();
+        for (tex, k) in ring.textures.drain(..).zip(keep) {
+            if k {
+                kept.push(tex);
+            } else {
+                out.push(tex);
+            }
+        }
+        let reclaimed = bytes_each.saturating_mul(out.len() as u64);
+        if kept.is_empty() {
+            *slot = None;
+        } else {
+            ring.textures = kept;
+        }
+        (out, reclaimed)
+    };
+    if !evicted.is_empty() {
+        crate::host::retire(evicted);
+        let reason = if active {
+            "title_hudless_pressure"
+        } else {
+            "title_hudless_inactive"
+        };
+        crate::dlssfg::note_fg_compact_saved(reason, bytes);
+    }
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -276,35 +394,72 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let mut ours = desc;
-        ours.Format = format;
-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-        ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    let compact = crate::perf_flags::fg_compact();
+    let mut ours = desc;
+    ours.Format = format;
+    ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ours.Alignment = 0;
+    let mut replaced: Option<(Vec<ID3D12Resource>, u64)> = None;
+    let picked = {
+        let mut slot = lock(&HUD_TEXTURES);
+        if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+            if let Some(old) = slot.take() {
+                let bytes = old.bytes_each.saturating_mul(old.textures.len() as u64);
+                replaced = Some((old.textures, bytes));
+            }
+            let bytes_each = crate::dlssfg::texture_alloc_bytes(&ours);
+            let initial_count = if compact { 1 } else { HUD_RING_CAP };
+            let textures = (0..initial_count)
+                .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+                .collect::<Option<Vec<_>>>();
+            let Some(textures) = textures else {
+                drop(slot);
+                if let Some((old, bytes)) = replaced {
+                    crate::host::retire(old);
+                    if compact {
+                        crate::dlssfg::note_fg_compact_saved("title_hudless_mismatch", bytes);
+                    }
+                }
+                return None;
+            };
+            *slot = Some(HudlessTextures { size, format: format.0, bytes_each, textures });
+        }
+        let ring = slot.as_mut()?;
+        // A texture a copy still to be presented names is not written over.
+        let busy_flags: Vec<bool> = {
+            let pending = lock(&HUD_PENDING);
+            let submitted = lock(&HUD_SUBMITTED);
+            ring.textures
+                .iter()
+                .map(|t| {
+                    let at = t.as_raw() as usize;
+                    pending
+                        .iter()
+                        .chain(submitted.iter())
+                        .any(|c| c.texture.as_raw() as usize == at)
+                })
+                .collect()
+        };
+        match pick_hudless_slot(&busy_flags, HUD_RING_CAP, id as usize) {
+            HudlessPick::Reuse(pick) => Some(ring.textures[pick].clone()),
+            HudlessPick::Grow => {
+                let made = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                ring.textures.push(made.clone());
+                Some(made)
+            }
+            HudlessPick::Full => {
+                HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
+    if let Some((old, bytes)) = replaced {
+        crate::host::retire(old);
+        if compact {
+            crate::dlssfg::note_fg_compact_saved("title_hudless_mismatch", bytes);
         }
     }
-    drop((pending, submitted));
-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-    None
+    picked
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -412,5 +567,25 @@ mod tests {
                 "{value:?} should leave the capture on"
             );
         }
+    }
+
+    #[test]
+    fn hudless_compact_lazy_pick_and_pressure_trim() {
+        // Lazy pick reuses free slot, grows up to cap when all busy, reports Full at cap.
+        assert_eq!(pick_hudless_slot(&[false], 4, 0), HudlessPick::Reuse(0));
+        assert_eq!(pick_hudless_slot(&[true], 4, 0), HudlessPick::Grow);
+        assert_eq!(pick_hudless_slot(&[true, false], 4, 0), HudlessPick::Reuse(1));
+        assert_eq!(pick_hudless_slot(&[true, true, true, true], 4, 2), HudlessPick::Full);
+
+        // Trim under pressure keeps all busy slots + 1 idle spare.
+        assert_eq!(
+            plan_hudless_trim(&[true, false, false, false], 1),
+            vec![true, true, false, false]
+        );
+        // Trim when inactive keeps only busy slots (0 idle spares).
+        assert_eq!(
+            plan_hudless_trim(&[false, true, false], 0),
+            vec![false, true, false]
+        );
     }
 }

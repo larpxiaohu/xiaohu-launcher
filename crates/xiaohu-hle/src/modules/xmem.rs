@@ -366,11 +366,11 @@ fn parse_title_memory_mode(raw: Option<&str>) -> Option<TitleMemoryMode> {
 fn title_memory_mode() -> TitleMemoryMode {
     static MODE: OnceLock<TitleMemoryMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_TITLE_MEMORY")
+        let raw = std::env::var("XIAOHU_TITLE_MEMORY")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                std::env::var("XIAOHU_TITLE_MEMORY")
+                std::env::var("VICTORY_TITLE_MEMORY")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
@@ -467,8 +467,8 @@ fn address_range(flags: u64) -> (usize, usize) {
 fn own_search() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var_os("VICTORY_XMEM_OWN_SEARCH")
-            .or_else(|| std::env::var_os("XIAOHU_XMEM_OWN_SEARCH"))
+        let on = !std::env::var_os("XIAOHU_XMEM_OWN_SEARCH")
+            .or_else(|| std::env::var_os("VICTORY_XMEM_OWN_SEARCH"))
             .is_some_and(|v| v == "0");
         tracing::info!(
             on,
@@ -576,8 +576,8 @@ static LOW_SPARE: Mutex<usize> = Mutex::new(0);
 fn reserve_low_spare() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mb = std::env::var("VICTORY_LOW_SPARE_MB")
-            .or_else(|_| std::env::var("XIAOHU_LOW_SPARE_MB"))
+        let mb = std::env::var("XIAOHU_LOW_SPARE_MB")
+            .or_else(|_| std::env::var("VICTORY_LOW_SPARE_MB"))
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(512);
@@ -1327,6 +1327,36 @@ fn lazy_commit_on_low_ram() -> bool {
     })
 }
 
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Commits every page of the reserved section `section` of `size` bytes,
+/// through a view of all of it that is taken away again. Whether it did.
+fn commit_whole(section: HANDLE, size: usize) -> bool {
+    // SAFETY: a view of our own section, where the system finds room; nothing
+    // else knows its address before it is gone again.
+    unsafe {
+        let process = GetCurrentProcess();
+        let view = MapViewOfFile3(section, process, std::ptr::null(), 0, size, 0, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        if view.Value.is_null() {
+            return false;
+        }
+        let done = !VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null();
+        UnmapViewOfFile2(process, view, 0);
+        done
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1341,12 +1371,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // A pagefile-backed section of `size` bytes, committed whole. On Windows
+    // it is charged to the commit limit at once, and the title asks for
+    // 6.1 GiB at a time, which a busy host may not have (errors 1450, 1455):
+    // then a reserved section, its pages committed when first mapped or
+    // written (`commit`).
+    //
+    // Under Wine it is a sparse file, free until touched, and made reserved,
+    // then committed ([`commit_whole`]). Wine maps a view of a section made
+    // committed in two steps: the placeholder's own empty memory is opened to
+    // reads and writes, then the section is mapped over it. For that moment a
+    // thread reads zeros there, and its writes are lost, with no fault for
+    // the gap's handler (`xiaohu_gpu::title_memory_remapping`) to wait on; and
+    // views the title is using are taken away and mapped again all the time
+    // ([`lift`]). A view of a section made reserved stays closed until the
+    // section is there. (Asking for such a view's protection, or changing it,
+    // then costs a request to the wineserver.)
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1362,9 +1402,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
     let lazy = pool || lazy_commit_on_low_ram();
-    let mut handle = if lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !lazy && !handle.is_null();
-    if !whole && !lazy {
+    let wine = on_wine();
+    let reserved = lazy || wine;
+    let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
+    let whole = !lazy && !handle.is_null() && (!wine || commit_whole(handle, size));
+    if wine && !lazy && !whole && !handle.is_null() {
+        // (The view of all of it needs as much free address space in one
+        // piece, which a section mapped page by page does not.)
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            n,
+            %error,
+            "physical pages: a section was not committed whole, its pages are committed as they are mapped"
+        );
+    }
+    if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -2346,6 +2398,14 @@ mod tests {
         HEAP_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// As [`HEAP_BYTES_TEST_LOCK`], for `PHYSICAL_BYTES`: held by every test
+    /// that takes physical pages.
+    static PHYSICAL_BYTES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn physical_bytes_guard() -> MutexGuard<'static, ()> {
+        PHYSICAL_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn first_fit_takes_first_aligned_room_in_window() {
         const M2: usize = 2 << 20;
@@ -2720,6 +2780,7 @@ mod tests {
     /// at a time, and a page released twice counts once.
     #[test]
     fn title_memory_counts_physical_pages_while_they_are_held() {
+        let _guard = physical_bytes_guard();
         let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
         let mut count = 3usize;
         let mut pages = [0usize; 3];
@@ -2988,6 +3049,123 @@ mod tests {
             assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
             assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
         }
+    }
+
+    /// Pages mapped beside a view, and taken out of it again, make the
+    /// layer take the whole view away and map it again ([`lift`],
+    /// [`unmap`]). On the console its other pages never stop being mapped:
+    /// a thread that uses them meanwhile reads what is there and loses no
+    /// write.
+    #[test]
+    fn pages_in_use_keep_their_bytes_while_their_view_is_mapped_again() {
+        let _guard = physical_bytes_guard();
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+        const ROUNDS: usize = 4000;
+        const MARK: u64 = 0x1111_2222_3333_4444;
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut count = PAGES;
+        let mut pages = [0usize; PAGES];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let last = base + (PAGES - 1) * PAGE;
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, PAGES - 1, pages.as_ptr()) as usize, base);
+        // The first page counts, the others hold the mark.
+        let words = PAGE / size_of::<u64>();
+        for at in (base + PAGE..last).step_by(size_of::<u64>()) {
+            // SAFETY: a page mapped read-write above.
+            unsafe { (at as *mut u64).write_volatile(MARK) };
+        }
+        // SAFETY: as above.
+        unsafe { (base as *mut u64).write_volatile(0) };
+        let (done, wrong, lost) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        // How often each thread has looked: the two readers, then the writer.
+        let looked = [const { AtomicU64::new(0) }; 3];
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for (thread, looked) in looked[..2].iter().enumerate() {
+                let (done, wrong, start) = (&done, &wrong, &start);
+                s.spawn(move || {
+                    let mut i = thread * 977;
+                    start.wait();
+                    while !done.load(Acquire) {
+                        i = (i + 513) % ((PAGES - 2) * words);
+                        // SAFETY: a page of the title's that stays mapped, as it sees it.
+                        let read = unsafe { ((base + PAGE) as *const u64).add(i).read_volatile() };
+                        wrong.fetch_add(u64::from(read != MARK), Relaxed);
+                        looked.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+            s.spawn(|| {
+                let counter = base as *mut u64;
+                // SAFETY: as above, and this thread alone uses the page.
+                let there = || unsafe { counter.read_volatile() };
+                let mut n = 0;
+                start.wait();
+                while !done.load(Acquire) {
+                    // Looked at before the next write, not right after its
+                    // own: there a read can see the write in memory that is
+                    // about to be replaced.
+                    lost.fetch_add(u64::from(there() != n), Relaxed);
+                    n += 1;
+                    // SAFETY: as for `there`.
+                    unsafe { counter.write_volatile(n) };
+                    looked[2].fetch_add(1, Relaxed);
+                }
+                lost.fetch_add(u64::from(there() != n), Relaxed);
+            });
+            let mut failed = false;
+            let mut remap = || {
+                failed |= XMemMapPhysicalPages(last as *mut c_void, 1, &pages[PAGES - 1]).is_null();
+                XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null());
+            };
+            start.wait();
+            (0..ROUNDS / 2).for_each(|_| remap());
+            // From here on every thread has to look again before the end.
+            let halfway = looked.each_ref().map(|n| n.load(Relaxed));
+            let all_looked = || looked.iter().zip(halfway).all(|(now, then)| now.load(Relaxed) > then);
+            (0..ROUNDS / 2).for_each(|_| remap());
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !all_looked() && std::time::Instant::now() < limit {
+                remap();
+            }
+            let all_looked = all_looked();
+            done.store(true, Release);
+            assert!(all_looked, "a thread did not run during the rounds: {looked:?}");
+            assert!(!failed, "the page beside the view was not mapped");
+        });
+        assert_eq!((wrong.into_inner(), lost.into_inner()), (0, 0), "wrong reads, lost writes in {ROUNDS} rounds");
+        XMemMapPhysicalPages(base as *mut c_void, PAGES, std::ptr::null());
+        placeholders_there(base);
+        assert_eq!(XMemFreePhysicalPages(PAGES, pages.as_ptr()), 1);
+    }
+
+    /// Every page of an allocation is committed before a view shows it, on
+    /// Windows and under Wine, and can be made read-only and writable again
+    /// as the layer's guards do.
+    #[test]
+    fn mapped_physical_pages_are_committed_and_can_be_guarded() {
+        let _guard = physical_bytes_guard();
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut count = PAGES;
+        let mut pages = [0usize; PAGES];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, PAGES, pages.as_ptr()) as usize, base);
+        // SAFETY: a plain query of our own view, and changes of its protection.
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!((info.State, info.Protect, info.RegionSize), (MEM_COMMIT, PAGE_READWRITE, PAGES * PAGE));
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READONLY);
+            (base as *mut u64).write_volatile(1);
+        }
+        XMemMapPhysicalPages(base as *mut c_void, PAGES, std::ptr::null());
+        placeholders_there(base);
+        assert_eq!(XMemFreePhysicalPages(PAGES, pages.as_ptr()), 1);
     }
 
     /// What `Placeholders::starts` and `ends` say of the placeholders known.

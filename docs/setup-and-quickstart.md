@@ -61,6 +61,17 @@ Whenever you:
 
 **delete the `%LOCALAPPDATA%\victory\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `%LOCALAPPDATA%\victory\cache` never touches your saves — saves live in `%LOCALAPPDATA%\victory\data`.)*
 
+### Keep the same folder when you update
+
+Windows keeps the graphics driver's shader cache **per program path** (`%LOCALAPPDATA%\D3DSCache`, one folder per exe path, 0.7-1 GB). A release unpacked into a **new folder** starts that cache empty: for about the first quarter of an hour of play the driver recompiles shaders in the background, the frame rate is a few percent lower and frame pacing is less even, and the old folder's cache stays behind on the system drive.
+
+To avoid that, do one of these:
+- update with the launcher's own updater (`Xiaohu-Launcher.cmd` asks when a new release is out and replaces the files in place), or
+- unpack a new release **over the same folder path** as the last one, or
+- set the Windows environment variable `XIAOHU_STABLE_PATH=1` once: the launcher then always starts the game through one fixed path, whichever folder you unpack to.
+
+Old caches can be removed with Windows **Disk Cleanup > DirectX Shader Cache** (this empties the cache of every game; each rebuilds its own).
+
 ---
 
 ## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Xiaohu)

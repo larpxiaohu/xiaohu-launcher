@@ -151,6 +151,11 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    // `set XIAOHU_STACKS_AT_KILL=1 && ...` in cmd stores `"1 "`.
+    STACKS_AT_KILL.store(
+        xiaohu_core::switch::on_either("XIAOHU_STACKS_AT_KILL", "VICTORY_STACKS_AT_KILL"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -456,12 +461,16 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
+/// `XIAOHU_STACKS_AT_KILL` (alias `VICTORY_STACKS_AT_KILL`), read with the
+/// shared switch words when the handlers are installed ([`report_crashes`]),
+/// not inside the handler.
+static STACKS_AT_KILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `XIAOHU_STACKS_AT_KILL=1`: on the first such write, every other thread's
 /// stack, to name what the frame loop was stuck in.
 fn stacks_at_kill() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("XIAOHU_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    STACKS_AT_KILL.load(std::sync::atomic::Ordering::Relaxed)
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 

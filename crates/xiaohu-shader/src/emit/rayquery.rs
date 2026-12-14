@@ -8326,6 +8326,9 @@ mod tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            packed_shifts: false,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
         };
         (host, ops)
     }

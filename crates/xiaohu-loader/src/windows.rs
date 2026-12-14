@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare,
+    prepare_owned,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -203,9 +203,9 @@ fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn prepare_title_dll(name: &str, bytes: &[u8]) -> Result<PreparedImage> {
-    prepare(bytes).map_err(|err| {
-        let size = bytes.len();
+fn prepare_title_dll(name: &str, bytes: Vec<u8>) -> Result<PreparedImage> {
+    let size = bytes.len();
+    prepare_owned(bytes).map_err(|err| {
         let context = match &err {
             crate::PrepareError::Pe(xiaohu_pe::PeError::Malformed(_)) => format!(
                 "game file not readable: {name}, {size} bytes. This game file may be damaged or still encrypted. Re-copy or re-dump the game."
@@ -219,7 +219,7 @@ fn prepare_title_dll(name: &str, bytes: &[u8]) -> Result<PreparedImage> {
 #[test]
 fn unreadable_game_file_identifies_the_dll_and_size() {
     for bytes in [&[][..], &[0xff; 64][..]] {
-        let err = prepare_title_dll("sample.dll", bytes).unwrap_err();
+        let err = prepare_title_dll("sample.dll", bytes.to_vec()).unwrap_err();
         assert!(err.to_string().starts_with(&format!("game file not readable: sample.dll, {} bytes.", bytes.len())));
         assert!(format!("{err:#}").contains("malformed image"));
     }
@@ -242,8 +242,9 @@ fn map_dll(
         return Ok(());
     };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare_title_dll(&name, &original)?;
+    let prepared = prepare_title_dll(&name, original)?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    drop(prepared);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())

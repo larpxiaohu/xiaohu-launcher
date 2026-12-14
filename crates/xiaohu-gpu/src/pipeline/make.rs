@@ -463,11 +463,11 @@ fn resolve_warm_graphics_cap_for_profile(
 fn warm_graphics_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let env = std::env::var("VICTORY_WARM_GRAPHICS_CAP")
-            .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP"))
+        let env = std::env::var("XIAOHU_WARM_GRAPHICS_CAP")
+            .or_else(|_| std::env::var("VICTORY_WARM_GRAPHICS_CAP"))
             .ok();
-        let force = std::env::var("VICTORY_WARM_GRAPHICS_CAP_FORCE")
-            .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP_FORCE"))
+        let force = std::env::var("XIAOHU_WARM_GRAPHICS_CAP_FORCE")
+            .or_else(|_| std::env::var("VICTORY_WARM_GRAPHICS_CAP_FORCE"))
             .ok()
             .is_some_and(|v| v.trim() == "1");
         let total_phys = host_memory_status().map(|(total, _, _)| total);
@@ -1176,6 +1176,9 @@ pub(crate) struct Pending {
     /// towards the in-play split, whichever thread made it
     /// ([`super::blobs::in_play`]).
     waited: AtomicBool,
+    /// Sibling warm-up state (`SIBLING_NONE`..=`SIBLING_HIT`) under
+    /// `XIAOHU_WARM_SIBLINGS` (fits in cold padding before `base`).
+    sibling: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -1239,6 +1242,7 @@ impl Pending {
             dropped: Mutex::new(None),
             drop_seen: AtomicU64::new(0),
             waited: AtomicBool::new(false),
+            sibling: AtomicU8::new(SIBLING_NONE),
             base: None,
         }
     }
@@ -1273,6 +1277,7 @@ impl Pending {
             dropped: Mutex::new(None),
             drop_seen: AtomicU64::new(0),
             waited: AtomicBool::new(false),
+            sibling: AtomicU8::new(SIBLING_NONE),
             base: Some(base.clone()),
         }
     }
@@ -1444,23 +1449,29 @@ impl Pending {
         let keep_quad = !compute
             && keeps_quad_variant(self.base.is_some(), commit_low)
             && KEPT_WARM_QUAD.load(Ordering::Relaxed) < quad_warm_cap;
-        // One the title created during its world's load (`XIAOHU_KEEP_WORLD_LOAD`
-        // or `XIAOHU_PIPELINE_AHEAD`) or ahead of first draw during play
-        // (`XIAOHU_PIPELINE_AHEAD`) is made and kept too, under the same commit
-        // guard as the drawn ones and the quad mask variants.
+        // One the title created during its world's load (`XIAOHU_KEEP_LOAD_PIPELINES`,
+        // legacy `XIAOHU_KEEP_WORLD_LOAD`, or `XIAOHU_PIPELINE_AHEAD`) or ahead of
+        // first draw during play (`XIAOHU_PIPELINE_AHEAD`) is made and kept too,
+        // under the same commit guard as the drawn ones and the quad mask variants.
         let ahead_on = crate::perf_flags::pipeline_ahead();
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
+        let sibling = !compute
+            && kept_under_commit_guard(
+                self.sibling.load(Ordering::Relaxed) == SIBLING_MARKED,
+                commit_low,
+            );
         let keep_warm = !compute
             && !keep_all_graphics
             && !keep_quad
             && !world
             && !ahead
+            && !sibling
             && (self.early || keep_drawn || (ahead_on && self.lasting()))
             && !commit_low
             && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
         let always_keep = keep_compute || keep_all_graphics;
-        let guarded = keep_quad || keep_warm || world || ahead;
+        let guarded = keep_quad || keep_warm || world || ahead || sibling;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // Counted in play when a title thread waited for it ([`waiting_for`]).
@@ -1508,7 +1519,13 @@ impl Pending {
             };
         let keep_world_now = guarded_ok && world;
         let keep_ahead_now = guarded_ok && ahead;
-        let keep_finished = always_keep || keep_quad_now || keep_warm_now || keep_world_now || keep_ahead_now;
+        let keep_sibling_now = guarded_ok && sibling;
+        let keep_finished = always_keep
+            || keep_quad_now
+            || keep_warm_now
+            || keep_world_now
+            || keep_ahead_now
+            || keep_sibling_now;
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if let Some(ref host_pso) = made {
                 let on_worker = is_pipeline_worker();
@@ -1537,6 +1554,20 @@ impl Pending {
             }
             if ahead && keep_finished && made.is_some() {
                 IN_PLAY_AHEAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+            if keep_sibling_now
+                && made.is_some()
+                && self
+                    .sibling
+                    .compare_exchange(
+                        SIBLING_MARKED,
+                        SIBLING_MADE,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                SIBLING_MADE_COUNT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -2248,20 +2279,25 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// (`super::created::drawn`), read once, the commit guard sampled first.
+fn drawn_set() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            super::created::cache_scanned_drawn(&drawn);
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident within cap and commit guard (XIAOHU_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        super::created::cache_scanned_drawn(&drawn);
+        tracing::info!(
+            count = drawn.len(),
+            paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident within cap and commit guard (XIAOHU_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
 }
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
@@ -2275,7 +2311,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// Whether a pipeline `wanted` resident is kept: not while the Windows
 /// commit headroom is below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
-/// ([`keeps_quad_variant`]) and of the world's load (`XIAOHU_KEEP_WORLD_LOAD`,
+/// ([`keeps_quad_variant`]) and of the world's load (`XIAOHU_KEEP_LOAD_PIPELINES`,
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
@@ -2692,6 +2728,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             if !p.computes() {
                 super::created::note_drawn(&p.key);
             }
+            if crate::perf_flags::warm_siblings() {
+                if p.sibling
+                    .compare_exchange(
+                        SIBLING_MADE,
+                        SIBLING_HIT,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    SIBLING_DRAWN_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+                if p.graphics.is_some() && PHASES_DONE.load(Ordering::Relaxed) {
+                    warm_siblings_for(p);
+                }
+            }
             if let Some(base) = &p.base {
                 // The next start makes the variant with its pipeline ([`listed`]).
                 super::created::note_quad(&base.key);
@@ -2813,8 +2865,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
 fn pipeline_wait_once() -> bool {
     static ONCE: OnceLock<bool> = OnceLock::new();
     *ONCE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_PIPELINE_WAIT_ONCE")
-            .or_else(|_| std::env::var("XIAOHU_PIPELINE_WAIT_ONCE"))
+        let raw = std::env::var("XIAOHU_PIPELINE_WAIT_ONCE")
+            .or_else(|_| std::env::var("VICTORY_PIPELINE_WAIT_ONCE"))
             .ok();
         let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
         tracing::info!(
@@ -2952,23 +3004,44 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS=<ms>`)
-/// for non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// `VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS` with the default for a
+/// Battlemage card: unset, 8 ms there and none elsewhere; a value set wins, `0`
+/// keeps the unbounded wait.
+fn parse_wait_budget_for(raw: Option<&str>, battlemage: bool) -> Option<Duration> {
+    match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => parse_wait_budget(Some(v)),
+        _ => battlemage.then_some(Duration::from_millis(8)),
+    }
+}
+
+/// Per-frame wait budget (`VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS=<ms>`)
+/// for non-lasting graphics pipelines: 8 ms by default on Intel Battlemage under
+/// Windows, opt-in elsewhere. Unset or 0 elsewhere keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let raw = std::env::var("VICTORY_PIPELINE_WAIT_MS")
-            .or_else(|_| std::env::var("XIAOHU_PIPELINE_WAIT_MS"))
+        let raw = std::env::var("XIAOHU_PIPELINE_WAIT_MS")
+            .or_else(|_| std::env::var("VICTORY_PIPELINE_WAIT_MS"))
             .ok();
-        let budget = parse_wait_budget(raw.as_deref());
+        let budget = parse_wait_budget_for(raw.as_deref(), crate::host::is_intel_battlemage());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (VICTORY_PIPELINE_WAIT_MS/XIAOHU_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use per-frame wait budget (VICTORY_PIPELINE_WAIT_MS/XIAOHU_PIPELINE_WAIT_MS)"
             );
         }
         budget
     })
+}
+
+#[cfg(test)]
+#[test]
+fn battlemage_wait_budget_default_applies_only_when_unset() {
+    assert_eq!(parse_wait_budget_for(None, false), None);
+    assert_eq!(parse_wait_budget_for(None, true), Some(Duration::from_millis(8)));
+    assert_eq!(parse_wait_budget_for(Some(" "), true), Some(Duration::from_millis(8)));
+    assert_eq!(parse_wait_budget_for(Some("0"), true), None);
+    assert_eq!(parse_wait_budget_for(Some("12"), true), Some(Duration::from_millis(12)));
 }
 
 /// Two-tier startup pipeline compilation (`VICTORY_TWO_TIER` / `XIAOHU_TWO_TIER`,
@@ -2978,8 +3051,8 @@ fn pipeline_wait_budget() -> Option<Duration> {
 fn two_tier() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_TWO_TIER")
-            .or_else(|_| std::env::var("XIAOHU_TWO_TIER"))
+        let raw = std::env::var("XIAOHU_TWO_TIER")
+            .or_else(|_| std::env::var("VICTORY_TWO_TIER"))
             .ok();
         let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
         tracing::info!(
@@ -3004,8 +3077,8 @@ pub fn is_two_tier_enabled() -> bool {
 pub(crate) fn fast_start() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_FAST_START")
-            .or_else(|_| std::env::var("XIAOHU_FAST_START"))
+        let on = std::env::var("XIAOHU_FAST_START")
+            .or_else(|_| std::env::var("VICTORY_FAST_START"))
             .ok()
             .is_some_and(|v| v.trim() == "1");
         if on {
@@ -3047,8 +3120,8 @@ fn is_low_ram_host() -> bool {
 fn compile_memory_pacing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let env = std::env::var("VICTORY_COMPILE_MEMORY")
-            .or_else(|_| std::env::var("XIAOHU_COMPILE_MEMORY"))
+        let env = std::env::var("XIAOHU_COMPILE_MEMORY")
+            .or_else(|_| std::env::var("VICTORY_COMPILE_MEMORY"))
             .ok();
         let on = match env.as_deref().map(str::trim) {
             Some("1") => true,
@@ -3167,6 +3240,61 @@ fn made_so_far() -> u64 {
 /// Episodes under a second, and their milliseconds (said in the
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The in-play creations (`super::blobs::in_play_counts`) at the last
+/// [`in_play_since_report`].
+static IN_PLAY_AT_REPORT: Mutex<InPlaySplit> = Mutex::new(InPlaySplit::ZERO);
+
+/// The creations a title thread waited for (`super::blobs::in_play`), from
+/// their blob and compiled without one, and the microseconds in the driver's
+/// creation call of each kind.
+///
+/// The count and the microseconds are two running totals read one after the
+/// other, not as a pair: a creation that ends during the read can have its
+/// count in one stretch and its time in the next. Summed over stretches both
+/// are exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InPlaySplit {
+    pub(crate) from_blob: u64,
+    pub(crate) from_blob_us: u64,
+    pub(crate) compiled: u64,
+    pub(crate) compiled_us: u64,
+}
+
+impl InPlaySplit {
+    const ZERO: InPlaySplit = InPlaySplit { from_blob: 0, from_blob_us: 0, compiled: 0, compiled_us: 0 };
+
+    /// The counts as `super::blobs::in_play_counts` gives them. Its
+    /// milliseconds are whole microseconds divided by 1000; rounding gives
+    /// the microseconds back for the totals a run reaches (hours of them).
+    fn of((from_blob, compiled): (super::blobs::InPlay, super::blobs::InPlay)) -> Self {
+        let us = |ms: f64| (ms * 1e3).round() as u64;
+        Self {
+            from_blob: from_blob.n,
+            from_blob_us: us(from_blob.total_ms),
+            compiled: compiled.n,
+            compiled_us: us(compiled.total_ms),
+        }
+    }
+
+    /// What was added between `before` and `self`, two readings of running
+    /// totals.
+    fn since(self, before: Self) -> Self {
+        Self {
+            from_blob: self.from_blob.saturating_sub(before.from_blob),
+            from_blob_us: self.from_blob_us.saturating_sub(before.from_blob_us),
+            compiled: self.compiled.saturating_sub(before.compiled),
+            compiled_us: self.compiled_us.saturating_sub(before.compiled_us),
+        }
+    }
+}
+
+/// The in-play pipeline creations (from blob vs compiled) since the last call.
+pub(crate) fn in_play_since_report() -> InPlaySplit {
+    let now = InPlaySplit::of(super::blobs::in_play_counts());
+    let mut at = IN_PLAY_AT_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    now.since(std::mem::replace(&mut *at, now))
+}
 
 /// Wakes the dedicated NORMAL-priority urgent worker pool immediately
 /// (or the background pool if no urgent workers are running).
@@ -3510,7 +3638,7 @@ fn claim(p: &Pending) -> bool {
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if state != SIBLING_QUEUED && state != QUEUED && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -3832,10 +3960,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let p = shared(p);
     let ahead_on = crate::perf_flags::pipeline_ahead();
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`XIAOHU_KEEP_WORLD_LOAD=1` or `XIAOHU_PIPELINE_AHEAD=1`).
-    // Otherwise these are made and let go with nothing asking, and the world's
-    // first frames make them again at their draws (139 in the first second of
-    // one run, a 1.6 s frame).
+    // kept once made (`XIAOHU_KEEP_LOAD_PIPELINES=1`, legacy
+    // `XIAOHU_KEEP_WORLD_LOAD=1`, or `XIAOHU_PIPELINE_AHEAD=1`; all default
+    // off). Otherwise these are made and let go with nothing asking, and the
+    // world's first frames make them again at their draws (139 in the first
+    // second of one run, a 1.6 s frame).
     let mut marked_world = false;
     if (keep_world_load() || ahead_on)
         && !p.computes()
@@ -3892,6 +4021,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
     }
+    if crate::perf_flags::warm_siblings() && p.graphics.is_some() && p.base.is_none() {
+        register_sibling_candidate(&p);
+        if PHASES_DONE.load(Ordering::Acquire) {
+            warm_siblings_for(&p);
+        }
+    }
     p
 }
 
@@ -3899,34 +4034,73 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown: the world's first second made 139 at their draws in one run, so
+/// this covers the entry burst while bounding what an 8-12 GB card or a
+/// 16-32 GB PC holds extra.
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended: the cap of the first of
+/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
+/// floor until then, so a creation that sees the window open before it sees
+/// this store is bounded by the floor.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
 /// same 4 GiB floor that pauses drawn-pipeline retention).
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            under_world_load_cap(n, cap).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
 /// Bounded extra resident PSO budget for in-play ahead-built pipelines under
@@ -3953,20 +4127,449 @@ fn in_play_ahead_admits(p: &Pending) -> bool {
     IN_PLAY_AHEAD_MARKED.fetch_add(1, Ordering::Relaxed) < IN_PLAY_AHEAD_MAX
 }
 
-/// Whether `XIAOHU_KEEP_WORLD_LOAD` (or `VICTORY_KEEP_WORLD_LOAD`) keeps the
-/// pipelines made for the world's load: opt-in, only when it is `1`.
+/// `Pending::sibling` states under `XIAOHU_WARM_SIBLINGS`.
+const SIBLING_NONE: u8 = 0;
+const SIBLING_MARKED: u8 = 1;
+const SIBLING_MADE: u8 = 2;
+const SIBLING_HIT: u8 = 3;
+
+/// Session-wide and per-family bounds for `XIAOHU_WARM_SIBLINGS`.
+/// At ~20–50 KiB resident driver PSO overhead each, 1,536 siblings cap extra
+/// host RAM at ~30–75 MiB on >= 20 GiB hosts (512 / ~10–25 MiB on < 20 GiB).
+const SIBLING_TOTAL_MAX: u64 = 1_536;
+const SIBLING_TOTAL_MAX_LOW_RAM: u64 = 512;
+const SIBLING_MANIFEST_MAX: u64 = 1_024;
+const SIBLING_MANIFEST_MAX_LOW_RAM: u64 = 256;
+const SIBLING_PER_FAMILY_MAX: usize = 8;
+const SIBLING_PER_FAMILY_MAX_LOW_RAM: usize = 4;
+const SIBLING_INDEX_MAX_FAMILIES: usize = 16_384;
+const SIBLING_INDEX_PER_FAMILY_MAX: usize = 24;
+
+static SIBLING_MARKED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SIBLING_MANIFEST_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SIBLING_IN_PLAY_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SIBLING_MADE_COUNT: AtomicU64 = AtomicU64::new(0);
+static SIBLING_DRAWN_HITS: AtomicU64 = AtomicU64::new(0);
+static SIBLING_SKIPPED_CAP: AtomicU64 = AtomicU64::new(0);
+static SIBLING_SKIPPED_MEM: AtomicU64 = AtomicU64::new(0);
+static SIBLING_YIELDED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SiblingCaps {
+    total: u64,
+    manifest: u64,
+    per_family: usize,
+}
+
+/// Pure cap policy for `XIAOHU_WARM_SIBLINGS`, scaling down on `< 20 GiB`
+/// hosts and under an active `XIAOHU_PIPELINE_LRU_CAP`.
+fn resolve_sibling_caps(low_ram: bool, lru_cap: usize) -> SiblingCaps {
+    let (mut total, mut manifest, per_family) = if low_ram {
+        (
+            SIBLING_TOTAL_MAX_LOW_RAM,
+            SIBLING_MANIFEST_MAX_LOW_RAM,
+            SIBLING_PER_FAMILY_MAX_LOW_RAM,
+        )
+    } else {
+        (
+            SIBLING_TOTAL_MAX,
+            SIBLING_MANIFEST_MAX,
+            SIBLING_PER_FAMILY_MAX,
+        )
+    };
+    if lru_cap > 0 {
+        total = total.min((lru_cap / 4).max(1) as u64);
+        manifest = manifest.min(total);
+    }
+    SiblingCaps {
+        total,
+        manifest,
+        per_family,
+    }
+}
+
+fn active_sibling_caps() -> SiblingCaps {
+    resolve_sibling_caps(is_low_ram_host(), pipeline_lru_cap())
+}
+
+/// Exact shader-stage + geometry/MSAA family identity for `XIAOHU_WARM_SIBLINGS`.
+/// Two graphics pipelines with the same key share identical shaders, topology,
+/// sample count/quality, and strip cut, differing only in render-pass state
+/// (blend, depth-stencil, depth format, render-target formats, rasterizer).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SiblingFamilyKey {
+    stages: Vec<(&'static str, u64)>,
+    invariant: (i32, u32, u32, i32),
+}
+
+impl SiblingFamilyKey {
+    fn from_stages_and_graphics(
+        mut stages: Vec<(&'static str, u64)>,
+        graphics: &GraphicsState,
+    ) -> Option<Self> {
+        if stages.is_empty() {
+            return None;
+        }
+        stages.sort_unstable();
+        Some(Self {
+            stages,
+            invariant: graphics.sibling_invariant(),
+        })
+    }
+
+    fn from_pending(p: &Pending) -> Option<Self> {
+        if p.computes() || p.base.is_some() {
+            return None;
+        }
+        let g = p.graphics.as_deref()?;
+        let stages = p.shaders.iter().map(|s| (s.stage, s.hash_u64)).collect();
+        Self::from_stages_and_graphics(stages, g)
+    }
+
+    fn from_listed(item: &super::created::Listed<'_>, graphics: Option<&GraphicsState>) -> Option<Self> {
+        let g = graphics?;
+        let raw = item.shaders();
+        if raw.is_empty() || matches!(raw, [(stage, _)] if *stage == "compute") {
+            return None;
+        }
+        Self::from_stages_and_graphics(raw.to_vec(), g)
+    }
+}
+
+struct ManifestSiblingCandidate {
+    body_start: usize,
+    body_end: usize,
+    key: String,
+    family: SiblingFamilyKey,
+}
+
+/// Pure manifest sibling selector used during startup `listed()` under
+/// `XIAOHU_WARM_SIBLINGS`: picks up to `caps.manifest` non-Tier-1 graphics
+/// recipes (at most `caps.per_family` per family) whose exact shader-stage +
+/// geometry/MSAA family matches a previously-drawn/early Tier-1 graphics
+/// pipeline, skipped immediately if the Windows commit guard is active.
+/// Returns `(selected, per_family_counts, skipped_cap, skipped_mem)`.
+fn select_manifest_siblings(
+    candidates: Vec<ManifestSiblingCandidate>,
+    drawn_families: &HashSet<SiblingFamilyKey>,
+    already_selected: &HashSet<String>,
+    caps: SiblingCaps,
+    commit_low: bool,
+) -> (
+    Vec<ManifestSiblingCandidate>,
+    HashMap<SiblingFamilyKey, usize>,
+    u64,
+    u64,
+) {
+    let mut selected = Vec::new();
+    let mut per_family: HashMap<SiblingFamilyKey, usize> = HashMap::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut skipped_cap = 0u64;
+    let mut skipped_mem = 0u64;
+
+    for cand in candidates {
+        if !drawn_families.contains(&cand.family) {
+            continue;
+        }
+        if already_selected.contains(&cand.key) || !seen_keys.insert(cand.key.clone()) {
+            continue;
+        }
+        if commit_low {
+            skipped_mem += 1;
+            continue;
+        }
+        let fam_count = per_family.get(&cand.family).copied().unwrap_or(0);
+        if fam_count >= caps.per_family || (selected.len() as u64) >= caps.manifest {
+            skipped_cap += 1;
+            continue;
+        }
+        *per_family.entry(cand.family.clone()).or_insert(0) += 1;
+        selected.push(cand);
+    }
+    (selected, per_family, skipped_cap, skipped_mem)
+}
+
+#[derive(Default)]
+struct SiblingFamilyBucket {
+    /// Registered `Weak<Pending>` members of this family (capped at
+    /// `SIBLING_INDEX_PER_FAMILY_MAX` to bound index RAM).
+    members: Vec<std::sync::Weak<Pending>>,
+    /// How many siblings in this family have already been marked/warmed.
+    warmed: usize,
+    /// True once at least one pipeline of this family has been drawn/created
+    /// in play (or drawn in an earlier session).
+    active: bool,
+}
+
+#[derive(Default)]
+struct SiblingIndex {
+    families: HashMap<SiblingFamilyKey, SiblingFamilyBucket>,
+}
+
+impl SiblingIndex {
+    fn register(&mut self, family: SiblingFamilyKey, p: &Arc<Pending>) -> bool {
+        if !self.families.contains_key(&family) && self.families.len() >= SIBLING_INDEX_MAX_FAMILIES {
+            return false;
+        }
+        let bucket = self.families.entry(family).or_default();
+        if bucket
+            .members
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|existing| existing.key == p.key))
+        {
+            return bucket.active;
+        }
+        if bucket.members.len() < SIBLING_INDEX_PER_FAMILY_MAX {
+            bucket.members.push(Arc::downgrade(p));
+        }
+        bucket.active
+    }
+
+    fn seed_manifest_families(&mut self, counts: HashMap<SiblingFamilyKey, usize>) {
+        for (family, warmed) in counts {
+            if !self.families.contains_key(&family)
+                && self.families.len() >= SIBLING_INDEX_MAX_FAMILIES
+            {
+                break;
+            }
+            let bucket = self.families.entry(family).or_default();
+            bucket.warmed = bucket.warmed.saturating_add(warmed);
+            bucket.active = true;
+        }
+    }
+
+    /// Marks `family` active and collects unresolved, unqueued sibling
+    /// candidates from it (including `trigger` itself if `include_trigger` is
+    /// true and it has not been queued yet), respecting `per_family_cap`.
+    fn collect_candidates(
+        &mut self,
+        family: &SiblingFamilyKey,
+        trigger: &Arc<Pending>,
+        include_trigger: bool,
+        per_family_cap: usize,
+    ) -> (Vec<Arc<Pending>>, u64) {
+        let Some(bucket) = self.families.get_mut(family) else {
+            return (Vec::new(), 0);
+        };
+        bucket.active = true;
+        let mut live = Vec::new();
+        let mut skipped_cap = 0u64;
+        bucket.members.retain(|w| w.strong_count() > 0);
+        let mut remaining = per_family_cap.saturating_sub(bucket.warmed);
+
+        let consider = |cand: &Arc<Pending>,
+                        remaining: &mut usize,
+                        skipped_cap: &mut u64,
+                        out: &mut Vec<Arc<Pending>>| {
+            if cand.is_resolved()
+                || cand.queue_state.load(Ordering::Acquire) != NOT_QUEUED
+                || cand.sibling.load(Ordering::Relaxed) != SIBLING_NONE
+                || super::skipped_shader(&cand.shaders).is_some()
+                || cand.shaders.is_empty()
+            {
+                return;
+            }
+            if *remaining == 0 {
+                *skipped_cap += 1;
+                return;
+            }
+            *remaining -= 1;
+            out.push(cand.clone());
+        };
+
+        if include_trigger {
+            consider(trigger, &mut remaining, &mut skipped_cap, &mut live);
+        }
+        for w in &bucket.members {
+            let Some(cand) = w.upgrade() else {
+                continue;
+            };
+            if cand.key == trigger.key {
+                continue;
+            }
+            consider(&cand, &mut remaining, &mut skipped_cap, &mut live);
+        }
+        (live, skipped_cap)
+    }
+
+    fn note_warmed(&mut self, family: &SiblingFamilyKey, n: usize) {
+        if n > 0
+            && let Some(bucket) = self.families.get_mut(family)
+        {
+            bucket.warmed = bucket.warmed.saturating_add(n);
+        }
+    }
+}
+
+static SIBLING_INDEX: OnceLock<Mutex<SiblingIndex>> = OnceLock::new();
+
+fn sibling_index() -> &'static Mutex<SiblingIndex> {
+    SIBLING_INDEX.get_or_init(|| Mutex::new(SiblingIndex::default()))
+}
+
+fn register_sibling_candidate(p: &Arc<Pending>) {
+    let Some(family) = SiblingFamilyKey::from_pending(p) else {
+        return;
+    };
+    let mut idx = sibling_index().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = idx.register(family, p);
+}
+
+/// Pure admission decision for marking one more sibling pipeline under the
+/// session cap and 4 GiB Windows commit-headroom guard.
+fn sibling_may_mark(marked_total: u64, total_cap: u64, commit_low: bool) -> Result<(), bool> {
+    if commit_low {
+        return Err(true);
+    }
+    if marked_total >= total_cap {
+        return Err(false);
+    }
+    Ok(())
+}
+
+/// Queues unresolved sibling graphics pipelines of `trigger`'s shader family
+/// at strictly lowest `SIBLING_QUEUED` priority, bounded by per-family cap,
+/// session cap, and the 4 GiB Windows commit-headroom guard.
+fn warm_siblings_for(trigger: &Arc<Pending>) {
+    let Some(family) = SiblingFamilyKey::from_pending(trigger) else {
+        return;
+    };
+    let caps = active_sibling_caps();
+    let marked_now = SIBLING_MARKED_TOTAL.load(Ordering::Relaxed);
+    if marked_now.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    if let Err(by_mem) = sibling_may_mark(marked_now, caps.total, commit_low) {
+        if by_mem {
+            SIBLING_SKIPPED_MEM.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SIBLING_SKIPPED_CAP.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+
+    let (candidates, fam_skipped_cap) = {
+        let mut idx = sibling_index().lock().unwrap_or_else(|e| e.into_inner());
+        let was_active = idx.register(family.clone(), trigger);
+        // If this family was already active in play (or drawn in an earlier
+        // session), allow the newly created `trigger` itself to warm in the
+        // background if it wasn't already queued as Tier-1 / ahead.
+        idx.collect_candidates(&family, trigger, was_active, caps.per_family)
+    };
+    if fam_skipped_cap > 0 {
+        SIBLING_SKIPPED_CAP.fetch_add(fam_skipped_cap, Ordering::Relaxed);
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut queued_here = 0usize;
+    for cand in candidates {
+        if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+            SIBLING_SKIPPED_MEM.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        let slot = SIBLING_MARKED_TOTAL.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |n| (n < caps.total).then_some(n + 1),
+        );
+        if slot.is_err() {
+            SIBLING_SKIPPED_CAP.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        if cand
+            .sibling
+            .compare_exchange(
+                SIBLING_NONE,
+                SIBLING_MARKED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            SIBLING_MARKED_TOTAL.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        start(&cand, SIBLING_QUEUED);
+        SIBLING_IN_PLAY_QUEUED.fetch_add(1, Ordering::Relaxed);
+        queued_here += 1;
+    }
+    if queued_here > 0 {
+        let mut idx = sibling_index().lock().unwrap_or_else(|e| e.into_inner());
+        idx.note_warmed(&family, queued_here);
+    }
+}
+
+/// Logs one summary line for `XIAOHU_WARM_SIBLINGS` bounds, warm-up counts,
+/// drawn hits, cap/memory skips, and yields to urgent draw-waiting pipelines.
+/// Silent when disabled and no counters are non-zero.
+pub(crate) fn warm_siblings_summary_line(at_exit: bool) {
+    let on = crate::perf_flags::warm_siblings();
+    let manifest_queued = SIBLING_MANIFEST_QUEUED.load(Ordering::Relaxed);
+    let in_play_queued = SIBLING_IN_PLAY_QUEUED.load(Ordering::Relaxed);
+    let made = SIBLING_MADE_COUNT.load(Ordering::Relaxed);
+    let drawn_hits = SIBLING_DRAWN_HITS.load(Ordering::Relaxed);
+    let skipped_cap = SIBLING_SKIPPED_CAP.load(Ordering::Relaxed);
+    let skipped_mem = SIBLING_SKIPPED_MEM.load(Ordering::Relaxed);
+    let yielded = SIBLING_YIELDED.load(Ordering::Relaxed);
+    if !on
+        && manifest_queued == 0
+        && in_play_queued == 0
+        && made == 0
+        && drawn_hits == 0
+        && skipped_cap == 0
+        && skipped_mem == 0
+        && yielded == 0
+    {
+        return;
+    }
+    let caps = active_sibling_caps();
+    let tag = if at_exit { "exit" } else { "periodic" };
+    tracing::info!(
+        when = tag,
+        enabled = on,
+        cap = caps.total,
+        manifest_cap = caps.manifest,
+        per_family_cap = caps.per_family,
+        manifest_queued,
+        in_play_queued,
+        made,
+        drawn_hits,
+        skipped_cap,
+        skipped_mem,
+        yielded_to_urgent = yielded,
+        "sibling warm-up summary (XIAOHU_WARM_SIBLINGS)"
+    );
+}
+
+/// Whether `XIAOHU_KEEP_LOAD_PIPELINES` (alias `VICTORY_KEEP_LOAD_PIPELINES`,
+/// legacy `XIAOHU_KEEP_WORLD_LOAD` / `VICTORY_KEEP_WORLD_LOAD`) keeps the
+/// pipelines made for the world's load: opt-in, default off.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    parse_opt_bool(value, false)
+}
+
+fn keep_world_load_env(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    for name in [
+        "XIAOHU_KEEP_LOAD_PIPELINES",
+        "VICTORY_KEEP_LOAD_PIPELINES",
+        "XIAOHU_KEEP_WORLD_LOAD",
+        "VICTORY_KEEP_WORLD_LOAD",
+    ] {
+        if let Some(v) = lookup(name) {
+            if !v.trim().is_empty() {
+                return parse_keep_world_load(Some(&v));
+            }
+        }
+    }
+    false
 }
 
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_KEEP_WORLD_LOAD")
-            .or_else(|_| std::env::var("VICTORY_KEEP_WORLD_LOAD"))
-            .ok();
-        parse_keep_world_load(raw.as_deref())
-    })
+    *ON.get_or_init(|| keep_world_load_env(|name| std::env::var(name).ok()))
 }
 
 /// The detour of the title's render-phase build is placed
@@ -3981,10 +4584,14 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `XIAOHU_KEEP_WORLD_LOAD=1` or `XIAOHU_PIPELINE_AHEAD=1`.
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// now ([`world_load_cap`]) and opens the world-load window
+/// ([`in_world_load`]). Neither unless `XIAOHU_KEEP_LOAD_PIPELINES` (or
+/// `XIAOHU_KEEP_WORLD_LOAD` / `XIAOHU_PIPELINE_AHEAD`) is on.
 fn note_hold_ended() {
     if keep_world_load() || crate::perf_flags::pipeline_ahead() {
+        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
@@ -4262,8 +4869,8 @@ fn parse_tier2_trickle(raw: Option<&str>) -> bool {
 fn tier2_trickle_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_TIER2_TRICKLE")
-            .or_else(|_| std::env::var("XIAOHU_TIER2_TRICKLE"))
+        let raw = std::env::var("XIAOHU_TIER2_TRICKLE")
+            .or_else(|_| std::env::var("VICTORY_TIER2_TRICKLE"))
             .ok();
         let on = parse_tier2_trickle(raw.as_deref());
         tracing::info!(
@@ -4564,10 +5171,12 @@ fn listed() {
         let use_two_tier = two_tier();
         let collect_trickle = use_two_tier && tier2_trickle_enabled();
         let prewarm_quads = quad_prewarm();
+        let warm_siblings_on = crate::perf_flags::warm_siblings();
 
         warm_early_keys();
-        if keep_drawn_pipelines_enabled() {
-            let _ = drawn_before("");
+        let count_drawn = keep_drawn_pipelines_enabled();
+        if count_drawn {
+            let _ = drawn_set();
         } else {
             refresh_drawn_commit_guard();
         }
@@ -4594,11 +5203,20 @@ fn listed() {
         let mut all_keys: HashSet<[u8; 16]> = HashSet::with_capacity(ranges.len());
         let mut tier1_candidates: Vec<Tier1Candidate> = Vec::new();
         let mut raw_tier2: Vec<((usize, usize), TrickleItem)> = Vec::new();
+        let mut drawn_families: HashSet<SiblingFamilyKey> = HashSet::new();
+        let mut raw_sibling_cands: Vec<ManifestSiblingCandidate> = Vec::new();
 
         if !ranges.is_empty() {
             let threads = scan_threads.min(ranges.len()).max(1);
             let chunk_size = ranges.len().div_ceil(threads);
-            let results: Vec<(Vec<[u8; 16]>, Vec<Tier1Candidate>, Vec<((usize, usize), TrickleItem)>)> =
+            type ScanChunkResult = (
+                Vec<[u8; 16]>,
+                Vec<Tier1Candidate>,
+                Vec<((usize, usize), TrickleItem)>,
+                HashSet<SiblingFamilyKey>,
+                Vec<ManifestSiblingCandidate>,
+            );
+            let results: Vec<ScanChunkResult> =
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(threads);
                     let mut offset = 0usize;
@@ -4613,6 +5231,8 @@ fn listed() {
                             let mut local_keys = Vec::with_capacity(slice.len());
                             let mut local_tier1 = Vec::new();
                             let mut local_tier2 = Vec::new();
+                            let mut local_drawn_families = HashSet::new();
+                            let mut local_sibling_cands = Vec::new();
                             let mut states = super::created::GraphicsStates::default();
                             for &(body_start, body_end) in slice {
                                 let Some(item) = super::created::decode_record(catalog, body_start, body_end) else {
@@ -4622,6 +5242,11 @@ fn listed() {
                                 let (graphics, described) = item.graphics_cached(&mut states);
                                 let takes_quad = prewarm_quads
                                     && graphics.as_deref().is_some_and(|g| g.takes_quad_mask());
+                                let sibling_family = if warm_siblings_on && use_two_tier && has_graphics {
+                                    SiblingFamilyKey::from_listed(&item, graphics.as_deref())
+                                } else {
+                                    None
+                                };
                                 let key = item.key_with(described.ok_or(""));
                                 drop(graphics);
                                 if let Some(k16) = super::created::parse_hex16(&key) {
@@ -4630,6 +5255,18 @@ fn listed() {
                                 let has_quad = has_graphics && (with_variant.contains(&key) || takes_quad);
                                 let is_tier1 = listed_is_tier1(&item, has_graphics, &key);
                                 let keep_base = !use_two_tier || is_tier1;
+                                if let Some(family) = sibling_family {
+                                    if is_early_key(&key) || keep_drawn_pipeline(&key) {
+                                        local_drawn_families.insert(family);
+                                    } else if !keep_base {
+                                        local_sibling_cands.push(ManifestSiblingCandidate {
+                                            body_start,
+                                            body_end,
+                                            key: key.clone(),
+                                            family,
+                                        });
+                                    }
+                                }
                                 if keep_base || has_quad {
                                     local_tier1.push(Tier1Candidate {
                                         body_start,
@@ -4656,7 +5293,13 @@ fn listed() {
                                 }
                             }
                             drop(states);
-                            (local_keys, local_tier1, local_tier2)
+                            (
+                                local_keys,
+                                local_tier1,
+                                local_tier2,
+                                local_drawn_families,
+                                local_sibling_cands,
+                            )
                         }));
                         offset = end;
                     }
@@ -4665,13 +5308,58 @@ fn listed() {
                         .map(|h| h.join().unwrap_or_default())
                         .collect()
                 });
-            for (lk, lt1, lt2) in results {
+            for (lk, lt1, lt2, ldf, lsc) in results {
                 all_keys.extend(lk);
                 tier1_candidates.extend(lt1);
                 raw_tier2.extend(lt2);
+                drawn_families.extend(ldf);
+                raw_sibling_cands.extend(lsc);
             }
         }
 
+        let (selected_siblings, manifest_sibling_families) = if warm_siblings_on
+            && use_two_tier
+            && !raw_sibling_cands.is_empty()
+            && !drawn_families.is_empty()
+        {
+            let already: HashSet<String> =
+                tier1_candidates.iter().map(|c| c.key.clone()).collect();
+            let (picked, fam_counts, skipped_cap, skipped_mem) = select_manifest_siblings(
+                raw_sibling_cands,
+                &drawn_families,
+                &already,
+                active_sibling_caps(),
+                DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            );
+            if skipped_cap > 0 {
+                SIBLING_SKIPPED_CAP.fetch_add(skipped_cap, Ordering::Relaxed);
+            }
+            if skipped_mem > 0 {
+                SIBLING_SKIPPED_MEM.fetch_add(skipped_mem, Ordering::Relaxed);
+            }
+            (picked, fam_counts)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
+        if warm_siblings_on && (!drawn_families.is_empty() || !manifest_sibling_families.is_empty()) {
+            let mut seed = manifest_sibling_families;
+            for fam in drawn_families {
+                seed.entry(fam).or_insert(0);
+            }
+            sibling_index()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .seed_manifest_families(seed);
+        }
+
+        let listed_drawn = if count_drawn {
+            drawn_set()
+                .iter()
+                .filter(|k| super::created::parse_hex16(k).is_some_and(|k16| all_keys.contains(&k16)))
+                .count() as u64
+        } else {
+            0
+        };
         super::created::cache_scanned_pipeline_keys(all_keys, whole, catalog);
 
         // Step 2: Open `created-shaders.bin` ONCE, seed `created` disk shader
@@ -4680,6 +5368,7 @@ fn listed() {
         // Tier-2 trickle before immediately releasing the ~197 MB shader buffer
         // and `catalog`.
         let mut raw_selected: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(tier1_candidates.len());
+        let mut raw_siblings: Vec<Arc<Pending>> = Vec::with_capacity(selected_siblings.len());
         let mut without_shader = 0u64;
         let mut tier2_items: Vec<TrickleItem> = Vec::new();
         let tier2_shader_index = if !ranges.is_empty() {
@@ -4711,6 +5400,23 @@ fn listed() {
                 if cand.has_quad {
                     raw_selected.push((Arc::new(Pending::quad_of(&arc)), true));
                 }
+            }
+            for cand in selected_siblings {
+                let Some(item) = super::created::decode_record(catalog, cand.body_start, cand.body_end) else {
+                    continue;
+                };
+                let shaders: Option<Vec<Arc<Shader>>> = item
+                    .shaders()
+                    .iter()
+                    .map(|&(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    continue;
+                };
+                let (graphics, _) = item.graphics_cached(&mut states);
+                let arc = Arc::new(Pending::new_with_key(shaders, graphics, cand.key));
+                raw_siblings.push(arc);
             }
             drop(states);
 
@@ -4756,14 +5462,17 @@ fn listed() {
             });
         }
 
-        // Batch-insert selected Tier-1 items into `SHARED` under ONE lock.
+        // Batch-insert selected Tier-1 items (and any manifest siblings under
+        // `XIAOHU_WARM_SIBLINGS`) into `SHARED` under ONE lock.
         let mut queued = 0u64;
         let mut variants = 0u64;
-        let selected: Vec<Arc<Pending>> = {
+        let (selected, selected_sibling_arcs): (Vec<Arc<Pending>>, Vec<Arc<Pending>>) = {
             let mut map_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            let map = map_guard.get_or_insert_with(|| HashMap::with_capacity(raw_selected.len()));
+            let map = map_guard.get_or_insert_with(|| {
+                HashMap::with_capacity(raw_selected.len() + raw_siblings.len())
+            });
             let mut deduped = Vec::with_capacity(raw_selected.len());
-            let mut seen = HashSet::with_capacity(raw_selected.len());
+            let mut seen = HashSet::with_capacity(raw_selected.len() + raw_siblings.len());
             for (p, is_variant) in raw_selected {
                 let arc = map.entry(p.key.clone()).or_insert(p).clone();
                 if seen.insert(arc.key.clone()) {
@@ -4775,7 +5484,14 @@ fn listed() {
                     deduped.push(arc);
                 }
             }
-            deduped
+            let mut sib_deduped = Vec::with_capacity(raw_siblings.len());
+            for p in raw_siblings {
+                let arc = map.entry(p.key.clone()).or_insert(p).clone();
+                if seen.insert(arc.key.clone()) {
+                    sib_deduped.push(arc);
+                }
+            }
+            (deduped, sib_deduped)
         };
 
         // Group & order Tier-1 pipelines (compute first, descending container
@@ -4806,6 +5522,40 @@ fn listed() {
                     newly_queued += 1;
                 }
             }
+            let sibling_caps = active_sibling_caps();
+            for p in &selected_sibling_arcs {
+                if p.is_resolved()
+                    || super::skipped_shader(&p.shaders).is_some()
+                    || p.shaders.is_empty()
+                {
+                    continue;
+                }
+                if SIBLING_MARKED_TOTAL
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < sibling_caps.total).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    SIBLING_SKIPPED_CAP.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                if p.sibling
+                    .compare_exchange(
+                        SIBLING_NONE,
+                        SIBLING_MARKED,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+                {
+                    SIBLING_MARKED_TOTAL.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(true) = queue.push(p, SIBLING_QUEUED) {
+                    newly_queued += 1;
+                    SIBLING_MANIFEST_QUEUED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if newly_queued > 0 {
                 let now_waiting = WAITING.fetch_add(newly_queued, Ordering::Relaxed) + newly_queued;
                 PEAK.fetch_max(now_waiting, Ordering::Relaxed);
@@ -4831,6 +5581,21 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        if count_drawn {
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
+            tracing::info!(
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+            );
+        }
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
         let preload = preload_env_enabled();
@@ -5043,7 +5808,8 @@ pub fn wait_until_all_made() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (XIAOHU_KEEP_WORLD_LOAD / XIAOHU_PIPELINE_AHEAD): the world's load is over"
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (XIAOHU_KEEP_LOAD_PIPELINES=1 / XIAOHU_PIPELINE_AHEAD=1)"
         );
     }
 }
@@ -5610,11 +6376,14 @@ fn waiting_for(p: &Pending) {
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
+/// Speculative sibling state variant queued strictly behind normal work
+/// (`XIAOHU_WARM_SIBLINGS`). Never popped while a draw-waiting pipeline is active.
+const SIBLING_QUEUED: u8 = 1;
 /// Listed, or created by the title, and asked for by nothing yet.
-const QUEUED: u8 = 1;
+const QUEUED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -5623,6 +6392,7 @@ const MAKING: u8 = 3;
 const GRAPHICS_SCAN: usize = 256;
 
 struct Queue {
+    sibling_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     compute_queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
@@ -5637,6 +6407,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            sibling_queued: VecDeque::new(),
             queued: VecDeque::new(),
             compute_queued: VecDeque::new(),
             requested: VecDeque::new(),
@@ -5653,7 +6424,8 @@ impl Queue {
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Compute pipelines enter a dedicated compute-first lane ahead of
     /// background graphics pipelines so slow compute compiles start immediately
-    /// while all workers are free.
+    /// while all workers are free. Speculative siblings enter `sibling_queued`,
+    /// strictly behind every normal and requested lane.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
@@ -5663,6 +6435,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Release);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == SIBLING_QUEUED {
+            self.sibling_queued.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
@@ -5701,11 +6475,49 @@ impl Queue {
         Some(p)
     }
 
+    fn has_live_siblings(&mut self) -> bool {
+        while self
+            .sibling_queued
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != SIBLING_QUEUED)
+        {
+            self.sibling_queued.pop_front();
+        }
+        !self.sibling_queued.is_empty()
+    }
+
+    fn pop_sibling(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        if !self.has_live_siblings() {
+            return None;
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.sibling_queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == SIBLING_QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        let p = self.sibling_queued.remove(at)?;
+        self.record_compiling(worker, &p);
+        p.queue_state.store(MAKING, Ordering::Release);
+        Some(p)
+    }
+
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         if let Some(p) = self.pop_requested(worker) {
             return Some((p, true));
         }
-        self.pop_queued(worker).map(|p| (p, false))
+        self.pop_queued(worker)
+            .or_else(|| self.pop_sibling(worker))
+            .map(|p| (p, false))
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -5806,7 +6618,7 @@ fn next_urgent(worker: usize) -> (Arc<Pending>, bool) {
             return (p, true);
         }
         if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
-            && let Some(p) = queue.pop_queued(worker)
+            && let Some(p) = queue.pop_queued(worker).or_else(|| queue.pop_sibling(worker))
         {
             return (p, false);
         }
@@ -5814,9 +6626,23 @@ fn next_urgent(worker: usize) -> (Arc<Pending>, bool) {
     }
 }
 
+/// Pure predicate deciding whether a background worker may pop a speculative
+/// sibling pipeline now: allowed during startup/phase barrier (`hold_or_phases`),
+/// or in play ONLY when no draw-waiting work (`requested`, urgent worker, or
+/// blocked title waiter) is active.
+fn may_pop_sibling(
+    hold_or_phases: bool,
+    requested_non_empty: bool,
+    urgent_busy: u64,
+    done_waiters: u64,
+) -> bool {
+    hold_or_phases || (!requested_non_empty && urgent_busy == 0 && done_waiters == 0)
+}
+
 fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
         if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Relaxed)) {
             queue.done(index);
             return None;
@@ -5824,17 +6650,38 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
         // NORMAL-priority urgent workers (2-4 threads) so 12-24 background
         // workers do not convoy on D3D12/driver PSO creation locks.
-        let use_urgent_only = URGENT_WORKERS.load(Ordering::Relaxed) > 0
-            && !HOLD.load(Ordering::Relaxed)
-            && !AT_PHASES.load(Ordering::Relaxed);
+        let use_urgent_only = URGENT_WORKERS.load(Ordering::Relaxed) > 0 && !hold_or_phases;
         let popped = if use_urgent_only {
             queue.pop_queued(index).map(|p| (p, false))
         } else {
-            queue.pop(index)
+            queue
+                .pop_requested(index)
+                .map(|p| (p, true))
+                .or_else(|| queue.pop_queued(index).map(|p| (p, false)))
         };
         if let Some((p, is_requested)) = popped {
             p.maker.store(worker_id(index), Ordering::SeqCst);
             return Some((p, is_requested));
+        }
+        if queue.has_live_siblings() {
+            if may_pop_sibling(
+                hold_or_phases,
+                !queue.requested.is_empty(),
+                URGENT_BUSY.load(Ordering::Relaxed),
+                DONE_WAITERS.load(Ordering::Relaxed),
+            ) {
+                if let Some(p) = queue.pop_sibling(index) {
+                    p.maker.store(worker_id(index), Ordering::SeqCst);
+                    return Some((p, false));
+                }
+            } else {
+                SIBLING_YIELDED.fetch_add(1, Ordering::Relaxed);
+                let (g, _) = AVAILABLE
+                    .wait_timeout(queue, Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner());
+                queue = g;
+                continue;
+            }
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -5857,16 +6704,34 @@ fn ram_worker_cap(total_phys: Option<u64>) -> usize {
     }
 }
 
+const WORKER_ENV_VARS: [&str; 6] = [
+    "XIAOHU_PIPELINE_WORKERS",
+    "VICTORY_PIPELINE_WORKERS",
+    "XIAOHU_PRELOAD_THREADS",
+    "VICTORY_PRELOAD_THREADS",
+    "XIAOHU_PRELOAD_CPU",
+    "VICTORY_PRELOAD_CPU",
+];
+
+/// Returns the first non-blank (trimmed) environment value from `vars`,
+/// skipping unset, empty, or whitespace-only entries so blank overrides do not
+/// block fallback aliases or settings.
+fn first_non_blank_env(vars: &[&str], mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    for var in vars {
+        if let Some(val) = get(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The asked-for worker count's text: the worker variables', else the
 /// settings file's `preload_threads` ([`resolve_worker_value`]).
 fn worker_env_val() -> Option<String> {
-    let env = std::env::var("VICTORY_PIPELINE_WORKERS")
-        .or_else(|_| std::env::var("XIAOHU_PIPELINE_WORKERS"))
-        .or_else(|_| std::env::var("VICTORY_PRELOAD_THREADS"))
-        .or_else(|_| std::env::var("VICTORY_PRELOAD_CPU"))
-        .or_else(|_| std::env::var("XIAOHU_PRELOAD_THREADS"))
-        .or_else(|_| std::env::var("XIAOHU_PRELOAD_CPU"))
-        .ok();
+    let env = first_non_blank_env(&WORKER_ENV_VARS, |var| std::env::var(var).ok());
     resolve_worker_value(env, configured_preload_threads())
 }
 
@@ -5891,21 +6756,23 @@ fn resolve_worker_value(env: Option<String>, setting: Option<&str>) -> Option<St
 }
 
 fn worker_count_forced() -> bool {
-    std::env::var("VICTORY_PIPELINE_WORKERS_FORCE")
-        .or_else(|_| std::env::var("XIAOHU_PIPELINE_WORKERS_FORCE"))
-        .ok()
-        .is_some_and(|v| v.trim() == "1")
+    first_non_blank_env(
+        &["XIAOHU_PIPELINE_WORKERS_FORCE", "VICTORY_PIPELINE_WORKERS_FORCE"],
+        |var| std::env::var(var).ok(),
+    )
+    .is_some_and(|v| v == "1")
 }
 
 /// Opt-in override allowing concurrent PSO compilation on Intel adapters
-/// (`VICTORY_INTEL_PARALLEL_PSO=1` / `XIAOHU_INTEL_PARALLEL_PSO=1`, or
-/// `VICTORY_PIPELINE_WORKERS_FORCE=1`).
+/// (`XIAOHU_INTEL_PARALLEL_PSO=1` / `VICTORY_INTEL_PARALLEL_PSO=1`, or
+/// `XIAOHU_PIPELINE_WORKERS_FORCE=1`).
 fn intel_parallel_pso_override() -> bool {
     worker_count_forced()
-        || std::env::var("VICTORY_INTEL_PARALLEL_PSO")
-            .or_else(|_| std::env::var("XIAOHU_INTEL_PARALLEL_PSO"))
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        || first_non_blank_env(
+            &["XIAOHU_INTEL_PARALLEL_PSO", "VICTORY_INTEL_PARALLEL_PSO"],
+            |var| std::env::var(var).ok(),
+        )
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
 /// True once [`workers`] has serialized live PSO compilation to a single worker
@@ -6143,8 +7010,8 @@ fn hold_priority_normal() -> bool {
 }
 
 fn explicit_worker_priority() -> Option<i32> {
-    std::env::var("VICTORY_PIPELINE_PRIORITY")
-        .or_else(|_| std::env::var("XIAOHU_PIPELINE_PRIORITY"))
+    std::env::var("XIAOHU_PIPELINE_PRIORITY")
+        .or_else(|_| std::env::var("VICTORY_PIPELINE_PRIORITY"))
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
         .map(|p| p.clamp(-2, 2))
@@ -6256,7 +7123,11 @@ fn workers() -> bool {
                             p.make(mask);
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
-                        URGENT_BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if URGENT_BUSY.fetch_sub(1, Ordering::Release) == 1
+                            && crate::perf_flags::warm_siblings()
+                        {
+                            AVAILABLE.notify_all();
+                        }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -6753,8 +7624,8 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_LEAVE_OUT")
-            .or_else(|_| std::env::var("XIAOHU_LEAVE_OUT"))
+        let value = std::env::var("XIAOHU_LEAVE_OUT")
+            .or_else(|_| std::env::var("VICTORY_LEAVE_OUT"))
             .ok();
         let (hashes, invalid) = parse_leave_out(value.as_deref());
         if !invalid.is_empty() {
@@ -8882,6 +9753,35 @@ mod tests {
     }
 
     #[test]
+    fn since_report_gives_the_in_play_split_of_its_stretch_only() {
+        use super::super::blobs::InPlay;
+        let reading = |blob: (u64, u64), compiled: (u64, u64)| {
+            // As `in_play_counts` gives them: whole microseconds / 1000.
+            let one = |(n, us): (u64, u64)| InPlay { n, total_ms: us as f64 / 1e3, longest_ms: 0.0 };
+            InPlaySplit::of((one(blob), one(compiled)))
+        };
+        let start = InPlaySplit::default();
+        // First stretch: 3 from their blob in 4,501 us, 2 compiled in 1.25 s.
+        let first = reading((3, 4_501), (2, 1_250_003));
+        assert_eq!(
+            first.since(start),
+            InPlaySplit { from_blob: 3, from_blob_us: 4_501, compiled: 2, compiled_us: 1_250_003 }
+        );
+        // Second stretch: one more of each; only those are its own.
+        let second = reading((4, 5_000), (3, 1_900_003));
+        assert_eq!(
+            second.since(first),
+            InPlaySplit { from_blob: 1, from_blob_us: 499, compiled: 1, compiled_us: 650_000 }
+        );
+        // A stretch with none is all zero, and an older reading never wraps.
+        assert_eq!(second.since(second), InPlaySplit::default());
+        assert_eq!(first.since(second), InPlaySplit::default());
+        // Microseconds survive the millisecond reading exactly, past an hour.
+        let long = reading((0, 0), (1, 3_600_000_001));
+        assert_eq!(long.compiled_us, 3_600_000_001);
+    }
+
+    #[test]
     fn warm_kind_separates_reuse_from_a_cold_rebuild() {
         // Nothing compiled and nothing loaded: either a cold rebuild with
         // nothing done yet, or a fully warm-map start.
@@ -8958,11 +9858,121 @@ mod tests {
     }
 
     #[test]
+    fn blank_worker_env_vars_fall_through_to_later_vars_and_settings() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            first_non_blank_env(&WORKER_ENV_VARS, |name| {
+                pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+            })
+        };
+
+        // Blank or whitespace earlier var falls through to later worker var, trimmed.
+        assert_eq!(
+            lookup(&[
+                ("VICTORY_PIPELINE_WORKERS", ""),
+                ("XIAOHU_PIPELINE_WORKERS", "   \t"),
+                ("XIAOHU_PRELOAD_THREADS", " 4 "),
+            ]),
+            Some("4".to_owned())
+        );
+        // All blank yields None so settings.ini (or default/AMD cap) applies cleanly.
+        let all_blank = lookup(&[
+            ("VICTORY_PIPELINE_WORKERS", "  "),
+            ("XIAOHU_PRELOAD_THREADS", ""),
+        ]);
+        assert_eq!(all_blank, None);
+        assert_eq!(resolve_worker_value(all_blank.clone(), Some("low")), Some("low".to_owned()));
+        assert_eq!(resolve_worker_value(all_blank, None), None);
+        // Correctly-set earlier var still wins over later vars.
+        assert_eq!(
+            lookup(&[
+                ("VICTORY_PIPELINE_WORKERS", " low "),
+                ("XIAOHU_PRELOAD_THREADS", "8"),
+            ]),
+            Some("low".to_owned())
+        );
+        // XIAOHU_* wins over VICTORY_* within each worker-count variable pair.
+        assert_eq!(
+            lookup(&[
+                ("VICTORY_PIPELINE_WORKERS", "low"),
+                ("XIAOHU_PIPELINE_WORKERS", "high"),
+            ]),
+            Some("high".to_owned())
+        );
+        assert_eq!(
+            lookup(&[
+                ("VICTORY_PRELOAD_THREADS", "2"),
+                ("XIAOHU_PRELOAD_THREADS", "6"),
+            ]),
+            Some("6".to_owned())
+        );
+        // Non-blank invalid value stays intact (same precedence as before).
+        assert_eq!(
+            resolve_worker_value(
+                lookup(&[("VICTORY_PIPELINE_WORKERS", "garbage")]),
+                Some("low"),
+            ),
+            Some("low".to_owned())
+        );
+    }
+
+    #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        for cap in [256, 512, 1024] {
+            let last = u64::try_from(cap).unwrap() - 1;
+            assert!(world_load_may_mark(0, cap, false), "cap {cap}");
+            assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
+            assert!(!world_load_may_mark(last + 1, cap, false), "cap {cap}: past it");
+            assert!(!world_load_may_mark(0, cap, true), "cap {cap}: commit low");
+        }
+        // A larger cap admits what a smaller one refuses.
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(world_load_may_mark(256, 512, false));
+    }
+
+    #[test]
+    fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn world_load_cap_scales_with_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_load_cap(None), 256, "unread: the floor");
+        assert_eq!(world_load_cap(Some(0)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
     }
 
     #[test]
@@ -9019,14 +10029,37 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
+    fn keep_load_pipelines_is_off_by_default_and_honors_switch_precedence() {
         assert!(!parse_keep_world_load(None));
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
+        for on in ["on", "true", "yes", "ON"] {
+            assert!(parse_keep_world_load(Some(on)), "{on}");
+        }
         assert!(!parse_keep_world_load(Some("")));
         assert!(!parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
+        for off in ["0", " 0 ", "off", "false", "no"] {
+            assert!(!parse_keep_world_load(Some(off)), "{off}");
+        }
+
+        // Default off when nothing is set.
+        assert!(!keep_world_load_env(|_| None));
+        // Primary switch and alias turn it on.
+        assert!(keep_world_load_env(|n| (n == "XIAOHU_KEEP_LOAD_PIPELINES").then(|| "1".into())));
+        assert!(keep_world_load_env(|n| (n == "VICTORY_KEEP_LOAD_PIPELINES").then(|| "1".into())));
+        // Legacy switch and alias still work when primary is unset or blank.
+        assert!(keep_world_load_env(|n| match n {
+            "XIAOHU_KEEP_LOAD_PIPELINES" => Some(" ".into()),
+            "XIAOHU_KEEP_WORLD_LOAD" => Some("1".into()),
+            _ => None,
+        }));
+        assert!(keep_world_load_env(|n| (n == "VICTORY_KEEP_WORLD_LOAD").then(|| "1".into())));
+        // Explicit off on primary overrides legacy on.
+        assert!(!keep_world_load_env(|n| match n {
+            "XIAOHU_KEEP_LOAD_PIPELINES" => Some("0".into()),
+            "XIAOHU_KEEP_WORLD_LOAD" => Some("1".into()),
+            _ => None,
+        }));
     }
 
     #[test]
@@ -9759,6 +10792,7 @@ mod tests {
             tess_domain_mesh: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            lean: [OnceLock::new(), OnceLock::new()],
             quad_mask_ps_fallback: OnceLock::new(),
         });
         let bake_pso = Pending::new(vec![vs, bake_ps], Some(Arc::new(GraphicsState::default())));
@@ -11304,5 +12338,217 @@ mod lru_tests {
         assert_eq!(described.key(first.iter().copied()), first_plain);
         assert_eq!(described.key(second.iter().copied()), second_plain);
         assert_eq!(described.key(first.iter().copied()), first_plain);
+    }
+
+    #[test]
+    fn warm_siblings_caps_and_commit_guard_scale_safely() {
+        let normal = resolve_sibling_caps(false, 0);
+        assert_eq!(normal.total, SIBLING_TOTAL_MAX);
+        assert_eq!(normal.manifest, SIBLING_MANIFEST_MAX);
+        assert_eq!(normal.per_family, SIBLING_PER_FAMILY_MAX);
+        assert!(normal.manifest < normal.total);
+
+        let low = resolve_sibling_caps(true, 0);
+        assert_eq!(low.total, SIBLING_TOTAL_MAX_LOW_RAM);
+        assert_eq!(low.manifest, SIBLING_MANIFEST_MAX_LOW_RAM);
+        assert_eq!(low.per_family, SIBLING_PER_FAMILY_MAX_LOW_RAM);
+
+        let lru = resolve_sibling_caps(false, 400);
+        assert_eq!(lru.total, 100);
+        assert_eq!(lru.manifest, 100);
+
+        assert_eq!(sibling_may_mark(0, 10, false), Ok(()));
+        assert_eq!(sibling_may_mark(9, 10, false), Ok(()));
+        assert_eq!(sibling_may_mark(10, 10, false), Err(false));
+        assert_eq!(sibling_may_mark(0, 10, true), Err(true));
+    }
+
+    #[test]
+    fn warm_siblings_yields_to_draw_waiting_work_in_play() {
+        // Startup hold / render-phase barrier allows draining siblings so WAITING reaches 0.
+        assert!(may_pop_sibling(true, true, 2, 1));
+        // In play: allowed only when nothing is requested, no urgent worker is busy, and no title thread waits.
+        assert!(may_pop_sibling(false, false, 0, 0));
+        assert!(!may_pop_sibling(false, true, 0, 0));
+        assert!(!may_pop_sibling(false, false, 1, 0));
+        assert!(!may_pop_sibling(false, false, 0, 1));
+    }
+
+    #[test]
+    fn queue_orders_sibling_lane_strictly_behind_requested_compute_and_graphics() {
+        use super::super::shader;
+        let vs = shader("vertex", b"sib-q-vs");
+        let ps = shader("pixel", b"sib-q-ps");
+        let cs = shader("compute", b"sib-q-cs");
+
+        let sib1 = Arc::new(Pending::new_described(vec![vs.clone(), ps.clone()], None, "sib-1"));
+        let sib2 = Arc::new(Pending::new_described(vec![vs.clone(), ps.clone()], None, "sib-2"));
+        let gfx = Arc::new(Pending::new_described(vec![vs.clone(), ps.clone()], None, "gfx-1"));
+        let comp = Arc::new(Pending::new_described(vec![cs], None, "comp-1"));
+        let req = Arc::new(Pending::new_described(vec![vs, ps], None, "req-1"));
+
+        let mut q = Queue::new();
+        assert_eq!(q.push(&sib1, SIBLING_QUEUED), Some(true));
+        assert_eq!(q.push(&sib2, SIBLING_QUEUED), Some(true));
+        assert_eq!(q.push(&gfx, QUEUED), Some(true));
+        assert_eq!(q.push(&comp, QUEUED), Some(true));
+        assert_eq!(q.push(&req, REQUESTED), Some(true));
+        // Promoting a queued sibling to REQUESTED moves it to the urgent lane without double-counting.
+        assert_eq!(q.push(&sib2, REQUESTED), Some(false));
+
+        let (p0, r0) = q.pop(0).expect("first requested");
+        assert!(r0 && Arc::ptr_eq(&p0, &req));
+        let (p1, r1) = q.pop(0).expect("promoted sibling requested");
+        assert!(r1 && Arc::ptr_eq(&p1, &sib2));
+        let (p2, r2) = q.pop(0).expect("compute ahead of graphics");
+        assert!(!r2 && Arc::ptr_eq(&p2, &comp));
+        let (p3, r3) = q.pop(0).expect("normal graphics ahead of sibling");
+        assert!(!r3 && Arc::ptr_eq(&p3, &gfx));
+        let (p4, r4) = q.pop(0).expect("remaining sibling last");
+        assert!(!r4 && Arc::ptr_eq(&p4, &sib1));
+        assert!(q.pop(0).is_none());
+    }
+
+    #[test]
+    fn sibling_family_key_matches_render_state_variants_only() {
+        use super::super::shader;
+        use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let vs = shader("vertex", b"fam-vs");
+        let ps = shader("pixel", b"fam-ps");
+        let ps_other = shader("pixel", b"fam-ps-other");
+        let cs = shader("compute", b"fam-cs");
+
+        let g1 = Arc::new(GraphicsState::default());
+        let mut g2_raw = GraphicsState::default();
+        g2_raw.targets.NumRenderTargets = 1;
+        g2_raw.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let g2 = Arc::new(g2_raw);
+
+        let mut g_line_raw = GraphicsState::default();
+        g_line_raw.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        let g_line = Arc::new(g_line_raw);
+
+        let p1 = Arc::new(Pending::new(vec![vs.clone(), ps.clone()], Some(g1.clone())));
+        let p2 = Arc::new(Pending::new(vec![ps.clone(), vs.clone()], Some(g2)));
+        let p_line = Arc::new(Pending::new(vec![vs.clone(), ps.clone()], Some(g_line)));
+        let p_other_ps = Arc::new(Pending::new(vec![vs, ps_other], Some(g1)));
+        let p_comp = Arc::new(Pending::new(vec![cs], None));
+        let p_quad = Arc::new(Pending::quad_of(&p1));
+
+        let f1 = SiblingFamilyKey::from_pending(&p1).expect("graphics family");
+        let f2 = SiblingFamilyKey::from_pending(&p2).expect("sibling RT variant");
+        let f_line = SiblingFamilyKey::from_pending(&p_line).expect("line topology");
+        let f_other = SiblingFamilyKey::from_pending(&p_other_ps).expect("other ps");
+
+        assert_eq!(f1, f2, "different render-target format shares sibling family");
+        assert_ne!(f1, f_line, "different topology does not share sibling family");
+        assert_ne!(f1, f_other, "different pixel shader does not share sibling family");
+        assert!(SiblingFamilyKey::from_pending(&p_comp).is_none());
+        assert!(SiblingFamilyKey::from_pending(&p_quad).is_none());
+    }
+
+    #[test]
+    fn select_manifest_siblings_enforces_drawn_filter_caps_and_commit_guard() {
+        let fam_drawn = SiblingFamilyKey {
+            stages: vec![("pixel", 2), ("vertex", 1)],
+            invariant: (3, 1, 0, 0),
+        };
+        let fam_unseen = SiblingFamilyKey {
+            stages: vec![("pixel", 99), ("vertex", 1)],
+            invariant: (3, 1, 0, 0),
+        };
+        let drawn_families: HashSet<SiblingFamilyKey> = [fam_drawn.clone()].into_iter().collect();
+        let already: HashSet<String> = ["already-tier1".to_string()].into_iter().collect();
+
+        let make_cand = |key: &str, fam: &SiblingFamilyKey| ManifestSiblingCandidate {
+            body_start: 0,
+            body_end: 1,
+            key: key.to_string(),
+            family: fam.clone(),
+        };
+        let cands = vec![
+            make_cand("already-tier1", &fam_drawn),
+            make_cand("unseen-1", &fam_unseen),
+            make_cand("sib-a", &fam_drawn),
+            make_cand("sib-a", &fam_drawn), // duplicate key
+            make_cand("sib-b", &fam_drawn),
+            make_cand("sib-c", &fam_drawn), // over per-family cap of 2
+        ];
+        let caps = SiblingCaps {
+            total: 4,
+            manifest: 3,
+            per_family: 2,
+        };
+
+        let (picked, per_fam, skipped_cap, skipped_mem) =
+            select_manifest_siblings(cands, &drawn_families, &already, caps, false);
+        assert_eq!(
+            picked.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
+            vec!["sib-a", "sib-b"]
+        );
+        assert_eq!(per_fam.get(&fam_drawn), Some(&2));
+        assert_eq!(skipped_cap, 1);
+        assert_eq!(skipped_mem, 0);
+
+        // Commit guard pauses all manifest sibling selection cleanly.
+        let cands2 = vec![make_cand("sib-x", &fam_drawn), make_cand("sib-y", &fam_drawn)];
+        let (picked2, _, skipped_cap2, skipped_mem2) =
+            select_manifest_siblings(cands2, &drawn_families, &already, caps, true);
+        assert!(picked2.is_empty());
+        assert_eq!(skipped_cap2, 0);
+        assert_eq!(skipped_mem2, 2);
+    }
+
+    #[test]
+    fn sibling_index_collects_bounded_unresolved_in_play_siblings() {
+        use super::super::shader;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let vs = shader("vertex", b"idx-vs");
+        let ps = shader("pixel", b"idx-ps");
+
+        let make_rt = |fmt| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = fmt;
+            Arc::new(Pending::new(vec![vs.clone(), ps.clone()], Some(Arc::new(g))))
+        };
+        let p0 = Arc::new(Pending::new(
+            vec![vs.clone(), ps.clone()],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        let p1 = make_rt(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let p2 = make_rt(DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let p3 = Arc::new(Pending::new_described(
+            vec![vs.clone(), ps.clone()],
+            Some(Arc::new(GraphicsState::default())),
+            "idx-extra-3",
+        ));
+
+        let fam = SiblingFamilyKey::from_pending(&p0).expect("family");
+        let mut idx = SiblingIndex::default();
+        assert!(!idx.register(fam.clone(), &p0));
+        assert!(!idx.register(fam.clone(), &p1));
+        assert!(!idx.register(fam.clone(), &p2));
+        assert!(!idx.register(fam.clone(), &p3));
+
+        // Mark p2 already queued so it is skipped.
+        p2.queue_state.store(QUEUED, Ordering::Relaxed);
+
+        // Triggering from p0 with per_family_cap=1 collects p1 and skips p3 by cap.
+        let (cands, skipped) = idx.collect_candidates(&fam, &p0, false, 1);
+        assert_eq!(cands.len(), 1);
+        assert!(Arc::ptr_eq(&cands[0], &p1));
+        assert_eq!(skipped, 1);
+        idx.note_warmed(&fam, 1);
+
+        // Once per_family_cap is reached, another trigger collects nothing.
+        let (cands2, skipped2) = idx.collect_candidates(&fam, &p0, false, 1);
+        assert!(cands2.is_empty());
+        assert_eq!(skipped2, 2); // p1 (still unqueued in unit test) + p3
     }
 }

@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`out`]: console lines that do not panic when they cannot be written.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 
 pub mod config;
 pub mod host_call;
@@ -22,6 +23,7 @@ pub mod switch;
 pub mod test_home;
 pub mod threads;
 pub mod version;
+pub mod upscale;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

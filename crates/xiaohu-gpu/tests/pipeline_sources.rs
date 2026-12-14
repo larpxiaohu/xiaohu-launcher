@@ -17,6 +17,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
+    ("cache_space", "cache drive free-space reserve: pauses cache writes, never changes a pipeline or a blob's name"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),
     ("cardmem", "VRAM budget and memory pool reporting"),
     ("cardzones", "VRAM heap allocation zone counters and logging"),
@@ -67,7 +68,10 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("queues", "host command queue indices and helpers"),
     ("reflect_fast", "runtime reflection cache helpers"),
     ("regions", "memory region alias tracking"),
+    ("replay", "opt-in one-frame compute replay capture and offline replay runner; never changes PSO descriptors, root signatures, or pipeline blob naming"),
     ("residency", "MakeResident / Evict paging manager"),
+    ("resident_words", "opt-in interning of descriptor-table words in upload memory: where a table's words live, never a pipeline or a blob's name"),
+    ("rt_flags", "ray-tracing acceleration structure build flags and their once-per-set log: no pipeline description"),
     ("safecopy", "diagnostics-only safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
@@ -84,6 +88,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("texture", "texture resource creation and view formatting helpers"),
     ("vmcalls", "console VM/guest ABI helper wrappers"),
     ("watch", "diagnostics-only resource watchpoints"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -598,6 +603,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_intel", "host_is_intel"),
         ("set_host_on_wine", "host_on_wine"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_emulate_barycentrics", "barycentrics_emulated"),
     ]);
     let blobs_text = std::fs::read_to_string(src.join("pipeline/blobs.rs")).unwrap();
     let blobs_code = strip_comments_and_strings(&blobs_text);

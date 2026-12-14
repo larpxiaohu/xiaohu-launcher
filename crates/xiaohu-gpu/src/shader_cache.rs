@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use xiaohu_pipeline::{Cache, CacheKey};
-use xiaohu_shader::emit::{HostShader, StaticSampler, UserData};
+use xiaohu_shader::emit::{HostShader, PromotedCbv, PromotedSrv, StaticSampler, UserData};
 use xiaohu_shader::resource::RootIndexedView;
 use xiaohu_shader::{HwStage, RootType};
 
@@ -66,7 +66,11 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
                 .name(format!("xiaohu-shader-cache-{shard}"))
                 .spawn(move || {
                     for job in rx {
-                        if let Err(e) = job.cache.write_bytes(&job.key, &job.bytes) {
+                        if crate::cache_space::allow_write(
+                            job.cache.root(),
+                            job.bytes.len() as u64,
+                        ) && let Err(e) = job.cache.write_bytes(&job.key, &job.bytes)
+                        {
                             tracing::debug!(error = %e, "shader cache: background write failed");
                         }
                         PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
@@ -84,6 +88,9 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
 }
 
 fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
+    if !crate::cache_space::allow_enqueue(cache.root()) {
+        return;
+    }
     let hex_first = key.to_hex().as_bytes().first().copied().unwrap_or(0) as usize;
     let shard = hex_first % SHADER_WRITER_SHARDS;
     if let Some(sender) = &shader_writers()[shard] {
@@ -101,7 +108,9 @@ fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
             return;
         }
         PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
-    } else if let Err(e) = cache.write_bytes(&key, &bytes) {
+    } else if crate::cache_space::allow_write(cache.root(), bytes.len() as u64)
+        && let Err(e) = cache.write_bytes(&key, &bytes)
+    {
         tracing::debug!(error = %e, "shader cache: direct write failed");
     }
 }
@@ -138,7 +147,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// Explicit encoding-format version tag hashed into [`build`] instead of
 /// `include_str!("shader_cache.rs")` so I/O-only edits to this file never
 /// invalidate every cached shader translation on disk.
-const SHADER_CACHE_FORMAT_TAG: &[u8] = b"xiaohu-vsh1-format-v2";
+const SHADER_CACHE_FORMAT_TAG: &[u8] = b"xiaohu-vsh1-format-v4";
 const BUILD_KEY_DOMAIN: &[u8] = b"xiaohu-shader-cache-build-v2";
 const SETTINGS_KEY_DOMAIN: &[u8] = b"xiaohu-shader-cache-settings-v1";
 
@@ -190,7 +199,13 @@ struct SettingsKeyInputs<'a> {
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether pixel programs read barycentrics from inputs of ours.
+    barycentrics_emulated: bool,
+    early_depth_recover: bool,
     extra_shader_fixes: bool,
+    sun_tile_pack: bool,
+    direct_bindings: u8,
+    dxil_opt: Option<&'a str>,
     sampler_sec_bias: Option<&'a str>,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
@@ -235,8 +250,16 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_DEFER_DISCARDS",
     "VICTORY_DEFER_DISCARDS",
+    "XIAOHU_DIRECT_BINDINGS",
+    "VICTORY_DIRECT_BINDINGS",
+    "XIAOHU_DXIL_OPT",
+    "VICTORY_DXIL_OPT",
+    "XIAOHU_EARLY_DEPTH_RECOVER",
+    "VICTORY_EARLY_DEPTH_RECOVER",
     "XIAOHU_EXTRA_SHADER_FIXES",
     "VICTORY_EXTRA_SHADER_FIXES",
+    "XIAOHU_SUN_TILE_PACK",
+    "VICTORY_SUN_TILE_PACK",
     "XIAOHU_HW_RT",
     "XIAOHU_HW_RT_LIFT",
     "XIAOHU_HWRT_MIN_T",
@@ -341,8 +364,24 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
+    // Recorded only when on, so the keys of other hosts stay as they were.
+    if settings.barycentrics_emulated {
+        hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
+    }
+    if settings.early_depth_recover {
+        hash_tagged(hash, b"opt", b"early_depth_recover", &[1]);
+    }
     if settings.extra_shader_fixes {
         hash_tagged(hash, b"opt", b"extra_shader_fixes", &[1]);
+    }
+    if settings.sun_tile_pack {
+        hash_tagged(hash, b"opt", b"sun_tile_pack", &[1]);
+    }
+    if settings.direct_bindings != 0 {
+        hash_tagged(hash, b"opt", b"direct_bindings", &[settings.direct_bindings]);
+    }
+    if let Some(passes) = settings.dxil_opt {
+        hash_tagged(hash, b"opt", b"dxil_opt", passes.as_bytes());
     }
     if let Some(mode) = settings.sampler_sec_bias {
         hash_tagged(hash, b"opt", b"sampler_sec_bias", mode.as_bytes());
@@ -378,6 +417,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         collect_extra_switches(xiaohu_shader::SWITCHES, |name| std::env::var_os(name));
     let quads = xiaohu_shader::emit::amd_no_live_quads_key();
     let table_atomics_scope = xiaohu_shader::emit::table_atomics_scope_key();
+    let dxil_opt = xiaohu_shader::emit::dxil_opt_key();
     let settings = SettingsKeyInputs {
         loop_limit,
         view_heap_limit: xiaohu_shader::emit::view_heap_limit(),
@@ -407,7 +447,12 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         loop_report: xiaohu_shader::emit::loop_report(),
         mesh_edge_flags: xiaohu_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: xiaohu_shader::emit::ps_keep_waterfall_enabled(),
+        barycentrics_emulated: xiaohu_shader::emit::barycentrics_emulated(),
+        early_depth_recover: xiaohu_shader::emit::early_depth_recover(),
         extra_shader_fixes: xiaohu_shader::emit::extra_shader_fixes(),
+        sun_tile_pack: xiaohu_shader::emit::sun_tile_pack(),
+        direct_bindings: xiaohu_shader::emit::startup_direct_bindings().as_u8(),
+        dxil_opt: dxil_opt.as_deref(),
         sampler_sec_bias: crate::sampler::sec_bias_mode().cache_key(),
         extra_switches: &extra_switches,
     };
@@ -458,10 +503,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     // an active replacement translating under `with_hw_rt_lift(false, ...)` never
     // receives or poisons a lifted `HostShader` entry, while default un-overridden
     // keys remain identical to existing cache entries on disk.
-    let id = if xiaohu_shader::emit::hw_rt_lift() {
-        "shader.dxil"
-    } else {
-        "shader-unlifted.dxil"
+    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
+    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean) {
+        (true, false) => "shader.dxil",
+        (false, false) => "shader-unlifted.dxil",
+        (true, true) => "shader-lean.dxil",
+        (false, true) => "shader-unlifted-lean.dxil",
     };
     translation(container, id, translate)
 }
@@ -471,10 +518,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| xiaohu_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    let id = if xiaohu_shader::emit::hw_rt_lift() {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader-quad-mask-unlifted.dxil"
+    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
+    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean) {
+        (true, false) => "shader-quad-mask.dxil",
+        (false, false) => "shader-quad-mask-unlifted.dxil",
+        (true, true) => "shader-quad-mask-lean.dxil",
+        (false, true) => "shader-quad-mask-unlifted-lean.dxil",
     };
     translation(container, id, translate)
 }
@@ -735,6 +784,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for cbv in &s.promoted_cbvs {
+        word(&mut out, u32::from(cbv.reg));
+        word(&mut out, u32::from(cbv.table_slot));
+        word(&mut out, cbv.table_dword);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for srv in &s.promoted_srvs {
+        word(&mut out, u32::from(srv.reg));
+        word(&mut out, u32::from(srv.table_slot));
+        word(&mut out, srv.table_dword);
+        word(&mut out, u32::from(srv.dxil_kind));
+        word(&mut out, u32::from(srv.elem_type));
+        word(&mut out, u32::from(srv.shift_slot));
+    }
     out
 }
 
@@ -820,6 +885,32 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let packed_shifts = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push(PromotedCbv {
+            reg: u8::try_from(r.word()?).ok()?,
+            table_slot: u8::try_from(r.word()?).ok()?,
+            table_dword: r.word()?,
+        });
+    }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push(PromotedSrv {
+            reg: u8::try_from(r.word()?).ok()?,
+            table_slot: u8::try_from(r.word()?).ok()?,
+            table_dword: r.word()?,
+            dxil_kind: u8::try_from(r.word()?).ok()?,
+            elem_type: u8::try_from(r.word()?).ok()?,
+            shift_slot: u8::try_from(r.word()?).ok()?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -835,6 +926,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        packed_shifts,
+        promoted_cbvs,
+        promoted_srvs,
     })
 }
 #[cfg(test)]

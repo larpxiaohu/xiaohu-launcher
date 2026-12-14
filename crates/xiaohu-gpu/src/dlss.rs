@@ -53,13 +53,13 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-/// Reads a `VICTORY_*` environment variable first, falling back to its `XIAOHU_*`
-/// equivalent when unset or empty.
+/// Reads a `XIAOHU_*` environment variable first, falling back to its `VICTORY_*`
+/// alias when unset or empty.
 fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
-    std::env::var(victory)
+    std::env::var(xiaohu)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var(victory).ok().filter(|v| !v.trim().is_empty()))
 }
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -160,11 +160,6 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
-
-/// Both sides of the title's render size are multiples of this: it makes
-/// targets of a half, a quarter and a sixteenth of the size rounding down
-/// and counts the 16-pixel tiles they hold rounding up.
-const GRID: i32 = 16;
 
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
@@ -694,16 +689,26 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// The render size on the path DLSS, FSR or XeSS answers for an output of
+/// `width` x `height`: the scale taken of it ([`xiaohu_core::upscale::lit_scale`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = xiaohu_core::upscale::lit_scale(width, height, asked);
+    let size = xiaohu_core::upscale::scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
 }
 
 /// The title's render scale as the settings set it, for its own temporal
@@ -1870,10 +1875,10 @@ fn discover_model_paths_from(
 
 fn discover_model_paths() -> Vec<PathBuf> {
     let explicit: Vec<PathBuf> = [
-        "VICTORY_DLSS_PATH",
         "XIAOHU_DLSS_PATH",
-        "VICTORY_STREAMLINE_DIR",
+        "VICTORY_DLSS_PATH",
         "XIAOHU_STREAMLINE_DIR",
+        "VICTORY_STREAMLINE_DIR",
     ]
     .into_iter()
     .filter_map(|k| std::env::var(k).ok())
@@ -1956,7 +1961,7 @@ pub fn prepare() -> Result<String, String> {
             .map(|p| Box::leak(wide(&p.to_string_lossy()).into_boxed_slice()).as_ptr())
             .collect(),
     );
-    let log = env_var("VICTORY_DLSS_LOG", "XIAOHU_DLSS_LOG").is_some_and(|v| v.trim() == "1");
+    let log = xiaohu_core::switch::on_either("XIAOHU_DLSS_LOG", "VICTORY_DLSS_LOG");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -2539,8 +2544,8 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// title's grid ([`xiaohu_core::upscale::GRID`]) lies a little to either side
+/// of its mode's ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA

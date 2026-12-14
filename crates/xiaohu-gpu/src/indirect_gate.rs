@@ -164,7 +164,11 @@ pub(crate) fn check_record(words: &mut [u32]) -> Verdict {
 /// all three counts are set to zero.
 pub(crate) fn check_mesh_record(words: &mut [u32; 3]) -> Verdict {
     let [x, y, z] = *words;
-    let groups = u64::from(x) * u64::from(y) * u64::from(z);
+    // Saturating: three counts near `u32::MAX` (the 13 Dec hang's record was all ones) exceed
+    // a `u64` product. An unchecked build wrapped and still answered right, because a count
+    // over the per-dimension limit fails the test below by itself; a build with overflow
+    // checks (the debug test build) panicked here on exactly the record the gate is for.
+    let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
     if x <= MOST_MESH_GROUPS_A_DIM && y <= MOST_MESH_GROUPS_A_DIM && z <= MOST_MESH_GROUPS_A_DIM && groups <= MOST_MESH_GROUPS {
         return Verdict::Sane;
     }
@@ -185,8 +189,13 @@ pub(crate) fn check_records(bytes: &mut [u8], kind: u32, stride: usize, records:
     let mut first = None;
     let n = checked_bytes(kind);
     for i in 0..records {
-        let at = i * stride;
-        let Some(record) = bytes.get_mut(at..at + n) else {
+        // Checked: stop cleanly instead of panicking or relying on slice
+        // wraparound if `i * stride` or `at + n` overflows `usize`.
+        let Some(record) = i
+            .checked_mul(stride)
+            .and_then(|at| at.checked_add(n).map(|end| (at, end)))
+            .and_then(|(at, end)| bytes.get_mut(at..end))
+        else {
             break;
         };
         let word = |k: usize| u32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap());
@@ -516,6 +525,36 @@ mod tests {
         let mut d = bytes(&[indexed(u32::MAX, u32::MAX)]);
         check_records(&mut d, 1, 20, 1);
         assert_eq!(d[8..12], 7u32.to_le_bytes());
+    }
+
+    #[test]
+    fn check_records_stops_on_offset_overflow() {
+        // `stride = usize::MAX - 4`: record 0 is in range, then at `i = 1`
+        // `at + 8` overflows `usize` (panicked in debug before the fix).
+        let mut b = bytes(&[indexed(u32::MAX, u32::MAX)]);
+        let before = b.clone();
+        let (wild, first) = check_records(&mut b, 1, usize::MAX - 4, 3);
+        assert_eq!(wild, 1);
+        assert_eq!(first, Some((0, Verdict::Wild { count: u32::MAX, instances: u32::MAX })));
+        assert_eq!(b[..8], [0; 8]);
+        assert_eq!(b[8..], before[8..]);
+
+        // Mesh record (`n = 12`) with `stride = usize::MAX`: checks record 0
+        // and stops cleanly when `at + 12` overflows at `i = 1`.
+        let mut m = [u32::MAX, u32::MAX, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        let (wild, first) = check_records(&mut m, MESH, usize::MAX, 2);
+        assert_eq!(wild, 1);
+        assert_eq!(first, Some((0, Verdict::WildMesh { x: u32::MAX, y: u32::MAX, z: u32::MAX })));
+        assert_eq!(m, [0; 12]);
+
+        // Large stride where `2 * stride` would overflow `usize`: stops at `i = 1`.
+        let mut s = bytes(&[indexed(36, 2)]);
+        let before = s.clone();
+        assert_eq!(check_records(&mut s, 1, (usize::MAX / 2) + 1, 4), (0, None));
+        assert_eq!(s, before);
     }
 
     fn memory(at: u64, words: &[u32]) -> impl Fn(u64, &mut [u8]) -> bool {

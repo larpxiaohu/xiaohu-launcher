@@ -243,6 +243,7 @@ pub(crate) fn notify_memory_write(at: usize, bytes: usize) {
 }
 
 fn set_event(event: usize) {
+    crate::hitch_waits::note_signalled(event, crate::hitch_waits::WaitSignaller::Fence);
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
@@ -283,6 +284,7 @@ fn address_wait() -> &'static AddressWait {
 }
 
 pub(crate) fn wake_address(addr: *const c_void) {
+    crate::hitch_waits::note_signalled(addr as usize, crate::hitch_waits::WaitSignaller::Fence);
     if let Some(wake) = address_wait().wake {
         // SAFETY: the live address is a key for waking blocked threads.
         unsafe { wake(addr) };
@@ -351,6 +353,12 @@ impl Fence {
         }
         let _trace = crate::slowtrace::Kind::Fence.enter();
         let _hitch = crate::hitch::Kind::FenceWait.enter();
+        let _wait_hitch = crate::hitch_waits::scope(
+            crate::hitch_waits::WaitKind::FenceEvent,
+            crate::hitch_waits::WaitSignaller::Fence,
+            (&raw const self.value) as usize,
+            0,
+        );
         if settle() {
             return S_OK;
         }
@@ -421,6 +429,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         });
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    crate::hitch_waits::note_signalled(event as usize, crate::hitch_waits::WaitSignaller::Fence);
     if fence.observe(value, "event_request") >= value {
         set_event(event as usize);
         return S_OK;

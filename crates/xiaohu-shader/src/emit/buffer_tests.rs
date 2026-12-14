@@ -463,6 +463,9 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            packed_shifts: l.packed_shifts,
+            promoted_cbvs: l.promoted_cbvs,
+            promoted_srvs: l.promoted_srvs,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -1267,6 +1270,55 @@ pub(super) mod gpu {
                                 bits_match_nan_aware(g1, g0),
                                 "{label_f} {name} mismatch at ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}"
                             );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The console orders -0 below +0 (RDNA2 ISA, `v_max_f32` / `v_min_f32`): the max of
+        /// two zeros is +0 unless both are -0, the min -0 unless both are +0. A reciprocal of
+        /// the max carries that sign into an infinity, so a max that gives -0 where the console
+        /// gives +0 turns +inf into -inf.
+        ///
+        /// Under `bits = 0` (the emulated form), every backend must match the console's exact
+        /// signed bits. Under `bits = 1` (native DXIL `FMax`/`FMin`), DXIL leaves the zero sign
+        /// of two zeros open on any driver, so only the magnitude is guaranteed.
+        #[test]
+        fn fmax_fmin_bit0_signed_zero_and_rcp_match_rdna2_contract() {
+            const P: u32 = 0x0000_0000; // +0.0
+            const N: u32 = 0x8000_0000; // -0.0
+            const PINF: u32 = 0x7F80_0000;
+            const NINF: u32 = 0xFF80_0000;
+            let cases = [[P, P, 0, 0], [P, N, 0, 0], [N, P, 0, 0], [N, N, 0, 0]];
+            // v0 = op(v1, v2); for the reciprocal, v0 = v_rcp_f32(v_max_f32(v1, v2)).
+            let max = [vop2(0x10, 0, 2, vgpr(1))];
+            let min = [vop2(0x0F, 0, 2, vgpr(1))];
+            let rcp_of_max = [vop2(0x10, 0, 2, vgpr(1)), vop1(0x2A, 0, vgpr(0))];
+            // (name, body, the console's result per case, the result's magnitude)
+            let programs: [(&str, &[u32], [u32; 4], u32); 3] = [
+                ("v_max_f32", &max, [P, P, P, N], 0),
+                ("v_min_f32", &min, [P, N, N, N], 0),
+                ("v_rcp_f32(v_max_f32)", &rcp_of_max, [PINF, PINF, PINF, NINF], PINF),
+            ];
+            for bits in [0, 1] {
+                for (name, body, want, magnitude) in programs {
+                    for (label, got) in eval_shader(bits, body, &cases) {
+                        for ((&[a, b, ..], &g), &w) in cases.iter().zip(&got).zip(&want) {
+                            if bits == 1 {
+                                // DXIL leaves the sign of FMax / FMin of two zeros open on any
+                                // driver, so only the magnitude is the contract for the native form.
+                                assert_eq!(
+                                    g & 0x7FFF_FFFF,
+                                    magnitude,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    g, w,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}, console {w:#010x}"
+                                );
+                            }
                         }
                     }
                 }
@@ -4439,5 +4491,460 @@ pub(super) mod gpu {
                 Ok(())
             }).unwrap();
         }
+    }
+
+    #[test]
+    fn table_raw_views_take_the_t253_shift_not_the_packed_bits() {
+        use super::super::direct::{DirectBindings, with_direct_bindings};
+        // Table at s4 (slot 1): entry 0 = raw SRV, entry 1 = raw UAV.
+        // Thread 0 loads dword 0 from the raw SRV and stores it to dword 0 of the raw UAV.
+        const fn s_load_dwordx4_off(dst: u8, base: u8, off_bytes: u32) -> [u32; 2] {
+            [
+                (0x3D << 26) | (0x02 << 18) | ((dst as u32) << 6) | ((base as u32) >> 1),
+                (125 << 25) | (off_bytes & 0x1F_FFFF),
+            ]
+        }
+        const fn buffer_load_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+            [
+                (0x38 << 26) | (0x0C << 18) | (byte_off as u32 & 0xFFF),
+                (0x80 << 24) | (((srsrc as u32 >> 2) & 0x1F) << 16) | ((vdata as u32) << 8),
+            ]
+        }
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0)); // SRV in s[8:11]
+        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // UAV in s[12:15]
+        words.extend_from_slice(&buffer_load_dword(2, 8, 0)); // v2 = srv[0]
+        words.extend_from_slice(&buffer_store_dword(2, 12, 0)); // uav[0] = v2
+        words.push(S_ENDPGM);
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 1,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+
+        let shader = with_direct_bindings(DirectBindings::PhaseA, || {
+            super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit PhaseA")
+        });
+        assert!(shader.packed_shifts);
+        assert!(
+            shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "Phase A tabled raw views must still bind SLOT_SHIFTS (t253): {:?}",
+            shader.root_srvs
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+
+        // Execute on D3D12 (hardware and/or WARP): put a stale shift in bits 28..29 of the
+        // t252 table words and a different real shift in t253, and verify the shader uses t253
+        // for both raw SRV (shifts 0, 4, 8, 12) and raw UAV (shift 8 under stale packed 4).
+        let run_case = |host: &Host, t252_words: &[u32], t253_words: &[u32]| -> Result<[u32; 4], String> {
+            let (root, pso) = host.compute_pipeline(&shader)?;
+            let device = &host.device;
+            // SAFETY: plain D3D12 test dispatch; all resources outlive execution.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+
+                let src = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                src.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                let src_data: [u32; 8] = [
+                    0x1111_0000, 0x2222_0004, 0x3333_0008, 0x4444_000C,
+                    0x5555_0010, 0x6666_0014, 0x7777_0018, 0x8888_001C,
+                ];
+                std::ptr::copy_nonoverlapping(src_data.as_ptr(), p.cast::<u32>(), src_data.len());
+                src.Unmap(0, None);
+
+                let dst = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let zero_init = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                zero_init.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                zero_init.Unmap(0, None);
+                let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                std::ptr::copy_nonoverlapping(t252_words.as_ptr(), p.cast::<u32>(), t252_words.len());
+                lists.Unmap(0, None);
+
+                let shifts = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                shifts.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                std::ptr::copy_nonoverlapping(t253_words.as_ptr(), p.cast::<u32>(), t253_words.len());
+                shifts.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let samplers: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&src, Some(&srv), cpu);
+
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(
+                    &dst,
+                    None,
+                    Some(&uav),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step },
+                );
+
+                list.CopyBufferRegion(&dst, 0, &zero_init, 0, 256);
+                list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        1 if slot == super::super::SLOT_TABLES => {
+                            list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress());
+                        }
+                        1 if slot == super::super::SLOT_SHIFTS => {
+                            list.SetComputeRootShaderResourceView(param, shifts.GetGPUVirtualAddress());
+                        }
+                        _ => return Err(format!("unexpected root view ({slot}, {kind})")),
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                let ud = vec![0u32; dwords];
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the dispatch did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut out = [0u32; 4];
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), 4);
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            // Raw SRV shifts 0, 4, 8, 12 from t253 under a stale packed shift in t252 bits 28..29.
+            for (shift, want) in [
+                (0u32, 0x1111_0000u32),
+                (4, 0x2222_0004),
+                (8, 0x3333_0008),
+                (12, 0x4444_000C),
+            ] {
+                let stale = (shift + 4) % 16;
+                let word = ((stale >> 2) << 28) | 0;
+                let out = run_case(host, &[word, 1], &[shift, 0, 12, 12])?;
+                assert_eq!(out[0], want, "{label}: raw SRV shift={shift} under packed {stale}");
+            }
+            // Raw UAV shift = 8 from t253 under stale packed 4 (writes byte 8 -> out[2]).
+            let out = run_case(host, &[0, (1 << 28) | 1], &[0, 8, 12, 12])?;
+            assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
+            assert_eq!(out[1], 0, "{label}: raw UAV shift=8 must not take stale packed 4");
+            assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn dxil_opt_mul_is_bit_exact_on_zero_denorm_inf_and_nan_across_warp_and_gpu() {
+        let values: [u32; 12] = [
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // +denorm
+            0x8000_0001, // -denorm
+            0x3f80_0000, // +1.0
+            0xbf80_0000, // -1.0
+            0x4040_0000, // +3.0
+            0xc000_0000, // -2.0
+            0x7f80_0000, // +Inf
+            0xff80_0000, // -Inf
+            0x7fc0_0000, // qNaN
+            0x7f80_0001, // sNaN
+        ];
+        let cases: Vec<[u32; 4]> = values
+            .into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [a, b, 0, 0]))
+            .collect();
+
+        // 1) Relaxed case: v_mul_legacy_f32_e64 v0, v1, v2 clamp -> saturate(legacy_mul(v1, v2)).
+        // DXIL_MUL relaxes the guard because saturate maps +0.0, -0.0, and NaN to +0.0.
+        let clamped_body = [
+            0xD400_0000 | (0x107 << 16) | (1 << 15) | 0, // v_mul_legacy_f32_e64 v0, v1, v2 clamp
+            (u32::from(vgpr(2)) << 9) | u32::from(vgpr(1)),
+        ];
+        // 2) Preserved case: v_mul_legacy_f32 v0, v1, v2 stored directly (observable raw bits).
+        // DXIL_MUL MUST keep the guard so 0 * Inf == +0.0 and 0 * NaN == +0.0 stay bit-exact.
+        let raw_body = [
+            (0x07 << 25) | (0 << 17) | (2 << 9) | u32::from(vgpr(1)), // v_mul_legacy_f32 v0, v1, v2
+        ];
+
+        let build_with = |body: &[u32], mask: u32| -> (HostShader, String) {
+            let prev = super::super::TEST_DXIL_OPT.replace(Some(mask));
+            let shader = build_valu_cs(body);
+            let listing = super::super::shader::LISTING.with(|s| s.take());
+            super::super::TEST_DXIL_OPT.set(prev);
+            (shader, listing)
+        };
+
+        let (clamped_off, clamped_off_ir) = build_with(&clamped_body, 0);
+        let (clamped_on, clamped_on_ir) = build_with(&clamped_body, super::super::bitcode::opt::DXIL_MUL);
+        assert!(
+            clamped_on_ir.matches("Select(").count() < clamped_off_ir.matches("Select(").count(),
+            "clamped v_mul_legacy_f32 must relax its select guard under DXIL_MUL:\noff:\n{clamped_off_ir}\non:\n{clamped_on_ir}"
+        );
+
+        let (raw_off, raw_off_ir) = build_with(&raw_body, 0);
+        let (raw_on, raw_on_ir) = build_with(&raw_body, super::super::bitcode::opt::DXIL_MUL);
+        assert_eq!(
+            raw_off_ir.matches("Select(").count(),
+            raw_on_ir.matches("Select(").count(),
+            "raw bit-observed v_mul_legacy_f32 must keep its guard under DXIL_MUL"
+        );
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            let exp_clamped = run(host, &clamped_off, &cases, None)?;
+            let got_clamped = run(host, &clamped_on, &cases, None)?;
+            for ((case, a), b) in cases.iter().zip(&exp_clamped).zip(&got_clamped) {
+                assert_eq!(a, b, "{label} clamped mismatch for a={:#010x} b={:#010x}", case[0], case[1]);
+            }
+            let exp_raw = run(host, &raw_off, &cases, None)?;
+            let got_raw = run(host, &raw_on, &cases, None)?;
+            for ((case, a), b) in cases.iter().zip(&exp_raw).zip(&got_raw) {
+                assert_eq!(a, b, "{label} raw mismatch for a={:#010x} b={:#010x}", case[0], case[1]);
+            }
+            // Spot-check exact console legacy semantics on 0 * Inf and 0 * NaN.
+            let idx_zero_inf = 0 * values.len() + 8;
+            let idx_zero_nan = 0 * values.len() + 10;
+            assert_eq!(got_raw[idx_zero_inf], 0x0000_0000, "{label}: 0 * Inf must stay +0.0");
+            assert_eq!(got_raw[idx_zero_nan], 0x0000_0000, "{label}: 0 * NaN must stay +0.0");
+            assert_eq!(got_clamped[idx_zero_inf], 0x0000_0000, "{label}: saturate(0 * Inf) == +0.0");
+            assert_eq!(got_clamped[idx_zero_nan], 0x0000_0000, "{label}: saturate(0 * NaN) == +0.0");
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn dxil_opt_wave_fast_skip_is_bit_exact_on_warp_and_gpu() {
+        let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0;
+        // Root constants arrive in v1..v4:
+        //   v1 = gate value, v2 = light intensity, v3 = threshold, v4 = fallback.
+        //   cond = (v1 > v3); result = cond ? expensive_cone(v2, v3) : v4
+        let body = [
+            vopc(0x04, u32::from(vgpr(1)), 3),           // v_cmp_gt_f32 vcc, v1, v3
+            vop1(0x2E, 5, u32::from(vgpr(2))),           // v_rsq_f32 v5, v2
+            vop1(0x33, 6, u32::from(vgpr(5))),           // v_sqrt_f32 v6, v5
+            vop1(0x27, 7, u32::from(vgpr(6))),           // v_log_f32 v7, v6
+            vop1(0x25, 8, u32::from(vgpr(7))),           // v_exp_f32 v8, v7
+            vop2(0x08, 9, u32::from(vgpr(8)), 2),        // v_mul_f32 v9, v8, v2
+            vop2(0x03, 10, u32::from(vgpr(9)), 3),       // v_add_f32 v10, v9, v3
+            vop2(0x08, 11, u32::from(vgpr(10)), 5),      // v_mul_f32 v11, v10, v5
+            vop2(0x03, 12, u32::from(vgpr(11)), 6),      // v_add_f32 v12, v11, v6
+            vop2(0x01, 0, u32::from(vgpr(4)), 12),       // v_cndmask_b32 v0, v4, v12 (vcc ? v12 : v4)
+        ];
+
+        let build_with = |mask: u32, is_nvidia: bool| -> (HostShader, String) {
+            let prev_opt = super::super::TEST_DXIL_OPT.replace(Some(mask));
+            let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(is_nvidia));
+            let shader = build_valu_cs(&body);
+            let listing = super::super::shader::LISTING.with(|s| s.take());
+            super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+            super::super::TEST_DXIL_OPT.set(prev_opt);
+            (shader, listing)
+        };
+
+        let (off_shader, off_ir) = build_with(0, true);
+        let (amd_shader, amd_ir) = build_with(super::super::bitcode::opt::DXIL_WAVE, false);
+        let (nv_shader, nv_ir) = build_with(super::super::bitcode::opt::DXIL_WAVE, true);
+
+        // Non-NVIDIA must keep `wave` disabled (byte-identical to off).
+        assert_eq!(off_shader.dxil, amd_shader.dxil, "wave pass must stay NVIDIA-only");
+        assert!(!amd_ir.contains("[Int(113), "));
+        // NVIDIA must wrap the cone in dx.op.waveAnyTrue (113).
+        assert!(!off_ir.contains("[Int(113), "));
+        assert!(
+            nv_ir.contains("[Int(113), "),
+            "NVIDIA wave pass must emit dx.op.waveAnyTrue(113):\n{nv_ir}"
+        );
+
+        let f = |x: f32| x.to_bits();
+        let cases: [[u32; 4]; 8] = [
+            // All-false (takes waveAnyTrue fast-skip path), including NaN/Inf in unused v2:
+            [f(-1.0), 0x7fc0_0000, f(0.0), f(42.0)],
+            [f(0.0), 0x7f80_0000, f(0.0), f(-7.5)],
+            [0x8000_0000, f(0.0), f(0.0), 0xdead_beef],
+            [0x7fc0_0000, f(2.0), f(0.0), f(3.25)],
+            // True cases (enters cone_bb and evaluates cone):
+            [f(1.0), f(4.0), f(0.0), f(42.0)],
+            [f(2.5), f(9.0), f(1.0), f(-1.0)],
+            [0x7f80_0000, f(16.0), f(0.0), f(0.0)],
+            [f(0.25), f(0.5), f(-0.5), f(1.0)],
+        ];
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            let exp = run(host, &off_shader, &cases, None)?;
+            let got = run(host, &nv_shader, &cases, None)?;
+            for ((case, a), b) in cases.iter().zip(&exp).zip(&got) {
+                assert_eq!(a, b, "{label} wave fast-skip mismatch for case={case:08x?}");
+            }
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn dxil_opt_regs_and_all_are_bit_exact_on_warp_and_gpu() {
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        // Build a long single-block chain where `v5 = v1 + 7` is computed early,
+        // 16 independent arithmetic instructions intervene, and `v5` is consumed at the end.
+        let mut body = vec![
+            vop2(0x25, 5, 128 + 7, 1), // v5 = v1 + 7 (early, long span > 12 -> sunk by DXIL_REGS)
+        ];
+        // Chain v6..v21 from v2, v3, v4 so there is a >12-instruction span before v5 is used.
+        body.push(vop2(0x25, 6, u32::from(vgpr(2)), 3));
+        for r in 7..22u8 {
+            body.push(vop2(0x1D, u32::from(r), u32::from(vgpr(r - 1)), 4)); // v_xor_b32 vr, v(r-1), v4
+            body.push(vop2(0x25, u32::from(r), u32::from(vgpr(r)), 2));     // v_add_nc_u32 vr, vr, v2
+        }
+        // Final consumer of both v5 and v21.
+        body.push(vop2(0x25, 0, u32::from(vgpr(21)), 5)); // v0 = v21 + v5
+
+        let build_with = |mask: u32| -> HostShader {
+            let prev_opt = super::super::TEST_DXIL_OPT.replace(Some(mask));
+            let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(true));
+            let shader = build_valu_cs(&body);
+            super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+            super::super::TEST_DXIL_OPT.set(prev_opt);
+            shader
+        };
+
+        let off_shader = build_with(0);
+        let regs_shader = build_with(super::super::bitcode::opt::DXIL_REGS);
+        let all_shader = build_with(super::super::bitcode::opt::DXIL_ALL);
+        assert_ne!(off_shader.dxil, regs_shader.dxil, "regs pass must reorder long-span pure op");
+
+        let cases: [[u32; 4]; 4] = [
+            [0, 1, 2, 3],
+            [0x1234_5678, 0x9abc_def0, 0x0fed_cba9, 0x8765_4321],
+            [u32::MAX, u32::MAX, 1, 0x8000_0000],
+            [42, 17, 99, 13],
+        ];
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            let exp = run(host, &off_shader, &cases, None)?;
+            let got_regs = run(host, &regs_shader, &cases, None)?;
+            let got_all = run(host, &all_shader, &cases, None)?;
+            for ((case, a), b) in cases.iter().zip(&exp).zip(&got_regs) {
+                assert_eq!(a, b, "{label} regs mismatch for case={case:08x?}");
+            }
+            for ((case, a), b) in cases.iter().zip(&exp).zip(&got_all) {
+                assert_eq!(a, b, "{label} all mismatch for case={case:08x?}");
+            }
+            Ok(())
+        }).unwrap();
     }
 }

@@ -236,6 +236,12 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
 
+/// `RootType::Other` code of a user-data dword the host computes when Phase B
+/// direct bindings (`XIAOHU_DIRECT_BINDINGS=b`) promote table raw-buffer SRVs:
+/// packs up to sixteen 2-bit raw-view dword shifts (`shift >> 2`, for 0/4/8/12
+/// bytes), with raw SRV slot `k` in bits `2*k .. 2*k+1`.
+pub const USER_PROMOTED_SHIFTS: u32 = 0x10b;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -379,8 +385,13 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Promoted table CBVs (`b<reg>` in [`super::PROMOTED_SPACE`]), with their handles.
+    pub promoted_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Promoted table SRVs (`t<reg>` in [`super::PROMOTED_SPACE`]):
+    /// `(reg, dxil_kind, elem_type, handle)`.
+    pub promoted_srvs: Vec<(u8, u8, u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
@@ -389,6 +400,8 @@ pub(crate) struct Shader {
     /// Every UAV heap handle is globally coherent on AMD WGP compute programs
     /// that exchange data across `s_barrier` (`amd_coherent_views`).
     pub coherent_views: bool,
+    /// Pixel shader kills pixels via a quad sample mask (`USER_QUAD_MASK`).
+    pub quad_masked: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -474,11 +487,14 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            promoted_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
             coherent_views: false,
+            quad_masked: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -648,6 +664,30 @@ impl Shader {
         h
     }
 
+    /// The handle of promoted table CBV `b<reg>` in [`super::PROMOTED_SPACE`],
+    /// made in the entry block.
+    pub fn promoted_cbv_handle(&mut self, reg: u8) -> V {
+        if let Some(&(_, h)) = self.promoted_cbvs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(super::PROMOTED_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, 65536);
+        self.promoted_cbvs.push((reg, h));
+        h
+    }
+
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
@@ -669,6 +709,39 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of promoted table SRV `t<reg>` in [`super::PROMOTED_SPACE`],
+    /// made in the entry block (`dxil_kind` 1/2/4/6/7/9 for textures with
+    /// `elem_type` 9=F32 or 5=U32, or `11` for raw buffers with `elem_type` 0).
+    pub fn promoted_srv_handle(&mut self, reg: u8, dxil_kind: u8, elem_type: u8) -> V {
+        if let Some(&(_, _, _, h)) = self.promoted_srvs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(super::PROMOTED_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let prop1 = if dxil_kind == 11 {
+            0
+        } else {
+            0x400 | u32::from(elem_type)
+        };
+        let h = self.annotate(block, h, u32::from(dxil_kind), prop1);
+        if dxil_kind == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.promoted_srvs.push((reg, dxil_kind, elem_type, h));
         h
     }
 
@@ -1019,6 +1092,7 @@ impl Shader {
     /// target, no depth or stencil and stores nothing.
     pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
         use super::bitcode::{Bin, Cast, pred};
+        self.quad_masked = true;
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
@@ -1038,12 +1112,43 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// The finished container.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_with_defer_discards(None).0
+    /// Whether this shader is a pixel shader that does not need late depth:
+    /// non-quad-masked, no ROVs, no `SV_Coverage` input, no depth/stencil/coverage
+    /// outputs (`kind 14 | 17 | 18 | 19 | 20`), and no reachable `discard` or
+    /// UAV/memory writes in the lowered module.
+    pub(crate) fn can_recover_early_depth(&self) -> bool {
+        self.pixel
+            && !self.quad_masked
+            && self.threads.is_none()
+            && self.mesh.is_none()
+            && self.geometry.is_none()
+            && !self.ordered_views
+            && self.flags & (flags::ROVS | flags::STENCIL_REF) == 0
+            && !self
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+            && !self.inputs.iter().any(|i| i.kind == 14)
+            && !self.m.has_early_depth_blockers()
     }
 
-    fn finish_with_defer_discards(mut self, defer_override: Option<bool>) -> (Vec<u8>, usize) {
+    /// The finished container.
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_options(None, None).0
+    }
+
+    #[cfg(test)]
+    fn finish_with_defer_discards(self, defer_override: Option<bool>) -> (Vec<u8>, usize) {
+        let (dxil, moved, _, _) = self.finish_with_options(defer_override, None);
+        (dxil, moved)
+    }
+
+    fn finish_with_options(
+        mut self,
+        defer_override: Option<bool>,
+        early_depth_override: Option<bool>,
+    ) -> (Vec<u8>, usize, u64, Option<Vec<u32>>) {
+        let recover_early_depth = early_depth_override.unwrap_or_else(super::early_depth_recover);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1056,9 +1161,17 @@ impl Shader {
         if passes & super::bitcode::opt::FOLD != 0 && super::shader_float_bitcast_opt() {
             passes |= super::bitcode::opt::FLOAT_BITCAST_OPT;
         }
-        if passes != 0 {
-            self.m.optimise(passes);
+        let dxil_opt = super::dxil_opt_effective();
+        if passes != 0 || dxil_opt != 0 {
+            if dxil_opt != 0 {
+                self.m.optimise_with_dxil(passes, dxil_opt, self.pixel);
+            } else {
+                self.m.optimise(passes);
+            }
             let used = self.m.usage();
+            if dxil_opt != 0 && used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
@@ -1084,7 +1197,9 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.promoted_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.promoted_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -1136,46 +1251,115 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            for (reg, _) in self.promoted_cbvs.clone() {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, super::PROMOTED_SPACE)),
+                    Some(i32c(&mut self, u32::from(reg))),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: super::PROMOTED_SPACE,
+                    register: u32::from(reg),
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+            if !self.root_srvs.is_empty() || !self.promoted_srvs.is_empty() {
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
-                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
-                    let rtas = super::sites::is_rtas_slot(slot);
-                    let (u, shape, extra) = if rtas {
-                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                if !self.root_srvs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    for (slot, _) in self.root_srvs.clone() {
+                        // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
+                        // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                        let rtas = super::sites::is_rtas_slot(slot);
+                        let (u, shape, extra) = if rtas {
+                            let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                            let p = self.m.ptr(ty);
+                            let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                            (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                        } else {
+                            (u, 11, None)
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, shape)),
+                            Some(i32c(&mut self, 0)),
+                            extra,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 4,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: shape,
+                        });
+                    }
+                }
+                for (reg, dxil_kind, elem_type, _) in self.promoted_srvs.clone() {
+                    let (u, psv_kind, extra) = if dxil_kind == 11 {
+                        let ty = self
+                            .m
+                            .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                         let p = self.m.ptr(ty);
-                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
-                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                        (self.m.undef(p), 4u32, None)
                     } else {
-                        (u, 11, None)
+                        let scalar = if elem_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let vec4 = self.m.vector(4, scalar);
+                        let dim_name = match dxil_kind {
+                            1 => "Texture1D",
+                            2 => "Texture2D",
+                            4 => "Texture3D",
+                            6 => "Texture1DArray",
+                            7 => "Texture2DArray",
+                            9 => "TextureCubeArray",
+                            _ => "Texture2D",
+                        };
+                        let elem_name = if elem_type == 5 { "unsigned int" } else { "float" };
+                        let sname = format!("class.{dim_name}<vector<{elem_name}, 4>>");
+                        let ty = self.m.named_struct(&sname, vec![vec4]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, u32::from(elem_type))),
+                        ];
+                        (self.m.undef(p), 3u32, Some(self.m.md_node(extra)))
                     };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, list.len() as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, super::PROMOTED_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, shape)),
+                        Some(i32c(&mut self, u32::from(dxil_kind))),
                         Some(i32c(&mut self, 0)),
                         extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: shape,
+                        kind: psv_kind,
+                        space: super::PROMOTED_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: u32::from(dxil_kind),
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1260,9 +1444,8 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut exact_io_deps: Option<Vec<u32>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -1275,14 +1458,23 @@ impl Shader {
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
-                for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+            if recover_early_depth && ni > 0 && no > 0 {
+                exact_io_deps = self.m.view_id_dependencies(&self.inputs, &self.outputs);
+            }
+            if let Some(table) = &exact_io_deps {
+                view.extend_from_slice(table);
+            } else {
+                // shortcut: every output is declared to depend on every input; the
+                // exact sets need a dependence pass. Drivers read this state.
+                for _ in 0..ni {
+                    for k in 0..no.div_ceil(32) {
+                        let bits = (no - 32 * k).min(32);
+                        view.push(if bits == 32 {
+                            u32::MAX
+                        } else {
+                            (1 << bits) - 1
+                        });
+                    }
                 }
             }
             // A geometry shader lists four streams: the other three have
@@ -1309,6 +1501,9 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        if recover_early_depth && self.can_recover_early_depth() {
+            self.flags |= flags::EARLY_DEPTH;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
@@ -1467,6 +1662,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            io_deps: exact_io_deps.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
@@ -1476,7 +1672,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        (container::build(&parts), moved)
+        (container::build(&parts), moved, self.flags, exact_io_deps)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1686,6 +1882,717 @@ mod tests {
         assert_eq!(off, again, "disabled output changed");
         assert_eq!(on_moved, 1);
         assert_ne!(off, on, "discard did not change DXIL");
+    }
+
+    fn validate_if_available(dxil: &mut [u8]) {
+        use super::super::validator::Validator;
+        match Validator::load(Validator::default_path().as_deref()) {
+            Ok(mut v) => v.validate(dxil).expect("dxil.dll accepts emitted DXIL"),
+            Err(e) => eprintln!("no dxil.dll ({e}): skipped validation"),
+        }
+    }
+
+    fn sig_el(
+        name: &str,
+        index: u32,
+        kind: u8,
+        comp: u8,
+        interp: u8,
+        row: Option<u32>,
+        col: u8,
+        cols: u8,
+    ) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp,
+            interp,
+            row,
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        }
+    }
+
+    fn load_f32(s: &mut Shader, b: usize, id: usize, col: u8) -> V {
+        s.inputs[id].usage |= 1 << col;
+        let args = [
+            s.m.i32(id as u32),
+            s.m.i32(0),
+            s.m.i8(col),
+            s.m.undef(s.t.i32),
+        ];
+        s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args)
+    }
+
+    fn store_f32(s: &mut Shader, b: usize, id: usize, col: u8, val: V) {
+        s.outputs[id].usage |= 1 << col;
+        let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), val];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+
+    fn store_i32(s: &mut Shader, b: usize, id: usize, col: u8, val: V) {
+        s.outputs[id].usage |= 1 << col;
+        let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), val];
+        s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+
+    /// Reads the trailing input-to-output dependency `u32` words from a DXBC
+    /// container's `PSV0` part for the given `(in_vectors, out_vectors)`.
+    fn psv_io_dep_words(dxil: &[u8], in_vectors: u32, out_vectors: u32) -> Vec<u32> {
+        let c = crate::dxbc::Container::parse(dxil).expect("valid DXBC container");
+        let psv = c
+            .part(crate::dxbc::FourCC::PSV0)
+            .expect("PSV0 part present")
+            .data;
+        let per = (out_vectors * 4).div_ceil(32);
+        let count = (in_vectors * 4 * per) as usize;
+        let byte_len = count * 4;
+        assert!(psv.len() >= byte_len, "PSV0 too short for io_deps");
+        psv[psv.len() - byte_len..]
+            .chunks_exact(4)
+            .map(|ch| u32::from_le_bytes(ch.try_into().unwrap()))
+            .collect()
+    }
+
+    fn simple_opaque_ps() -> Shader {
+        let mut s = Shader::new(true);
+        s.inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 4));
+        s.inputs
+            .push(sig_el("TEXCOORD", 1, 0, 9, 2, Some(1), 0, 4));
+        s.outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        s.outputs
+            .push(sig_el("SV_Target", 1, 16, 9, 0, Some(1), 0, 4));
+        let b = s.entry;
+        // Target0.xyzw depends only on TEXCOORD0.xyzw (channel-by-channel).
+        for c in 0..4u8 {
+            let v = load_f32(&mut s, b, 0, c);
+            store_f32(&mut s, b, 0, c, v);
+        }
+        // Target1.xy depends only on TEXCOORD1.xy; Target1.zw are constants (no input dep).
+        let u = load_f32(&mut s, b, 1, 0);
+        let v = load_f32(&mut s, b, 1, 1);
+        let one = s.m.f32(1.0f32.to_bits());
+        store_f32(&mut s, b, 1, 0, u);
+        store_f32(&mut s, b, 1, 1, v);
+        store_f32(&mut s, b, 1, 2, one);
+        store_f32(&mut s, b, 1, 3, one);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn early_depth_recover_switch_parser() {
+        use super::super::parse_early_depth_recover as parse;
+        assert!(!parse(None, None));
+        assert!(!parse(Some(""), None));
+        assert!(!parse(Some("0"), None));
+        assert!(!parse(Some("off"), None));
+        assert!(!parse(Some("false"), None));
+        assert!(!parse(Some("no"), None));
+        assert!(!parse(Some("bogus"), None));
+        assert!(parse(Some("1"), None));
+        assert!(parse(Some("on"), None));
+        assert!(parse(Some("TRUE"), None));
+        assert!(parse(Some("  yes  "), None));
+        assert!(parse(None, Some("1")));
+        assert!(parse(Some("   "), Some("on")));
+        assert!(!parse(Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn early_depth_recovers_on_opaque_ps_and_emits_exact_view_id_state() {
+        let (dxil_off, _, flags_off, deps_off) =
+            simple_opaque_ps().finish_with_options(Some(false), Some(false));
+        let (dxil_off_again, _, _, _) =
+            simple_opaque_ps().finish_with_options(Some(false), Some(false));
+        assert_eq!(dxil_off, dxil_off_again, "off output must be deterministic");
+        assert_eq!(flags_off & flags::EARLY_DEPTH, 0);
+        assert!(deps_off.is_none());
+        // Conservative all-ones in PSV0 when OFF (8 inputs -> 8 outputs = 0xff each).
+        assert_eq!(psv_io_dep_words(&dxil_off, 2, 2), vec![0xff; 8]);
+
+        let (mut dxil_on, _, flags_on, deps_on) =
+            simple_opaque_ps().finish_with_options(Some(false), Some(true));
+        assert_ne!(
+            flags_on & flags::EARLY_DEPTH,
+            0,
+            "opaque PS without discard/UAV-writes/depth-write must get EARLY_DEPTH"
+        );
+        // 8 input scalars (rows 0..1), 8 output scalars (rows 0..1):
+        // in 0..3 -> out 0..3; in 4..5 -> out 4..5; in 6..7 -> 0.
+        let expected = vec![
+            1 << 0,
+            1 << 1,
+            1 << 2,
+            1 << 3,
+            1 << 4,
+            1 << 5,
+            0,
+            0,
+        ];
+        assert_eq!(deps_on.as_deref(), Some(expected.as_slice()));
+        assert_eq!(psv_io_dep_words(&dxil_on, 2, 2), expected);
+        assert_ne!(dxil_off, dxil_on);
+        validate_if_available(&mut dxil_on);
+    }
+
+    #[test]
+    fn early_depth_recovers_on_depth_only_ps_and_uav_read_only_ps() {
+        // Depth-only PS (no color outputs, no discard, no UAV writes).
+        let mut depth_only = Shader::new(true);
+        let b = depth_only.entry;
+        depth_only.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = depth_only.finish_with_options(Some(false), Some(true));
+        assert_ne!(f & flags::EARLY_DEPTH, 0);
+        validate_if_available(&mut dxil);
+
+        // PS that only READS a UAV (no writes/atomics): safe for early depth.
+        let mut read_uav = Shader::new(true);
+        read_uav
+            .outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let b = read_uav.entry;
+        let h = read_uav.root_uav_handle(0);
+        let zero = read_uav.m.i32(0);
+        let undef = read_uav.m.undef(read_uav.t.i32);
+        let mask = read_uav.m.i8(15);
+        let four = read_uav.m.i32(4);
+        let res_ret = read_uav.t.res_ret;
+        let loaded = read_uav.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ret,
+            139,
+            &[h, zero, undef, mask, four],
+        );
+        for c in 0..4u8 {
+            let v = read_uav.m.extract(b, loaded, u32::from(c));
+            store_f32(&mut read_uav, b, 0, c, v);
+        }
+        read_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = read_uav.finish_with_options(Some(false), Some(true));
+        assert_ne!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "read-only UAV access must still qualify for EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+    }
+
+    #[test]
+    fn early_depth_never_set_on_discard_or_quad_mask_ps() {
+        // Reachable dx.op.discard disqualifies EARLY_DEPTH and taints outputs with discard input.
+        let mut s = Shader::new(true);
+        s.inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 2));
+        s.outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let b = s.entry;
+        let color_in = load_f32(&mut s, b, 0, 0);
+        let alpha_in = load_f32(&mut s, b, 0, 1);
+        let half = s.m.f32(0.5f32.to_bits());
+        let kill = s.m.cmp(b, super::super::bitcode::pred::OLT, alpha_in, half);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[kill]);
+        for c in 0..4u8 {
+            store_f32(&mut s, b, 0, c, color_in);
+        }
+        s.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, deps) = s.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "discard PS must NEVER get EARLY_DEPTH");
+        // Both input 0 (color) and input 1 (discard condition) must taint all 4 outputs.
+        assert_eq!(deps.as_deref(), Some(&[0b1111, 0b1111][..]));
+        validate_if_available(&mut dxil);
+
+        // Quad-masked PS (kill_by_quad_mask) must NEVER get EARLY_DEPTH.
+        let mut qm = Shader::new(true);
+        qm.inputs
+            .push(sig_el("SV_Position", 0, 3, 9, 4, Some(0), 0, 4));
+        qm.outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        qm.user_data = 1;
+        let b = qm.entry;
+        let h_cbv = qm.user_data_handle();
+        let row0 = qm.m.i32(0);
+        let loaded = qm.op(
+            b,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            qm.t.cbuf_ret,
+            59,
+            &[h_cbv, row0],
+        );
+        let mask = qm.m.extract(b, loaded, 0);
+        qm.kill_by_quad_mask(b, 0, mask);
+        let one = qm.m.f32(1.0f32.to_bits());
+        for c in 0..4u8 {
+            store_f32(&mut qm, b, 0, c, one);
+        }
+        qm.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, deps) = qm.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "quad-masked PS must NEVER get EARLY_DEPTH"
+        );
+        // SV_Position.xy feed kill_by_quad_mask's discard -> taint all 4 outputs; .zw do not.
+        assert_eq!(deps.as_deref(), Some(&[0b1111, 0b1111, 0, 0][..]));
+        validate_if_available(&mut dxil);
+    }
+
+    #[test]
+    fn early_depth_ignores_unreachable_discard_block() {
+        let mut s = Shader::new(true);
+        s.outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let entry = s.entry;
+        let dead = s.m.new_block();
+        let one = s.m.f32(1.0f32.to_bits());
+        for c in 0..4u8 {
+            store_f32(&mut s, entry, 0, c, one);
+        }
+        s.m.terminate(entry, Term::Ret);
+        let kill = s.m.bool(true);
+        s.op(dead, "discard", Attr::NoUnwind, s.t.void, 82, &[kill]);
+        s.m.terminate(dead, Term::Ret);
+        let (mut dxil, _, f, _) = s.finish_with_options(Some(false), Some(true));
+        assert_ne!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "unreachable discard block must not block EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+    }
+
+    #[test]
+    fn early_depth_never_set_on_depth_stencil_or_coverage_outputs() {
+        for (name, kind, comp) in [
+            ("SV_Depth", 17u8, 9u8),
+            ("SV_DepthLessEqual", 18, 9),
+            ("SV_DepthGreaterEqual", 19, 9),
+            ("SV_StencilRef", 20, 5),
+            ("SV_Coverage", 14, 5),
+        ] {
+            let mut s = Shader::new(true);
+            s.outputs.push(sig_el(name, 0, kind, comp, 0, None, 0, 1));
+            let b = s.entry;
+            if comp == 9 {
+                let v = s.m.f32(0.5f32.to_bits());
+                store_f32(&mut s, b, 0, 0, v);
+            } else {
+                let v = s.m.i32(1);
+                store_i32(&mut s, b, 0, 0, v);
+            }
+            s.m.terminate(b, Term::Ret);
+            let (mut dxil, _, f, _) = s.finish_with_options(Some(false), Some(true));
+            assert_eq!(
+                f & flags::EARLY_DEPTH,
+                0,
+                "PS writing {name} (kind={kind}) must NEVER get EARLY_DEPTH"
+            );
+            validate_if_available(&mut dxil);
+        }
+    }
+
+    #[test]
+    fn early_depth_never_set_on_uav_writes_or_rovs() {
+        // 1. rawBufferStore to a root UAV
+        let mut raw_uav = Shader::new(true);
+        let b = raw_uav.entry;
+        let h = raw_uav.root_uav_handle(0);
+        let zero = raw_uav.m.i32(0);
+        let undef = raw_uav.m.undef(raw_uav.t.i32);
+        let mask = raw_uav.m.i8(15);
+        let four = raw_uav.m.i32(4);
+        let voidt = raw_uav.t.void;
+        raw_uav.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[h, zero, undef, zero, zero, zero, zero, mask, four],
+        );
+        raw_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = raw_uav.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "PS with rawBufferStore must NEVER get EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+
+        // 2. atomicBinOp on a root UAV
+        let mut atomic_uav = Shader::new(true);
+        let b = atomic_uav.entry;
+        let h = atomic_uav.root_uav_handle(0);
+        let add_op = atomic_uav.m.i32(0);
+        let zero = atomic_uav.m.i32(0);
+        let one = atomic_uav.m.i32(1);
+        let undef = atomic_uav.m.undef(atomic_uav.t.i32);
+        let i32t = atomic_uav.t.i32;
+        atomic_uav.op(
+            b,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[h, add_op, zero, undef, undef, one],
+        );
+        atomic_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = atomic_uav.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "PS with atomicBinOp must NEVER get EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+
+        // 3. bufferStore.i32 on a heap UAV
+        let mut buf_uav = Shader::new(true);
+        let b = buf_uav.entry;
+        let k0 = buf_uav.m.i32(0);
+        let h = buf_uav.heap_handle_with_first_lane(b, k0, false, false, (10 | 0x1000, 0x0405), false);
+        let undef = buf_uav.m.undef(buf_uav.t.i32);
+        let mask = buf_uav.m.i8(15);
+        let voidt = buf_uav.t.void;
+        buf_uav.op(
+            b,
+            "bufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            69,
+            &[h, k0, undef, k0, k0, k0, k0, mask],
+        );
+        buf_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = buf_uav.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "PS with bufferStore must NEVER get EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+
+        // 4. textureStore.f32 on a heap UAV
+        let mut tex_uav = Shader::new(true);
+        let b = tex_uav.entry;
+        let k0 = tex_uav.m.i32(0);
+        let f0 = tex_uav.m.f32(0.0f32.to_bits());
+        let h = tex_uav.heap_handle_with_first_lane(b, k0, false, false, (2 | 0x1000, 0x0409), false);
+        let undef = tex_uav.m.undef(tex_uav.t.i32);
+        let mask = tex_uav.m.i8(15);
+        let voidt = tex_uav.t.void;
+        tex_uav.op(
+            b,
+            "textureStore.f32",
+            Attr::NoUnwind,
+            voidt,
+            67,
+            &[h, k0, k0, undef, f0, f0, f0, f0, mask],
+        );
+        tex_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = tex_uav.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "PS with textureStore must NEVER get EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+
+        // 5. atomicCompareExchange.i32 on a root UAV
+        let mut cas_uav = Shader::new(true);
+        let b = cas_uav.entry;
+        let h = cas_uav.root_uav_handle(0);
+        let zero = cas_uav.m.i32(0);
+        let one = cas_uav.m.i32(1);
+        let undef = cas_uav.m.undef(cas_uav.t.i32);
+        let i32t = cas_uav.t.i32;
+        cas_uav.op(
+            b,
+            "atomicCompareExchange.i32",
+            Attr::NoUnwind,
+            i32t,
+            79,
+            &[h, zero, undef, undef, zero, one],
+        );
+        cas_uav.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = cas_uav.finish_with_options(Some(false), Some(true));
+        assert_eq!(
+            f & flags::EARLY_DEPTH,
+            0,
+            "PS with atomicCompareExchange must NEVER get EARLY_DEPTH"
+        );
+        validate_if_available(&mut dxil);
+
+        // 6. ROVs (ordered_views = true)
+        let mut rov = Shader::new(true);
+        rov.ordered_views = true;
+        let b = rov.entry;
+        let k0 = rov.m.i32(0);
+        let _h = rov.heap_handle_with_first_lane(b, k0, false, false, (11 | 0x1000, 0), false);
+        rov.m.terminate(b, Term::Ret);
+        let (_, _, f, _) = rov.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "ROV PS must NEVER get EARLY_DEPTH");
+    }
+
+    #[test]
+    fn early_depth_never_set_on_non_pixel_stages() {
+        // Vertex shader
+        let mut vs = Shader::new(false);
+        vs.inputs.push(sig_el("TEXCOORD", 0, 0, 9, 0, Some(0), 0, 4));
+        vs.outputs
+            .push(sig_el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4));
+        let b = vs.entry;
+        for c in 0..4u8 {
+            let v = load_f32(&mut vs, b, 0, c);
+            store_f32(&mut vs, b, 0, c, v);
+        }
+        vs.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, deps) = vs.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "VS must NEVER get EARLY_DEPTH");
+        assert_eq!(deps.as_deref(), Some(&[1, 2, 4, 8][..]));
+        validate_if_available(&mut dxil);
+
+        // Geometry shader
+        let mut gs = Shader::new(false);
+        gs.geometry = Some(Geometry { max_vertices: 3 });
+        gs.inputs
+            .push(sig_el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4));
+        gs.outputs
+            .push(sig_el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4));
+        let b = gs.entry;
+        let stream = gs.m.i8(0);
+        for vtx in 0..3u32 {
+            for c in 0..4u8 {
+                gs.inputs[0].usage |= 1 << c;
+                let args = [
+                    gs.m.i32(0),
+                    gs.m.i32(0),
+                    gs.m.i8(c),
+                    gs.m.i32(vtx),
+                ];
+                let v = gs.op(b, "loadInput.f32", Attr::ReadNone, gs.t.f32, 4, &args);
+                store_f32(&mut gs, b, 0, c, v);
+            }
+            gs.op(b, "emitStream", Attr::NoUnwind, gs.t.void, 97, &[stream]);
+        }
+        gs.op(b, "cutStream", Attr::NoUnwind, gs.t.void, 98, &[stream]);
+        gs.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, deps) = gs.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "GS must NEVER get EARLY_DEPTH");
+        assert_eq!(deps.as_deref(), Some(&[1, 2, 4, 8][..]));
+        validate_if_available(&mut dxil);
+
+        // Mesh shader
+        let mut ms = Shader::new(false);
+        ms.threads = Some([32, 1, 1]);
+        ms.mesh = Some(Mesh {
+            max_vertices: 3,
+            max_primitives: 1,
+            topology: 2,
+        });
+        ms.outputs
+            .push(sig_el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4));
+        let b = ms.entry;
+        let v3 = ms.m.i32(3);
+        let p1 = ms.m.i32(1);
+        let z = ms.m.i32(0);
+        ms.op(b, "setMeshOutputCounts", Attr::NoUnwind, ms.t.void, 168, &[v3, p1]);
+        let flat = ms.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, ms.t.i32, 96, &[]);
+        let in_v = ms.m.cmp(b, super::super::bitcode::pred::IULT, flat, v3);
+        let write_v = ms.m.new_block();
+        let after_v = ms.m.new_block();
+        ms.m.terminate(b, Term::CondBr(in_v, write_v, after_v));
+        let f0 = ms.m.f32(0.0f32.to_bits());
+        for c in 0..4u8 {
+            ms.outputs[0].usage |= 1 << c;
+            let args = [ms.m.i32(0), ms.m.i32(0), ms.m.i8(c), f0, flat];
+            ms.op(write_v, "storeVertexOutput.f32", Attr::NoUnwind, ms.t.void, 171, &args);
+        }
+        ms.m.terminate(write_v, Term::Br(after_v));
+        let in_p = ms.m.cmp(after_v, super::super::bitcode::pred::IULT, flat, p1);
+        let write_p = ms.m.new_block();
+        let done = ms.m.new_block();
+        ms.m.terminate(after_v, Term::CondBr(in_p, write_p, done));
+        let one = ms.m.i32(1);
+        let two = ms.m.i32(2);
+        ms.op(write_p, "emitIndices", Attr::NoUnwind, ms.t.void, 169, &[z, z, one, two]);
+        ms.m.terminate(write_p, Term::Br(done));
+        ms.m.terminate(done, Term::Ret);
+        let (mut dxil, _, f, deps) = ms.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "MS must NEVER get EARLY_DEPTH");
+        assert!(deps.is_none());
+        validate_if_available(&mut dxil);
+
+        // Compute shader
+        let mut cs = Shader::new(false);
+        cs.threads = Some([64, 1, 1]);
+        let b = cs.entry;
+        cs.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, _) = cs.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0, "CS must NEVER get EARLY_DEPTH");
+        validate_if_available(&mut dxil);
+    }
+
+    #[test]
+    fn exact_view_id_tracks_control_dependence_phi_loops_and_wide_outputs() {
+        use super::super::bitcode::pred;
+
+        // 1. Diamond with constant Phi selected by in0 (in1 unused by out0, feeds out1).
+        let mut diamond = Shader::new(true);
+        diamond
+            .inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 2));
+        diamond
+            .outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let entry = diamond.entry;
+        let then_b = diamond.m.new_block();
+        let else_b = diamond.m.new_block();
+        let merge_b = diamond.m.new_block();
+        let in0 = load_f32(&mut diamond, entry, 0, 0);
+        let in1 = load_f32(&mut diamond, entry, 0, 1);
+        let zero = diamond.m.f32(0.0f32.to_bits());
+        let one = diamond.m.f32(1.0f32.to_bits());
+        let cond = diamond.m.cmp(entry, pred::OGT, in0, zero);
+        diamond.m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+        diamond.m.terminate(then_b, Term::Br(merge_b));
+        diamond.m.terminate(else_b, Term::Br(merge_b));
+        let phi = diamond.m.phi(merge_b, diamond.t.f32);
+        diamond.m.set_phi(phi, vec![(one, then_b), (zero, else_b)]);
+        store_f32(&mut diamond, merge_b, 0, 0, phi);
+        store_f32(&mut diamond, merge_b, 0, 1, in1);
+        store_f32(&mut diamond, merge_b, 0, 2, zero);
+        store_f32(&mut diamond, merge_b, 0, 3, one);
+        diamond.m.terminate(merge_b, Term::Ret);
+        let (mut dxil, _, f, deps) = diamond.finish_with_options(Some(false), Some(true));
+        assert_ne!(f & flags::EARLY_DEPTH, 0);
+        // in0 -> out0 (bit 0); in1 -> out1 (bit 1).
+        assert_eq!(deps.as_deref(), Some(&[1u32 << 0, 1u32 << 1][..]));
+        validate_if_available(&mut dxil);
+
+        // 2. Conditional storeOutput of a constant (one-sided if on in0).
+        let mut cond_store = Shader::new(true);
+        cond_store
+            .inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 2));
+        cond_store
+            .outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let entry = cond_store.entry;
+        let then_b = cond_store.m.new_block();
+        let exit_b = cond_store.m.new_block();
+        let in0 = load_f32(&mut cond_store, entry, 0, 0);
+        let in1 = load_f32(&mut cond_store, entry, 0, 1);
+        let zero = cond_store.m.f32(0.0f32.to_bits());
+        let one = cond_store.m.f32(1.0f32.to_bits());
+        let cond = cond_store.m.cmp(entry, pred::OGT, in0, zero);
+        cond_store.m.terminate(entry, Term::CondBr(cond, then_b, exit_b));
+        store_f32(&mut cond_store, then_b, 0, 0, one);
+        cond_store.m.terminate(then_b, Term::Br(exit_b));
+        store_f32(&mut cond_store, exit_b, 0, 1, in1);
+        store_f32(&mut cond_store, exit_b, 0, 2, zero);
+        store_f32(&mut cond_store, exit_b, 0, 3, one);
+        cond_store.m.terminate(exit_b, Term::Ret);
+        let (mut dxil, _, f, deps) = cond_store.finish_with_options(Some(false), Some(true));
+        assert_ne!(f & flags::EARLY_DEPTH, 0);
+        assert_eq!(deps.as_deref(), Some(&[1u32 << 0, 1u32 << 1][..]));
+        validate_if_available(&mut dxil);
+
+        // 3. Loop whose trip count depends on in0; counter stored to out0 at exit.
+        let mut loop_ps = Shader::new(true);
+        loop_ps
+            .inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 2));
+        loop_ps
+            .outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let entry = loop_ps.entry;
+        let header = loop_ps.m.new_block();
+        let exit_b = loop_ps.m.new_block();
+        let in0 = load_f32(&mut loop_ps, entry, 0, 0);
+        let in1 = load_f32(&mut loop_ps, entry, 0, 1);
+        let zero = loop_ps.m.f32(0.0f32.to_bits());
+        let one = loop_ps.m.f32(1.0f32.to_bits());
+        loop_ps.m.terminate(entry, Term::Br(header));
+        let acc = loop_ps.m.phi(header, loop_ps.t.f32);
+        let next = loop_ps.m.bin(header, Bin::Add, acc, one);
+        let keep = loop_ps.m.cmp(header, pred::OLT, next, in0);
+        loop_ps.m.set_phi(acc, vec![(zero, entry), (next, header)]);
+        loop_ps.m.terminate(header, Term::CondBr(keep, header, exit_b));
+        store_f32(&mut loop_ps, exit_b, 0, 0, acc);
+        store_f32(&mut loop_ps, exit_b, 0, 1, in1);
+        store_f32(&mut loop_ps, exit_b, 0, 2, zero);
+        store_f32(&mut loop_ps, exit_b, 0, 3, one);
+        loop_ps.m.terminate(exit_b, Term::Ret);
+        let (mut dxil, _, f, deps) = loop_ps.finish_with_options(Some(false), Some(true));
+        assert_ne!(f & flags::EARLY_DEPTH, 0);
+        assert_eq!(deps.as_deref(), Some(&[1u32 << 0, 1u32 << 1][..]));
+        validate_if_available(&mut dxil);
+
+        // 4. Vertex shader with >32 output scalars (9 float4 outputs = 36 scalars, 2 words/input).
+        let mut wide_vs = Shader::new(false);
+        wide_vs
+            .inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 0, Some(0), 0, 2));
+        wide_vs
+            .outputs
+            .push(sig_el("SV_Position", 0, 3, 9, 0, Some(0), 0, 4));
+        for idx in 0..8u32 {
+            wide_vs
+                .outputs
+                .push(sig_el("TEXCOORD", idx, 0, 9, 0, Some(idx + 1), 0, 4));
+        }
+        let b = wide_vs.entry;
+        let in0 = load_f32(&mut wide_vs, b, 0, 0);
+        let in1 = load_f32(&mut wide_vs, b, 0, 1);
+        let zero = wide_vs.m.f32(0.0f32.to_bits());
+        // in0 -> output scalar 0 (SV_Position.x); in1 -> output scalar 35 (TEXCOORD7.w).
+        store_f32(&mut wide_vs, b, 0, 0, in0);
+        for c in 1..4u8 {
+            store_f32(&mut wide_vs, b, 0, c, zero);
+        }
+        for out_id in 1..=8usize {
+            for c in 0..4u8 {
+                let v = if out_id == 8 && c == 3 { in1 } else { zero };
+                store_f32(&mut wide_vs, b, out_id, c, v);
+            }
+        }
+        wide_vs.m.terminate(b, Term::Ret);
+        let (mut dxil, _, f, deps) = wide_vs.finish_with_options(Some(false), Some(true));
+        assert_eq!(f & flags::EARLY_DEPTH, 0);
+        let expected_words = vec![1u32 << 0, 0, 0, 1u32 << 3];
+        assert_eq!(deps.as_deref(), Some(expected_words.as_slice()));
+        // PSV0 pads input vectors to 4 scalars (rows 0 => 4 inputs * 2 words = 8 words).
+        assert_eq!(
+            psv_io_dep_words(&dxil, 1, 9),
+            vec![1u32 << 0, 0, 0, 1u32 << 3, 0, 0, 0, 0]
+        );
+        validate_if_available(&mut dxil);
+    }
+
+    #[test]
+    fn exact_view_id_falls_back_on_non_terminating_loop() {
+        let mut s = Shader::new(true);
+        s.inputs
+            .push(sig_el("TEXCOORD", 0, 0, 9, 2, Some(0), 0, 1));
+        s.outputs
+            .push(sig_el("SV_Target", 0, 16, 9, 0, Some(0), 0, 4));
+        let entry = s.entry;
+        let spin = s.m.new_block();
+        let v = load_f32(&mut s, entry, 0, 0);
+        store_f32(&mut s, entry, 0, 0, v);
+        s.m.terminate(entry, Term::Br(spin));
+        s.m.terminate(spin, Term::Br(spin));
+        assert!(
+            s.m.view_id_dependencies(&s.inputs, &s.outputs).is_none(),
+            "unreachable-from-Ret loop must trigger conservative fallback"
+        );
     }
 }
 

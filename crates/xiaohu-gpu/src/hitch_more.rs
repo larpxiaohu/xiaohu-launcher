@@ -59,6 +59,9 @@ const EVENTS: usize = Event::PipelineWait as usize + 1;
 
 static TID: [AtomicU32; ROLES] = [const { AtomicU32::new(0) }; ROLES];
 static HANDLE: [AtomicUsize; ROLES] = [const { AtomicUsize::new(0) }; ROLES];
+/// Bumped whenever [`register`] updates a title thread role so per-thread
+/// caches in [`crate::hitch_waits`] stay exact with one relaxed/acquire load.
+static ROLE_EPOCH: AtomicU32 = AtomicU32::new(1);
 /// Time-stamp counter and clock at start, for the counter's rate.
 static TSC0: OnceLock<(Instant, u64)> = OnceLock::new();
 
@@ -105,6 +108,34 @@ fn cycles_to_us(cycles: u64, rate: Option<f64>) -> Option<u64> {
     rate.map(|r| (cycles as f64 / r).round() as u64)
 }
 
+/// Measured time-stamp counter ticks per microsecond at `now`, if calibrated.
+pub(crate) fn tsc_rate_at(now: Instant) -> Option<f64> {
+    TSC0.get().and_then(|&t0| tsc_rate(t0, (now, tsc())))
+}
+
+/// Returns the current title-role registration epoch (bumped when [`register`]
+/// updates a role).
+#[inline]
+pub(crate) fn role_epoch() -> u32 {
+    ROLE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Returns the known title [`Role`] for `tid`, if any.
+pub(crate) fn role_of_tid(tid: u32) -> Option<Role> {
+    if tid == 0 {
+        return None;
+    }
+    if TID[Role::Update as usize].load(Ordering::Relaxed) == tid {
+        Some(Role::Update)
+    } else if TID[Role::Render as usize].load(Ordering::Relaxed) == tid {
+        Some(Role::Render)
+    } else if TID[Role::Submit as usize].load(Ordering::Relaxed) == tid {
+        Some(Role::Submit)
+    } else {
+        None
+    }
+}
+
 /// The calling thread is the title's thread for `role`. One atomic load
 /// when off or already known.
 #[inline]
@@ -131,6 +162,7 @@ fn register(role: Role, tid: u32) {
     // threads only at the title's start, so a handle or two at most.
     HANDLE[role as usize].store(handle as usize, Ordering::Relaxed);
     let old = TID[role as usize].swap(tid, Ordering::Relaxed);
+    ROLE_EPOCH.fetch_add(1, Ordering::Release);
     tracing::info!(role = ?role, tid, was = old, "hitch explainer: title thread noted");
 }
 

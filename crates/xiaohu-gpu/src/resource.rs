@@ -306,6 +306,107 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// host the layer was made on does: `XIAOHU_RGB9E5_STAND_IN=1` takes the
 /// 16-bit float stand-in there too (to tell that path apart in a report).
 /// What was chosen is logged once.
+/// Whether 16-bit depth textures (`D16_UNORM` / `R16_TYPELESS` with depth flag)
+/// are promoted to 32-bit float (`D32_FLOAT` / `R32_TYPELESS`) on the host.
+/// On by default on an Intel Battlemage card under Windows;
+/// `XIAOHU_INTEL_DEPTH16_AS_32` (alias `VICTORY_INTEL_DEPTH16_AS_32`) `0`/`off`
+/// or `1`/`on` wins ([`depth16_as_32_for`]).
+pub(crate) fn depth16_as_32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_INTEL_DEPTH16_AS_32")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_INTEL_DEPTH16_AS_32").ok());
+        let on = depth16_as_32_for(raw.as_deref(), crate::host::is_intel_battlemage());
+        if on {
+            tracing::info!("depth: promoting D16_UNORM depth resources to D32_FLOAT on Intel Arc (XIAOHU_INTEL_DEPTH16_AS_32)");
+        }
+        on
+    })
+}
+
+/// [`depth16_as_32`] from `XIAOHU_INTEL_DEPTH16_AS_32` (spaces and case ignored)
+/// and whether the card is Battlemage.
+pub(crate) fn depth16_as_32_for(env: Option<&str>, battlemage: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => battlemage,
+    }
+}
+
+/// Pure helper for [`depth_format`]: promotes `D16_UNORM` (55) to `D32_FLOAT`
+/// (40) when `promote_d16` is true.
+pub(crate) fn depth_format_for(format: u32, promote_d16: bool) -> u32 {
+    if format == 55 && promote_d16 { 40 } else { format }
+}
+
+/// Depth format for host DSVs, PSOs, and clear values: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) when [`depth16_as_32`] is active.
+pub(crate) fn depth_format(format: u32) -> u32 {
+    depth_format_for(format, depth16_as_32())
+}
+
+/// Pure helper for depth clear-value format promotion: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) only on depth-stencil resources when `promote_d16` is true.
+pub(crate) fn depth_clear_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 {
+        depth_format_for(format, promote_d16)
+    } else {
+        format
+    }
+}
+
+/// Pure helper for depth resource format promotion: promotes `R16_TYPELESS` (53)
+/// to `R32_TYPELESS` (39) and `D16_UNORM` (55) to `D32_FLOAT` (40) only on
+/// depth-stencil resources (`flags & DEPTH != 0`) when `promote_d16` is true.
+pub(crate) fn depth_resource_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 && promote_d16 {
+        match format {
+            53 => 39,
+            55 => 40,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for SRV/UAV/DSV cast formats on a promoted 16-bit depth resource:
+/// maps `R16_FLOAT`/`R16_UNORM` (54/56) -> `R32_FLOAT` (41), `D16_UNORM` (55) ->
+/// `D32_FLOAT` (40), and `R16_UINT` (57) -> `R32_UINT` (42) when `promote_d16`
+/// is true.
+pub(crate) fn depth_view_cast_for(format: u32, promote_d16: bool) -> u32 {
+    if promote_d16 {
+        match format {
+            54 | 56 => 41,
+            55 => 40,
+            57 => 42,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for [`view_format`]'s depth-resource own-format lookup: promotes
+/// `R16_TYPELESS` (53) and `D16_UNORM` (55) to `D32_FLOAT` (40) on depth-stencil
+/// resources when `promote_d16` is true.
+pub(crate) fn view_own_depth_format_for(own: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if promote_d16 && flags & DEPTH != 0 {
+        match own {
+            53 | 55 => 40,
+            _ => own,
+        }
+    } else {
+        own
+    }
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
@@ -403,8 +504,14 @@ pub(crate) struct Twin {
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     /// Cached copyable footprints for the stencil plane's mips and slices
-    /// in [`Twin::through`], computed once at twin creation.
+    /// in [`Twin::through`], computed once at twin creation. Under
+    /// `XIAOHU_TWIN_SCRATCH`, multi-slice depth textures store only one
+    /// slice's `MipLevels` footprints and reuse them across [`Twin::through_slices`].
     pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
+    /// Number of array slices copied per pass over [`Twin::through_rows`]:
+    /// `1` when [`Twin::through_rows`] covers the entire stencil plane, or
+    /// `DepthOrArraySize` when `XIAOHU_TWIN_SCRATCH` compacts multi-slice scratch.
+    pub(crate) through_slices: u32,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -423,6 +530,25 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Cumulative bytes saved and compacted twins created under `XIAOHU_TWIN_SCRATCH`.
+static TWIN_SCRATCH_SAVED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TWIN_SCRATCH_COMPACTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure decision for stencil copy scratch sizing under `XIAOHU_TWIN_SCRATCH`:
+/// returns `(footprint_count, pass_slices)`.
+/// - When `enabled && !is_3d && slices > 1 && mips > 0`: allocates footprints
+///   for 1 slice (`mips`) and copies slice-by-slice (`slices` passes).
+/// - Otherwise: allocates all `mips * slices` footprints in 1 pass (exact old
+///   behaviour).
+#[inline]
+const fn stencil_scratch_layout(enabled: bool, is_3d: bool, mips: u32, slices: u32) -> (u32, u32) {
+    if enabled && !is_3d && slices > 1 && mips > 0 {
+        (mips, slices)
+    } else {
+        (mips.saturating_mul(slices), 1)
     }
 }
 
@@ -598,6 +724,7 @@ fn twin_texture(
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
+    let typeless = if typeless == 53 && depth16_as_32() { 39 } else { typeless };
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
@@ -641,19 +768,25 @@ fn twin_texture(
     crate::host::note_texture("depth twin", &texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
-    // depth plane's in the texture's subresources).
-    let (through, through_rows) = if stencil {
+    // depth plane's in the texture's subresources), or one slice's mips when
+    // `XIAOHU_TWIN_SCRATCH` compacts multi-slice scratch.
+    let (through, through_rows, through_slices) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
-        let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
+        let mips = u32::from(of.MipLevels);
+        let slices = u32::from(of.DepthOrArraySize);
+        let planes = mips.saturating_mul(slices);
+        let is_3d = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let (footprint_count, pass_slices) =
+            stencil_scratch_layout(crate::perf_flags::twin_scratch(), is_3d, mips, slices);
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); footprint_count as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; `rows` has `planes` entries and `bytes` is ours.
+        // SAFETY: a plain query; `rows` has `footprint_count` entries and `bytes` is ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
-                planes,
+                footprint_count,
                 0,
                 Some(rows.as_mut_ptr()),
                 None,
@@ -665,9 +798,47 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        (Some(buffer), rows.into_boxed_slice())
+        if pass_slices > 1 {
+            let mut full_bytes = 0u64;
+            // SAFETY: pure CPU layout query with null output arrays.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of,
+                    planes,
+                    planes,
+                    0,
+                    None,
+                    None,
+                    None,
+                    Some(&mut full_bytes),
+                );
+            }
+            let full_aligned = full_bytes.next_multiple_of(64 << 10);
+            let compact_aligned = bytes.next_multiple_of(64 << 10);
+            let saved = full_aligned.saturating_sub(compact_aligned);
+            if saved > 0 {
+                let total = TWIN_SCRATCH_SAVED_BYTES
+                    .fetch_add(saved, Relaxed)
+                    .saturating_add(saved);
+                let count = TWIN_SCRATCH_COMPACTED.fetch_add(1, Relaxed) + 1;
+                tracing::info!(
+                    width = of.Width,
+                    height = of.Height,
+                    mips,
+                    slices,
+                    full_kb = full_aligned >> 10,
+                    compact_kb = compact_aligned >> 10,
+                    saved_kb = saved >> 10,
+                    saved_mb = format_args!("{:.2}", saved as f64 / (1024.0 * 1024.0)),
+                    total_saved_mb = format_args!("{:.2}", total as f64 / (1024.0 * 1024.0)),
+                    compacted_twins = count,
+                    "depth twin: compact multi-slice stencil scratch saved memory (XIAOHU_TWIN_SCRATCH)"
+                );
+            }
+        }
+        (Some(buffer), rows.into_boxed_slice(), pass_slices)
     } else {
-        (None, Vec::new().into_boxed_slice())
+        (None, Vec::new().into_boxed_slice(), 1)
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -709,6 +880,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
+        through_slices,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
@@ -760,7 +932,8 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
+    let desc = resource(this).desc;
+    let own = view_own_depth_format_for(pc_format(desc.format), desc.flags, depth16_as_32());
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
@@ -803,13 +976,26 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+/// Bytes, width and height of one complete storage block. Packed RGB
+/// (`R8G8_B8G8_UNORM` / `G8R8_G8B8_UNORM`, DXGI 68/69) shares two color
+/// components across two adjacent texels on the same row.
+fn texel_block(format: u32) -> Option<(u64, u64, u64)> {
+    if matches!(format, 68 | 69) {
+        return Some((4, 2, 1));
+    }
+    let (bytes, block) = element(format)?;
+    Some((bytes, block, block))
+}
+
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
-        let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        let (element, block_w, block_h) = texel_block(self.format)?;
+        let lines = u64::from(self.height).div_ceil(block_h) * u64::from(self.depth);
+        let last = u64::from(self.width).div_ceil(block_w).checked_mul(element)?;
+        u64::from(self.row_pitch)
+            .checked_mul(lines.saturating_sub(1))?
+            .checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -817,16 +1003,19 @@ impl PlacedFootprint {
     /// bytes), then the bytes that buffer needs, the bytes of a row, the
     /// rows, and the title's own pitch.
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
-        let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        let (element, block_w, block_h) = texel_block(self.format)?;
+        let lines = (u64::from(self.height).div_ceil(block_h) * u64::from(self.depth)).max(1);
+        let row = u64::from(self.width).div_ceil(block_w).checked_mul(element)?;
+        let pitch = row.max(1).checked_next_multiple_of(256)?;
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((
+            host,
+            [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)],
+        ))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -840,8 +1029,7 @@ const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     row_pitch: 0,
 };
 
-/// One subresource's size in an upload buffer: footprint (offset 0), rows
-/// and bytes per row. Planes of depth-stencil formats are not told apart.
+/// One subresource's upload footprint (offset 0), row count and unpadded row size.
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
     if desc.dimension == BUFFER {
@@ -851,7 +1039,7 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
             width: u32::try_from(desc.width).ok()?,
             height: 1,
             depth: 1,
-            row_pitch: u32::try_from(desc.width.next_multiple_of(PITCH)).ok()?,
+            row_pitch: u32::try_from(desc.width.checked_next_multiple_of(PITCH)?).ok()?,
         };
         return (index == 0).then_some((footprint, 1, desc.width));
     }
@@ -861,35 +1049,57 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
     } else {
         u32::from(desc.depth_or_array_size).max(1)
     };
-    let (mip, slice) = (index % mips, index / mips);
-    if slice >= slices {
-        return None;
-    }
-    let (element, block) = element(desc.format)?;
-    let width = (desc.width >> mip).max(1).next_multiple_of(block);
-    let height = (u64::from(desc.height) >> mip)
+    let mip = index % mips;
+    let plane = index / mips / slices;
+    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
+    // Each plane contains all the mip levels and array slices. Depth and
+    // stencil copies use separate formats and 512-byte row alignment.
+    let (format, pitch_alignment) = match (depth_stencil, plane) {
+        (true, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
+        (true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
+        (false, 0) => (desc.format, PITCH),
+        _ => return None,
+    };
+    let (element, block_width, block_height) = texel_block(format)?;
+    let width = desc
+        .width
+        .checked_shr(mip)
+        .unwrap_or(0)
         .max(1)
-        .next_multiple_of(block);
+        .checked_next_multiple_of(block_width)?;
+    let height = u64::from(desc.height)
+        .checked_shr(mip)
+        .unwrap_or(0)
+        .max(1)
+        .checked_next_multiple_of(block_height)?;
     let depth = if desc.dimension == TEXTURE_3D {
-        (u32::from(desc.depth_or_array_size) >> mip).max(1)
+        u32::from(desc.depth_or_array_size)
+            .checked_shr(mip)
+            .unwrap_or(0)
+            .max(1)
     } else {
         1
     };
-    let row_size = width / block * element;
+    let row_size = (width / block_width).checked_mul(element)?;
     let footprint = PlacedFootprint {
         offset: 0,
-        format: desc.format,
+        format,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
         depth,
-        row_pitch: u32::try_from(row_size.next_multiple_of(PITCH)).ok()?,
+        row_pitch: u32::try_from(row_size.checked_next_multiple_of(pitch_alignment)?).ok()?,
     };
-    Some((footprint, u32::try_from(height / block).ok()?, row_size))
+    Some((
+        footprint,
+        u32::try_from(height / block_height).ok()?,
+        row_size,
+    ))
 }
 
-/// Device method: where each subresource goes in an upload buffer, rows
-/// 256-byte and subresources 512-byte aligned, as on PC. Unknown sizes give
-/// the documented all-ones values.
+/// Device method: places subresources at 512-byte boundaries relative to the
+/// caller's base. Row pitch is aligned to 512 bytes for depth/stencil planes
+/// and 256 bytes otherwise. Unknown or overflowing sizes give the documented
+/// all-ones values.
 pub(crate) extern "system" fn copyable_footprints(
     _: This,
     desc: *const ResourceDesc,
@@ -904,18 +1114,26 @@ pub(crate) extern "system" fn copyable_footprints(
     const PLACEMENT: u64 = 512;
     // SAFETY: the title passes a description (null is tolerated).
     let desc = unsafe { desc.as_ref() };
-    let mut end = base;
+    let mut end = 0u64;
     let mut known = desc.is_some();
     for i in 0..count {
-        let one = desc.and_then(|d| subresource(d, first + i));
+        let one = desc.filter(|_| known).and_then(|d| {
+            let index = first.checked_add(i)?;
+            let (mut footprint, row_count, row_size) = subresource(d, index)?;
+            let offset = end.checked_next_multiple_of(PLACEMENT)?;
+            footprint.offset = base.checked_add(offset)?;
+            let pitch = u64::from(footprint.row_pitch);
+            let lines = u64::from(row_count).checked_mul(u64::from(footprint.depth))?;
+            let span = pitch
+                .checked_mul(lines.saturating_sub(1))?
+                .checked_add(row_size)?;
+            let next_end = offset.checked_add(span)?;
+            base.checked_add(next_end)?;
+            end = next_end;
+            Some((footprint, row_count, row_size))
+        });
         let (layout, row_count, row_size) = match one {
-            Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
-                let pitch = u64::from(footprint.row_pitch);
-                let lines = u64::from(row_count) * u64::from(footprint.depth);
-                end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
-                (footprint, row_count, row_size)
-            }
+            Some(placed) => placed,
             None => {
                 known = false;
                 (NO_FOOTPRINT, u32::MAX, u64::MAX)
@@ -940,7 +1158,7 @@ pub(crate) extern "system" fn copyable_footprints(
     }
     if !total.is_null() {
         // SAFETY: checked non-null.
-        unsafe { total.write(if known { end - base } else { u64::MAX }) };
+        unsafe { total.write(if known { end } else { u64::MAX }) };
     }
 }
 
@@ -2743,6 +2961,10 @@ pub(crate) fn is_resource(this: This) -> bool {
 /// The host's description of the texture the title describes with `desc`:
 /// what [`host_texture`] makes it with.
 fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+    host_desc_with(desc, depth16_as_32())
+}
+
+fn host_desc_with(desc: &ResourceDesc, promote_d16: bool) -> ResourceDesc {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     let mut d = *desc;
     d.layout = 0;
@@ -2762,6 +2984,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
     }
+    d.format = depth_resource_format_for(d.format, d.flags, promote_d16);
     const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
@@ -2818,7 +3041,7 @@ fn host_texture(
     let clear_value = (!clear.is_null()).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        value[0] = pc_format(value[0]);
+        value[0] = depth_clear_format_for(pc_format(value[0]), d.flags, depth16_as_32());
         if d.flags & (TARGET | UNORDERED) != 0 {
             value[0] = target_format(value[0]);
         }
@@ -3163,6 +3386,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // Retire staged views before taking the host copy: kept views hold a
+        // host resource clone that must drop first.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -3185,8 +3411,7 @@ impl Drop for Resource {
                 tracing::debug!(
                     n,
                     desc = ?self.desc,
-                    "a title texture was released while a list not yet reset, or a staged view not yet let go, \
-                     holds its host copy"
+                    "a title texture was released while a list not yet reset holds its host copy"
                 );
             }
         }
@@ -3204,7 +3429,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -5341,5 +5565,473 @@ mod lazy_twin_tests {
         assert!(Arc::ptr_eq(&eager, got));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(twin_once.get().is_some_and(|t| Arc::ptr_eq(&eager, t)));
+    }
+}
+
+#[cfg(test)]
+mod copyable_footprints_tests {
+    use super::*;
+
+    fn tex2d_desc(format: u32, width: u64, height: u32, mips: u16, array_size: u16) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: array_size,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn copyable_footprints_handles_depth_stencil_planes_and_relative_base() {
+        // D32_FLOAT_S8X24_UINT (DXGI 20), 16x8, 1 mip, 2 array slices -> 4 subresources (2 depth + 2 stencil).
+        let desc = tex2d_desc(20, 16, 8, 1, 2);
+        let mut layouts = [NO_FOOTPRINT; 4];
+        let mut rows = [0u32; 4];
+        let mut row_sizes = [0u64; 4];
+        let mut total = 0u64;
+        // Unaligned base (128) must be preserved as a relative offset, not rounded up to 512.
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &desc,
+            0,
+            4,
+            128,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            &mut total,
+        );
+        // Plane 0 (depth): R32_TYPELESS (39), 512B pitch, row_size = 16*4 = 64.
+        assert_eq!(layouts[0].format, 39);
+        assert_eq!(layouts[0].row_pitch, 512);
+        assert_eq!(layouts[0].offset, 128);
+        assert_eq!(row_sizes[0], 64);
+        assert_eq!(rows[0], 8);
+        assert_eq!(layouts[1].offset, 4224);
+        // Plane 1 (stencil): R8_TYPELESS (60), 512B pitch, row_size = 16*1 = 16.
+        assert_eq!(layouts[2].format, 60);
+        assert_eq!(layouts[2].row_pitch, 512);
+        assert_eq!(layouts[2].offset, 8320);
+        assert_eq!(row_sizes[2], 16);
+        assert_eq!(rows[2], 8);
+        assert_eq!(layouts[3].offset, 12416);
+        assert_eq!(total, 15888);
+        // Plane 2 is out of range.
+        assert!(subresource(&desc, 4).is_none());
+
+        // Base + 64 must align subresources relative to base (base + 0, base + 512), not round base up.
+        let small = tex2d_desc(28, 1, 1, 1, 2);
+        let mut small_layouts = [NO_FOOTPRINT; 2];
+        let mut small_rows = [0u32; 2];
+        let mut small_row_sizes = [0u64; 2];
+        let mut small_total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &small,
+            0,
+            2,
+            64,
+            small_layouts.as_mut_ptr(),
+            small_rows.as_mut_ptr(),
+            small_row_sizes.as_mut_ptr(),
+            &mut small_total,
+        );
+        assert_eq!(small_layouts[0].offset, 64);
+        assert_eq!(small_layouts[1].offset, 576);
+        assert_eq!(small_total, 516);
+    }
+
+    #[test]
+    fn texel_block_handles_packed_2x1_formats() {
+        for fmt in [68u32, 69] {
+            // Even width 6x3: 4 bytes per 2x1 block -> 12 bytes/row.
+            let desc = tex2d_desc(fmt, 6, 3, 1, 1);
+            let (fp, rows, row_size) = subresource(&desc, 0).expect("packed 2x1 even width");
+            assert_eq!((fp.width, fp.height, rows, row_size), (6, 3, 3, 12));
+            assert_eq!(fp.row_pitch, 256);
+
+            // Odd width 5x3 rounds up to 2x1 storage block width (5 -> 6 -> 12 bytes/row).
+            let odd = tex2d_desc(fmt, 5, 3, 1, 1);
+            let (fp, rows, row_size) = subresource(&odd, 0).expect("packed 2x1 odd width");
+            assert_eq!((fp.width, fp.height, rows, row_size), (6, 3, 3, 12));
+            assert_eq!(fp.row_pitch, 256);
+
+            // PlacedFootprint helpers must also round odd width up to 2x1 blocks.
+            let odd_fp = PlacedFootprint {
+                offset: 0,
+                format: fmt,
+                width: 5,
+                height: 3,
+                depth: 1,
+                row_pitch: 256,
+            };
+            assert_eq!(odd_fp.bytes(), Some(256 * 2 + 12));
+            let (host, info) = odd_fp.host_rows().expect("host_rows");
+            assert_eq!(host.row_pitch, 256);
+            assert_eq!(info, [256 * 3, 12, 3, 256]);
+        }
+    }
+
+    #[test]
+    fn copyable_footprints_rejects_overflow_near_u64_max() {
+        // Subresource 0 fits within [u64::MAX - 255, u64::MAX]; subresource 1 at relative
+        // offset 512 overflows and must fail closed instead of wrapping to 256, and the
+        // failure must propagate to subresource 2.
+        let small = tex2d_desc(28, 1, 1, 1, 3);
+        let mut layouts = [NO_FOOTPRINT; 3];
+        let mut rows = [0u32; 3];
+        let mut row_sizes = [0u64; 3];
+        let mut total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &small,
+            0,
+            3,
+            u64::MAX - 255,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(total, u64::MAX);
+        assert_eq!(layouts[0].offset, u64::MAX - 255);
+        assert_eq!(rows[0], 1);
+        assert_eq!(row_sizes[0], 4);
+        for i in 1..3 {
+            assert_eq!(layouts[i], NO_FOOTPRINT);
+            assert_eq!(rows[i], u32::MAX);
+            assert_eq!(row_sizes[i], u64::MAX);
+        }
+
+        // Larger subresource 0 whose own span crosses u64::MAX fails immediately.
+        let ds = tex2d_desc(20, 16, 8, 1, 2);
+        let mut ds_layouts = [NO_FOOTPRINT; 4];
+        let mut ds_rows = [0u32; 4];
+        let mut ds_row_sizes = [0u64; 4];
+        let mut ds_total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &ds,
+            0,
+            4,
+            u64::MAX - 255,
+            ds_layouts.as_mut_ptr(),
+            ds_rows.as_mut_ptr(),
+            ds_row_sizes.as_mut_ptr(),
+            &mut ds_total,
+        );
+        assert_eq!(ds_total, u64::MAX);
+        assert_eq!(ds_layouts, [NO_FOOTPRINT; 4]);
+        assert_eq!(ds_rows, [u32::MAX; 4]);
+        assert_eq!(ds_row_sizes, [u64::MAX; 4]);
+
+        // base = u64::MAX cannot fit a 4-byte footprint or collide with NO_FOOTPRINT.offset.
+        let one = tex2d_desc(28, 1, 1, 1, 1);
+        let mut one_layout = [NO_FOOTPRINT; 1];
+        let mut one_rows = [0u32; 1];
+        let mut one_row_sizes = [0u64; 1];
+        let mut one_total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &one,
+            0,
+            1,
+            u64::MAX,
+            one_layout.as_mut_ptr(),
+            one_rows.as_mut_ptr(),
+            one_row_sizes.as_mut_ptr(),
+            &mut one_total,
+        );
+        assert_eq!(one_total, u64::MAX);
+        assert_eq!(one_layout[0], NO_FOOTPRINT);
+        assert_eq!(one_rows[0], u32::MAX);
+        assert_eq!(one_row_sizes[0], u64::MAX);
+
+        // Multi-subresource u64 byte-span overflow from base = 0: mip 0 overflows
+        // pitch * (lines - 1), and mip 1 (which alone fits in u64) must also fail closed.
+        let vol = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 1 << 27,
+            height: 1 << 31,
+            depth_or_array_size: 32,
+            mip_levels: 2,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let mut vol_layouts = [NO_FOOTPRINT; 2];
+        let mut vol_rows = [0u32; 2];
+        let mut vol_row_sizes = [0u64; 2];
+        let mut vol_total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &vol,
+            0,
+            2,
+            0,
+            vol_layouts.as_mut_ptr(),
+            vol_rows.as_mut_ptr(),
+            vol_row_sizes.as_mut_ptr(),
+            &mut vol_total,
+        );
+        assert_eq!(vol_total, u64::MAX);
+        assert_eq!(vol_layouts, [NO_FOOTPRINT; 2]);
+        assert_eq!(vol_rows, [u32::MAX; 2]);
+        assert_eq!(vol_row_sizes, [u64::MAX; 2]);
+
+        // Wrapping first + i must fail closed rather than wrapping subresource index to 0.
+        let mut wrap_layouts = [NO_FOOTPRINT; 2];
+        let mut wrap_rows = [0u32; 2];
+        let mut wrap_row_sizes = [0u64; 2];
+        let mut wrap_total = 0u64;
+        copyable_footprints(
+            std::ptr::null_mut(),
+            &one,
+            u32::MAX,
+            2,
+            0,
+            wrap_layouts.as_mut_ptr(),
+            wrap_rows.as_mut_ptr(),
+            wrap_row_sizes.as_mut_ptr(),
+            &mut wrap_total,
+        );
+        assert_eq!(wrap_total, u64::MAX);
+        assert_eq!(wrap_layouts, [NO_FOOTPRINT; 2]);
+        assert_eq!(wrap_rows, [u32::MAX; 2]);
+        assert_eq!(wrap_row_sizes, [u64::MAX; 2]);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn copyable_footprints_matches_live_d3d12_runtime() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        let device: ID3D12Device = {
+            let mut hw: Option<ID3D12Device> = None;
+            // SAFETY: plain device creation on the default adapter.
+            if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hw) }.is_ok()
+                && let Some(dev) = hw
+            {
+                dev
+            } else {
+                // SAFETY: plain DXGI query for the WARP software adapter.
+                let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }) else {
+                    eprintln!("skipped: no DXGI factory");
+                    return;
+                };
+                // SAFETY: plain DXGI adapter query.
+                let Ok(warp): Result<IDXGIAdapter, _> = (unsafe { factory.EnumWarpAdapter() }) else {
+                    eprintln!("skipped: no D3D12 hardware or WARP adapter");
+                    return;
+                };
+                let Ok(warp_unk) = warp.cast::<windows::core::IUnknown>() else {
+                    eprintln!("skipped: WARP adapter cast failed");
+                    return;
+                };
+                let mut warp_dev: Option<ID3D12Device> = None;
+                // SAFETY: plain device creation on the WARP adapter.
+                if unsafe { D3D12CreateDevice(&warp_unk, D3D_FEATURE_LEVEL_11_0, &mut warp_dev) }.is_err() {
+                    eprintln!("skipped: no D3D12 hardware or WARP device available");
+                    return;
+                }
+                let Some(dev) = warp_dev else {
+                    eprintln!("skipped: no D3D12 hardware or WARP device available");
+                    return;
+                };
+                dev
+            }
+        };
+
+        let cases = [
+            // (dxgi_format, width, height, mips, array_size, planes, allow_ds)
+            (19u32, 16u64, 8u32, 2u16, 2u16, 2u32, true),
+            (20, 16, 8, 2, 2, 2, true),
+            (21, 16, 8, 2, 2, 2, false),
+            (22, 16, 8, 2, 2, 2, false),
+            (44, 16, 8, 2, 2, 2, true),
+            (45, 16, 8, 2, 2, 2, true),
+            (46, 16, 8, 2, 2, 2, false),
+            (47, 16, 8, 2, 2, 2, false),
+            (40, 16, 8, 2, 2, 1, true),
+            (55, 16, 8, 2, 2, 1, true),
+            // 10x6 with 3 mips exercises an odd-width mip (mip 1 = 5x3) on packed 2x1 formats.
+            (68, 10, 6, 3, 2, 1, false),
+            (69, 10, 6, 3, 2, 1, false),
+        ];
+
+        for (fmt, width, height, mips, array_size, planes, allow_ds) in cases {
+            let count = u32::from(mips) * u32::from(array_size) * planes;
+            let base = 128u64;
+
+            let host_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: width,
+                Height: height,
+                DepthOrArraySize: array_size,
+                MipLevels: mips,
+                Format: DXGI_FORMAT(fmt as i32),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: if allow_ds {
+                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+            };
+            let mut d3d_layouts =
+                vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+            let mut d3d_rows = vec![0u32; count as usize];
+            let mut d3d_row_sizes = vec![0u64; count as usize];
+            let mut d3d_total = 0u64;
+            // SAFETY: live device and sized output buffers.
+            unsafe {
+                device.GetCopyableFootprints(
+                    &host_desc,
+                    0,
+                    count,
+                    base,
+                    Some(d3d_layouts.as_mut_ptr()),
+                    Some(d3d_rows.as_mut_ptr()),
+                    Some(d3d_row_sizes.as_mut_ptr()),
+                    Some(&mut d3d_total),
+                );
+            }
+
+            let guest_desc = tex2d_desc(fmt, width, height, mips, array_size);
+            let mut our_layouts = vec![NO_FOOTPRINT; count as usize];
+            let mut our_rows = vec![0u32; count as usize];
+            let mut our_row_sizes = vec![0u64; count as usize];
+            let mut our_total = 0u64;
+            copyable_footprints(
+                std::ptr::null_mut(),
+                &guest_desc,
+                0,
+                count,
+                base,
+                our_layouts.as_mut_ptr(),
+                our_rows.as_mut_ptr(),
+                our_row_sizes.as_mut_ptr(),
+                &mut our_total,
+            );
+
+            assert_eq!(our_total, d3d_total, "total bytes mismatch for fmt={fmt}");
+            for i in 0..count as usize {
+                let d3d = d3d_layouts[i];
+                let ours = our_layouts[i];
+                assert_eq!(ours.offset, d3d.Offset, "fmt={fmt} sub={i} offset");
+                assert_eq!(
+                    ours.format, d3d.Footprint.Format.0 as u32,
+                    "fmt={fmt} sub={i} format"
+                );
+                assert_eq!(ours.width, d3d.Footprint.Width, "fmt={fmt} sub={i} width");
+                assert_eq!(ours.height, d3d.Footprint.Height, "fmt={fmt} sub={i} height");
+                assert_eq!(ours.depth, d3d.Footprint.Depth, "fmt={fmt} sub={i} depth");
+                assert_eq!(
+                    ours.row_pitch, d3d.Footprint.RowPitch,
+                    "fmt={fmt} sub={i} row_pitch"
+                );
+                assert_eq!(our_rows[i], d3d_rows[i], "fmt={fmt} sub={i} rows");
+                assert_eq!(
+                    our_row_sizes[i], d3d_row_sizes[i],
+                    "fmt={fmt} sub={i} row_size"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stencil_scratch_layout_compacts_only_multi_slice_non_3d_when_enabled() {
+        // Off: always full mips * slices in 1 pass.
+        assert_eq!(stencil_scratch_layout(false, false, 1, 6), (6, 1));
+        assert_eq!(stencil_scratch_layout(false, false, 4, 6), (24, 1));
+        assert_eq!(stencil_scratch_layout(false, false, 3, 1), (3, 1));
+
+        // On + single slice: unchanged (mips, 1).
+        assert_eq!(stencil_scratch_layout(true, false, 1, 1), (1, 1));
+        assert_eq!(stencil_scratch_layout(true, false, 5, 1), (5, 1));
+
+        // On + 3D texture: never splits 3D depth slices.
+        assert_eq!(stencil_scratch_layout(true, true, 3, 8), (24, 1));
+
+        // On + multi-slice 2D/1D array: allocates 1 slice (mips) and loops slices times.
+        assert_eq!(stencil_scratch_layout(true, false, 1, 6), (1, 6));
+        assert_eq!(stencil_scratch_layout(true, false, 4, 6), (4, 6));
+        assert_eq!(stencil_scratch_layout(true, false, 1, 4), (1, 4));
+    }
+
+    #[test]
+    fn depth16_switch_reads_like_the_others() {
+        assert!(depth16_as_32_for(None, true));
+        assert!(!depth16_as_32_for(None, false));
+        assert!(!depth16_as_32_for(Some("0 "), true));
+        assert!(!depth16_as_32_for(Some("OFF"), true));
+        assert!(depth16_as_32_for(Some(" on"), false));
+    }
+
+    #[test]
+    fn depth16_promotion_maps_d16_and_r16_typeless_to_32bit() {
+        const DEPTH: u32 = 2;
+        const DENY_SRV: u32 = 8;
+
+        let make_tex = |format: u32, flags: u32| ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 1024,
+            height: 1024,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH), true).format, 39);
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH | DENY_SRV), true).format, 40);
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH), false).format, 53);
+        assert_eq!(host_desc_with(&make_tex(55, DEPTH | DENY_SRV), false).format, 55);
+
+        assert_eq!(host_desc_with(&make_tex(53, DEPTH), true).format, 39);
+        assert_eq!(host_desc_with(&make_tex(53, DEPTH), false).format, 53);
+
+        assert_eq!(host_desc_with(&make_tex(53, 0), true).format, 53);
+        assert_eq!(host_desc_with(&make_tex(56, 0), true).format, 56);
+
+        assert_eq!(host_desc_with(&make_tex(40, DEPTH | DENY_SRV), true).format, 40);
+        assert_eq!(host_desc_with(&make_tex(20, DEPTH | DENY_SRV), true).format, 20);
+
+        assert_eq!(depth_format_for(55, true), 40);
+        assert_eq!(depth_format_for(55, false), 55);
+        assert_eq!(depth_format_for(40, true), 40);
+        assert_eq!(depth_clear_format_for(55, DEPTH, true), 40);
+        assert_eq!(depth_clear_format_for(55, 0, true), 55);
+        assert_eq!(depth_clear_format_for(55, DEPTH, false), 55);
+
+        assert_eq!(view_own_depth_format_for(53, DEPTH, true), 40);
+        assert_eq!(view_own_depth_format_for(55, DEPTH, true), 40);
+        assert_eq!(view_own_depth_format_for(53, 0, true), 53);
+        assert_eq!(view_own_depth_format_for(55, DEPTH, false), 55);
+
+        assert_eq!(depth_view_cast_for(54, true), 41);
+        assert_eq!(depth_view_cast_for(56, true), 41);
+        assert_eq!(depth_view_cast_for(55, true), 40);
+        assert_eq!(depth_view_cast_for(57, true), 42);
+        assert_eq!(depth_view_cast_for(56, false), 56);
     }
 }

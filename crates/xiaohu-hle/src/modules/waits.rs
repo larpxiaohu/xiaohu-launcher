@@ -20,8 +20,10 @@
 //! before blocking; it has no caller-RVA filter. It is off by default; see the
 //! FAQ before enabling it.
 #![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::hint::spin_loop;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -33,10 +35,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
     GetThreadPriority, INFINITE, SetWaitableTimerEx, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects as host_wait_for_multiple_objects,
     WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 use xiaohu_core::config::parse_saturating_u128;
+use crate::modules::files::host;
 use crate::{HleModule, hle_export, runtime};
 
 /// Bumped whenever `kernel::SetThreadPriority` succeeds so per-thread
@@ -56,9 +60,12 @@ pub(crate) fn bump_priority_epoch() {
 fn spin_backoff_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_HLE_FAST").is_some_and(|v| v == "1")
-            || std::env::var_os("VICTORY_SPIN_BACKOFF").is_some_and(|v| v == "1")
-            || std::env::var_os("XIAOHU_SPIN_BACKOFF").is_some_and(|v| v == "1");
+        let on = std::env::var_os("XIAOHU_SPIN_BACKOFF")
+            .or_else(|| std::env::var_os("VICTORY_SPIN_BACKOFF"))
+            .map_or_else(
+                || std::env::var_os("VICTORY_HLE_FAST").is_some_and(|v| v == "1"),
+                |v| v == "1",
+            );
         if on {
             tracing::info!(
                 "Xiaohu adaptive spin-yield backoff enabled (Sleep(0)/SleepEx(0,0)/SwitchToThread)"
@@ -293,6 +300,7 @@ const SLEEP_MODE_UNINIT: u8 = 0;
 const SLEEP_MODE_DIRECT: u8 = 1;
 const SLEEP_MODE_BACKOFF: u8 = 2;
 const SLEEP_MODE_TIMED: u8 = 3;
+const SLEEP_MODE_HITCH: u8 = 4;
 
 static SLEEP_FAST_MODE: AtomicU8 = AtomicU8::new(SLEEP_MODE_UNINIT);
 
@@ -306,6 +314,8 @@ fn init_sleep_fast_mode() -> u8 {
         // We check `XIAOHU_CARD_TIMES` directly using the same switch rule as `cardzones::times()`.
         if xiaohu_core::switch::on("XIAOHU_CARD_TIMES") {
             SLEEP_MODE_TIMED
+        } else if xiaohu_gpu::hitch_waits() {
+            SLEEP_MODE_HITCH
         } else if spin_backoff_enabled() {
             SLEEP_MODE_BACKOFF
         } else {
@@ -326,6 +336,65 @@ fn sleep_fast_mode() -> u8 {
     }
 }
 
+/// Offset of `caller` into the title's main image, or `0` if outside/unknown.
+#[inline]
+fn caller_rva(caller: usize) -> usize {
+    const MAX_TITLE_IMAGE_SPAN: usize = 512 << 20;
+    let Some(base) = runtime::main_image() else {
+        return 0;
+    };
+    match caller.checked_sub(base) {
+        Some(rva) if rva < MAX_TITLE_IMAGE_SPAN => rva,
+        _ => 0,
+    }
+}
+
+/// Captures the title caller's RVA for 4+/5-argument wait hooks, invoked only
+/// when a blocking wait beats the current frame's longest wait.
+#[cold]
+#[inline(never)]
+fn capture_caller_rva() -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+
+    const MAX_TITLE_IMAGE_SPAN: usize = 512 << 20;
+    let Some(base) = runtime::main_image() else {
+        return 0;
+    };
+    // SAFETY: plain TEB last-error preservation.
+    let saved_err = unsafe { GetLastError() };
+    let mut frames = [std::ptr::null_mut(); 4];
+    // SAFETY: writes at most `frames.len()` return addresses into stack array.
+    let n = unsafe {
+        RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: restore caller's Win32 last-error.
+    unsafe { SetLastError(saved_err) };
+    for &frame in &frames[..usize::from(n)] {
+        let addr = frame as usize;
+        if let Some(rva) = addr.checked_sub(base)
+            && rva < MAX_TITLE_IMAGE_SPAN
+        {
+            return rva;
+        }
+    }
+    0
+}
+
+#[inline]
+fn capture_rva_if_longest(elapsed: Duration) -> usize {
+    let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+    if xiaohu_gpu::hitch_waits_might_be_longest(ns) {
+        capture_caller_rva()
+    } else {
+        0
+    }
+}
+
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     match sleep_fast_mode() {
@@ -342,6 +411,21 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
             return;
         }
+        SLEEP_MODE_HITCH => {
+            let t0 = Instant::now();
+            if !(ms == 0 && maybe_backoff()) {
+                // SAFETY: plain wait; `XIAOHU_CARD_TIMES` is off.
+                unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+            }
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::Sleep,
+                xiaohu_gpu::WaitSignaller::Unknown,
+                ms as usize,
+                caller_rva(caller),
+                t0.elapsed(),
+            );
+            return;
+        }
         _ => {}
     }
     // An offset past the image's end is a caller above the title, and
@@ -349,33 +433,127 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    let record_hitch = xiaohu_gpu::hitch_waits();
     xiaohu_gpu::framewaits::title_sleep(place, ms, || {
-        if ms == 0 && maybe_backoff() {
-            return;
+        let t0 = record_hitch.then(Instant::now);
+        if !(ms == 0 && maybe_backoff()) {
+            // SAFETY: plain wait.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
         }
-        // SAFETY: plain wait.
-        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        if let Some(t0) = t0 {
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::Sleep,
+                xiaohu_gpu::WaitSignaller::Unknown,
+                ms as usize,
+                caller_rva(caller),
+                t0.elapsed(),
+            );
+        }
     });
 }
 
 /// `SleepEx(ms, alertable)`: passes through unchanged unless opt-in spin
-/// backoff is active on a non-alertable `SleepEx(0, 0)` spin loop.
-pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
-    if ms == 0 && alertable == 0 && sleep_fast_mode() != SLEEP_MODE_DIRECT && maybe_backoff() {
-        return 0;
-    }
-    // SAFETY: forwarding the title's arguments unchanged.
-    unsafe { windows_sys::Win32::System::Threading::SleepEx(ms, alertable) }
+/// backoff or `XIAOHU_HITCH_WAITS` is active.
+#[unsafe(naked)]
+pub extern "system" fn SleepEx(_ms: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym sleep_ex_from)
 }
 
-/// `SwitchToThread()`: passes through unchanged unless opt-in spin backoff
-/// engages on a prolonged busy-spin loop.
-pub extern "system" fn SwitchToThread() -> i32 {
-    if sleep_fast_mode() != SLEEP_MODE_DIRECT && maybe_backoff() {
-        return 1;
+extern "system" fn sleep_ex_from(ms: u32, alertable: i32, caller: usize) -> u32 {
+    match sleep_fast_mode() {
+        SLEEP_MODE_DIRECT => {
+            // SAFETY: forwarding the title's arguments unchanged.
+            unsafe { windows_sys::Win32::System::Threading::SleepEx(ms, alertable) }
+        }
+        SLEEP_MODE_HITCH => {
+            let t0 = Instant::now();
+            let res = if ms == 0 && alertable == 0 && maybe_backoff() {
+                0
+            } else {
+                // SAFETY: forwarding the title's arguments unchanged.
+                unsafe { windows_sys::Win32::System::Threading::SleepEx(ms, alertable) }
+            };
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::Sleep,
+                xiaohu_gpu::WaitSignaller::Unknown,
+                ms as usize,
+                caller_rva(caller),
+                t0.elapsed(),
+            );
+            res
+        }
+        _ => {
+            let t0 = xiaohu_gpu::hitch_waits().then(Instant::now);
+            let res = if ms == 0 && alertable == 0 && maybe_backoff() {
+                0
+            } else {
+                // SAFETY: forwarding the title's arguments unchanged.
+                unsafe { windows_sys::Win32::System::Threading::SleepEx(ms, alertable) }
+            };
+            if let Some(t0) = t0 {
+                xiaohu_gpu::hitch_wait_record(
+                    xiaohu_gpu::WaitKind::Sleep,
+                    xiaohu_gpu::WaitSignaller::Unknown,
+                    ms as usize,
+                    caller_rva(caller),
+                    t0.elapsed(),
+                );
+            }
+            res
+        }
     }
-    // SAFETY: plain yield on the calling thread.
-    unsafe { windows_sys::Win32::System::Threading::SwitchToThread() }
+}
+
+/// `SwitchToThread()`: passes through unchanged unless opt-in spin backoff or
+/// `XIAOHU_HITCH_WAITS` is active.
+#[unsafe(naked)]
+pub extern "system" fn SwitchToThread() -> i32 {
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {from}", from = sym switch_to_thread_from)
+}
+
+extern "system" fn switch_to_thread_from(caller: usize) -> i32 {
+    match sleep_fast_mode() {
+        SLEEP_MODE_DIRECT => {
+            // SAFETY: plain yield on the calling thread.
+            unsafe { windows_sys::Win32::System::Threading::SwitchToThread() }
+        }
+        SLEEP_MODE_HITCH => {
+            let t0 = Instant::now();
+            let res = if maybe_backoff() {
+                1
+            } else {
+                // SAFETY: plain yield on the calling thread.
+                unsafe { windows_sys::Win32::System::Threading::SwitchToThread() }
+            };
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::Sleep,
+                xiaohu_gpu::WaitSignaller::Unknown,
+                0,
+                caller_rva(caller),
+                t0.elapsed(),
+            );
+            res
+        }
+        _ => {
+            let t0 = xiaohu_gpu::hitch_waits().then(Instant::now);
+            let res = if maybe_backoff() {
+                1
+            } else {
+                // SAFETY: plain yield on the calling thread.
+                unsafe { windows_sys::Win32::System::Threading::SwitchToThread() }
+            };
+            if let Some(t0) = t0 {
+                xiaohu_gpu::hitch_wait_record(
+                    xiaohu_gpu::WaitKind::Sleep,
+                    xiaohu_gpu::WaitSignaller::Unknown,
+                    0,
+                    caller_rva(caller),
+                    t0.elapsed(),
+                );
+            }
+            res
+        }
+    }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -488,21 +666,278 @@ fn wait_ex_with_spin(
     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
 }
 
-/// The title's WaitForSingleObject, with the optional poll-before-block path.
-extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
-        host_wait_for_single_object(handle, timeout)
-    })
+/// The title's `WaitForSingleObject`, with the optional poll-before-block path
+/// and/or `XIAOHU_HITCH_WAITS` accounting. Only registered when at least one of
+/// those switches is enabled.
+#[unsafe(naked)]
+extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32 {
+    core::arch::naked_asm!(
+        "mov r8, [rsp]",
+        "jmp {from}",
+        from = sym wait_for_single_object_from
+    )
 }
 
-/// The title's WaitForSingleObjectEx; alertable waits are never polled.
-extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    wait_ex_with_spin(
+extern "system" fn wait_for_single_object_from(
+    handle: HANDLE,
+    timeout_ms: u32,
+    caller: usize,
+) -> u32 {
+    let record = timeout_ms != 0 && xiaohu_gpu::hitch_waits();
+    let t0 = record.then(Instant::now);
+    let res = wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+        host_wait_for_single_object(handle, timeout)
+    });
+    if let Some(t0) = t0 {
+        xiaohu_gpu::hitch_wait_handle(handle as usize, caller_rva(caller), t0.elapsed());
+    }
+    res
+}
+
+/// The title's `WaitForSingleObjectEx`; alertable waits are never polled.
+/// Only registered when `XIAOHU_WAIT_SPIN_US != 0` or `XIAOHU_HITCH_WAITS=1`.
+#[unsafe(naked)]
+extern "system" fn WaitForSingleObjectEx(
+    _handle: HANDLE,
+    _timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    core::arch::naked_asm!(
+        "mov r9, [rsp]",
+        "jmp {from}",
+        from = sym wait_for_single_object_ex_from
+    )
+}
+
+extern "system" fn wait_for_single_object_ex_from(
+    handle: HANDLE,
+    timeout_ms: u32,
+    alertable: i32,
+    caller: usize,
+) -> u32 {
+    let record = (timeout_ms != 0 || alertable != 0) && xiaohu_gpu::hitch_waits();
+    let t0 = record.then(Instant::now);
+    let res = wait_ex_with_spin(
         timeout_ms,
         wait_spin_us(),
         alertable,
         |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
+    );
+    if let Some(t0) = t0 {
+        xiaohu_gpu::hitch_wait_handle(handle as usize, caller_rva(caller), t0.elapsed());
+    }
+    res
+}
+
+const WAIT_OBJECT_0_U32: u32 = 0;
+const WAIT_ABANDONED_0_U32: u32 = 0x80;
+const MAXIMUM_WAIT_OBJECTS_U32: u32 = 64;
+
+/// Picks the most informative handle from a `WaitForMultipleObjects*` handle
+/// array given `wait_all` and the host return code `result`.
+fn pick_multi_wait_handle(
+    count: u32,
+    handles: *const HANDLE,
+    wait_all: i32,
+    result: u32,
+) -> usize {
+    if handles.is_null() || count == 0 || count > MAXIMUM_WAIT_OBJECTS_U32 {
+        return 0;
+    }
+    // SAFETY: caller passed a live array of `count` handles (`<= 64`).
+    let slice = unsafe { std::slice::from_raw_parts(handles, count as usize) };
+    if wait_all == 0 && result < WAIT_OBJECT_0_U32.saturating_add(count) {
+        return slice[result as usize] as usize;
+    }
+    if result >= WAIT_ABANDONED_0_U32 && result < WAIT_ABANDONED_0_U32.saturating_add(count) {
+        return slice[(result - WAIT_ABANDONED_0_U32) as usize] as usize;
+    }
+    for &h in slice {
+        let raw = h as usize;
+        if xiaohu_gpu::hitch_wait_signaller(raw) != xiaohu_gpu::WaitSignaller::Unknown {
+            return raw;
+        }
+    }
+    slice[0] as usize
+}
+
+/// The title's `WaitForMultipleObjects` (only registered when `XIAOHU_HITCH_WAITS=1`).
+extern "system" fn WaitForMultipleObjects(
+    count: u32,
+    handles: *const HANDLE,
+    wait_all: i32,
+    timeout_ms: u32,
+) -> u32 {
+    if timeout_ms == 0 || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_wait_for_multiple_objects(count, handles, wait_all, timeout_ms) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_wait_for_multiple_objects(count, handles, wait_all, timeout_ms) };
+    let elapsed = t0.elapsed();
+    let rva = capture_rva_if_longest(elapsed);
+    let handle = pick_multi_wait_handle(count, handles, wait_all, res);
+    xiaohu_gpu::hitch_wait_handle(handle, rva, elapsed);
+    res
+}
+
+/// The title's `WaitForMultipleObjectsEx` (only registered when `XIAOHU_HITCH_WAITS=1`).
+extern "system" fn WaitForMultipleObjectsEx(
+    count: u32,
+    handles: *const HANDLE,
+    wait_all: i32,
+    timeout_ms: u32,
+    alertable: i32,
+) -> u32 {
+    let host_fn = host!(
+        "kernel32.dll",
+        "WaitForMultipleObjectsEx": unsafe extern "system" fn(u32, *const HANDLE, i32, u32, i32) -> u32
+    );
+    if (timeout_ms == 0 && alertable == 0) || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_fn(count, handles, wait_all, timeout_ms, alertable) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_fn(count, handles, wait_all, timeout_ms, alertable) };
+    let elapsed = t0.elapsed();
+    let rva = capture_rva_if_longest(elapsed);
+    let handle = pick_multi_wait_handle(count, handles, wait_all, res);
+    xiaohu_gpu::hitch_wait_handle(handle, rva, elapsed);
+    res
+}
+
+/// The title's `SignalObjectAndWait` (only registered when `XIAOHU_HITCH_WAITS=1`).
+extern "system" fn SignalObjectAndWait(
+    to_signal: HANDLE,
+    to_wait: HANDLE,
+    timeout_ms: u32,
+    alertable: i32,
+) -> u32 {
+    let host_fn = host!(
+        "kernel32.dll",
+        "SignalObjectAndWait": unsafe extern "system" fn(HANDLE, HANDLE, u32, i32) -> u32
+    );
+    if (timeout_ms == 0 && alertable == 0) || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_fn(to_signal, to_wait, timeout_ms, alertable) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_fn(to_signal, to_wait, timeout_ms, alertable) };
+    let elapsed = t0.elapsed();
+    let rva = capture_rva_if_longest(elapsed);
+    xiaohu_gpu::hitch_wait_handle(to_wait as usize, rva, elapsed);
+    res
+}
+
+/// The title's `SleepConditionVariableCS` (only registered when `XIAOHU_HITCH_WAITS=1`).
+#[unsafe(naked)]
+extern "system" fn SleepConditionVariableCS(
+    _cv: *mut c_void,
+    _cs: *mut c_void,
+    _timeout_ms: u32,
+) -> i32 {
+    core::arch::naked_asm!(
+        "mov r9, [rsp]",
+        "jmp {from}",
+        from = sym sleep_cv_cs_from
     )
+}
+
+extern "system" fn sleep_cv_cs_from(
+    cv: *mut c_void,
+    cs: *mut c_void,
+    timeout_ms: u32,
+    caller: usize,
+) -> i32 {
+    let host_fn = host!(
+        "kernel32.dll",
+        "SleepConditionVariableCS": unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32
+    );
+    if timeout_ms == 0 || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_fn(cv, cs, timeout_ms) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_fn(cv, cs, timeout_ms) };
+    xiaohu_gpu::hitch_wait_record(
+        xiaohu_gpu::WaitKind::CondVar,
+        xiaohu_gpu::WaitSignaller::Unknown,
+        cv as usize,
+        caller_rva(caller),
+        t0.elapsed(),
+    );
+    res
+}
+
+/// The title's `SleepConditionVariableSRW` (only registered when `XIAOHU_HITCH_WAITS=1`).
+extern "system" fn SleepConditionVariableSRW(
+    cv: *mut c_void,
+    srw: *mut c_void,
+    timeout_ms: u32,
+    flags: u32,
+) -> i32 {
+    let host_fn = host!(
+        "kernel32.dll",
+        "SleepConditionVariableSRW": unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) -> i32
+    );
+    if timeout_ms == 0 || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_fn(cv, srw, timeout_ms, flags) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_fn(cv, srw, timeout_ms, flags) };
+    let elapsed = t0.elapsed();
+    let rva = capture_rva_if_longest(elapsed);
+    xiaohu_gpu::hitch_wait_record(
+        xiaohu_gpu::WaitKind::CondVar,
+        xiaohu_gpu::WaitSignaller::Unknown,
+        cv as usize,
+        rva,
+        elapsed,
+    );
+    res
+}
+
+type HostWaitOnAddressFn =
+    unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+
+fn host_wait_on_address() -> HostWaitOnAddressFn {
+    static FN: OnceLock<usize> = OnceLock::new();
+    let address = *FN.get_or_init(|| {
+        crate::host::function("api-ms-win-core-synch-l1-2-0.dll", "WaitOnAddress")
+            .or_else(|| crate::host::function("kernelbase.dll", "WaitOnAddress"))
+            .expect("the host lacks WaitOnAddress")
+    });
+    // SAFETY: host export with exact Win32 `WaitOnAddress` signature.
+    unsafe { std::mem::transmute::<usize, HostWaitOnAddressFn>(address) }
+}
+
+/// The title's `WaitOnAddress` (only registered when `XIAOHU_HITCH_WAITS=1`).
+extern "system" fn WaitOnAddress(
+    address: *const c_void,
+    compare_address: *const c_void,
+    address_size: usize,
+    timeout_ms: u32,
+) -> i32 {
+    let host_fn = host_wait_on_address();
+    if timeout_ms == 0 || !xiaohu_gpu::hitch_waits() {
+        // SAFETY: forwarding the title's arguments unchanged.
+        return unsafe { host_fn(address, compare_address, address_size, timeout_ms) };
+    }
+    let t0 = Instant::now();
+    // SAFETY: forwarding the title's arguments unchanged.
+    let res = unsafe { host_fn(address, compare_address, address_size, timeout_ms) };
+    let elapsed = t0.elapsed();
+    let rva = capture_rva_if_longest(elapsed);
+    let key = address as usize;
+    let by = xiaohu_gpu::hitch_wait_signaller(key);
+    xiaohu_gpu::hitch_wait_record(xiaohu_gpu::WaitKind::Address, by, key, rva, elapsed);
+    res
 }
 
 pub(crate) fn module() -> HleModule {
@@ -513,9 +948,18 @@ pub(crate) fn module() -> HleModule {
     ];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    let hitch_waits = xiaohu_gpu::hitch_waits();
+    if wait_spin_us() != 0 || hitch_waits {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
+    }
+    if hitch_waits {
+        exports.push(hle_export!(WaitForMultipleObjects));
+        exports.push(hle_export!(WaitForMultipleObjectsEx));
+        exports.push(hle_export!(SignalObjectAndWait));
+        exports.push(hle_export!(SleepConditionVariableCS));
+        exports.push(hle_export!(SleepConditionVariableSRW));
+        exports.push(hle_export!(WaitOnAddress));
     }
 
     HleModule {
@@ -784,7 +1228,10 @@ mod tests {
 
         // Warm up mode cache.
         let mode = sleep_fast_mode();
-        assert!(matches!(mode, SLEEP_MODE_DIRECT | SLEEP_MODE_BACKOFF | SLEEP_MODE_TIMED));
+        assert!(matches!(
+            mode,
+            SLEEP_MODE_DIRECT | SLEEP_MODE_BACKOFF | SLEEP_MODE_TIMED | SLEEP_MODE_HITCH
+        ));
 
         let iters = 500_000usize;
         let caller = 0x1_4000_1234usize;
@@ -815,5 +1262,56 @@ mod tests {
             "bench_cpug_sleep_from_wrapper: legacy={legacy_ns:.2} ns/call -> fast={fast_ns:.2} ns/call ({:.2}x)",
             legacy_ns / fast_ns.max(0.01)
         );
+    }
+
+    #[test]
+    fn hitch_waits_hooks_are_not_installed_by_default() {
+        assert!(!xiaohu_gpu::hitch_waits());
+        for name in [
+            "WaitForMultipleObjects",
+            "WaitForMultipleObjectsEx",
+            "SignalObjectAndWait",
+            "SleepConditionVariableCS",
+            "SleepConditionVariableSRW",
+            "WaitOnAddress",
+        ] {
+            assert_eq!(
+                crate::registry::lookup("kernel32.dll", name),
+                None,
+                "{name} must not be hooked when XIAOHU_HITCH_WAITS is off"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_multi_wait_handle_selects_signaled_or_abandoned_slot() {
+        let handles: [HANDLE; 3] = [
+            std::ptr::without_provenance_mut(0x104),
+            std::ptr::without_provenance_mut(0x208),
+            std::ptr::without_provenance_mut(0x30c),
+        ];
+        // Wait-any returns the exact signaled handle.
+        assert_eq!(
+            pick_multi_wait_handle(3, handles.as_ptr(), 0, WAIT_OBJECT_0_U32 + 1),
+            0x208
+        );
+        // Abandoned returns the exact abandoned handle.
+        assert_eq!(
+            pick_multi_wait_handle(3, handles.as_ptr(), 0, WAIT_ABANDONED_0_U32 + 2),
+            0x30c
+        );
+        // Wait-all or timeout falls back to slot 0 when none are known signallers.
+        assert_eq!(
+            pick_multi_wait_handle(3, handles.as_ptr(), 1, WAIT_OBJECT_0_U32),
+            0x104
+        );
+        assert_eq!(
+            pick_multi_wait_handle(3, handles.as_ptr(), 0, WAIT_TIMEOUT),
+            0x104
+        );
+        // Null or empty or > 64 count safely returns 0.
+        assert_eq!(pick_multi_wait_handle(0, handles.as_ptr(), 0, 0), 0);
+        assert_eq!(pick_multi_wait_handle(1, std::ptr::null(), 0, 0), 0);
+        assert_eq!(pick_multi_wait_handle(65, handles.as_ptr(), 0, 0), 0);
     }
 }

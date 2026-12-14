@@ -59,6 +59,7 @@ pub mod mod_audio;
 pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
+pub mod inputrules;
 mod registry;
 mod export_counts;
 pub mod playtime;

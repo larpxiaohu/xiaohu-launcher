@@ -316,21 +316,6 @@ fn heap_free(ptr: *mut u8) {
 }
 
 
-/// Whether a `XIAOHU_*` / `VICTORY_*` switch, given as the environment would
-/// return it, is on (`1`, `on`, `true`); unset, `0`, `off` or `false` means off.
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
-}
-
 /// Whether APU heap blocks stay in the process's working set
 /// (`XIAOHU_AUDIO_LOCK=1` / `VICTORY_AUDIO_LOCK=1`: yes). The title's XMA input
 /// and rings live on this heap; when a long session has paged most of xiaohu's
@@ -339,12 +324,7 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// the heap keeps those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_AUDIO_LOCK")
-            .or_else(|_| std::env::var("XIAOHU_AUDIO_LOCK"))
-            .ok();
-        env_switch_on_value(raw.as_deref())
-    })
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_AUDIO_LOCK", "VICTORY_AUDIO_LOCK"))
 }
 
 /// Locked APU heap bytes so far (`XIAOHU_AUDIO_LOCK`).
@@ -1581,8 +1561,8 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let raw = std::env::var("VICTORY_XMA_PRIORITY")
-            .or_else(|_| std::env::var("XIAOHU_XMA_PRIORITY"))
+        let raw = std::env::var("XIAOHU_XMA_PRIORITY")
+            .or_else(|_| std::env::var("VICTORY_XMA_PRIORITY"))
             .ok();
         let priority = parse_xma_priority(raw.as_deref());
         tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY/XIAOHU_XMA_PRIORITY)");
@@ -1997,18 +1977,6 @@ impl std::fmt::Debug for HexWords<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn audio_lock_is_off_until_asked() {
-        assert!(!env_switch_on_value(None));
-        assert!(!env_switch_on_value(Some("")));
-        assert!(!env_switch_on_value(Some("0")));
-        assert!(!env_switch_on_value(Some(" off ")));
-        assert!(!env_switch_on_value(Some("False")));
-        assert!(env_switch_on_value(Some("1")));
-        assert!(env_switch_on_value(Some("on")));
-        assert!(env_switch_on_value(Some("TRUE")));
-    }
 
     #[test]
     fn the_coprocessor_table_has_room_after_its_last_method() {

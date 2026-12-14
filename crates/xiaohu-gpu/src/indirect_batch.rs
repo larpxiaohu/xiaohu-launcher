@@ -55,7 +55,7 @@
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -74,6 +74,26 @@ pub(crate) const ENTRY_WORDS: u32 = 5;
 pub(crate) const TABLE_BYTES: u64 = ((HEADER_WORDS + CAPACITY * ENTRY_WORDS) * 4) as u64;
 /// Bytes of one stretch's place in the list's indirect scratch.
 pub(crate) const SCRATCH_BYTES: u64 = 16 * 1024;
+
+/// Records one light-mode stretch's table holds (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`):
+/// 4x standard capacity so large draw lists never split mid-pass.
+pub(crate) const LIGHT_CAPACITY: u32 = 2048;
+/// Thread groups for an in-list light dispatch (256 threads, grid-stride loop up to [`LIGHT_CAPACITY`]).
+pub(crate) const LIGHT_GROUPS: u32 = 4;
+/// Threads launched by an in-list light dispatch (`LIGHT_GROUPS * 64`).
+pub(crate) const LIGHT_THREADS: u32 = LIGHT_GROUPS * 64;
+/// Maximum thread groups for a prelude light dispatch (`32 * 64 == LIGHT_CAPACITY`).
+pub(crate) const LIGHT_MAX_PRELUDE_GROUPS: u32 = LIGHT_CAPACITY / 64;
+/// Words of a light table's `uint4` header (word 0: record count).
+pub(crate) const LIGHT_HEADER_WORDS: u32 = 4;
+/// Words of one light table `uint4` entry:
+/// `[src_word, dst_word | (kind << 16) | (stride_words << 20), limit, tag]`.
+pub(crate) const LIGHT_ENTRY_WORDS: u32 = 4;
+/// Bytes of one light stretch's table in the list's upload scratch (32,784 B).
+pub(crate) const LIGHT_TABLE_BYTES: u64 = ((LIGHT_HEADER_WORDS + LIGHT_CAPACITY * LIGHT_ENTRY_WORDS) * 4) as u64;
+/// Bytes of one light stretch's place in the list's indirect scratch (matches
+/// `HostList::indirect_scratch`'s 64 KiB minimum allocation -> 0 extra VRAM).
+pub(crate) const LIGHT_SCRATCH_BYTES: u64 = 64 * 1024;
 /// The most records one execution may have to be taken (with a count
 /// buffer the title may ask for many and count a few).
 pub(crate) const MOST_PER_EXECUTION: u32 = 64;
@@ -193,6 +213,94 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Light batch clamp shader (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`):
+/// - `StructuredBuffer<uint4>` table (1 coalesced 128-bit load per record instead of 5 scalar loads)
+/// - Grid-stride loop (`grid_stride` from cbuffer) supporting up to 2,048 records per stretch in 4 groups
+///   in-list or exact `ceil(n/64)` groups in a prelude command list
+/// - Identical bounds check and bit-exact copy semantics to [`SOURCE`] and [`check`].
+pub(crate) const LIGHT_SOURCE: &str = r#"
+cbuffer Batch : register(b0) {
+    uint capacity;
+    uint grid_stride;
+    uint unused2;
+    uint unused3;
+    uint unused4;
+    uint unused5;
+};
+StructuredBuffer<uint> src : register(t0);
+StructuredBuffer<uint4> table : register(t1);
+RWStructuredBuffer<uint> dst : register(u0);
+RWStructuredBuffer<uint> notes : register(u1);
+static const uint MOST_DRAW = 8388608u;
+static const uint MOST_VERTEX_INSTANCES = 67108864u;
+static const uint MOST_MESH_A_DIM = 65535u;
+static const uint MOST_MESH = 4194304u;
+static const uint NO_LIMIT = 4294967295u;
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint n = min(table[0].x, capacity);
+    uint step = max(grid_stride, 64u);
+    for (uint idx = id.x; idx < n; idx += step) {
+        uint4 e = table[1u + idx];
+        uint s = e.x;
+        uint dw = e.y;
+        uint d = dw & 65535u;
+        uint kind = (dw >> 16) & 15u;
+        uint words = (dw >> 20) & 255u;
+        uint limit = e.z;
+        uint tag = e.w;
+        uint a = src[s];
+        uint b = src[s + 1u];
+        uint c = src[s + 2u];
+        uint verdict = 0u;
+        uint first_copied;
+        if (kind == 10u) {
+            bool ok = a <= MOST_MESH_A_DIM && b <= MOST_MESH_A_DIM && c <= MOST_MESH_A_DIM;
+            if (ok && c != 0u) {
+                ok = a * b <= MOST_MESH / c;
+            }
+            if (!ok) {
+                a = 0u;
+                b = 0u;
+                c = 0u;
+                verdict = 1u;
+            }
+            dst[d + 2u] = c;
+            first_copied = 3u;
+        } else {
+            if (a != 0u && b != 0u) {
+                if (a >= MOST_DRAW || b > MOST_VERTEX_INSTANCES / a) {
+                    a = 0u;
+                    b = 0u;
+                    verdict = 1u;
+                } else if (kind == 1u && limit != NO_LIMIT) {
+                    if (c >= limit) {
+                        a = 0u;
+                        verdict = 2u;
+                    } else if (a > limit - c) {
+                        a = limit - c;
+                        verdict = 2u;
+                    }
+                }
+            }
+            first_copied = 2u;
+        }
+        dst[d] = a;
+        dst[d + 1u] = b;
+        for (uint k = first_copied; k < words; k++) {
+            dst[d + k] = src[s + k];
+        }
+        uint was;
+        if (verdict == 1u) {
+            InterlockedAdd(notes[10], 1u, was);
+            InterlockedMax(notes[12], tag, was);
+        } else if (verdict == 2u) {
+            InterlockedAdd(notes[11], 1u, was);
+        }
+    }
+}
+"#;
+
 /// How the batch clamp switch resolved ([`decide`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -213,9 +321,28 @@ impl Mode {
     }
 }
 
+/// Active batch clamp variant resolved at device creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveMode {
+    /// Disabled: raw fed-heap execution (exact legacy off path).
+    Off,
+    /// Standard batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP`, light switch off).
+    Standard,
+    /// Light batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=1`): shared notes
+    /// UAV, targeted buffer barrier on `dst`, prelude hoisting + coalescing,
+    /// 2048-record `uint4` grid-stride stretches, and write-only barrier closing.
+    Light,
+}
+
 /// A switch value that is set (blank counts as unset).
 fn set_value(v: Option<&OsStr>) -> Option<&OsStr> {
     v.filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+fn is_off_word(v: &OsStr) -> bool {
+    v.to_str()
+        .map(str::trim)
+        .is_some_and(|w| ["0", "off", "false", "no"].iter().any(|o| w.eq_ignore_ascii_case(o)))
 }
 
 /// The switch value (primary, else alias; blank counts as unset) against
@@ -224,47 +351,106 @@ fn decide(primary: Option<&OsStr>, alias: Option<&OsStr>, hang_seen: Option<bool
     match set_value(primary).or_else(|| set_value(alias)) {
         None if hang_seen == Some(true) => Mode::AutoOn,
         None => Mode::AutoOff,
-        Some(v) => match v.to_str().map(str::trim) {
-            Some(w) if ["0", "off", "false", "no"].iter().any(|o| w.eq_ignore_ascii_case(o)) => Mode::ExplicitOff,
-            _ => Mode::ExplicitOn,
-        },
+        Some(v) if is_off_word(v) => Mode::ExplicitOff,
+        Some(_) => Mode::ExplicitOn,
     }
 }
 
-/// Whether the batch clamp is on (`XIAOHU_INDIRECT_BATCH_CLAMP`, alias
-/// `VICTORY_INDIRECT_BATCH_CLAMP`): `1`/`on` on, `0`/`off` off, unset = on
-/// only when this PC has recorded a GPU hang before. Resolved once and logged
-/// once (at device creation, `crate::host`, after `dred_after_hang::init`).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let mode = decide(
+/// Pure parser for default-off `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`
+/// (alias `VICTORY_INDIRECT_BATCH_CLAMP_LIGHT`).
+fn decide_light_flag(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    match set_value(primary).or_else(|| set_value(alias)) {
+        None => false,
+        Some(v) => !is_off_word(v),
+    }
+}
+
+/// Combined decision for `XIAOHU_INDIRECT_BATCH_CLAMP` and
+/// `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`:
+/// - Light off (default): exact legacy behaviour (`decide`).
+/// - Light on + base explicit off (`=0`): Off (explicit master off wins).
+/// - Light on + base unset/auto/on: Light (a single `=1` env line activates it).
+fn decide_effective(
+    base_primary: Option<&OsStr>,
+    base_alias: Option<&OsStr>,
+    light_primary: Option<&OsStr>,
+    light_alias: Option<&OsStr>,
+    hang_seen: Option<bool>,
+) -> (EffectiveMode, Mode, bool) {
+    let base = decide(base_primary, base_alias, hang_seen);
+    let light_asked = decide_light_flag(light_primary, light_alias);
+    let eff = if light_asked {
+        if base == Mode::ExplicitOff { EffectiveMode::Off } else { EffectiveMode::Light }
+    } else if base.on() {
+        EffectiveMode::Standard
+    } else {
+        EffectiveMode::Off
+    };
+    (eff, base, light_asked)
+}
+
+fn effective() -> EffectiveMode {
+    static MODE: OnceLock<EffectiveMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let (eff, base, light_asked) = decide_effective(
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP").as_deref(),
             std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP").as_deref(),
+            std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
+            std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
             crate::dred_after_hang::hang_seen_before(),
         );
-        let why = match mode {
-            Mode::ExplicitOn => "on (XIAOHU_INDIRECT_BATCH_CLAMP set on)",
-            Mode::ExplicitOff => "off (XIAOHU_INDIRECT_BATCH_CLAMP set off)",
-            Mode::AutoOn => {
+        let why = match (eff, base) {
+            (EffectiveMode::Light, _) => "on (light: XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set on)",
+            (EffectiveMode::Standard, Mode::ExplicitOn) => "on (XIAOHU_INDIRECT_BATCH_CLAMP set on)",
+            (EffectiveMode::Standard, Mode::AutoOn) => {
                 "on (auto: a GPU hang was recorded on this PC; delete gpu-hang-seen.marker in the data folder or set \
                  XIAOHU_INDIRECT_BATCH_CLAMP=0 to turn it off)"
             }
-            Mode::AutoOff => "off (auto: no GPU hang recorded on this PC)",
+            (EffectiveMode::Off, Mode::ExplicitOff) => "off (XIAOHU_INDIRECT_BATCH_CLAMP set off)",
+            (EffectiveMode::Off, Mode::AutoOff) => "off (auto: no GPU hang recorded on this PC)",
+            _ => "off",
         };
-        let on = mode.on();
+        let on = eff != EffectiveMode::Off;
+        let light = eff == EffectiveMode::Light;
         tracing::info!(
             on,
             "perf: indirect batch clamp: {why}; fed graphics heap indirect records copied and checked on the card, \
              one dispatch per stretch of a list (XIAOHU_INDIRECT_BATCH_CLAMP)"
         );
-        on
+        let light_why = if light {
+            "on (shared notes UAV, targeted buffer barrier, prelude hoisting/coalescing, 2048-entry uint4 stretches)"
+        } else if light_asked {
+            "off (overridden by XIAOHU_INDIRECT_BATCH_CLAMP=0)"
+        } else {
+            "off (default)"
+        };
+        tracing::info!(
+            on = light,
+            "perf: indirect batch clamp light: {light_why} (XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT)"
+        );
+        eff
     })
 }
 
-/// Resolves and logs the switch once (at device creation).
+/// Whether either batch clamp variant is active (`Standard` or `Light`).
+pub(crate) fn on() -> bool {
+    effective() != EffectiveMode::Off
+}
+
+/// Whether the lightweight batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`) is active.
+pub(crate) fn light_on() -> bool {
+    effective() == EffectiveMode::Light
+}
+
+/// Whether per-list `HostList::budget` needs words 10..12 (standard mode only;
+/// light mode uses its own shared notes buffer with zero per-list barriers).
+pub(crate) fn uses_list_budget() -> bool {
+    effective() == EffectiveMode::Standard
+}
+
+/// Resolves and logs both switches once (at device creation).
 pub(crate) fn resolve() {
-    on();
+    effective();
 }
 
 /// What the check makes of one record ([`check`]).
@@ -320,6 +506,15 @@ pub(crate) fn check(kind: u32, words: &mut [u32], limit: u32) -> Verdict {
 /// records that fit a stretch's scratch, a 4-aligned source offset, and the
 /// source words addressable by 32 bits.
 pub(crate) fn eligible(kind: u32, stride: u32, max: u32, src_offset: u64) -> bool {
+    eligible_for_scratch(kind, stride, max, src_offset, SCRATCH_BYTES)
+}
+
+/// As [`eligible`], for light mode's 64 KiB scratch place.
+pub(crate) fn eligible_light(kind: u32, stride: u32, max: u32, src_offset: u64) -> bool {
+    eligible_for_scratch(kind, stride, max, src_offset, LIGHT_SCRATCH_BYTES)
+}
+
+fn eligible_for_scratch(kind: u32, stride: u32, max: u32, src_offset: u64, scratch_bytes: u64) -> bool {
     let Some(min) = crate::indirect::min_stride(kind).filter(|_| matches!(kind, DRAW | INDEXED | MESH)) else {
         return false;
     };
@@ -330,7 +525,12 @@ pub(crate) fn eligible(kind: u32, stride: u32, max: u32, src_offset: u64) -> boo
         return false;
     }
     let bytes = u64::from(stride) * u64::from(max);
-    bytes <= SCRATCH_BYTES && (src_offset + bytes) / 4 < u64::from(u32::MAX)
+    // Checked: an overflowing `src_offset + bytes` would wrap to a small
+    // offset and pass the 32-bit word-index check below.
+    let Some(end) = src_offset.checked_add(bytes) else {
+        return false;
+    };
+    bytes <= scratch_bytes && end / 4 < u64::from(u32::MAX)
 }
 
 /// The indices a bound index view of `size` bytes in `format` (DXGI) holds:
@@ -350,6 +550,72 @@ pub(crate) fn entry(src_word: u32, dst_word: u32, kind: u32, stride_words: u32, 
     [src_word, dst_word, kind | (stride_words << 4), limit, tag]
 }
 
+/// One packed `uint4` light table entry ([`LIGHT_ENTRY_WORDS`]):
+/// `[src_word, dst_word | (kind << 16) | (stride_words << 20), limit, tag]`.
+pub(crate) fn light_entry(src_word: u32, dst_word: u32, kind: u32, stride_words: u32, limit: u32, tag: u32) -> [u32; 4] {
+    debug_assert!(dst_word <= 0xffff, "dst_word {dst_word} exceeds 16-bit scratch offset");
+    debug_assert!(kind <= 0xf, "kind {kind} exceeds 4-bit field");
+    debug_assert!(stride_words <= MOST_STRIDE_WORDS, "stride_words {stride_words} exceeds 8-bit field");
+    [
+        src_word,
+        (dst_word & 0xffff) | ((kind & 0xf) << 16) | ((stride_words & 0xff) << 20),
+        limit,
+        tag,
+    ]
+}
+
+/// A prelude-hoisted light batch clamp stretch recorded into the host list's
+/// prelude command list at submission instead of mid-list.
+#[derive(Clone)]
+pub(crate) struct PreludeJob {
+    pub(crate) src_gpu: u64,
+    pub(crate) table_gpu: u64,
+    pub(crate) dst: ID3D12Resource,
+    pub(crate) dst_gpu: u64,
+    pub(crate) records: u32,
+}
+
+/// Per-list submission metadata used by [`coalesce_prelude_span`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreludeListInfo {
+    pub(crate) fed_dirty: bool,
+    pub(crate) had_write_barrier: bool,
+    pub(crate) ends_at_write: bool,
+    pub(crate) compute: bool,
+    pub(crate) pool_init: bool,
+    pub(crate) repeat_syncs: bool,
+    pub(crate) released: bool,
+}
+
+/// Starting from a non-released list at `start` that has prelude clamp jobs,
+/// returns the exclusive end index `end > start` of consecutive lists whose
+/// prelude clamp jobs can safely execute in `start`'s single prelude command
+/// list (one PSO bind, back-to-back dispatches, one batched buffer barrier).
+pub(crate) fn coalesce_prelude_span(
+    len: usize,
+    start: usize,
+    mut info: impl FnMut(usize) -> PreludeListInfo,
+) -> usize {
+    if start >= len {
+        return start;
+    }
+    let mut prev = info(start);
+    let queue_compute = prev.compute;
+    let mut end = start + 1;
+    while end < len {
+        if prev.fed_dirty || prev.had_write_barrier || prev.ends_at_write {
+            break;
+        }
+        let cur = info(end);
+        if cur.released || cur.compute != queue_compute || cur.pool_init || cur.repeat_syncs {
+            break;
+        }
+        prev = cur;
+        end += 1;
+    }
+    end
+}
+
 /// A host list's open stretch (in its deferred state, reset with it).
 #[derive(Default)]
 pub(crate) struct Stretch {
@@ -366,11 +632,19 @@ pub(crate) struct Stretch {
     dst_at: u64,
     /// Bytes of the place used.
     used: u64,
+    /// Light mode: flush `table[0] = records` once on close (sequential WC writes).
+    light: bool,
+    /// Light mode: current open stretch is deferred to `prelude_jobs.last_mut()`.
+    in_prelude: bool,
+    /// Light mode: a buffer-write-ordering indirect barrier was recorded since reset.
+    had_write_barrier: bool,
+    /// Light mode: stretches hoisted to the list's prelude (kept across repeat submits).
+    prelude_jobs: Vec<PreludeJob>,
 }
 
 impl Stretch {
     /// Whether `records` more records of `bytes` in all fit, from `src`, in
-    /// the list of id `list`.
+    /// the list of id `list` (standard mode).
     fn takes(&self, list: u64, src: usize, records: u32, bytes: u64) -> bool {
         self.dst.is_some()
             && self.list == list
@@ -379,21 +653,90 @@ impl Stretch {
             && self.used + bytes <= SCRATCH_BYTES
     }
 
-    /// Closes it: the next execution opens another.
+    /// Whether `records` more records of `bytes` in all fit, from `src`, in
+    /// the list of id `list` (light mode).
+    fn takes_light(&self, list: u64, src: usize, records: u32, bytes: u64) -> bool {
+        self.light
+            && self.dst.is_some()
+            && self.list == list
+            && self.src == src
+            && self.records + records <= LIGHT_CAPACITY
+            && self.used + bytes <= LIGHT_SCRATCH_BYTES
+    }
+
+    /// Closes the open stretch (flushing `table[0]` once in light mode), keeping
+    /// `had_write_barrier` and `prelude_jobs` intact until list reset.
     pub(crate) fn close(&mut self) {
+        if self.light && self.table != 0 {
+            // SAFETY: the table's mapped header word (live until list reset);
+            // written once on close so recording writes stay sequential in WC memory.
+            unsafe { (self.table as *mut u32).write_volatile(self.records) };
+            if self.in_prelude
+                && let Some(job) = self.prelude_jobs.last_mut()
+            {
+                job.records = self.records;
+            }
+        }
         self.dst = None;
         self.records = 0;
         self.used = 0;
         self.table = 0;
+        self.light = false;
+        self.in_prelude = false;
+    }
+
+    /// Replaces the currently open stretch (closing any previous one first)
+    /// without clearing `had_write_barrier` or `prelude_jobs`.
+    fn open_light(&mut self, list: u64, src: usize, table: usize, dst: ID3D12Resource, dst_at: u64, in_prelude: bool) {
+        self.close();
+        self.list = list;
+        self.src = src;
+        self.table = table;
+        self.records = 0;
+        self.dst = Some(dst);
+        self.dst_at = dst_at;
+        self.used = 0;
+        self.light = true;
+        self.in_prelude = in_prelude;
     }
 }
 
 /// A barrier that orders execute-indirect after it was recorded into
-/// `list`: its open stretch closes.
+/// `list`: its open stretch closes (standard mode).
 pub(crate) fn ordered(list: &HostList) {
     if on() {
         list.with_batch(Stretch::close);
     }
+}
+
+/// A buffer-write-ordering indirect barrier was recorded into `list` (light mode):
+/// closes any open stretch and marks that later stretches cannot hoist to prelude.
+pub(crate) fn ordered_write(list: &HostList) {
+    if light_on() {
+        list.with_batch(|s| {
+            s.close();
+            s.had_write_barrier = true;
+        });
+    }
+}
+
+/// Called from `HostList::close`: flushes `table[0]` for any open light stretch
+/// before the command list is submitted, keeping `prelude_jobs` intact.
+pub(crate) fn finish(list: &HostList) {
+    if light_on() {
+        list.with_batch(Stretch::close);
+    }
+}
+
+/// Whether a buffer-write-ordering indirect barrier was recorded on `list`
+/// since its last reset.
+pub(crate) fn had_write_barrier(list: &HostList) -> bool {
+    list.with_batch(|s| s.had_write_barrier)
+}
+
+/// Clones `list`'s prelude-hoisted light batch clamp jobs (if any) for submission.
+pub(crate) fn prelude_jobs(list: &HostList) -> Vec<PreludeJob> {
+    list.with_batch(|s| s.prelude_jobs.clone())
 }
 
 fn pipeline() -> Option<&'static crate::indirect::Clamp> {
@@ -411,9 +754,94 @@ fn pipeline() -> Option<&'static crate::indirect::Clamp> {
     .as_ref()
 }
 
+fn light_pipeline() -> Option<&'static crate::indirect::Clamp> {
+    static P: OnceLock<Option<crate::indirect::Clamp>> = OnceLock::new();
+    P.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        match crate::indirect::make_from(device, LIGHT_SOURCE) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "indirect batch clamp light: no pipeline, fed-heap records execute as made");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Single device-wide 256-byte CPU-visible shared UAV (`COMMON`, `WRITE_BACK` L0)
+/// for light-mode wild/cut notes: zero per-list `card_budget` transitions, zero
+/// `WriteBufferImmediate`, zero `CopyBufferRegion`, and zero GPU traffic on normal
+/// frames (atomics only execute when `verdict != 0`).
+struct SharedNotes {
+    _buffer: ID3D12Resource,
+    gpu: u64,
+    ptr: usize,
+}
+
+static SHARED_NOTES: OnceLock<Option<SharedNotes>> = OnceLock::new();
+static LAST_SHARED_WILD: AtomicU32 = AtomicU32::new(0);
+static LAST_SHARED_CUT: AtomicU32 = AtomicU32::new(0);
+
+fn shared_notes() -> Option<&'static SharedNotes> {
+    SHARED_NOTES
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Bind, 256)?;
+            // SAFETY: 256 bytes of newly mapped CPU-visible write-back memory.
+            let gpu = unsafe {
+                std::ptr::write_bytes(data, 0, 256);
+                buffer.GetGPUVirtualAddress()
+            };
+            if !gpu.is_multiple_of(4) {
+                return None;
+            }
+            Some(SharedNotes { _buffer: buffer, gpu, ptr: data as usize })
+        })
+        .as_ref()
+}
+
+fn take_monotonic_delta(last: &AtomicU32, now: u32) -> u32 {
+    let mut prev = last.load(Ordering::Relaxed);
+    loop {
+        let delta = now.wrapping_sub(prev);
+        if delta == 0 || delta >= 0x8000_0000 {
+            return 0;
+        }
+        match last.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return delta,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Reads light mode's shared notes buffer (two L1-cached volatile loads on normal
+/// frames) and forwards any newly recorded wild/cut counts to [`noted`].
+pub(crate) fn poll_shared_notes() {
+    let Some(Some(notes)) = SHARED_NOTES.get() else {
+        return;
+    };
+    let words = notes.ptr as *const u32;
+    // SAFETY: 256-byte (64-word) mapped write-back buffer kept alive for device lifetime;
+    // CPU never writes after init, GPU only executes aligned 32-bit atomics on verdict != 0.
+    let (wild, cut) = unsafe { (words.add(10).read_volatile(), words.add(11).read_volatile()) };
+    if wild == LAST_SHARED_WILD.load(Ordering::Relaxed) && cut == LAST_SHARED_CUT.load(Ordering::Relaxed) {
+        return;
+    }
+    let dw = take_monotonic_delta(&LAST_SHARED_WILD, wild);
+    let dc = take_monotonic_delta(&LAST_SHARED_CUT, cut);
+    if dw > 0 || dc > 0 {
+        // SAFETY: as above, word 12 holds the max wild program tag.
+        let tag = unsafe { words.add(12).read_volatile() };
+        noted(dw, dc, tag);
+    }
+}
+
 static EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 static RECORDS: AtomicU64 = AtomicU64::new(0);
 static STRETCHES: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static PRELUDE_BATCHES: AtomicU64 = AtomicU64::new(0);
 static WILD: AtomicU64 = AtomicU64::new(0);
 static CUT: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
@@ -430,6 +858,9 @@ pub(crate) fn take(
     limit: u32,
     tag: u32,
 ) -> Option<(ID3D12Resource, u64, bool)> {
+    if light_on() {
+        return take_light(list, (kind, stride, max), (src, src_offset), limit, tag);
+    }
     use windows::core::Interface;
     if !eligible(kind, stride, max, src_offset) {
         return None;
@@ -442,7 +873,16 @@ pub(crate) fn take(
     if !open {
         let fresh = open_stretch(list, src)?;
         list.with_batch(|s| {
-            *s = Stretch { list: id, src: src_key, table: fresh.0, records: 0, dst: Some(fresh.1), dst_at: fresh.2, used: 0 };
+            *s = Stretch {
+                list: id,
+                src: src_key,
+                table: fresh.0,
+                records: 0,
+                dst: Some(fresh.1),
+                dst_at: fresh.2,
+                used: 0,
+                ..Default::default()
+            };
         });
         dispatched = true;
         STRETCHES.fetch_add(1, Ordering::Relaxed);
@@ -481,6 +921,184 @@ pub(crate) fn take(
     Some((dst?, at, dispatched))
 }
 
+/// Light batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`):
+/// - Pre-write/pre-barrier stretches hoist to the list's prelude (`dispatched = false`,
+///   zero mid-pass compute switches, zero PSO/root invalidation, coalesced across clean lists).
+/// - Post-barrier stretches run in-list with 2048-record `uint4` grid-stride dispatches,
+///   a device-wide shared notes UAV (zero per-list `card_budget` barriers/copies),
+///   a targeted `D3D12_BUFFER_BARRIER` on `dst` alone, and a single `table[0]` flush on close.
+fn take_light(
+    list: &HostList,
+    (kind, stride, max): (u32, u32, u32),
+    (src, src_offset): (&ID3D12Resource, u64),
+    limit: u32,
+    tag: u32,
+) -> Option<(ID3D12Resource, u64, bool)> {
+    use windows::core::Interface;
+    if !eligible_light(kind, stride, max, src_offset) {
+        return None;
+    }
+    let bytes = u64::from(stride) * u64::from(max);
+    let id = list.id();
+    let src_key = src.as_raw() as usize;
+    let (open, had_write_barrier) = list.with_batch(|s| (s.takes_light(id, src_key, max, bytes), s.had_write_barrier));
+    let mut dispatched = false;
+    if !open {
+        let can_prelude = !list.is_fed_dirty() && !had_write_barrier;
+        if can_prelude {
+            let (table, dst, dst_at, job) = open_prelude_stretch(list, src)?;
+            list.with_batch(|s| {
+                s.open_light(id, src_key, table, dst, dst_at, true);
+                s.prelude_jobs.push(job);
+            });
+        } else {
+            let (table, dst, dst_at) = open_stretch_light(list, src)?;
+            list.with_batch(|s| {
+                s.open_light(id, src_key, table, dst, dst_at, false);
+            });
+            dispatched = true;
+            STRETCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (dst, at) = list.with_batch(|s| {
+        let table = s.table as *mut u32;
+        let src_word = (src_offset / 4) as u32;
+        let stride_words = stride / 4;
+        for i in 0..max {
+            let e = light_entry(
+                src_word + i * stride_words,
+                ((s.used + u64::from(i) * u64::from(stride)) / 4) as u32,
+                kind,
+                stride_words,
+                if kind == INDEXED { limit } else { NO_LIMIT },
+                tag,
+            );
+            let at = LIGHT_HEADER_WORDS + (s.records + i) * LIGHT_ENTRY_WORDS;
+            // SAFETY: mapped upload table of LIGHT_CAPACITY uint4 entries (`takes_light`);
+            // strictly sequential writes keep CPU write-combining unbroken, and `table[0]`
+            // is flushed once on `Stretch::close` / `HostList::close`.
+            unsafe {
+                for (k, w) in e.iter().enumerate() {
+                    table.add(at as usize + k).write_volatile(*w);
+                }
+            }
+        }
+        s.records += max;
+        if s.in_prelude
+            && let Some(job) = s.prelude_jobs.last_mut()
+        {
+            job.records = s.records;
+        }
+        let at = s.dst_at + s.used;
+        s.used += bytes;
+        (s.dst.clone(), at)
+    });
+    EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+    RECORDS.fetch_add(u64::from(max), Ordering::Relaxed);
+    Some((dst?, at, dispatched))
+}
+
+/// Allocates a prelude-hoisted light stretch without recording any commands into `list`.
+fn open_prelude_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12Resource, u64, PreludeJob)> {
+    // Ensure the light pipeline and shared notes exist before diverting draws to scratch.
+    let _ = light_pipeline()?;
+    let _ = shared_notes()?;
+    let (table_gpu, table) = list.scratch(LIGHT_TABLE_BYTES)?;
+    let (dst, dst_at) = list.indirect_slot(LIGHT_SCRATCH_BYTES)?;
+    // SAFETY: live D3D12 buffers.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        return None;
+    }
+    // SAFETY: the table's mapped header word.
+    unsafe { table.cast::<u32>().write_volatile(0) };
+    let job = PreludeJob { src_gpu, table_gpu, dst: dst.clone(), dst_gpu, records: 0 };
+    Some((table as usize, dst, dst_at, job))
+}
+
+/// Opens an in-list light stretch: shared notes UAV (no per-list `card_budget`),
+/// 4-group grid-stride dispatch over a 2048-entry `uint4` table, and a targeted
+/// `D3D12_BUFFER_BARRIER` on `dst` alone.
+fn open_stretch_light(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12Resource, u64)> {
+    let c = light_pipeline()?;
+    let notes = shared_notes()?;
+    let (table_gpu, table) = list.scratch(LIGHT_TABLE_BYTES)?;
+    let (dst, dst_at) = list.indirect_slot(LIGHT_SCRATCH_BYTES)?;
+    // SAFETY: live D3D12 buffers.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        return None;
+    }
+    // SAFETY: the table's mapped header word.
+    unsafe { table.cast::<u32>().write_volatile(0) };
+    list.leave_mesh();
+    list.note_own("layer: indirect batch clamp light (compute)");
+    let constants = [LIGHT_CAPACITY, LIGHT_THREADS, 0, 0, 0, 0];
+    // SAFETY: an open list; our light root signature and pipeline; the fed heap,
+    // upload table, indirect scratch, and device-wide shared notes UAV are live.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, table_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, notes.gpu);
+        l.Dispatch(LIGHT_GROUPS, 1, 1);
+    }
+    crate::barriers::clamp_after_buffer(list, &dst);
+    Some((table as usize, dst, dst_at))
+}
+
+/// Records one or more prelude-hoisted light batch clamp stretches into a prelude
+/// command list (`HostList::prelude_with_batch`), binding the compute pipeline once
+/// and issuing a single batched `D3D12_BUFFER_BARRIER` across all unique `dst` buffers.
+pub(crate) fn record_prelude(list: &ID3D12GraphicsCommandList, jobs: &[PreludeJob]) {
+    use windows::core::Interface;
+    let Some(c) = light_pipeline() else {
+        return;
+    };
+    let Some(notes) = shared_notes() else {
+        return;
+    };
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return;
+    };
+    let mut dispatched = 0u64;
+    let mut dsts: Vec<&ID3D12Resource> = Vec::with_capacity(jobs.len());
+    // SAFETY: an open prelude list; our light pipeline, device-wide shared notes UAV,
+    // and every job's fed heap, upload table, and scratch buffer live for the flight.
+    unsafe {
+        let mut bound = false;
+        for job in jobs {
+            if job.records == 0 {
+                continue;
+            }
+            if !bound {
+                list.SetComputeRootSignature(&c.root);
+                list.SetPipelineState(&c.pso);
+                list.SetComputeRootUnorderedAccessView(4, notes.gpu);
+                bound = true;
+            }
+            let groups = job.records.div_ceil(64).clamp(1, LIGHT_MAX_PRELUDE_GROUPS);
+            let constants = [job.records, groups * 64, 0, 0, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, job.src_gpu);
+            list.SetComputeRootShaderResourceView(2, job.table_gpu);
+            list.SetComputeRootUnorderedAccessView(3, job.dst_gpu);
+            list.Dispatch(groups, 1, 1);
+            dsts.push(&job.dst);
+            dispatched += 1;
+        }
+    }
+    if dispatched > 0 {
+        crate::barriers::clamp_after_buffers_on(&list7, &dsts);
+        PRELUDE_DISPATCHES.fetch_add(dispatched, Ordering::Relaxed);
+        PRELUDE_BATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Opens a stretch in `list` at this point: its table (upload scratch, the
 /// count zero), its place in the indirect scratch, and its dispatch and the
 /// barrier behind it. The table's CPU address, the scratch and the place.
@@ -514,12 +1132,12 @@ fn open_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12R
         l.SetComputeRootUnorderedAccessView(4, budget);
         l.Dispatch(GROUPS, 1, 1);
     }
-    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    crate::barriers::clamp_after_scoped(list, &dst);
     Some((table as usize, dst, dst_at))
 }
 
 /// What the card noted for a list's last run (budget words 10..12), taken
-/// at its next submission (`crate::host`).
+/// at its next submission (`crate::host`), or from light mode's shared notes.
 pub(crate) fn noted(wild: u32, cut: u32, tag: u32) {
     if wild == 0 && cut == 0 {
         return;
@@ -536,18 +1154,37 @@ pub(crate) fn noted(wild: u32, cut: u32, tag: u32) {
 
 /// Periodic log line after the frame-rate line, with the switch on.
 pub(crate) fn line(frames: f64) {
+    if light_on() {
+        poll_shared_notes();
+    }
     let executions = EXECUTIONS.swap(0, Ordering::Relaxed);
     let records = RECORDS.swap(0, Ordering::Relaxed);
     let stretches = STRETCHES.swap(0, Ordering::Relaxed);
+    let prelude_dispatches = PRELUDE_DISPATCHES.swap(0, Ordering::Relaxed);
+    let prelude_batches = PRELUDE_BATCHES.swap(0, Ordering::Relaxed);
     if executions > 0 && frames > 0.0 {
-        tracing::info!(
-            "indirect batch clamp: {:.1} executions, {:.1} records, {:.1} dispatches a frame ({} wild, {} cut so far)",
-            executions as f64 / frames,
-            records as f64 / frames,
-            stretches as f64 / frames,
-            WILD.load(Ordering::Relaxed),
-            CUT.load(Ordering::Relaxed),
-        );
+        if light_on() {
+            tracing::info!(
+                "indirect batch clamp (light): {:.1} executions, {:.1} records, {:.1} in-list + {:.1} prelude dispatches \
+                 ({:.1} prelude batches) a frame ({} wild, {} cut so far)",
+                executions as f64 / frames,
+                records as f64 / frames,
+                stretches as f64 / frames,
+                prelude_dispatches as f64 / frames,
+                prelude_batches as f64 / frames,
+                WILD.load(Ordering::Relaxed),
+                CUT.load(Ordering::Relaxed),
+            );
+        } else {
+            tracing::info!(
+                "indirect batch clamp: {:.1} executions, {:.1} records, {:.1} dispatches a frame ({} wild, {} cut so far)",
+                executions as f64 / frames,
+                records as f64 / frames,
+                stretches as f64 / frames,
+                WILD.load(Ordering::Relaxed),
+                CUT.load(Ordering::Relaxed),
+            );
+        }
     }
 }
 
@@ -741,7 +1378,9 @@ mod tests {
                 .env_remove("XIAOHU_DRED_AFTER_HANG")
                 .env_remove("VICTORY_DRED_AFTER_HANG")
                 .env_remove("XIAOHU_INDIRECT_BATCH_CLAMP")
-                .env_remove("VICTORY_INDIRECT_BATCH_CLAMP");
+                .env_remove("VICTORY_INDIRECT_BATCH_CLAMP")
+                .env_remove("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT")
+                .env_remove("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT");
             for &(k, v) in envs {
                 cmd.env(k, v);
             }
@@ -900,6 +1539,375 @@ mod tests {
             assert_eq!(*notes_p.add(11), 2, "cut");
             assert_eq!(*notes_p.add(12), 0x1000 + 10, "largest tag of a wild one");
             assert_eq!(*notes_p, 0, "the clamp's budget word untouched");
+        }
+    }
+
+    #[test]
+    fn light_entries_layout_and_eligibility() {
+        assert_eq!(LIGHT_THREADS, LIGHT_GROUPS * 64);
+        assert_eq!(LIGHT_MAX_PRELUDE_GROUPS * 64, LIGHT_CAPACITY);
+        assert_eq!(LIGHT_TABLE_BYTES, u64::from(4u32 * (LIGHT_HEADER_WORDS + LIGHT_CAPACITY * LIGHT_ENTRY_WORDS)));
+        // Max word offset inside 64 KiB scratch fits in 16 bits.
+        assert!(LIGHT_SCRATCH_BYTES / 4 <= 0xffff);
+        let packed = light_entry(0x1234_5678, 16_380, MESH, 255, NO_LIMIT, 0x899b_c578);
+        assert_eq!(packed[0], 0x1234_5678);
+        assert_eq!(packed[1] & 0xffff, 16_380);
+        assert_eq!((packed[1] >> 16) & 0xf, MESH);
+        assert_eq!((packed[1] >> 20) & 0xff, 255);
+        assert_eq!(packed[2], NO_LIMIT);
+        assert_eq!(packed[3], 0x899b_c578);
+
+        // Light mode allows executions up to 64 KiB (standard stops at 16 KiB).
+        assert!(!eligible(DRAW, 1020, 32, 0));
+        assert!(eligible_light(DRAW, 1020, 32, 0));
+        assert!(eligible_light(MESH, 12, 1, 0x5bb_ac04));
+        assert!(!eligible_light(2, 12, 1, 0), "dispatches keep their own path");
+        assert!(!eligible_light(DRAW, 1020, 65, 0), "past MOST_PER_EXECUTION");
+    }
+
+    #[test]
+    fn eligible_refuses_src_offset_overflow() {
+        // Exact non-overflowing upper boundary: `(src_offset + 16) / 4 == u32::MAX - 1`.
+        let max_valid = (u64::from(u32::MAX) - 1) * 4 - 16;
+        assert!(eligible(DRAW, 16, 1, max_valid));
+        assert!(eligible_light(DRAW, 16, 1, max_valid));
+        assert!(!eligible(DRAW, 16, 1, max_valid + 4));
+        assert!(!eligible_light(DRAW, 16, 1, max_valid + 4));
+        // Pre-fix, `src_offset = u64::MAX - 15` (4-aligned) + 16 wrapped to 0,
+        // so `(src_offset + bytes) / 4 == 0 < u32::MAX` falsely returned true.
+        let near_max = u64::MAX - 15;
+        assert!(near_max.is_multiple_of(4));
+        assert_eq!(near_max.wrapping_add(16) / 4, 0);
+        assert!(!eligible(DRAW, 16, 1, near_max));
+        assert!(!eligible_light(DRAW, 16, 1, near_max));
+        assert!(!eligible(INDEXED, 20, 1, u64::MAX - 15));
+        assert!(!eligible_light(INDEXED, 20, 1, u64::MAX - 15));
+        assert!(!eligible(MESH, 12, 1, u64::MAX - 11));
+        assert!(!eligible_light(MESH, 12, 1, u64::MAX - 11));
+        assert!(!eligible(DRAW, 16, 16, u64::MAX - 255));
+        assert!(!eligible_light(DRAW, 16, 16, u64::MAX - 255));
+    }
+
+    #[test]
+    fn light_shader_compiles_and_matches_constants() {
+        for (name, value) in [
+            ("MOST_DRAW", MOST_DRAW),
+            ("MOST_VERTEX_INSTANCES", MOST_VERTEX_INSTANCES),
+            ("MOST_MESH_A_DIM", MOST_MESH_A_DIM),
+            ("MOST_MESH", MOST_MESH),
+            ("NO_LIMIT", NO_LIMIT),
+        ] {
+            assert!(LIGHT_SOURCE.contains(&format!("static const uint {name} = {value}u;")), "{name}");
+        }
+        assert!(LIGHT_SOURCE.contains("StructuredBuffer<uint4> table : register(t1);"));
+        assert!(LIGHT_SOURCE.contains("for (uint idx = id.x; idx < n; idx += step)"));
+        for w in NOTE_WORDS {
+            assert!(LIGHT_SOURCE.contains(&format!("notes[{w}]")), "note word {w}");
+        }
+        for w in 0..10 {
+            assert!(!LIGHT_SOURCE.contains(&format!("notes[{w}]")), "word {w} untouched");
+        }
+
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::{PCSTR, s};
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source and literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                LIGHT_SOURCE.as_ptr().cast(),
+                LIGHT_SOURCE.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            String::from_utf8_lossy(unsafe {
+                std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())
+            })
+            .into_owned()
+        });
+        assert!(res.is_ok(), "light batch clamp shader: {res:?} {text:?}");
+    }
+
+    #[test]
+    fn light_decision_table_defaults_off_and_respects_master_off_and_alias() {
+        let o = |s: &'static str| Some(OsStr::new(s));
+        for hang in [None, Some(false), Some(true)] {
+            let legacy = if hang == Some(true) { EffectiveMode::Standard } else { EffectiveMode::Off };
+            // Light unset / blank / off words -> exact legacy mode.
+            assert_eq!(decide_effective(None, None, None, None, hang).0, legacy);
+            assert_eq!(decide_effective(None, None, o(""), o(" "), hang).0, legacy);
+            for off in ["0", "off", "False", "no", " 0 "] {
+                assert_eq!(decide_effective(None, None, o(off), None, hang).0, legacy, "{off:?}");
+                assert_eq!(decide_effective(None, None, None, o(off), hang).0, legacy, "alias {off:?}");
+            }
+            // Light on alone (primary or alias) activates Light regardless of hang marker.
+            for on_w in ["1", "on", "TRUE", "yes", " 1 "] {
+                assert_eq!(decide_effective(None, None, o(on_w), None, hang).0, EffectiveMode::Light, "{on_w:?}");
+                assert_eq!(decide_effective(None, None, None, o(on_w), hang).0, EffectiveMode::Light, "alias {on_w:?}");
+                // Base explicit on + light on -> Light.
+                assert_eq!(decide_effective(o("1"), None, o(on_w), None, hang).0, EffectiveMode::Light);
+                // Base explicit off + light on -> Off (master kill switch wins).
+                assert_eq!(decide_effective(o("0"), None, o(on_w), None, hang).0, EffectiveMode::Off);
+                assert_eq!(decide_effective(None, o("off"), o(on_w), None, hang).0, EffectiveMode::Off);
+            }
+            // Primary light beats alias light.
+            assert_eq!(decide_effective(None, None, o("0"), o("1"), hang).0, legacy);
+            assert_eq!(decide_effective(None, None, o("1"), o("0"), hang).0, EffectiveMode::Light);
+            assert_eq!(decide_effective(None, None, o(" "), o("1"), hang).0, EffectiveMode::Light);
+        }
+    }
+
+    #[test]
+    fn light_switch_subprocess_honors_opt_in_alias_and_master_off() {
+        const CASE_VAR: &str = "XIAOHU_INDIRECT_BATCH_LIGHT_TEST_CASE";
+        if let Ok(case) = std::env::var(CASE_VAR) {
+            let (want_on, want_light, want_budget) = match case.as_str() {
+                "default_off" | "light_zero" | "light_primary_off_wins" | "master_off_beats_light" => (false, false, false),
+                "standard_only" => (true, false, true),
+                "light_only" | "light_alias" | "light_with_base_on" | "light_primary_on_wins" => (true, true, false),
+                other => panic!("unexpected {CASE_VAR}={other:?}"),
+            };
+            assert_eq!(on(), want_on, "on() case {case}");
+            assert_eq!(light_on(), want_light, "light_on() case {case}");
+            assert_eq!(uses_list_budget(), want_budget, "uses_list_budget() case {case}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let run = |case: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "indirect_batch::tests::light_switch_subprocess_honors_opt_in_alias_and_master_off", "--nocapture"])
+                .env(CASE_VAR, case)
+                .env_remove("XIAOHU_INDIRECT_BATCH_CLAMP")
+                .env_remove("VICTORY_INDIRECT_BATCH_CLAMP")
+                .env_remove("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT")
+                .env_remove("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT");
+            for &(k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn");
+            assert!(
+                out.status.success(),
+                "case {case}:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run("default_off", &[]);
+        run("light_zero", &[("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "0")]);
+        run("standard_only", &[("XIAOHU_INDIRECT_BATCH_CLAMP", "1")]);
+        run("light_only", &[("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "1")]);
+        run("light_alias", &[("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "on")]);
+        run("light_with_base_on", &[("XIAOHU_INDIRECT_BATCH_CLAMP", "1"), ("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "1")]);
+        run("master_off_beats_light", &[("XIAOHU_INDIRECT_BATCH_CLAMP", "0"), ("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "1")]);
+        run("light_primary_off_wins", &[("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "0"), ("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "1")]);
+        run("light_primary_on_wins", &[("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "1"), ("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "0")]);
+    }
+
+    #[test]
+    fn stretch_close_flushes_light_header_once_and_preserves_barrier_flag() {
+        let mut backing = [0xDEAD_BEEFu32; 8];
+        let mut s = Stretch {
+            list: 7,
+            src: 0x1000,
+            table: backing.as_mut_ptr() as usize,
+            records: 37,
+            dst: None,
+            dst_at: 0,
+            used: 444,
+            light: true,
+            in_prelude: false,
+            had_write_barrier: true,
+            prelude_jobs: Vec::new(),
+        };
+        s.close();
+        assert_eq!(backing[0], 37, "close flushes final record count to table[0]");
+        assert_eq!(backing[1], 0xDEAD_BEEF, "words past header untouched");
+        assert!(s.had_write_barrier, "close preserves had_write_barrier until list reset");
+        assert_eq!(s.records, 0);
+        assert_eq!(s.table, 0);
+        assert!(!s.light);
+    }
+
+    #[test]
+    fn prelude_coalescing_stops_on_writes_barriers_cuts_and_queue_changes() {
+        let clean = PreludeListInfo::default();
+        // Four consecutive clean lists coalesce into one prelude span [0..4).
+        let infos = [clean, clean, clean, clean];
+        assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 4);
+
+        // List 1 writes buffers -> list 2 cannot hoist ahead of list 1 (span [0..2), since list 1's own prelude is pre-list-1!).
+        let infos = [clean, PreludeListInfo { fed_dirty: true, ..clean }, clean];
+        assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 2);
+
+        // List 0 itself writes buffers (after its prelude draws) -> list 1 cannot coalesce into list 0's prelude.
+        let infos = [PreludeListInfo { fed_dirty: true, ..clean }, clean];
+        assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 1);
+
+        // List 0 has a write-ordering barrier -> list 1 cannot coalesce ahead of it.
+        let infos = [PreludeListInfo { had_write_barrier: true, ..clean }, clean];
+        assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 1);
+
+        // List 0 ends a fence group -> list 1 cannot cross it.
+        let infos = [PreludeListInfo { ends_at_write: true, ..clean }, clean];
+        assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 1);
+
+        // List 2 has pool_init, repeat_syncs, released, or different queue type -> stops at 2.
+        for blocker in [
+            PreludeListInfo { pool_init: true, ..clean },
+            PreludeListInfo { repeat_syncs: true, ..clean },
+            PreludeListInfo { released: true, ..clean },
+            PreludeListInfo { compute: true, ..clean },
+        ] {
+            let infos = [clean, clean, blocker, clean];
+            assert_eq!(coalesce_prelude_span(infos.len(), 0, |i| infos[i]), 2, "{blocker:?}");
+        }
+    }
+
+    #[test]
+    fn monotonic_delta_is_race_free_and_handles_wrap() {
+        let last = AtomicU32::new(0);
+        assert_eq!(take_monotonic_delta(&last, 0), 0);
+        assert_eq!(take_monotonic_delta(&last, 3), 3);
+        assert_eq!(take_monotonic_delta(&last, 2), 0, "stale reader never regresses");
+        assert_eq!(take_monotonic_delta(&last, 5), 2);
+        let wrap = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(take_monotonic_delta(&wrap, 2), 4);
+    }
+
+    /// Light shader on hardware: verifies `uint4` entries, grid-stride loop
+    /// (> 256 records across 4 groups), targeted `D3D12_BUFFER_BARRIER`, and
+    /// exact parity with [`check`] and notes words 10..12.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn light_shader_matches_the_rust_check_on_hardware() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("device");
+        let c = crate::indirect::make_from(&device, LIGHT_SOURCE).expect("light batch pipeline");
+        let make = |bytes: u64| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0xAB, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+        // 300 records (> LIGHT_THREADS = 256) to exercise the grid-stride loop.
+        let mut cases: Vec<(u32, u32, Vec<u32>, u32)> = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            match i % 6 {
+                0 => cases.push((MESH, 12, vec![17 + (i % 50), 1, 1], NO_LIMIT)),
+                1 if i == 1 => cases.push((MESH, 12, vec![u32::MAX, u32::MAX, u32::MAX], NO_LIMIT)),
+                1 if i == 259 => cases.push((MESH, 12, vec![2049, 2048, 1], NO_LIMIT)),
+                1 => cases.push((MESH, 16, vec![1024, 0, 0, 0x1234], NO_LIMIT)),
+                2 if i == 2 => cases.push((DRAW, 16, vec![1 << 24, 1, 7, 11], NO_LIMIT)),
+                2 => cases.push((DRAW, 16, vec![300, 2, 7, 11], NO_LIMIT)),
+                3 => cases.push((INDEXED, 20, vec![36, 3, 99, 0xffff_fffe, 4], 1000)),
+                4 if i == 262 => cases.push((INDEXED, 20, vec![90, 3, 20, 5, 6], 100)),
+                4 => cases.push((INDEXED, 20, vec![80, 3, 20, 5, 6], 100)),
+                _ => cases.push((INDEXED, 24, vec![6, 1, 0, 0, 0, 0xcafe], NO_LIMIT)),
+            }
+        }
+        let (src, src_p) = make(64 * 1024);
+        let (table, table_p) = make(LIGHT_TABLE_BYTES);
+        let (dst, dst_p) = make(LIGHT_SCRATCH_BYTES);
+        let (notes, notes_p) = make(256);
+        let mut expected: Vec<(usize, Vec<u32>)> = Vec::new();
+        let (mut s_word, mut d_word) = (2u32, 1u32);
+        // SAFETY: writes within the mapped buffers.
+        unsafe {
+            std::ptr::write_bytes(notes_p, 0, 64);
+            for (i, (kind, stride, words, limit)) in cases.iter().enumerate() {
+                for (k, w) in words.iter().enumerate() {
+                    *src_p.add(s_word as usize + k) = *w;
+                }
+                let e = light_entry(s_word, d_word, *kind, stride / 4, *limit, 0x2000 + i as u32);
+                for (k, w) in e.iter().enumerate() {
+                    *table_p.add((LIGHT_HEADER_WORDS + i as u32 * LIGHT_ENTRY_WORDS) as usize + k) = *w;
+                }
+                let mut want = words.clone();
+                check(*kind, &mut want, *limit);
+                expected.push((d_word as usize, want));
+                s_word += stride / 4 + 1;
+                d_word += stride / 4 + 2;
+            }
+            *table_p = cases.len() as u32;
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+            let list7: ID3D12GraphicsCommandList7 = list.cast().expect("list7");
+            let constants = [LIGHT_CAPACITY, LIGHT_THREADS, 0, 0, 0, 0];
+            list.SetComputeRootSignature(&c.root);
+            list.SetPipelineState(&c.pso);
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(2, table.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, notes.GetGPUVirtualAddress());
+            list.Dispatch(LIGHT_GROUPS, 1, 1);
+            crate::barriers::clamp_after_buffers_on(&list7, &[&dst]);
+            list.Close().expect("close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, event).expect("completion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            for (i, (at, want)) in expected.iter().enumerate() {
+                let got: Vec<u32> = (0..want.len()).map(|k| *dst_p.add(at + k)).collect();
+                assert_eq!(&got, want, "record {i}");
+                assert_eq!(*dst_p.add(at - 1), 0xABAB_ABAB, "before record {i}");
+                assert_eq!(*dst_p.add(at + want.len()), 0xABAB_ABAB, "after record {i}");
+            }
+            assert_eq!(*notes_p.add(10), 3, "wild (indices 1, 2, 259)");
+            assert_eq!(*notes_p.add(11), 1, "cut (index 262)");
+            assert_eq!(*notes_p.add(12), 0x2000 + 259, "largest tag of a wild one");
         }
     }
 }

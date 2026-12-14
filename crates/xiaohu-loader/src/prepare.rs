@@ -213,7 +213,127 @@ mod tests {
 
 #[cfg(test)]
 mod bounds_tests {
-    use super::{dir64_target, tls_callbacks_rva};
+    use super::*;
+
+    const IMAGE_BASE: u64 = 0x140_000_000;
+    const SIZE_OF_IMAGE: u32 = 0x2000;
+
+    const LFANEW: usize = 0x80;
+    const FILE_HEADER: usize = LFANEW + layout::NT_SIGNATURE_SIZE;
+    const OPTIONAL_HEADER: usize = FILE_HEADER + layout::FILE_HEADER_SIZE;
+    const SECTION_HEADER: usize = OPTIONAL_HEADER + 240;
+    const SECTION_RAW: usize = 0x200;
+
+    /// File offsets of the fields the tests poke at.
+    const TLS_CALLBACKS_FIELD: usize = SECTION_RAW + layout::TLS64_ADDRESS_OF_CALLBACKS;
+    const RELOC_BLOCK: usize = SECTION_RAW + 0x200;
+
+    /// Minimal PE32+ with a live TLS callback pointer (directory at RVA 0x1000,
+    /// array at RVA 0x1100) and a single base relocation block at RVA 0x1200
+    /// holding `entries`.
+    fn build_pe(page_address: u32, entries: &[u16]) -> Vec<u8> {
+        let mut data = vec![0u8; SECTION_RAW + 0x400];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[layout::DOS_E_LFANEW..layout::DOS_E_LFANEW + 4]
+            .copy_from_slice(&(LFANEW as u32).to_le_bytes());
+
+        data[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+        data[FILE_HEADER..FILE_HEADER + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        data[FILE_HEADER + 2..FILE_HEADER + 4].copy_from_slice(&1u16.to_le_bytes());
+        data[FILE_HEADER + 16..FILE_HEADER + 18].copy_from_slice(&240u16.to_le_bytes());
+
+        data[OPTIONAL_HEADER..OPTIONAL_HEADER + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        data[OPTIONAL_HEADER + 20..OPTIONAL_HEADER + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[OPTIONAL_HEADER + 24..OPTIONAL_HEADER + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        data[OPTIONAL_HEADER + 32..OPTIONAL_HEADER + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[OPTIONAL_HEADER + 36..OPTIONAL_HEADER + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60]
+            .copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[OPTIONAL_HEADER + 60..OPTIONAL_HEADER + 64]
+            .copy_from_slice(&(SECTION_RAW as u32).to_le_bytes());
+        data[OPTIONAL_HEADER + 68..OPTIONAL_HEADER + 70].copy_from_slice(&3u16.to_le_bytes());
+        data[OPTIONAL_HEADER + 108..OPTIONAL_HEADER + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let basereloc = OPTIONAL_HEADER
+            + layout::OPT_DATA_DIRECTORY
+            + dir::BASERELOC * layout::DATA_DIRECTORY_SIZE;
+        data[basereloc..basereloc + 4].copy_from_slice(&0x1200u32.to_le_bytes());
+        data[basereloc + 4..basereloc + 8]
+            .copy_from_slice(&(8 + entries.len() as u32 * 2).to_le_bytes());
+
+        let tls_dir =
+            OPTIONAL_HEADER + layout::OPT_DATA_DIRECTORY + 9 * layout::DATA_DIRECTORY_SIZE;
+        data[tls_dir..tls_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[tls_dir + 4..tls_dir + 8].copy_from_slice(&0x28u32.to_le_bytes());
+
+        data[SECTION_HEADER..SECTION_HEADER + 5].copy_from_slice(b".text");
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[SECTION_HEADER + 12..SECTION_HEADER + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        data[SECTION_HEADER + 20..SECTION_HEADER + 24]
+            .copy_from_slice(&(SECTION_RAW as u32).to_le_bytes());
+
+        data[TLS_CALLBACKS_FIELD..TLS_CALLBACKS_FIELD + 8]
+            .copy_from_slice(&(IMAGE_BASE + 0x1100).to_le_bytes());
+        data[SECTION_RAW + 0x100..SECTION_RAW + 0x108]
+            .copy_from_slice(&(IMAGE_BASE + 0x1200).to_le_bytes());
+
+        data[RELOC_BLOCK..RELOC_BLOCK + 4].copy_from_slice(&page_address.to_le_bytes());
+        data[RELOC_BLOCK + 4..RELOC_BLOCK + 6]
+            .copy_from_slice(&((8 + entries.len() * 2) as u16).to_le_bytes());
+        for (i, entry) in entries.iter().enumerate() {
+            let at = RELOC_BLOCK + 8 + i * 2;
+            data[at..at + 2].copy_from_slice(&entry.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
+        let original = build_pe(0x1000, &[DIR64 << 12 | 0x018, DIR64 << 12 | 0x020]);
+        let borrowed = prepare(&original).expect("borrowed preparation should accept the fixture");
+
+        let owned_input = original.clone();
+        let input_ptr = owned_input.as_ptr();
+        let input_capacity = owned_input.capacity();
+        let owned =
+            prepare_owned(owned_input).expect("owned preparation should accept the fixture");
+
+        assert_eq!(
+            owned.bytes.as_ptr(),
+            input_ptr,
+            "owned preparation must reuse the input allocation"
+        );
+        assert_eq!(
+            owned.bytes.capacity(),
+            input_capacity,
+            "owned preparation must not grow the input allocation"
+        );
+        assert_eq!(
+            owned.bytes, borrowed.bytes,
+            "owned and borrowed paths must produce identical patched bytes"
+        );
+        assert_eq!(
+            owned.original_hash,
+            blake3::hash(&original),
+            "hash must identify the unmodified image"
+        );
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 8),
+            Some(0),
+            "TLS callback relocation must be neutralised on the owned path"
+        );
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 10),
+            Some(DIR64 << 12 | 0x020),
+            "unrelated relocation must be preserved on the owned path"
+        );
+        assert_eq!(owned.info.machine, borrowed.info.machine);
+        assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
+        assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
+    }
 
     #[test]
     fn dir64_target_rejects_page_offset_overflow() {

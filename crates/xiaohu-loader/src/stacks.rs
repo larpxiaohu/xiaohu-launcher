@@ -33,7 +33,7 @@ thread_local! {
 /// Reads `VICTORY_STACKS` (or `XIAOHU_STACKS`) and, if set, starts a thread
 /// that prints every thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
-    let Ok(list) = std::env::var("VICTORY_STACKS").or_else(|_| std::env::var("XIAOHU_STACKS")) else {
+    let Ok(list) = std::env::var("XIAOHU_STACKS").or_else(|_| std::env::var("VICTORY_STACKS")) else {
         return;
     };
     let times = schedule(&list);

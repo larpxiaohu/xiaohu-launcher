@@ -294,6 +294,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
     "setting.directional_shadow_quality.about": "Qualität der Sonnenschatten.",
     "setting.directional_shadow_quality.label": "Sonnenschatten",
+    "setting.draw_scale.about": "Skaliert die Detailentfernung von Objekten und Gras gemeinsam. Unter 100 % werden kleine Objekte aggressiver ausgeblendet; über 100 % bleiben Objekt- und Grasdetails aus größerer Entfernung sichtbar. Explizite Einzelwerte haben Vorrang. Bei 100 % bleiben die ursprünglichen Spielwerte unverändert.",
+    "setting.draw_scale.label": "Sichtweitenskalierung",
     "setting.dlss_preset.about": "DLSS-Modell-Preset: AUTO, K (Transformer), E (CNN schnell), F (CNN), J, M oder L. In victory-settings.txt gespeichert.",
     "setting.dlss_preset.label": "DLSS-Preset",
     "setting.ds5_icons.about": "PlayStation-DualSense-Tastensymbole statt Xbox-Symbolen anzeigen (aus, ein oder auto).",

@@ -120,15 +120,19 @@ fn parse_env_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn cvv_asked() -> bool {
-    for var in ["VICTORY_CVV", "XIAOHU_CVV"] {
-        if let Ok(v) = std::env::var(var)
+fn cvv_asked_from(get: impl Fn(&str) -> Option<String>, fallback: bool) -> bool {
+    for var in ["XIAOHU_CVV", "VICTORY_CVV"] {
+        if let Some(v) = get(var)
             && let Some(parsed) = parse_env_bool(&v)
         {
             return parsed;
         }
     }
-    ASKED.load(Ordering::Relaxed)
+    fallback
+}
+
+fn cvv_asked() -> bool {
+    cvv_asked_from(|var| std::env::var(var).ok(), ASKED.load(Ordering::Relaxed))
 }
 
 /// Dynamically load `nvapi64.dll` from `System32`, initialise NVAPI once, and resolve the CVV
@@ -296,5 +300,27 @@ mod tests {
         assert_eq!(classify_cvv_query(0, 16 << 30), CvvProbe::Available(16 << 30));
         assert_eq!(classify_cvv_query(0, 0), CvvProbe::Unavailable);
         assert_eq!(classify_cvv_query(-1, 0), CvvProbe::Unavailable);
+    }
+
+    #[test]
+    fn cvv_prefers_xiaohu_over_victory() {
+        assert!(!cvv_asked_from(|_| None, false));
+        assert!(cvv_asked_from(|_| None, true));
+        assert!(!cvv_asked_from(
+            |k| match k {
+                "XIAOHU_CVV" => Some("0".to_owned()),
+                "VICTORY_CVV" => Some("1".to_owned()),
+                _ => None,
+            },
+            true
+        ));
+        assert!(cvv_asked_from(
+            |k| match k {
+                "XIAOHU_CVV" => Some("1".to_owned()),
+                "VICTORY_CVV" => Some("0".to_owned()),
+                _ => None,
+            },
+            false
+        ));
     }
 }

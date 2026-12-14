@@ -193,9 +193,10 @@ fn first_env(names: &[&str]) -> Option<String> {
 pub(super) fn configured_trigger_mode() -> TriggerMode {
     static MODE: std::sync::LazyLock<TriggerMode> = std::sync::LazyLock::new(|| {
         let raw = first_env(&[
+            "XIAOHU_DS_TRIGGERS",
+            "VICTORY_DS_TRIGGERS",
             "VICTORY_DUALSENSE_TRIGGERS",
             "VICTORY_DS5_TRIGGERS",
-            "XIAOHU_DS_TRIGGERS",
         ]);
         parse_trigger_mode(raw.as_deref())
     });
@@ -598,9 +599,10 @@ pub(super) fn trace_rumble(low: f32, high: f32, lt: f32, rt: f32) {
 pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
     static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
         let raw = first_env(&[
+            "XIAOHU_DS_LIGHTBAR",
+            "VICTORY_DS_LIGHTBAR",
             "VICTORY_DUALSENSE_LIGHTBAR",
             "VICTORY_DS5_LIGHTBAR",
-            "XIAOHU_DS_LIGHTBAR",
         ])?;
         parse_lightbar_color(&raw)
     });
@@ -1093,11 +1095,7 @@ impl TriggerEngine {
         if now_ms.saturating_sub(r.updated_ms) > RUMBLE_TTL_MS {
             return [0u8; 11];
         }
-        if quiet {
-            quiet_rumble_resistance(r.level)
-        } else {
-            vibration(r.level)
-        }
+        rumble_effect_for_mode(r.level, quiet, configured_trigger_rumble_mode())
     }
 
     fn fresh_hook(&self, slot: Option<HookedSlot>, now_ms: u64, allow_sustained: bool) -> Trigger {
@@ -1135,7 +1133,11 @@ impl TriggerEngine {
         if self.blocked() || self.poll_stale(now_ms) {
             return Triggers::default();
         }
-        let driving = self.gameplay.valid && self.gameplay.seat == crate::vehicle::Seat::Driver;
+        let driving = self.gameplay.valid
+            && matches!(
+                self.gameplay.seat,
+                crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver
+            );
         let flying =
             self.gameplay.valid && self.gameplay.seat == crate::vehicle::Seat::AircraftPilot;
         if self.mode == TriggerMode::Active {
@@ -1399,13 +1401,84 @@ pub(super) fn set_levels(left: f32, right: f32) {
         .note_rumble_triggers(now_ms, left, right);
 }
 
+/// Parsed mode for `XIAOHU_DS_TRIGGER_RUMBLE` (aliases `VICTORY_DS_TRIGGER_RUMBLE`,
+/// `VICTORY_DUALSENSE_TRIGGER_RUMBLE`, `VICTORY_DS5_TRIGGER_RUMBLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerRumbleMode {
+    /// Unset/empty: quiet static resistance (`0x21`) in Active mode, dynamic
+    /// vibration (`0x26`) in Classic mode (exact historical default).
+    Default,
+    /// `0`/`off`/`false`/`no`: disables trigger rumble mirroring.
+    Off,
+    /// `1`/`on`/`true`/`yes`: enables trigger rumble mirroring (quiet resistance
+    /// in Active mode, dynamic vibration in Classic mode).
+    On,
+    /// `vibration`/`vibrate`/`dynamic`: forces dynamic trigger vibration (`0x26`).
+    Vibration,
+    /// `wall`: rigid resistance wall (`0x21`).
+    Wall,
+}
+
+fn parse_trigger_rumble_mode(raw: Option<&str>) -> TriggerRumbleMode {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TriggerRumbleMode::Default;
+    };
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+    {
+        TriggerRumbleMode::Off
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        TriggerRumbleMode::On
+    } else if s.eq_ignore_ascii_case("wall") {
+        TriggerRumbleMode::Wall
+    } else if s.eq_ignore_ascii_case("vibration")
+        || s.eq_ignore_ascii_case("vibrate")
+        || s.eq_ignore_ascii_case("dynamic")
+    {
+        TriggerRumbleMode::Vibration
+    } else {
+        TriggerRumbleMode::Default
+    }
+}
+
+fn configured_trigger_rumble_mode() -> TriggerRumbleMode {
+    let raw = first_env(&[
+        "XIAOHU_DS_TRIGGER_RUMBLE",
+        "VICTORY_DS_TRIGGER_RUMBLE",
+        "VICTORY_DUALSENSE_TRIGGER_RUMBLE",
+        "VICTORY_DS5_TRIGGER_RUMBLE",
+    ]);
+    parse_trigger_rumble_mode(raw.as_deref())
+}
+
+fn rumble_effect_for_mode(level: f32, quiet: bool, mode: TriggerRumbleMode) -> Trigger {
+    match mode {
+        TriggerRumbleMode::Off => [0u8; 11],
+        TriggerRumbleMode::Wall => vibration_for_mode(level, TriggerRumbleMode::Wall),
+        TriggerRumbleMode::Vibration => vibration_for_mode(level, TriggerRumbleMode::Vibration),
+        TriggerRumbleMode::Default | TriggerRumbleMode::On => {
+            if quiet {
+                quiet_rumble_resistance(level)
+            } else {
+                vibration_for_mode(level, mode)
+            }
+        }
+    }
+}
+
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
-/// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
-/// when `VICTORY_DUALSENSE_TRIGGER_RUMBLE=wall` (`VICTORY_DS5_TRIGGER_RUMBLE` / `XIAOHU_DS_TRIGGER_RUMBLE`).
-/// Used by `TriggerMode::Classic`; sub-threshold levels that round to force 0
-/// return `[0; 11]` so the DualSense never latches strength 1 across all zones.
-fn vibration(level: f32) -> Trigger {
-    if !level.is_finite() || level < RUMBLE_MIN_LEVEL {
+/// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), `0x21` rigid wall
+/// when `XIAOHU_DS_TRIGGER_RUMBLE=wall`, or off (`[0; 11]`) when set to
+/// `0`/`off`/`false`/`no`. Sub-threshold levels that round to force 0 return
+/// `[0; 11]` so the DualSense never latches strength 1 across all zones.
+fn vibration_for_mode(level: f32, mode: TriggerRumbleMode) -> Trigger {
+    if mode == TriggerRumbleMode::Off || !level.is_finite() || level < RUMBLE_MIN_LEVEL {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
@@ -1413,19 +1486,17 @@ fn vibration(level: f32) -> Trigger {
     if force == 0 {
         return [0u8; 11];
     }
-    let wall = first_env(&[
-        "VICTORY_DUALSENSE_TRIGGER_RUMBLE",
-        "VICTORY_DS5_TRIGGER_RUMBLE",
-        "XIAOHU_DS_TRIGGER_RUMBLE",
-        "DARNER_DS_TRIGGER_RUMBLE",
-    ])
-    .is_some_and(|v| v.trim().eq_ignore_ascii_case("wall"));
-    if wall {
+    if mode == TriggerRumbleMode::Wall {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
         zone_effect(0x26, force, freq)
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn vibration(level: f32) -> Trigger {
+    vibration_for_mode(level, configured_trigger_rumble_mode())
 }
 
 /// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
@@ -1864,7 +1935,7 @@ pub(super) enum Mode {
 #[cfg(windows)]
 pub(super) fn mode() -> Mode {
     static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
-        let raw = first_env(&["VICTORY_DUALSENSE", "XIAOHU_DUALSENSE"]);
+        let raw = first_env(&["XIAOHU_DUALSENSE", "VICTORY_DUALSENSE"]);
         match raw.as_deref().map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") => Mode::Off,
             Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("both") => Mode::Both,
@@ -3258,6 +3329,41 @@ mod tests {
         assert_eq!(released.right, [0u8; 11]);
         // Unchanged active effect emits zero trigger bytes so normal rumble never re-sends it.
         assert_eq!(resolve_trigger_transition(active, active), Triggers::default());
+    }
+
+    #[test]
+    fn trigger_rumble_mode_accepts_off_on_vibration_and_wall_and_keeps_default() {
+        assert_eq!(parse_trigger_rumble_mode(None), TriggerRumbleMode::Default);
+        assert_eq!(parse_trigger_rumble_mode(Some("  ")), TriggerRumbleMode::Default);
+        for v in ["0", "off", "OFF", "false", "no"] {
+            assert_eq!(parse_trigger_rumble_mode(Some(v)), TriggerRumbleMode::Off, "{v}");
+        }
+        for v in ["1", "on", "ON", "true", "yes"] {
+            assert_eq!(parse_trigger_rumble_mode(Some(v)), TriggerRumbleMode::On, "{v}");
+        }
+        for v in ["vibration", "vibrate", "DYNAMIC"] {
+            assert_eq!(parse_trigger_rumble_mode(Some(v)), TriggerRumbleMode::Vibration, "{v}");
+        }
+        assert_eq!(parse_trigger_rumble_mode(Some("wall")), TriggerRumbleMode::Wall);
+        assert_eq!(parse_trigger_rumble_mode(Some(" WALL ")), TriggerRumbleMode::Wall);
+
+        // Off disables rumble mirroring in both Classic and Active modes.
+        assert_eq!(rumble_effect_for_mode(1.0, false, TriggerRumbleMode::Off), [0u8; 11]);
+        assert_eq!(rumble_effect_for_mode(1.0, true, TriggerRumbleMode::Off), [0u8; 11]);
+
+        // Unset/Default and On preserve exact today's behavior (0x21 quiet in Active, 0x26 in Classic).
+        assert_eq!(rumble_effect_for_mode(0.5, true, TriggerRumbleMode::Default), quiet_rumble_resistance(0.5));
+        assert_eq!(rumble_effect_for_mode(0.5, true, TriggerRumbleMode::On), quiet_rumble_resistance(0.5));
+        assert_eq!(rumble_effect_for_mode(1.0, false, TriggerRumbleMode::Default)[0], 0x26);
+        assert_eq!(rumble_effect_for_mode(1.0, false, TriggerRumbleMode::On)[0], 0x26);
+
+        // Explicit vibration produces 0x26; wall produces 0x21 with zero frequency.
+        let vib = rumble_effect_for_mode(1.0, true, TriggerRumbleMode::Vibration);
+        assert_eq!(vib[0], 0x26);
+        assert_eq!(vib[9], 80);
+        let wall = rumble_effect_for_mode(1.0, false, TriggerRumbleMode::Wall);
+        assert_eq!(wall[0], 0x21);
+        assert_eq!(wall[9], 0);
     }
 
     #[test]

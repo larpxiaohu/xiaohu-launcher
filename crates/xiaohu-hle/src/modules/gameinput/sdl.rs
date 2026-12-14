@@ -141,9 +141,9 @@ impl Api {
     /// `SDL3.dll` from `XIAOHU_SDL_PATH`'s folder or the executable's, and its
     /// path.
     fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("VICTORY_SDL_PATH")
+        let folder = match std::env::var_os("XIAOHU_SDL_PATH")
             .filter(|p| !p.is_empty())
-            .or_else(|| std::env::var_os("XIAOHU_SDL_PATH").filter(|p| !p.is_empty()))
+            .or_else(|| std::env::var_os("VICTORY_SDL_PATH").filter(|p| !p.is_empty()))
         {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()

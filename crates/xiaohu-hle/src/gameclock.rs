@@ -88,6 +88,15 @@ fn target(at: usize, len: usize, disp: &[u8]) -> usize {
     (at as i64 + len as i64 + i64::from(d)) as usize
 }
 
+fn real_game_time_enabled_from(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    let non_blank = |v: &&std::ffi::OsStr| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let picked = primary.filter(non_blank).or_else(|| alias.filter(non_blank));
+    xiaohu_core::switch::default_on_value("XIAOHU_REAL_GAME_TIME", picked)
+}
+
 /// Starts the probe and / or the fix when asked (build 1.0.2.1 only); logs
 /// one line saying what happened.
 ///
@@ -95,11 +104,11 @@ fn target(at: usize, len: usize, disp: &[u8]) -> usize {
 /// `base..base + size` must be the mapped title image before any title thread executes.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     let log = flag("XIAOHU_GAME_CLOCK_LOG");
-    // Test build: on by default (XIAOHU_REAL_GAME_TIME=0 turns it off).
-    let fix = std::env::var("XIAOHU_REAL_GAME_TIME")
-        .or_else(|_| std::env::var("VICTORY_REAL_GAME_TIME"))
-        .map(|v| v.trim() != "0")
-        .unwrap_or(true);
+    // On by default (`0`, `off`, `false`, `no` turns it off).
+    let fix = real_game_time_enabled_from(
+        std::env::var_os("XIAOHU_REAL_GAME_TIME").as_deref(),
+        std::env::var_os("VICTORY_REAL_GAME_TIME").as_deref(),
+    );
     if !log && !fix {
         return;
     }
@@ -287,5 +296,38 @@ mod tests {
         assert!(LOAD_MINIMUM.starts_with(prefix));
         assert_eq!(target(rva, len, &LOAD_MINIMUM[disp..]), global);
         assert_eq!(global, LEAST_STEP);
+    }
+
+    #[test]
+    fn real_game_time_defaults_on_and_parses_off_words_and_precedence() {
+        use std::ffi::OsStr;
+
+        // Unset or blank keeps default ON.
+        assert!(real_game_time_enabled_from(None, None));
+        assert!(real_game_time_enabled_from(Some(OsStr::new("  ")), None));
+
+        // Common off words disable it.
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " off ", "\"0\""] {
+            assert!(
+                !real_game_time_enabled_from(Some(OsStr::new(off)), None),
+                "{off:?} should turn XIAOHU_REAL_GAME_TIME off"
+            );
+            assert!(
+                !real_game_time_enabled_from(None, Some(OsStr::new(off))),
+                "{off:?} via VICTORY_REAL_GAME_TIME should turn it off"
+            );
+        }
+
+        // Common on words enable it.
+        for on in ["1", "on", "ON", "true", "yes"] {
+            assert!(
+                real_game_time_enabled_from(Some(OsStr::new(on)), Some(OsStr::new("0"))),
+                "XIAOHU_REAL_GAME_TIME={on:?} should beat VICTORY_REAL_GAME_TIME=0"
+            );
+        }
+        assert!(!real_game_time_enabled_from(
+            Some(OsStr::new("off")),
+            Some(OsStr::new("1"))
+        ));
     }
 }

@@ -157,12 +157,12 @@ const IDENTITY_F32: [[f32; 4]; 4] = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
-/// Reads a `VICTORY_*` environment variable first, falling back to `XIAOHU_*`.
+/// Reads a `XIAOHU_*` environment variable first, falling back to its `VICTORY_*` alias.
 fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
-    std::env::var(victory)
+    std::env::var(xiaohu)
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var(victory).ok().filter(|v| !v.trim().is_empty()))
 }
 
 /// Dedicated local VRAM of the host GPU in MiB, queried once via DXGI.
@@ -322,13 +322,54 @@ fn parse_pace_made(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
 }
 
+/// [`pace_made_enabled`] of values already read; on unless an off word turns it off.
+fn pace_from_made_values(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_FG_PACE_MADE",
+        primary,
+        "VICTORY_FG_PACE_MADE",
+        alias,
+    )
+    .unwrap_or(true)
+}
+
+#[cfg(test)]
+#[test]
+fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
+    let on = |value: Option<&str>| pace_from_made_values(value.map(std::ffi::OsStr::new), None);
+    assert!(on(None), "unset");
+    assert!(on(Some("")), "empty keeps the default");
+    assert!(on(Some("sometimes")), "no switch word keeps the default");
+    assert!(on(Some("1")));
+    for off in ["0", "0 ", "off", "False", "no", "\"0\""] {
+        assert!(!on(Some(off)), "{off:?} turns it off");
+    }
+    assert!(
+        pace_from_made_values(
+            Some(std::ffi::OsStr::new("1")),
+            Some(std::ffi::OsStr::new("0")),
+        ),
+        "XIAOHU_FG_PACE_MADE wins over VICTORY_FG_PACE_MADE"
+    );
+    assert!(
+        !pace_from_made_values(None, Some(std::ffi::OsStr::new("no"))),
+        "VICTORY_FG_PACE_MADE alias takes the shared off words"
+    );
+}
+
 /// Whether generated-frame pacing deadlines anchor to GPU fence completion of
-/// the first generated frame (`VICTORY_FG_PACE_MADE=0` /
-/// `XIAOHU_FG_PACE_MADE=0` disables; default ON).
+/// the first generated frame (`XIAOHU_FG_PACE_MADE` / `VICTORY_FG_PACE_MADE`,
+/// on unless an off word turns it off; default ON).
 fn pace_made_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_pace_made(env_var("VICTORY_FG_PACE_MADE", "XIAOHU_FG_PACE_MADE").as_deref());
+        let on = pace_from_made_values(
+            std::env::var_os("XIAOHU_FG_PACE_MADE").as_deref(),
+            std::env::var_os("VICTORY_FG_PACE_MADE").as_deref(),
+        );
         tracing::info!(
             on,
             "frame generation: fence-anchored pacing (VICTORY_FG_PACE_MADE=0 / XIAOHU_FG_PACE_MADE=0 disables)"
@@ -1634,6 +1675,8 @@ struct InputCopies {
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
+    /// Combined host GPU allocation size of `depth` and `vectors` in bytes.
+    bytes: u64,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -1714,6 +1757,218 @@ enum RingPick {
     /// Every pair is read and the ring is full: write into this one (the
     /// oldest written), as the single pair always was.
     Full(usize),
+}
+
+static FG_COMPACT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static FG_COMPACT_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Records `bytes` reclaimed or avoided by `XIAOHU_FG_COMPACT` and logs MB saved.
+pub(crate) fn note_fg_compact_saved(reason: &'static str, bytes: u64) {
+    if bytes == 0 || !crate::perf_flags::fg_compact() {
+        return;
+    }
+    let prev = FG_COMPACT_SAVED_BYTES.fetch_add(bytes, Relaxed);
+    let total = prev.saturating_add(bytes);
+    let events = FG_COMPACT_EVENTS.fetch_add(1, Relaxed) + 1;
+    let reclaimed_mb = bytes >> 20;
+    let total_mb = total >> 20;
+    if reclaimed_mb > 0 || (total_mb > (prev >> 20)) {
+        tracing::info!(
+            reclaimed_mb,
+            total_saved_mb = total_mb,
+            events,
+            reason,
+            "frame generation: compact memory saved (XIAOHU_FG_COMPACT)"
+        );
+    }
+}
+
+/// Pure compaction decision for the input-copy ring under `XIAOHU_FG_COMPACT`:
+/// - Any slot whose key differs from `current_key` is dropped from the ring
+///   (freed immediately if idle, or released once its in-flight GPU work lands).
+/// - When `!fg_active`, all idle slots are evicted (busy slots stay until done).
+/// - When `fg_active && under_pressure`, all busy slots plus at most 1 matching
+///   idle spare are kept so the next frame never stalls on allocation.
+/// - When `fg_active && !under_pressure`, all matching slots are kept.
+fn plan_input_ring_compaction<K: PartialEq>(
+    slots: &[(K, bool)],
+    current_key: Option<&K>,
+    under_pressure: bool,
+    fg_active: bool,
+) -> Vec<bool> {
+    let keep_idle_spares = if !fg_active {
+        0
+    } else if under_pressure {
+        1
+    } else {
+        usize::MAX
+    };
+    let mut spares_kept = 0usize;
+    slots
+        .iter()
+        .map(|(k, is_idle)| {
+            if current_key.is_some_and(|want| k != want) {
+                return false;
+            }
+            if !*is_idle {
+                true
+            } else if spares_kept < keep_idle_spares {
+                spares_kept += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// Pure helper returning the slot indices to keep when trimming idle input-copy
+/// ring slots under memory pressure: every busy slot (`!idle[i]`) is kept, plus
+/// up to `keep_idle_spares` idle slots (1 under active FG so the next frame has
+/// a ready target without allocating).
+fn select_ring_keep_mask(idle: &[bool], keep_idle_spares: usize) -> Vec<bool> {
+    let mut spares_kept = 0usize;
+    idle.iter()
+        .map(|&is_idle| {
+            if !is_idle {
+                true
+            } else if spares_kept < keep_idle_spares {
+                spares_kept += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// GPU allocation size in bytes for a committed texture description.
+pub(crate) fn texture_alloc_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
+    // SAFETY: plain query on a live device.
+    unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes }
+}
+
+/// Trims idle (`Arc::strong_count == 1`) input-copy ring slots down to at most
+/// one matching spare under `XIAOHU_VRAM_WATERMARKS` `trim_pressure`, returning
+/// `(evicted_slots, evicted_bytes)`. Drops COM resources outside `RING`.
+pub(crate) fn trim_input_ring_for_watermarks() -> (usize, u64) {
+    if !crate::cardmem::trim_pressure() {
+        return (0, 0);
+    }
+    let (evicted, bytes) = trim_ring_idle_slots(1);
+    let count = evicted.len();
+    drop(evicted);
+    if bytes > 0 {
+        crate::cardmem::note_watermark_saved(
+            crate::cardmem::WatermarkConsumer::FrameGen,
+            bytes,
+        );
+    }
+    (count, bytes)
+}
+
+fn trim_ring_idle_slots(keep_idle_spares: usize) -> (Vec<Arc<InputCopies>>, u64) {
+    let Ok(mut ring) = RING.try_lock() else {
+        return (Vec::new(), 0);
+    };
+    if ring.slots.len() <= keep_idle_spares {
+        return (Vec::new(), 0);
+    }
+    let idle: Vec<bool> = ring.slots.iter().map(|c| Arc::strong_count(c) == 1).collect();
+    let keep = select_ring_keep_mask(&idle, keep_idle_spares);
+    if keep.iter().all(|&k| k) {
+        return (Vec::new(), 0);
+    }
+    let mut kept = Vec::with_capacity(ring.slots.len());
+    let mut evicted = Vec::new();
+    let mut bytes = 0u64;
+    for (slot, k) in ring.slots.drain(..).zip(keep) {
+        if k {
+            kept.push(slot);
+        } else {
+            bytes = bytes.saturating_add(slot.bytes);
+            evicted.push(slot);
+        }
+    }
+    ring.slots = kept;
+    ring.next = if ring.slots.is_empty() { 0 } else { ring.next % ring.slots.len() };
+    (evicted, bytes)
+}
+
+/// Periodic (1 Hz) frame-generation compaction under `XIAOHU_FG_COMPACT`:
+/// - While FG is off/paused, drops idle `COPIES` and idle `RING` slots.
+/// - While FG is active under VRAM pressure, trims `RING` down to busy + 1 spare.
+/// - Also compacts idle title HUD-less textures (`crate::hudless`).
+pub(crate) fn compact_under_pressure() {
+    if !crate::perf_flags::fg_compact() {
+        return;
+    }
+    let fg_active = generated_each() != 0
+        || (crate::slfg::live() && asked_count() != 0 && !min_fps_paused());
+    let under_pressure = crate::cardmem::trim_pressure_raw();
+    if !fg_active {
+        let mut evicted_bytes = 0u64;
+        let dropped_single = if let Ok(mut slot) = COPIES.try_lock() {
+            if slot.as_ref().is_some_and(|c| Arc::strong_count(c) == 1) {
+                slot.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(old) = dropped_single {
+            evicted_bytes = evicted_bytes.saturating_add(old.bytes);
+            drop(old);
+        }
+        let (evicted, ring_bytes) = trim_ring_idle_slots(0);
+        drop(evicted);
+        evicted_bytes = evicted_bytes.saturating_add(ring_bytes);
+        if evicted_bytes > 0 {
+            note_fg_compact_saved("input_copies_inactive", evicted_bytes);
+        }
+    } else if under_pressure {
+        let (evicted, ring_bytes) = trim_ring_idle_slots(1);
+        drop(evicted);
+        if ring_bytes > 0 {
+            note_fg_compact_saved("input_copies_pressure", ring_bytes);
+        }
+    }
+    crate::hudless::compact_under_pressure(under_pressure);
+}
+
+/// Called when Streamline switches DLSS-G off so idle input copies are freed
+/// immediately under `XIAOHU_FG_COMPACT` instead of staying pinned.
+pub(crate) fn on_streamline_fg_off() {
+    if !crate::perf_flags::fg_compact() {
+        return;
+    }
+    if generated_each() != 0 {
+        return;
+    }
+    let mut evicted_bytes = 0u64;
+    let dropped_single = if let Ok(mut slot) = COPIES.try_lock() {
+        if slot.as_ref().is_some_and(|c| Arc::strong_count(c) == 1) {
+            slot.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(old) = dropped_single {
+        evicted_bytes = evicted_bytes.saturating_add(old.bytes);
+        drop(old);
+    }
+    let (evicted, ring_bytes) = trim_ring_idle_slots(0);
+    drop(evicted);
+    evicted_bytes = evicted_bytes.saturating_add(ring_bytes);
+    if evicted_bytes > 0 {
+        note_fg_compact_saved("streamline_fg_off", evicted_bytes);
+    }
 }
 
 fn ring_pick(idle: &[bool], most: usize, next: usize) -> RingPick {
@@ -1809,7 +2064,19 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         return Some(copies.clone());
     }
     let made = make_copies((depth_desc, depth_key), (vectors_desc, vectors_key))?;
-    *slot = Some(made.clone());
+    let prev = slot.replace(made.clone());
+    drop(slot);
+    if let Some(old) = prev {
+        let idle_bytes = if crate::perf_flags::fg_compact() && Arc::strong_count(&old) == 1 {
+            old.bytes
+        } else {
+            0
+        };
+        drop(old);
+        if idle_bytes > 0 {
+            note_fg_compact_saved("input_copy_mismatch", idle_bytes);
+        }
+    }
     Some(made)
 }
 
@@ -1825,10 +2092,16 @@ fn make_copies(
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
+    let d_desc = like(depth_desc);
+    let v_desc = like(vectors_desc);
+    let depth = texture(&d_desc, INPUT_REST)?;
+    let vectors = texture(&v_desc, INPUT_REST)?;
+    let bytes = texture_alloc_bytes(&d_desc).saturating_add(texture_alloc_bytes(&v_desc));
     let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
+        depth,
+        vectors,
         made_for: [depth_key, vectors_key],
+        bytes,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -1847,42 +2120,100 @@ fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, most: usize) ->
     let depth_d = describe(depth);
     let vectors_d = describe(vectors);
     let key = [depth_d.1, vectors_d.1];
-    let mut ring = held(&RING);
-    if ring.slots.iter().any(|c| c.made_for != key) {
-        ring.slots.retain(|c| c.made_for == key);
-        ring.next = 0;
-    }
-    let idle: Vec<bool> = ring.slots.iter().map(|c| Arc::strong_count(c) == 1).collect();
-    let i = match ring_pick(&idle, most, ring.next) {
-        RingPick::Reuse(i) => i,
-        RingPick::Make => {
-            let made = make_copies(depth_d, vectors_d);
-            match made {
-                Some(made) => {
-                    ring.slots.push(made);
-                    let n = ring.slots.len();
-                    if n > 1 {
-                        tracing::debug!(pairs = n, most, "frame generation: input copy ring grew");
+    let compact = crate::perf_flags::fg_compact();
+    let under_pressure = compact && crate::cardmem::trim_pressure_raw();
+    let mut evicted_mismatch: Vec<Arc<InputCopies>> = Vec::new();
+    let mut evicted_mismatch_idle_bytes = 0u64;
+    let mut evicted_pressure: Vec<Arc<InputCopies>> = Vec::new();
+    let mut evicted_pressure_bytes = 0u64;
+    let picked = {
+        let mut ring = held(&RING);
+        if ring.slots.iter().any(|c| c.made_for != key) {
+            if compact {
+                let mut kept = Vec::with_capacity(ring.slots.len());
+                for slot in ring.slots.drain(..) {
+                    if slot.made_for == key {
+                        kept.push(slot);
+                    } else {
+                        if Arc::strong_count(&slot) == 1 {
+                            evicted_mismatch_idle_bytes =
+                                evicted_mismatch_idle_bytes.saturating_add(slot.bytes);
+                        }
+                        evicted_mismatch.push(slot);
                     }
-                    n - 1
                 }
-                // No room on the card: write over the oldest, if any.
-                None if !ring.slots.is_empty() => {
-                    RING_FULL.fetch_add(1, Relaxed);
-                    ring.next % ring.slots.len()
+                ring.slots = kept;
+            } else {
+                ring.slots.retain(|c| c.made_for == key);
+            }
+            ring.next = 0;
+        }
+        let idle: Vec<bool> = ring.slots.iter().map(|c| Arc::strong_count(c) == 1).collect();
+        let i = match ring_pick(&idle, most, ring.next) {
+            RingPick::Reuse(i) => i,
+            RingPick::Make => {
+                let made = make_copies(depth_d, vectors_d);
+                match made {
+                    Some(made) => {
+                        ring.slots.push(made);
+                        let n = ring.slots.len();
+                        if n > 1 {
+                            tracing::debug!(pairs = n, most, "frame generation: input copy ring grew");
+                        }
+                        n - 1
+                    }
+                    // No room on the card: write over the oldest, if any.
+                    None if !ring.slots.is_empty() => {
+                        RING_FULL.fetch_add(1, Relaxed);
+                        ring.next % ring.slots.len()
+                    }
+                    None => return None,
                 }
-                None => return None,
+            }
+            RingPick::Full(i) => {
+                if RING_FULL.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(most, "frame generation: input copy ring full; a pair still read is written (said once)");
+                }
+                i
+            }
+        };
+        let picked = ring.slots[i].clone();
+        ring.next = (i + 1) % ring.slots.len();
+        // Under XIAOHU_FG_COMPACT + VRAM pressure, trim excess idle slots
+        // while keeping `picked` (now strong_count >= 2), all other busy slots,
+        // and at most 1 matching idle spare.
+        if under_pressure && ring.slots.len() > 2 {
+            let desc: Vec<([(u64, u32, i32); 2], bool)> = ring
+                .slots
+                .iter()
+                .map(|c| (c.made_for, Arc::strong_count(c) == 1))
+                .collect();
+            let keep = plan_input_ring_compaction(&desc, Some(&key), true, true);
+            if !keep.iter().all(|&k| k) {
+                let mut kept = Vec::with_capacity(ring.slots.len());
+                for (slot, k) in ring.slots.drain(..).zip(keep) {
+                    if k {
+                        kept.push(slot);
+                    } else {
+                        evicted_pressure_bytes = evicted_pressure_bytes.saturating_add(slot.bytes);
+                        evicted_pressure.push(slot);
+                    }
+                }
+                ring.slots = kept;
+                ring.next = if ring.slots.is_empty() { 0 } else { ring.next % ring.slots.len() };
             }
         }
-        RingPick::Full(i) => {
-            if RING_FULL.fetch_add(1, Relaxed) == 0 {
-                tracing::info!(most, "frame generation: input copy ring full; a pair still read is written (said once)");
-            }
-            i
-        }
+        picked
     };
-    ring.next = (i + 1) % ring.slots.len();
-    Some(ring.slots[i].clone())
+    drop(evicted_mismatch);
+    drop(evicted_pressure);
+    if evicted_mismatch_idle_bytes > 0 {
+        note_fg_compact_saved("input_ring_mismatch", evicted_mismatch_idle_bytes);
+    }
+    if evicted_pressure_bytes > 0 {
+        note_fg_compact_saved("input_ring_pressure", evicted_pressure_bytes);
+    }
+    Some(picked)
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -2439,6 +2770,9 @@ struct Presenting {
     copy_spacing: Option<CopySpacing>,
     /// The title's last present, and the median-filtered time between its presents.
     last: Option<Instant>,
+    /// Whether the current long-present interval has been logged.
+    #[cfg(feature = "diagnostics")]
+    long_interval_reported: bool,
     interval: Duration,
     interval_filter: IntervalFilter,
     /// The last frame's camera, if the frame before this one was generated to.
@@ -2463,22 +2797,63 @@ struct Presenting {
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-fn parse_midpoint_pacer(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+fn parse_midpoint_pacer(raw: Option<&str>) -> Option<bool> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_FG_MIDPOINT_PACER: unrecognized switch word; using default (use 1 or 0)"
+            );
+            None
+        }
+    }
 }
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// (`XIAOHU_FG_MIDPOINT_PACER=1` / `VICTORY_FG_MIDPOINT_PACER=1` enables;
-/// default OFF everywhere until A/B verified).
-fn midframe_on() -> bool {
+/// Midframe pacing's default: on under vkd3d-proton (Wine/Proton, where
+/// `Host::is_vkd3d_proton` is true), whatever the driver's graphics queue
+/// count; off on native Windows (not measured there).
+fn midframe_default(vkd3d_proton: bool) -> bool {
+    vkd3d_proton
+}
+
+/// Midframe pacing from an explicit environment override (`asked`: `Some(true)`
+/// or `Some(false)` wins) and, when unset, [`midframe_default`] (`vkd3d_proton`).
+fn midframe_decide(asked: Option<bool>, vkd3d_proton: bool) -> bool {
+    asked.unwrap_or_else(|| midframe_default(vkd3d_proton))
+}
+
+/// Whether GPU-work-midpoint pacing is enabled for 2x FG: on by default under
+/// vkd3d-proton (Wine/Proton), off by default on native Windows.
+/// `XIAOHU_FG_MIDPOINT_PACER` / `VICTORY_FG_MIDPOINT_PACER` (or alias
+/// `XIAOHU_FG_MIDFRAME` / `VICTORY_FG_MIDFRAME`) overrides (`1`/`0`).
+fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_midpoint_pacer(
-            env_var("VICTORY_FG_MIDPOINT_PACER", "XIAOHU_FG_MIDPOINT_PACER").as_deref(),
+        let asked = parse_midpoint_pacer(
+            env_var("VICTORY_FG_MIDPOINT_PACER", "XIAOHU_FG_MIDPOINT_PACER")
+                .or_else(|| env_var("VICTORY_FG_MIDFRAME", "XIAOHU_FG_MIDFRAME"))
+                .as_deref(),
         );
+        let vkd3d_proton = host.is_vkd3d_proton();
+        let on = midframe_decide(asked, vkd3d_proton);
+        let state = if on { "on" } else { "off" };
+        let why = if asked.is_some() {
+            "set by XIAOHU_FG_MIDPOINT_PACER / XIAOHU_FG_MIDFRAME"
+        } else if vkd3d_proton {
+            "default on under vkd3d-proton"
+        } else {
+            "default off on native Windows"
+        };
         tracing::info!(
             on,
-            "frame generation: midpoint pacer (XIAOHU_FG_MIDPOINT_PACER=1 / VICTORY_FG_MIDPOINT_PACER=1 enables; default off)"
+            vkd3d_proton,
+            "frame generation: midpoint pacer {state} ({why}; XIAOHU_FG_MIDPOINT_PACER / XIAOHU_FG_MIDFRAME)"
         );
         on
     })
@@ -2587,7 +2962,7 @@ impl Drop for Presenting {
 /// directly onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split
 /// the GPU frame evenly on a single graphics queue.
 pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
-    if !midframe_on() || n_lists == 0 {
+    if !midframe_on(host) || n_lists == 0 {
         return;
     }
     let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
@@ -2678,6 +3053,63 @@ fn notify_pacer() {
     }
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
+struct ShownGapTracker {
+    epoch: OnceLock<Instant>,
+    /// Elapsed nanoseconds since `epoch` + 1 (`0` = none yet); bit 63 marks
+    /// that the current gap has already been logged.
+    last_ns: AtomicU64,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl ShownGapTracker {
+    const REPORTED_BIT: u64 = 1 << 63;
+    const MAX_NS: u64 = (Self::REPORTED_BIT - 1) - 1;
+
+    const fn new() -> Self {
+        Self { epoch: OnceLock::new(), last_ns: AtomicU64::new(0) }
+    }
+
+    fn ns_plus_one(epoch: Instant, at: Instant) -> u64 {
+        at.saturating_duration_since(epoch)
+            .as_nanos()
+            .min(u128::from(Self::MAX_NS)) as u64
+            + 1
+    }
+
+    fn record_at(&self, at: Instant) {
+        let epoch = *self.epoch.get_or_init(|| at);
+        self.last_ns.store(Self::ns_plus_one(epoch, at), Relaxed);
+    }
+
+    fn reset(&self) {
+        self.last_ns.store(0, Relaxed);
+    }
+
+    fn take_gap_if_unreported(&self, now: Instant, threshold: Duration) -> Option<Duration> {
+        let raw = self.last_ns.load(Relaxed);
+        if raw == 0 || (raw & Self::REPORTED_BIT) != 0 {
+            return None;
+        }
+        let epoch = *self.epoch.get()?;
+        let now_ns = Self::ns_plus_one(epoch, now);
+        let gap = Duration::from_nanos(now_ns.saturating_sub(raw));
+        if gap > threshold
+            && self
+                .last_ns
+                .compare_exchange(raw, raw | Self::REPORTED_BIT, Relaxed, Relaxed)
+                .is_ok()
+        {
+            Some(gap)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static SHOWN_GAP: ShownGapTracker = ShownGapTracker::new();
+
 fn present_swap_chain(host: &Host, swap_chain: &IDXGISwapChain3, interpolated: bool) {
     let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
     crate::antilag2::set_frame_gen_frame_type(interpolated);
@@ -2685,6 +3117,10 @@ fn present_swap_chain(host: &Host, swap_chain: &IDXGISwapChain3, interpolated: b
     // buffer a list on the queue writes.
     if host.present_swap_chain_shown(swap_chain) {
         PRESENTED.fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if interpolated {
+            SHOWN_GAP.record_at(Instant::now());
+        }
     }
 }
 
@@ -2721,6 +3157,8 @@ impl Presenting {
                 (fence, Vec::new())
             }
         };
+        #[cfg(feature = "diagnostics")]
+        SHOWN_GAP.reset();
         Ok(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -2736,6 +3174,8 @@ impl Presenting {
             anchor: None,
             copy_spacing: None,
             last: None,
+            #[cfg(feature = "diagnostics")]
+            long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             interval_filter: IntervalFilter::new(),
             earlier: None,
@@ -3848,6 +4288,10 @@ pub(crate) fn present<const MODS: bool>(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        #[cfg(feature = "diagnostics")]
+        if p.step <= Duration::from_millis(100) {
+            p.long_interval_reported = false;
+        }
         // Hitch-clamped EWMA keeps `p.interval` smooth across isolated hitches
         // and bimodal alternating frames without snapping in a limit cycle.
         p.interval = p.interval_filter.push(p.step);
@@ -3977,6 +4421,30 @@ pub(crate) fn present<const MODS: bool>(
     let mut eval_invalid_param = false;
     let swap_chain_raw = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    #[cfg(feature = "diagnostics")]
+    if let Some(gap) = SHOWN_GAP.take_gap_if_unreported(now, Duration::from_millis(100)) {
+        tracing::info!(
+            shown_gap_ms = gap.as_secs_f32() * 1000.0,
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: first dispatch after a gap in shown generated pictures"
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    if p.step > Duration::from_millis(100) && !p.long_interval_reported {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+        p.long_interval_reported = true;
+    }
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -4252,7 +4720,7 @@ pub(crate) fn present<const MODS: bool>(
             let before = p.sent;
             let sc = p.record_show_from::<MODS>(host, &pictures, first);
             if eval_ok {
-                if midframe_on() {
+                if midframe_on(host) {
                     let prev = MIDFRAME_LISTS.swap(0, Relaxed);
                     let target = p.mid.arm_for_next_frame(prev, each);
                     if p.sent > before {
@@ -4464,7 +4932,7 @@ fn pacer<const MODS: bool>() {
                             continue;
                         }
                     }
-                    if midframe_on() {
+                    if midframe_on(host) {
                         p.mid.drain_completed(&p.fence);
                     }
                 }
@@ -4478,7 +4946,7 @@ fn pacer<const MODS: bool>() {
                     if !batch_at_front {
                         p.anchor = None;
                     } else {
-                        let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+                        let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
                         let now = Instant::now();
                         let cap_deadline = if mid_armed {
                             anchor.base + anchor.interval.mul_f32(1.5)
@@ -4535,7 +5003,7 @@ fn pacer<const MODS: bool>() {
                     p.waiting.front().map(|w| p.copy_spacing.map_or(w.at, |gate| gate.deadline(w.at)))
                 });
                 let observing =
-                    midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
+                    midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
                 match due {
                     None if observing => {
                         presenting = WAITING
@@ -4668,7 +5136,7 @@ fn pacer<const MODS: bool>() {
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
                     {
                         let still_armed =
-                            mid_armed && midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+                            mid_armed && midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
                         if still_armed && fence_done {
                             let took = now.saturating_duration_since(anchor.base);
                             let step = anchor.interval / (anchor.each + 1);
@@ -4746,7 +5214,7 @@ fn pacer<const MODS: bool>() {
                     let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
                     let before = p.sent;
                     let sc = p.record_show_from::<MODS>(host, &item.pictures, item.shown);
-                    if midframe_on() {
+                    if midframe_on(host) {
                         if item.shown == Shown::Generated(0) {
                             let prev = MIDFRAME_LISTS.swap(0, Relaxed);
                             let target = p.mid.arm_for_next_frame(prev, item.each);
@@ -6031,17 +6499,32 @@ mod midframe_tests {
     }
 
     #[test]
-    fn midpoint_pacer_switch_defaults_off() {
-        use super::parse_midpoint_pacer;
-        assert!(!parse_midpoint_pacer(None));
-        assert!(!parse_midpoint_pacer(Some("")));
-        assert!(!parse_midpoint_pacer(Some("0")));
-        assert!(!parse_midpoint_pacer(Some("off")));
-        assert!(!parse_midpoint_pacer(Some("false")));
-        assert!(parse_midpoint_pacer(Some("1")));
-        assert!(parse_midpoint_pacer(Some("on")));
-        assert!(parse_midpoint_pacer(Some("true")));
-        assert!(parse_midpoint_pacer(Some("YES")));
+    fn midpoint_pacer_switch_and_vkd3d_default() {
+        use super::{midframe_decide, midframe_default, parse_midpoint_pacer};
+        assert_eq!(parse_midpoint_pacer(None), None);
+        assert_eq!(parse_midpoint_pacer(Some("")), None);
+        assert_eq!(parse_midpoint_pacer(Some("   ")), None);
+        assert_eq!(parse_midpoint_pacer(Some("maybe")), None);
+        assert_eq!(parse_midpoint_pacer(Some("0")), Some(false));
+        assert_eq!(parse_midpoint_pacer(Some("off")), Some(false));
+        assert_eq!(parse_midpoint_pacer(Some("false")), Some(false));
+        assert_eq!(parse_midpoint_pacer(Some("no")), Some(false));
+        assert_eq!(parse_midpoint_pacer(Some("1")), Some(true));
+        assert_eq!(parse_midpoint_pacer(Some("on")), Some(true));
+        assert_eq!(parse_midpoint_pacer(Some("true")), Some(true));
+        assert_eq!(parse_midpoint_pacer(Some("YES")), Some(true));
+
+        // Default: off on native Windows, on under vkd3d-proton.
+        assert!(!midframe_default(false), "native Windows: default off");
+        assert!(midframe_default(true), "vkd3d-proton: default on");
+
+        // Unset uses the default; explicit 0/1 overrides on either platform.
+        assert!(!midframe_decide(None, false), "unset on native Windows: off");
+        assert!(midframe_decide(None, true), "unset under vkd3d-proton: on");
+        assert!(midframe_decide(Some(true), false), "explicit 1 on native Windows: on");
+        assert!(!midframe_decide(Some(false), true), "explicit 0 under vkd3d-proton: off");
+        assert!(!midframe_decide(Some(false), false), "explicit 0 on native Windows: off");
+        assert!(midframe_decide(Some(true), true), "explicit 1 under vkd3d-proton: on");
     }
 
     #[test]
@@ -6111,6 +6594,47 @@ mod input_ring_tests {
         assert_eq!(std::sync::Arc::strong_count(&pair), 2);
         drop(held_by_list);
         assert_eq!(std::sync::Arc::strong_count(&pair), 1);
+    }
+
+    #[test]
+    fn select_ring_keep_mask_keeps_all_busy_slots_and_at_most_one_idle_spare() {
+        use super::select_ring_keep_mask;
+        // 2 busy (false) + 3 idle (true), keep 1 idle spare -> keeps both busy + first idle.
+        assert_eq!(
+            select_ring_keep_mask(&[false, true, false, true, true], 1),
+            vec![true, true, true, false, false]
+        );
+        // All busy -> keeps all.
+        assert_eq!(select_ring_keep_mask(&[false, false, false], 1), vec![true, true, true]);
+        // Keep 0 spares (inactive FG) -> drops all idle, keeps busy.
+        assert_eq!(
+            select_ring_keep_mask(&[true, false, true], 0),
+            vec![false, true, false]
+        );
+    }
+
+    #[test]
+    fn plan_input_ring_compaction_evicts_mismatched_and_trims_under_pressure() {
+        use super::plan_input_ring_compaction;
+
+        // Mismatched slots (key 2) are dropped whether idle or busy; matching slots (key 1) stay when calm.
+        let slots = [(1u32, true), (2, true), (1, false), (2, false), (1, true)];
+        assert_eq!(
+            plan_input_ring_compaction(&slots, Some(&1), false, true),
+            vec![true, false, true, false, true]
+        );
+
+        // Under pressure with active FG: drop mismatched, keep busy matching + at most 1 idle matching spare.
+        assert_eq!(
+            plan_input_ring_compaction(&slots, Some(&1), true, true),
+            vec![true, false, true, false, false]
+        );
+
+        // Inactive FG: drop all idle slots (keep only busy matching).
+        assert_eq!(
+            plan_input_ring_compaction(&slots, Some(&1), false, false),
+            vec![false, false, true, false, false]
+        );
     }
 }
 
@@ -6422,5 +6946,44 @@ mod min_fps_tests {
         t += Duration::from_millis(16);
         assert_eq!(guard.observe(t, min_fps, false), (true, None));
         assert!(!guard.paused);
+    }
+}
+
+#[cfg(test)]
+mod shown_gap_tests {
+    use super::*;
+
+    #[test]
+    fn shown_gap_tracker_reports_once_per_gap_and_resets_after_shown_frame() {
+        let tracker = ShownGapTracker::new();
+        let threshold = Duration::from_millis(100);
+        let t0 = Instant::now();
+
+        // Nothing shown yet: never reports.
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_millis(500), threshold).is_none());
+
+        // Generated frame shown at t0: gaps <= 100 ms are silent.
+        tracker.record_at(t0);
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_millis(50), threshold).is_none());
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_millis(100), threshold).is_none());
+
+        // Gap > 100 ms reports once, then suppresses duplicates until another generated frame shows.
+        let gap = tracker
+            .take_gap_if_unreported(t0 + Duration::from_millis(150), threshold)
+            .expect("gap > 100 ms reported");
+        assert_eq!(gap, Duration::from_millis(150));
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_millis(250), threshold).is_none());
+
+        // Another generated frame clears the reported flag so a later gap reports again.
+        tracker.record_at(t0 + Duration::from_millis(300));
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_millis(380), threshold).is_none());
+        let second = tracker
+            .take_gap_if_unreported(t0 + Duration::from_millis(450), threshold)
+            .expect("second gap reported after recovery");
+        assert_eq!(second, Duration::from_millis(150));
+
+        // Reset clears prior state.
+        tracker.reset();
+        assert!(tracker.take_gap_if_unreported(t0 + Duration::from_secs(2), threshold).is_none());
     }
 }

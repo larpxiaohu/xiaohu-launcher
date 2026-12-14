@@ -1360,15 +1360,24 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
+    let mut phys_hints: Vec<(u32, u64)> = Vec::new();
+    let mut section_ids: HashMap<usize, u32> = HashMap::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let idx = ones.len();
         let mut any = false;
+        let mut min_hint = (u32::MAX, u64::MAX);
         for page in under(address, m.end) {
             let entry = by_page.entry(page).or_default();
             if entry.last().copied() != Some(idx) {
                 entry.push(idx);
+            }
+            let next_sec = section_ids.len() as u32;
+            let sec = *section_ids.entry(page[0]).or_insert(next_sec);
+            let hint = (sec, page[1] as u64);
+            if hint < min_hint {
+                min_hint = hint;
             }
             any = true;
         }
@@ -1393,6 +1402,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             )
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        phys_hints.push(min_hint);
     }
     // Whether this placement shares at all, decided once for it before any
     // host copy of it is made (`crate::cardmem::share_pool_of`): by the card
@@ -1413,11 +1423,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         return Err(Why::Room);
     };
     // Sharing that only a placement's need turned on never overlaps members
-    // in part: the strict all-pages rule, whatever its own switch says.
+    // in part: the strict all-pages rule, whatever its own switch says (unless
+    // the player explicitly opted into `XIAOHU_ALIAS_SHARE_NARROW`).
     let strict = crate::perf_flags::alias_share_strict() || crate::cardmem::shares_by_need_only();
-    let min = if strict { 1.0 } else { 0.0 };
-    let ShareAnalysis { shares, own_pages, common, mut partial } =
-        compute_share_matrix(ones.len(), &by_page, min);
+    let narrow = crate::perf_flags::alias_share_narrow();
+    let policy = SharePolicy::decide(strict, narrow);
+    let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
+    let ShareAnalysis { shares, own_pages, common, mut partial, narrow_stats } =
+        compute_share_matrix_for_policy(&descs, &by_page, policy);
     if tracing::enabled!(tracing::Level::DEBUG) && !partial.is_empty() {
         partial.sort_by(|a, b| a.0.total_cmp(&b.0));
         let describe = |i: usize| {
@@ -1449,21 +1462,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 "alias pool: partial page-sharing pair: {} pages of smaller member, {:.0}% ({}): {} and {}",
                 n,
                 part * 100.0,
-                if part >= min { "overlapping" } else { "disjoint" },
+                if shares[i][j] { "overlapping" } else { "disjoint" },
                 describe(i),
                 describe(j)
             );
         }
         tracing::debug!(
-            "alias pool: {} partial pairs out of {} sharing pairs; strict={}",
+            "alias pool: {} partial pairs out of {} sharing pairs; policy={} strict={} narrow={}",
             partial.len(),
             common.len(),
-            strict
+            policy.as_str(),
+            strict,
+            narrow
         );
     }
     // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap meets the
-    // required shared-page fraction.
+    // placed) where everything placed that it would overlap satisfies `policy`.
     let heaps_n = if one_heap { 1 } else { 3 };
     let slots: Vec<PackItem> = ones
         .iter()
@@ -1473,7 +1487,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .iter()
         .map(|o| o.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         .collect();
-    let (offsets, placed) = pack_members(&slots, &shares, heaps_n);
+    let (offsets, placed, multi_pack) = if crate::perf_flags::pool_pack() {
+        let pack = pack_members_multi(&slots, &shares, &phys_hints, heaps_n);
+        let summary = MultiPackSummary {
+            baseline_bytes: pack.baseline_bytes,
+            best_bytes: pack.best_bytes,
+            winners: pack.winners,
+            strategies_tried: pack.strategies_tried,
+            strategy_bytes: pack.strategy_bytes,
+            elapsed_us: pack.elapsed_us,
+        };
+        (pack.offsets, pack.placed, Some(summary))
+    } else {
+        let (offsets, placed) = pack_members(&slots, &shares, heaps_n);
+        (offsets, placed, None)
+    };
     let member_overlaps = compute_member_overlaps(&slots, &offsets);
     let (tex_total, tex_sharing) = count_sharing_textures(&slots, &is_texture, &offsets);
     if tracing::enabled!(tracing::Level::DEBUG) {
@@ -1485,6 +1513,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let s = build_shares_from_common(ones.len(), &own_pages, &common, limit);
             summary.push(format!("{limit}: {} MB", total_top(&pack_members(&slots, &s, heaps_n).1) >> 20));
         }
+        let (narrow_s, _) = build_shares_for_policy(&descs, &own_pages, &common, SharePolicy::Narrow);
+        summary.push(format!("narrow: {} MB", total_top(&pack_members(&slots, &narrow_s, heaps_n).1) >> 20));
         tracing::debug!("alias pool: heap size by share-fraction threshold: {}", summary.join(", "));
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
@@ -1532,34 +1562,78 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::info!(
-        "alias pool: {:#x}+{:#x} (pool #{id}) laid out on the host: {} members of {} with pages under them, {} MB with \
-         memory of its own each, {} MB in {} heap(s), strict={} ({}/{} pool textures sharing heap memory), shared {why}",
-        range.0,
-        range.1 - range.0,
-        ones.len(),
-        members.range(range.0..range.1).count(),
-        own >> 20,
-        held >> 20,
-        heaps.len(),
-        strict,
-        tex_sharing,
-        tex_total,
-    );
+    if narrow {
+        tracing::info!(
+            "alias pool: {:#x}+{:#x} (pool #{id}) laid out on the host: {} members of {} with pages under them, {} MB with \
+             memory of its own each, {} MB in {} heap(s), policy=narrow (strict=false, narrow=true; {}/{} pool textures sharing \
+             heap memory; {} protected members, {} partial pairs disjoint, {} partial pairs shared, {} shoreline pairs isolated), \
+             shared {why}",
+            range.0,
+            range.1 - range.0,
+            ones.len(),
+            members.range(range.0..range.1).count(),
+            own >> 20,
+            held >> 20,
+            heaps.len(),
+            tex_sharing,
+            tex_total,
+            narrow_stats.protected_hdr_float + narrow_stats.protected_packed_uav,
+            narrow_stats.blocked_partial_pairs,
+            narrow_stats.shared_partial_pairs,
+            narrow_stats.shoreline_isolated_pairs,
+        );
+    } else {
+        tracing::info!(
+            "alias pool: {:#x}+{:#x} (pool #{id}) laid out on the host: {} members of {} with pages under them, {} MB with \
+             memory of its own each, {} MB in {} heap(s), strict={} ({}/{} pool textures sharing heap memory), shared {why}",
+            range.0,
+            range.1 - range.0,
+            ones.len(),
+            members.range(range.0..range.1).count(),
+            own >> 20,
+            held >> 20,
+            heaps.len(),
+            strict,
+            tex_sharing,
+            tex_total,
+        );
+    }
     static LOGGED_SHARE_ONCE: std::sync::Once = std::sync::Once::new();
     LOGGED_SHARE_ONCE.call_once(|| {
-        tracing::info!(
-            strict,
-            textures = tex_total,
-            sharing_textures = tex_sharing,
-            disjoint_textures = tex_total.saturating_sub(tex_sharing),
-            sharing_pairs = common.len(),
-            partial_pairs = partial.len(),
-            own_mb = own >> 20,
-            heap_mb = held >> 20,
-            heaps = heaps.len(),
-            "alias pool: texture sharing summary (XIAOHU_ALIAS_SHARE_STRICT)"
-        );
+        if narrow {
+            tracing::info!(
+                policy = policy.as_str(),
+                strict = false,
+                narrow = true,
+                textures = tex_total,
+                sharing_textures = tex_sharing,
+                disjoint_textures = tex_total.saturating_sub(tex_sharing),
+                sharing_pairs = common.len(),
+                partial_pairs = partial.len(),
+                protected_hdr_float = narrow_stats.protected_hdr_float,
+                protected_packed_uav = narrow_stats.protected_packed_uav,
+                blocked_partial_pairs = narrow_stats.blocked_partial_pairs,
+                shared_partial_pairs = narrow_stats.shared_partial_pairs,
+                shoreline_isolated_pairs = narrow_stats.shoreline_isolated_pairs,
+                own_mb = own >> 20,
+                heap_mb = held >> 20,
+                heaps = heaps.len(),
+                "alias pool: texture sharing summary (XIAOHU_ALIAS_SHARE_NARROW)"
+            );
+        } else {
+            tracing::info!(
+                strict,
+                textures = tex_total,
+                sharing_textures = tex_sharing,
+                disjoint_textures = tex_total.saturating_sub(tex_sharing),
+                sharing_pairs = common.len(),
+                partial_pairs = partial.len(),
+                own_mb = own >> 20,
+                heap_mb = held >> 20,
+                heaps = heaps.len(),
+                "alias pool: texture sharing summary (XIAOHU_ALIAS_SHARE_STRICT)"
+            );
+        }
     });
     let places = ones
         .iter()
@@ -1577,7 +1651,179 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             )
         })
         .collect();
+    if let Some(pack) = &multi_pack {
+        let saved_bytes = pack.baseline_bytes.saturating_sub(pack.best_bytes);
+        tracing::info!(
+            pool_id = id,
+            baseline_mb = pack.baseline_bytes >> 20,
+            packed_mb = pack.best_bytes >> 20,
+            saved_mb = saved_bytes >> 20,
+            saved_kb = saved_bytes >> 10,
+            strategy = %pack.winners.join("+"),
+            strategies = pack.strategies_tried,
+            elapsed_us = pack.elapsed_us,
+            "alias pool: multi-strategy bin packing summary (XIAOHU_POOL_PACK)"
+        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let per_strategy: Vec<String> = pack
+                .strategy_bytes
+                .iter()
+                .map(|(name, bytes)| format!("{name}: {} MB", bytes >> 20))
+                .collect();
+            tracing::debug!(
+                pool_id = id,
+                "alias pool: XIAOHU_POOL_PACK strategy totals: {}",
+                per_strategy.join(", ")
+            );
+        }
+    }
     Ok(Layout { id, range, placement, heaps, places })
+}
+
+/// Alias-pool host-heap overlap policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharePolicy {
+    /// Any shared 64 KiB physical page allows overlap (`XIAOHU_ALIAS_SHARE_STRICT=0` and narrow off).
+    AnyPage,
+    /// All physical pages of the smaller member must be shared (`XIAOHU_ALIAS_SHARE_STRICT=1` or by-need).
+    StrictAll,
+    /// Opt-in narrow rule (`XIAOHU_ALIAS_SHARE_NARROW=1`): strict all-pages-of-smaller-member
+    /// protection on pairs touching HDR colour, reflection, volumetric, or packed `R9G9B9E5`
+    /// (`R32_UINT` UAV) textures, plus mutual-full-page isolation for the shoreline `RGBA32F` UAV /
+    /// `R11G11B10_FLOAT` RT+UAV pair; any-shared-page overlap for transient buffers, depth/shadow
+    /// maps, G-buffer, and mask textures.
+    Narrow,
+}
+
+impl SharePolicy {
+    const fn decide(strict: bool, narrow: bool) -> Self {
+        if narrow {
+            Self::Narrow
+        } else if strict {
+            Self::StrictAll
+        } else {
+            Self::AnyPage
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnyPage => "any",
+            Self::StrictAll => "strict",
+            Self::Narrow => "narrow",
+        }
+    }
+}
+
+/// Classification of an alias-pool member under [`SharePolicy::Narrow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NarrowClass {
+    /// Transient / non-HDR resource (buffer, depth/stencil, shadow map, G-buffer UNORM/SNORM,
+    /// motion/mask/AO): safe to overlap on any shared console page with another `Transient` member.
+    Transient,
+    /// Floating-point HDR colour, reflection, volumetric, or probe texture (`R11G11B10_FLOAT`,
+    /// `R16G16B16A16_FLOAT`/`TYPELESS`, `R32G32B32A32_FLOAT`/`TYPELESS`, `R9G9B9E5_SHAREDEXP`):
+    /// must not partially overlap any other alias-pool member.
+    HdrFloatTexture,
+    /// Single-sample non-depth `R32_UINT` UAV texture carrying packed `R9G9B9E5` HDR radiance
+    /// (opaque/glass/water reflection temporal resolve, sky/light probes, bounced diffuse lighting;
+    /// see `crate::formatviews` `CASTS = [(42, 67)]`).
+    PackedRadianceUav,
+}
+
+fn narrow_protection_class(desc: &D3D12_RESOURCE_DESC) -> NarrowClass {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32_UINT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return NarrowClass::Transient;
+    }
+    if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0 {
+        return NarrowClass::Transient;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R9G9B9E5_SHAREDEXP => NarrowClass::HdrFloatTexture,
+        DXGI_FORMAT_R32_UINT
+            if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+                && desc.SampleDesc.Count <= 1 =>
+        {
+            NarrowClass::PackedRadianceUav
+        }
+        _ => NarrowClass::Transient,
+    }
+}
+
+/// Returns whether `(a, b)` is the shoreline float-texture pair: a 2D `R32G32B32A32_FLOAT`
+/// UAV-only storage texture aliased against a 2D `R11G11B10_FLOAT` RT+UAV render target.
+/// When one member is a strict subset of the other's pages (`common < max(pages_a, pages_b)`),
+/// opaque host swizzle layouts corrupt shoreline edges even when `common == min(pages_a, pages_b)`.
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Returns whether two alias-pool members sharing `common_pages` console physical pages
+/// may overlap in a host heap under `policy`.
+fn pair_may_overlap(
+    policy: SharePolicy,
+    desc_i: &D3D12_RESOURCE_DESC,
+    desc_j: &D3D12_RESOURCE_DESC,
+    pages_i: u32,
+    pages_j: u32,
+    common_pages: u32,
+) -> bool {
+    if common_pages == 0 {
+        return false;
+    }
+    let small = pages_i.min(pages_j).max(1);
+    let large = pages_i.max(pages_j).max(1);
+    match policy {
+        SharePolicy::AnyPage => true,
+        SharePolicy::StrictAll => common_pages >= small,
+        SharePolicy::Narrow => {
+            if is_shoreline_float_pair(desc_i, desc_j) && common_pages < large {
+                return false;
+            }
+            let protected = narrow_protection_class(desc_i) != NarrowClass::Transient
+                || narrow_protection_class(desc_j) != NarrowClass::Transient;
+            if protected {
+                common_pages >= small
+            } else {
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NarrowStats {
+    protected_hdr_float: usize,
+    protected_packed_uav: usize,
+    blocked_partial_pairs: usize,
+    shared_partial_pairs: usize,
+    shoreline_isolated_pairs: usize,
 }
 
 struct ShareAnalysis {
@@ -1585,18 +1831,13 @@ struct ShareAnalysis {
     own_pages: Vec<u32>,
     common: HashMap<(usize, usize), u32>,
     partial: Vec<(f64, usize, usize, u32)>,
+    narrow_stats: NarrowStats,
 }
 
-/// Computes which pairs of alias-pool members may overlap in a host heap.
-///
-/// Two members may overlap only when the title has them share at least `min`
-/// (in `0.0..=1.0`: `0.0` = any shared page, `1.0` = all of the smaller
-/// member's physical pages under `XIAOHU_ALIAS_SHARE_STRICT`).
-fn compute_share_matrix(
+fn collect_page_overlaps(
     count: usize,
     by_page: &HashMap<[usize; 2], Vec<usize>>,
-    min: f64,
-) -> ShareAnalysis {
+) -> (Vec<u32>, HashMap<(usize, usize), u32>, Vec<(f64, usize, usize, u32)>) {
     let mut own_pages = vec![0u32; count];
     let mut common: HashMap<(usize, usize), u32> = HashMap::new();
     for there in by_page.values() {
@@ -1609,7 +1850,6 @@ fn compute_share_matrix(
             }
         }
     }
-    let shares = build_shares_from_common(count, &own_pages, &common, min);
     let mut partial = Vec::new();
     for (&(i, j), &n) in &common {
         let small = own_pages[i].min(own_pages[j]).max(1);
@@ -1618,7 +1858,69 @@ fn compute_share_matrix(
             partial.push((part, i, j, n));
         }
     }
-    ShareAnalysis { shares, own_pages, common, partial }
+    (own_pages, common, partial)
+}
+
+/// Computes which pairs of alias-pool members may overlap in a host heap under `policy`.
+fn compute_share_matrix_for_policy(
+    descs: &[D3D12_RESOURCE_DESC],
+    by_page: &HashMap<[usize; 2], Vec<usize>>,
+    policy: SharePolicy,
+) -> ShareAnalysis {
+    let (own_pages, common, partial) = collect_page_overlaps(descs.len(), by_page);
+    let (shares, narrow_stats) = build_shares_for_policy(descs, &own_pages, &common, policy);
+    ShareAnalysis { shares, own_pages, common, partial, narrow_stats }
+}
+
+fn build_shares_for_policy(
+    descs: &[D3D12_RESOURCE_DESC],
+    own_pages: &[u32],
+    common: &HashMap<(usize, usize), u32>,
+    policy: SharePolicy,
+) -> (Vec<Vec<bool>>, NarrowStats) {
+    let count = descs.len();
+    let mut shares = vec![vec![false; count]; count];
+    let mut stats = NarrowStats::default();
+    if policy == SharePolicy::Narrow {
+        for desc in descs {
+            match narrow_protection_class(desc) {
+                NarrowClass::HdrFloatTexture => stats.protected_hdr_float += 1,
+                NarrowClass::PackedRadianceUav => stats.protected_packed_uav += 1,
+                NarrowClass::Transient => {}
+            }
+        }
+    }
+    for (&(i, j), &n) in common {
+        let small = own_pages[i].min(own_pages[j]).max(1);
+        let large = own_pages[i].max(own_pages[j]).max(1);
+        let is_partial = n < small;
+        let allowed = pair_may_overlap(policy, &descs[i], &descs[j], own_pages[i], own_pages[j], n);
+        if allowed {
+            shares[i][j] = true;
+            shares[j][i] = true;
+            if is_partial {
+                stats.shared_partial_pairs += 1;
+            }
+        } else if is_partial {
+            stats.blocked_partial_pairs += 1;
+        } else if policy == SharePolicy::Narrow && is_shoreline_float_pair(&descs[i], &descs[j]) && n < large {
+            stats.shoreline_isolated_pairs += 1;
+        }
+    }
+    (shares, stats)
+}
+
+/// Computes which pairs of alias-pool members may overlap in a host heap by a uniform
+/// shared-page fraction `min` (`0.0` = any shared page, `1.0` = all of the smaller member's pages).
+#[cfg(test)]
+fn compute_share_matrix(
+    count: usize,
+    by_page: &HashMap<[usize; 2], Vec<usize>>,
+    min: f64,
+) -> ShareAnalysis {
+    let (own_pages, common, partial) = collect_page_overlaps(count, by_page);
+    let shares = build_shares_from_common(count, &own_pages, &common, min);
+    ShareAnalysis { shares, own_pages, common, partial, narrow_stats: NarrowStats::default() }
 }
 
 fn build_shares_from_common(
@@ -1673,6 +1975,515 @@ fn pack_members(
         }
     }
     (offsets, placed)
+}
+
+/// Summary logged once per layout when `XIAOHU_POOL_PACK` is enabled.
+struct MultiPackSummary {
+    baseline_bytes: u64,
+    best_bytes: u64,
+    winners: Vec<&'static str>,
+    strategies_tried: usize,
+    strategy_bytes: Vec<(&'static str, u64)>,
+    elapsed_us: u64,
+}
+
+/// Full output of [`pack_members_multi`].
+struct MultiPackResult {
+    offsets: Vec<u64>,
+    placed: Vec<Vec<(u64, u64, usize)>>,
+    baseline_bytes: u64,
+    best_bytes: u64,
+    winners: Vec<&'static str>,
+    strategies_tried: usize,
+    strategy_bytes: Vec<(&'static str, u64)>,
+    elapsed_us: u64,
+}
+
+const PACK_STRATEGY_NAMES: [&str; 9] = [
+    "largest-first",
+    "phys-page-hint",
+    "alignment-first",
+    "fewest-shares",
+    "most-shares",
+    "address-order",
+    "constrained-affinity",
+    "largest-max-overlap",
+    "dsatur-affinity",
+];
+
+/// Exact D3D12 heap size (`D3D12_HEAP_DESC::SizeInBytes`) that `lay_out` will
+/// request for one heap given its placed intervals `(from, to, item_idx)`.
+fn rounded_heap_size(items: &[PackItem], there: &[(u64, u64, usize)]) -> u64 {
+    let top = there
+        .iter()
+        .map(|p| p.1)
+        .max()
+        .unwrap_or(0)
+        .max(PAGE as u64)
+        .next_multiple_of(PAGE as u64);
+    let alignment = there
+        .iter()
+        .map(|p| items[p.2].alignment)
+        .max()
+        .unwrap_or(PAGE as u64)
+        .max(1);
+    top.next_multiple_of(alignment)
+}
+
+/// Places one heap's `order` of item indices using exact lowest-offset
+/// first-fit under `shares`.
+///
+/// Maintains `placed` sorted by `from` ascending so each item's exact minimum
+/// aligned offset with no forbidden overlap is found in one O(k) scan.
+fn pack_heap_first_fit(
+    items: &[PackItem],
+    shares: &[Vec<bool>],
+    order: &[usize],
+) -> Vec<(u64, u64, usize)> {
+    let mut placed: Vec<(u64, u64, usize)> = Vec::with_capacity(order.len());
+    for &i in order {
+        let size = items[i].size;
+        let align = items[i].alignment.max(1);
+        let mut at = 0u64;
+        for &(from, to, j) in &placed {
+            if from >= at.saturating_add(size) {
+                break;
+            }
+            if to <= at || (shares[i][j] && shares[j][i]) {
+                continue;
+            }
+            at = to.next_multiple_of(align);
+        }
+        let end = at.saturating_add(size);
+        let pos = placed.partition_point(|&(from, _, _)| from <= at);
+        placed.insert(pos, (at, end, i));
+    }
+    placed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AffinityMode {
+    /// Among offsets that fit within the current heap top, first minimize
+    /// unplaced peers blocked on overlapped partners, then maximize overlap.
+    PreservePeers,
+    /// Among offsets that fit within the current heap top, first maximize
+    /// compatible overlap (saving empty holes for isolated items), then
+    /// minimize unplaced peers blocked.
+    MaxOverlap,
+}
+
+/// Incremental compatibility-preserving best-fit placer for one heap under the
+/// exact pairwise `share_bits` safety matrix.
+struct AffinityPlacer<'a> {
+    items: &'a [PackItem],
+    heap_items: &'a [usize],
+    share_bits: &'a [u64],
+    words: usize,
+    placed: Vec<(u64, u64, usize)>,
+    unplaced_bits: Vec<u64>,
+    gaps: Vec<(u64, u64)>,
+    cands: Vec<u64>,
+    lost_mask: Vec<u64>,
+    current_top: u64,
+}
+
+impl<'a> AffinityPlacer<'a> {
+    const MAX_EXTRA_CANDS: usize = 12;
+
+    fn new(items: &'a [PackItem], heap_items: &'a [usize], share_bits: &'a [u64], words: usize) -> Self {
+        let m = heap_items.len();
+        let mut unplaced_bits = vec![0u64; words];
+        for li in 0..m {
+            unplaced_bits[li >> 6] |= 1u64 << (li & 63);
+        }
+        Self {
+            items,
+            heap_items,
+            share_bits,
+            words,
+            placed: Vec::with_capacity(m),
+            unplaced_bits,
+            gaps: Vec::new(),
+            cands: Vec::with_capacity(Self::MAX_EXTRA_CANDS + 2),
+            lost_mask: vec![0u64; words],
+            current_top: 0,
+        }
+    }
+
+    fn place_one(&mut self, li: usize, mode: AffinityMode) {
+        self.unplaced_bits[li >> 6] &= !(1u64 << (li & 63));
+        let gi = self.heap_items[li];
+        let size = self.items[gi].size;
+        let align = self.items[gi].alignment.max(1);
+        if size == 0 {
+            let pos = self.placed.partition_point(|&(from, _, _)| from == 0);
+            self.placed.insert(pos, (0, 0, li));
+            return;
+        }
+        let words = self.words;
+        let row_off = li * words;
+        let share_bits = self.share_bits;
+        let is_compat = |lj: usize| -> bool {
+            (share_bits[row_off + (lj >> 6)] & (1u64 << (lj & 63))) != 0
+        };
+
+        // Sweep `placed` (sorted by `from`) once to collect all maximal
+        // conflict-free gaps `[cand, gap_hi)` where `cand % align == 0`.
+        self.gaps.clear();
+        let mut gap_lo = 0u64;
+        for &(from, to, lj) in &self.placed {
+            if is_compat(lj) {
+                continue;
+            }
+            if from > gap_lo {
+                let cand = gap_lo.next_multiple_of(align);
+                if cand.saturating_add(size) <= from {
+                    self.gaps.push((cand, from));
+                }
+            }
+            if to > gap_lo {
+                gap_lo = to;
+            }
+        }
+        let tail_cand = gap_lo.next_multiple_of(align);
+        self.gaps.push((tail_cand, u64::MAX));
+
+        // Score candidate offsets across feasible gaps. Gaps are strictly
+        // ordered by `cand`, so as soon as `cand + size > current_top`, no
+        // subsequent gap can fit inside `current_top` or yield a smaller top.
+        let mut best_at = tail_cand;
+        let mut best_inside_score: Option<(u64, u64, u64, u64)> = None;
+
+        for &(cand, gap_hi) in &self.gaps {
+            let cand_end = cand.saturating_add(size);
+            if cand_end > self.current_top {
+                if best_inside_score.is_none() {
+                    best_at = cand;
+                }
+                break;
+            }
+
+            let hi_bound = gap_hi.min(self.current_top);
+            let max_at = hi_bound.saturating_sub(size);
+            self.cands.clear();
+            self.cands.push(cand);
+            let right = (max_at / align) * align;
+            if right > cand {
+                self.cands.push(right);
+            }
+            // Also try aligned starts of placed compatible items inside the
+            // gap so `li` can snap directly onto an exact-clique partner.
+            let mut extra = 0usize;
+            let mut last_from_a = cand;
+            let start_idx = self.placed.partition_point(|&(from, _, _)| from <= cand);
+            for &(from, _, _) in &self.placed[start_idx..] {
+                if from > max_at || extra >= Self::MAX_EXTRA_CANDS {
+                    break;
+                }
+                let from_a = from.next_multiple_of(align);
+                if from_a > last_from_a && from_a <= max_at && from_a != right {
+                    self.cands.push(from_a);
+                    last_from_a = from_a;
+                    extra += 1;
+                }
+            }
+
+            for &at in &self.cands {
+                let end = at.saturating_add(size);
+                self.lost_mask.fill(0);
+                let mut ov_start = at;
+                let mut overlap_bytes = 0u64;
+                for &(from, to, lj) in &self.placed {
+                    if from >= end {
+                        break;
+                    }
+                    if to <= at {
+                        continue;
+                    }
+                    let seg_lo = from.max(ov_start);
+                    let seg_hi = to.min(end);
+                    if seg_hi > seg_lo {
+                        overlap_bytes += seg_hi - seg_lo;
+                        ov_start = seg_hi;
+                    }
+                    let j_off = lj * words;
+                    for w in 0..words {
+                        self.lost_mask[w] |= (share_bits[j_off + w] & self.unplaced_bits[w]) & !share_bits[row_off + w];
+                    }
+                }
+                let lost_peers: u64 = self.lost_mask.iter().map(|w| u64::from(w.count_ones())).sum();
+                let slack = if gap_hi < u64::MAX {
+                    gap_hi.saturating_sub(end)
+                } else {
+                    self.current_top.saturating_sub(end)
+                };
+                // Lower tuple is better.
+                let score = match mode {
+                    AffinityMode::PreservePeers => (lost_peers, u64::MAX - overlap_bytes, slack, at),
+                    AffinityMode::MaxOverlap => (u64::MAX - overlap_bytes, lost_peers, slack, at),
+                };
+                if best_inside_score.is_none_or(|prev| score < prev) {
+                    best_inside_score = Some(score);
+                    best_at = at;
+                }
+            }
+        }
+
+        let end = best_at.saturating_add(size);
+        if end > self.current_top {
+            self.current_top = end;
+        }
+        let pos = self.placed.partition_point(|&(from, _, _)| from <= best_at);
+        self.placed.insert(pos, (best_at, end, li));
+    }
+
+    fn finish(self) -> Vec<(u64, u64, usize)> {
+        self.placed
+            .into_iter()
+            .map(|(from, to, li)| (from, to, self.heap_items[li]))
+            .collect()
+    }
+}
+
+/// Places one heap's items in `local_order` (indices into `heap_items`) using
+/// compatibility-preserving best-fit placement under the exact same pairwise
+/// `share_bits` safety matrix.
+fn pack_heap_affinity(
+    items: &[PackItem],
+    heap_items: &[usize],
+    share_bits: &[u64],
+    words: usize,
+    local_order: &[usize],
+    mode: AffinityMode,
+) -> Vec<(u64, u64, usize)> {
+    let mut placer = AffinityPlacer::new(items, heap_items, share_bits, words);
+    for &li in local_order {
+        placer.place_one(li, mode);
+    }
+    placer.finish()
+}
+
+/// Dynamic weighted conflict-saturation (DSATUR) packing for one heap: at each
+/// step picks the unplaced item blocked by the most already-placed bytes
+/// (growing peak-live conflict cliques cleanly first), then places it via
+/// peer-preserving affinity under the exact same `share_bits` safety matrix.
+fn pack_heap_dsatur_affinity(
+    items: &[PackItem],
+    heap_items: &[usize],
+    share_bits: &[u64],
+    share_count: &[usize],
+    words: usize,
+) -> Vec<(u64, u64, usize)> {
+    let m = heap_items.len();
+    let mut placer = AffinityPlacer::new(items, heap_items, share_bits, words);
+    let mut blocked_bytes = vec![0u64; m];
+
+    for _ in 0..m {
+        let mut best_li = None;
+        let mut best_key = (0u64, 0u64, 0usize, 0usize);
+        for u in 0..m {
+            if (placer.unplaced_bits[u >> 6] & (1u64 << (u & 63))) == 0 {
+                continue;
+            }
+            let gu = heap_items[u];
+            let key = (
+                blocked_bytes[u],
+                items[gu].size,
+                usize::MAX - share_count[u],
+                usize::MAX - items[gu].address,
+            );
+            if best_li.is_none() || key > best_key {
+                best_li = Some(u);
+                best_key = key;
+            }
+        }
+        let Some(li) = best_li else {
+            break;
+        };
+        placer.place_one(li, AffinityMode::PreservePeers);
+        let row_off = li * words;
+        let li_size = items[heap_items[li]].size;
+        for u in 0..m {
+            if (placer.unplaced_bits[u >> 6] & (1u64 << (u & 63))) != 0
+                && (share_bits[row_off + (u >> 6)] & (1u64 << (u & 63))) == 0
+            {
+                blocked_bytes[u] = blocked_bytes[u].saturating_add(li_size);
+            }
+        }
+    }
+    placer.finish()
+}
+
+/// Multi-strategy deterministic alias-pool bin packer (`XIAOHU_POOL_PACK`).
+///
+/// Runs 9 deterministic packing strategies per heap under the **exact same**
+/// pairwise overlap matrix `shares` (never introducing any new sharing between
+/// targets that may not share) and selects the layout with the smallest
+/// rounded D3D12 heap size. Strategy 0 (`largest-first`) is exact baseline
+/// `pack_members`, so the chosen layout is guaranteed never to exceed the
+/// baseline heap footprint.
+fn pack_members_multi(
+    items: &[PackItem],
+    shares: &[Vec<bool>],
+    phys_hints: &[(u32, u64)],
+    heaps_n: usize,
+) -> MultiPackResult {
+    let started = std::time::Instant::now();
+    let mut offsets = vec![0u64; items.len()];
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut winners: Vec<&'static str> = vec![PACK_STRATEGY_NAMES[0]; heaps_n];
+    let mut strategy_totals = [0u64; PACK_STRATEGY_NAMES.len()];
+    let mut baseline_bytes = 0u64;
+    let mut best_bytes = 0u64;
+
+    let hint_of = |i: usize| phys_hints.get(i).copied().unwrap_or((u32::MAX, i as u64));
+
+    for heap_idx in 0..heaps_n {
+        let heap_items: Vec<usize> = (0..items.len()).filter(|&i| items[i].heap == heap_idx).collect();
+        let m = heap_items.len();
+        if m == 0 {
+            let empty_size = rounded_heap_size(items, &[]);
+            baseline_bytes += empty_size;
+            best_bytes += empty_size;
+            for total in &mut strategy_totals {
+                *total += empty_size;
+            }
+            continue;
+        }
+
+        // Precompute same-heap symmetric share bitset and degree/byte stats.
+        let words = m.div_ceil(64).max(1);
+        let mut share_bits = vec![0u64; m * words];
+        let mut share_count = vec![0usize; m];
+        let mut share_bytes = vec![0u64; m];
+        for li in 0..m {
+            let gi = heap_items[li];
+            for lj in 0..m {
+                let gj = heap_items[lj];
+                if li != lj && shares[gi][gj] && shares[gj][gi] {
+                    share_bits[li * words + (lj >> 6)] |= 1u64 << (lj & 63);
+                    share_count[li] += 1;
+                    share_bytes[li] = share_bytes[li].saturating_add(items[gj].size);
+                }
+            }
+        }
+
+        // Build local index orderings 0..m for each strategy.
+        let mut local: Vec<usize> = (0..m).collect();
+        let mut best_placed: Option<Vec<(u64, u64, usize)>> = None;
+        let mut best_heap_bytes = u64::MAX;
+        let mut best_name = PACK_STRATEGY_NAMES[0];
+
+        for strat in 0..PACK_STRATEGY_NAMES.len() {
+            match strat {
+                0 => {
+                    // Baseline: largest first, address tie-break (exact legacy order).
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                1 => {
+                    // Console physical-page hint order: keeps title's physical aliasing bands together.
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (hint_of(gi), std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                2 => {
+                    // Highest alignment first (packs 4 MiB MSAA targets cleanly without padding holes).
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (std::cmp::Reverse(items[gi].alignment), std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                3 => {
+                    // Poorly-shareable / isolated members first, largest ties first.
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (share_count[li], std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                4 => {
+                    // Highest compatible share-bytes (big hubs) first so transient targets stack inside.
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (std::cmp::Reverse(share_bytes[li]), std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                5 => {
+                    // Title virtual-address order (render-graph creation order).
+                    local.sort_by_key(|&li| items[heap_items[li]].address);
+                }
+                6 => {
+                    // Constrained-large-first (large size with few compatible peers) + peer-preserving affinity.
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        let pressure = (u128::from(items[gi].size) << 16) / (share_count[li] as u128 + 1);
+                        (std::cmp::Reverse(pressure), std::cmp::Reverse(items[gi].size), items[gi].address)
+                    });
+                }
+                7 => {
+                    // Largest-first with fewest-shares tie-break + max-overlap affinity.
+                    local.sort_by_key(|&li| {
+                        let gi = heap_items[li];
+                        (std::cmp::Reverse(items[gi].size), share_count[li], items[gi].address)
+                    });
+                }
+                8 => {
+                    // Dynamic conflict-saturation (DSATUR) order chosen online below.
+                }
+                _ => unreachable!(),
+            }
+
+            let cand_placed = match strat {
+                0..=5 => {
+                    let global_order: Vec<usize> = local.iter().map(|&li| heap_items[li]).collect();
+                    pack_heap_first_fit(items, shares, &global_order)
+                }
+                6 => pack_heap_affinity(items, &heap_items, &share_bits, words, &local, AffinityMode::PreservePeers),
+                7 => pack_heap_affinity(items, &heap_items, &share_bits, words, &local, AffinityMode::MaxOverlap),
+                8 => pack_heap_dsatur_affinity(items, &heap_items, &share_bits, &share_count, words),
+                _ => unreachable!(),
+            };
+
+            let cand_bytes = rounded_heap_size(items, &cand_placed);
+            strategy_totals[strat] += cand_bytes;
+            if strat == 0 {
+                baseline_bytes += cand_bytes;
+            }
+            if cand_bytes < best_heap_bytes {
+                best_heap_bytes = cand_bytes;
+                best_name = PACK_STRATEGY_NAMES[strat];
+                best_placed = Some(cand_placed);
+            }
+        }
+
+        let chosen = best_placed.unwrap_or_default();
+        for &(from, _, gi) in &chosen {
+            offsets[gi] = from;
+        }
+        best_bytes += best_heap_bytes;
+        winners[heap_idx] = best_name;
+        placed[heap_idx] = chosen;
+    }
+
+    let strategy_bytes = PACK_STRATEGY_NAMES
+        .iter()
+        .copied()
+        .zip(strategy_totals)
+        .collect();
+
+    MultiPackResult {
+        offsets,
+        placed,
+        baseline_bytes,
+        best_bytes,
+        winners,
+        strategies_tried: PACK_STRATEGY_NAMES.len(),
+        strategy_bytes,
+        elapsed_us: started.elapsed().as_micros() as u64,
+    }
 }
 
 /// Returns per-member flags indicating whether member `i`'s packed byte range
@@ -1752,13 +2563,14 @@ pub(crate) fn report() {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     let members = state().as_ref().map_or(0, |s| s.members.len());
     tracing::debug!(
-        "memory of the alias pool, shared on the host (on: {}, strict: {}, init: {}): {members} title objects in it now; \
+        "memory of the alias pool, shared on the host (on: {}, strict: {}, narrow: {}, init: {}): {members} title objects in it now; \
          layouts made {}, the last of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies \
          placed in a heap since the start: {} textures ({} discard-initialised, {} init-skipped), {} buffers; made with memory of their \
          own: {} not in the layout (made after it), {} of another description than laid out, {} whose placement the host \
          refused (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}",
         u8::from(crate::cardmem::share_pool()),
         u8::from(crate::perf_flags::alias_share_strict()),
+        u8::from(crate::perf_flags::alias_share_narrow()),
         u8::from(crate::perf_flags::alias_init()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -1900,6 +2712,297 @@ mod tests {
         assert_eq!(offsets_relaxed, vec![0, 0, 0]);
         assert_eq!(compute_member_overlaps(&items, &offsets_relaxed), vec![true, true, true]);
         assert_eq!(count_sharing_textures(&items, &is_tex, &offsets_relaxed), (3, 3));
+    }
+
+    fn tex2d_desc(
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+        samples: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn share_policy_decision_preserves_defaults_and_honors_narrow() {
+        assert_eq!(SharePolicy::decide(false, false), SharePolicy::AnyPage);
+        assert_eq!(SharePolicy::decide(true, false), SharePolicy::StrictAll);
+        assert_eq!(SharePolicy::decide(false, true), SharePolicy::Narrow);
+        assert_eq!(SharePolicy::decide(true, true), SharePolicy::Narrow);
+        assert_eq!(SharePolicy::AnyPage.as_str(), "any");
+        assert_eq!(SharePolicy::StrictAll.as_str(), "strict");
+        assert_eq!(SharePolicy::Narrow.as_str(), "narrow");
+    }
+
+    #[test]
+    fn narrow_classifies_hdr_colour_reflection_and_packed_radiance_only() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for fmt in [
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ] {
+            assert_eq!(
+                narrow_protection_class(&tex2d_desc(fmt, rt_uav, 1)),
+                NarrowClass::HdrFloatTexture,
+                "expected HDR float texture protected for {fmt:?}"
+            );
+        }
+
+        // Packed R9G9B9E5-in-R32_UINT reflection/probe UAV (single-sample, non-depth) is protected.
+        assert_eq!(
+            narrow_protection_class(&tex2d_desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1)),
+            NarrowClass::PackedRadianceUav
+        );
+        // Non-UAV or MSAA R32_UINT is transient.
+        assert_eq!(
+            narrow_protection_class(&tex2d_desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE, 1)),
+            NarrowClass::Transient
+        );
+        assert_eq!(
+            narrow_protection_class(&tex2d_desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 4)),
+            NarrowClass::Transient
+        );
+
+        // Buffers, depth/stencil targets, G-buffer UNORM, shadow/motion/mask formats stay transient.
+        assert_eq!(narrow_protection_class(&buffer_desc(1 << 20)), NarrowClass::Transient);
+        assert_eq!(
+            narrow_protection_class(&tex2d_desc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1)),
+            NarrowClass::Transient
+        );
+        assert_eq!(
+            narrow_protection_class(&tex2d_desc(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1)),
+            NarrowClass::Transient
+        );
+        for fmt in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R8_UNORM,
+        ] {
+            assert_eq!(
+                narrow_protection_class(&tex2d_desc(fmt, rt_uav, 1)),
+                NarrowClass::Transient,
+                "expected transient class for {fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_protects_hdr_and_packed_radiance_while_sharing_transient_partial_pairs() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // 0: previous-frame R11G11B10_FLOAT colour copy (4 pages: p0..p3)
+        // 1: transient G-buffer RGBA8_UNORM (4 pages: p1..p4 -> shares 3/4 partial with 0)
+        // 2: transient D32_FLOAT depth (4 pages: p2..p5 -> shares 3/4 partial with 1, 2/4 partial with 0)
+        // 3: transient scratch BUFFER (2 pages: p0, p1 -> shares 2/2 FULL with 0, 1/2 partial with 1)
+        // 4: packed R9G9B9E5-in-R32_UINT reflection UAV (4 pages: p4..p7 -> shares 1/4 partial with 1, 2/4 partial with 2)
+        // 5: transient G-buffer RGBA8_UNORM (4 pages: p3..p6 -> shares 3/4 partial with 2, 3/4 partial with 4)
+        let descs = vec![
+            tex2d_desc(DXGI_FORMAT_R11G11B10_FLOAT, rt_uav, 1),
+            tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1),
+            tex2d_desc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1),
+            buffer_desc(2 * PAGE as u64),
+            tex2d_desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1),
+            tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1),
+        ];
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        by_page.insert([0, 0], vec![0, 3]);
+        by_page.insert([0, 1], vec![0, 1, 3]);
+        by_page.insert([0, 2], vec![0, 1, 2]);
+        by_page.insert([0, 3], vec![0, 1, 2, 5]);
+        by_page.insert([0, 4], vec![1, 2, 4, 5]);
+        by_page.insert([0, 5], vec![2, 4, 5]);
+        by_page.insert([0, 6], vec![4, 5]);
+        by_page.insert([0, 7], vec![4]);
+
+        let narrow = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::Narrow);
+        let strict = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::StrictAll);
+        let any = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::AnyPage);
+
+        // Protected HDR colour copy (0): partial pairs with 1, 2, 5 stay DISJOINT; full subset (3) stays SHARED.
+        assert!(!narrow.shares[0][1]);
+        assert!(!narrow.shares[0][2]);
+        assert!(!narrow.shares[0][5]);
+        assert!(narrow.shares[0][3]);
+
+        // Protected packed-radiance reflection UAV (4): partial pairs with 1, 2, 5 stay DISJOINT.
+        assert!(!narrow.shares[4][1]);
+        assert!(!narrow.shares[4][2]);
+        assert!(!narrow.shares[4][5]);
+
+        // Transient-to-transient partial pairs (1-2, 1-3, 1-5, 2-5) ARE SHARED under Narrow (blocked under StrictAll).
+        for (a, b) in [(1, 2), (1, 3), (1, 5), (2, 5)] {
+            assert!(narrow.shares[a][b], "expected transient pair ({a},{b}) shared under Narrow");
+            assert!(any.shares[a][b], "expected transient pair ({a},{b}) shared under AnyPage");
+            assert!(!strict.shares[a][b], "expected partial pair ({a},{b}) disjoint under StrictAll");
+        }
+
+        // Exact accounting matches the pairs above.
+        assert_eq!(narrow.narrow_stats.protected_hdr_float, 1);
+        assert_eq!(narrow.narrow_stats.protected_packed_uav, 1);
+        assert_eq!(narrow.narrow_stats.blocked_partial_pairs, 6); // (0,1),(0,2),(0,5),(1,4),(2,4),(4,5)
+        assert_eq!(narrow.narrow_stats.shared_partial_pairs, 4); // (1,2),(1,3),(1,5),(2,5)
+        assert_eq!(narrow.narrow_stats.shoreline_isolated_pairs, 0);
+        assert_eq!(
+            narrow.narrow_stats.blocked_partial_pairs + narrow.narrow_stats.shared_partial_pairs,
+            narrow.partial.len()
+        );
+    }
+
+    #[test]
+    fn narrow_isolates_asymmetric_shoreline_float_pair_even_on_full_subset() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+
+        let storage = tex2d_desc(
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+        );
+        let target = tex2d_desc(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+        );
+        // Member 0 (RGBA32F UAV): 4 pages [p0..p3]; Member 1 (R11G11B10 RT+UAV): 2 pages [p0..p1].
+        // Even though common == min(4, 2) == 2 (100% of smaller), Narrow isolates the asymmetric shoreline pair.
+        let mut by_page_sub: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        by_page_sub.insert([0, 0], vec![0, 1]);
+        by_page_sub.insert([0, 1], vec![0, 1]);
+        by_page_sub.insert([0, 2], vec![0]);
+        by_page_sub.insert([0, 3], vec![0]);
+
+        let narrow_sub = compute_share_matrix_for_policy(&[storage, target], &by_page_sub, SharePolicy::Narrow);
+        assert!(!narrow_sub.shares[0][1]);
+        assert!(!narrow_sub.shares[1][0]);
+        assert_eq!(narrow_sub.narrow_stats.shoreline_isolated_pairs, 1);
+
+        // Symmetry check (target first, storage second).
+        let narrow_rev = compute_share_matrix_for_policy(&[target, storage], &by_page_sub, SharePolicy::Narrow);
+        assert!(!narrow_rev.shares[0][1]);
+        assert_eq!(narrow_rev.narrow_stats.shoreline_isolated_pairs, 1);
+
+        // When both share ALL of their pages (4 == 4), mutual full overlap is allowed.
+        let mut by_page_full: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for p in 0..4 {
+            by_page_full.insert([0, p], vec![0, 1]);
+        }
+        let narrow_full = compute_share_matrix_for_policy(&[storage, target], &by_page_full, SharePolicy::Narrow);
+        assert!(narrow_full.shares[0][1]);
+        assert_eq!(narrow_full.narrow_stats.shoreline_isolated_pairs, 0);
+    }
+
+    #[test]
+    fn narrow_packing_reclaims_heap_memory_compared_to_strict_while_keeping_hdr_disjoint() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // 4 large transient members (each 16 MiB = 256 pages, shifted by 64 pages so every adjacent pair shares 75%)
+        // plus 1 persistent R11G11B10_FLOAT colour copy (16 MiB) sharing 50% of its pages with member 0.
+        let descs = vec![
+            tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1),
+            tex2d_desc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1),
+            buffer_desc(16 << 20),
+            tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, rt_uav, 1),
+            tex2d_desc(DXGI_FORMAT_R11G11B10_FLOAT, rt_uav, 1),
+        ];
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        // Transient 0..3 all share at least 1 page with each other (partially: < 100%).
+        for p in 0..4usize {
+            by_page.insert([0, p], vec![0]);
+        }
+        for p in 1..5usize {
+            by_page.entry([0, p]).or_default().push(1);
+        }
+        for p in 2..6usize {
+            by_page.entry([0, p]).or_default().push(2);
+        }
+        for p in 3..7usize {
+            by_page.entry([0, p]).or_default().push(3);
+        }
+        // Persistent HDR colour copy (member 4) shares 1 of 4 pages (page 3) with each transient member 0..3.
+        for p in [3usize, 10, 11, 12] {
+            by_page.entry([0, p]).or_default().push(4);
+        }
+
+        let items: Vec<PackItem> = (0..5)
+            .map(|i| PackItem {
+                address: 0x1000_0000 + i * 0x0100_0000,
+                size: 16 << 20,
+                alignment: PAGE as u64,
+                heap: 0,
+            })
+            .collect();
+        let top_of = |placed: &[Vec<(u64, u64, usize)>]| -> u64 {
+            placed.iter().map(|h| h.iter().map(|p| p.1).max().unwrap_or(0)).sum()
+        };
+
+        let any = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::AnyPage);
+        let narrow = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::Narrow);
+        let strict = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::StrictAll);
+
+        let (off_any, placed_any) = pack_members(&items, &any.shares, 1);
+        let (off_narrow, placed_narrow) = pack_members(&items, &narrow.shares, 1);
+        let (_, placed_strict) = pack_members(&items, &strict.shares, 1);
+
+        let top_any = top_of(&placed_any);
+        let top_narrow = top_of(&placed_narrow);
+        let top_strict = top_of(&placed_strict);
+
+        // Strict packs all 5 disjointly (80 MiB); Any packs all 5 at offset 0 (16 MiB);
+        // Narrow packs transient 0..3 sharing at offset 0 (16 MiB) and keeps HDR copy 4 disjoint at 16 MiB (32 MiB vs 80 MiB).
+        assert_eq!(top_any, 16 << 20);
+        assert_eq!(top_narrow, 32 << 20);
+        assert_eq!(top_strict, 80 << 20);
+
+        // Under Narrow, the HDR colour copy (4) must NOT overlap any partially-shared transient peer (0..4).
+        let hdr_start = off_narrow[4];
+        let hdr_end = hdr_start + items[4].size;
+        for i in 0..4 {
+            assert!(
+                off_narrow[i] + items[i].size <= hdr_start || hdr_end <= off_narrow[i],
+                "HDR copy overlapped partially-shared member {i} under Narrow: {off_narrow:?}"
+            );
+        }
+        // Under AnyPage, member 4 DID overlap member 0 (reproducing the pre-strict bug).
+        assert_eq!(off_any[0], off_any[4]);
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2190,5 +3293,378 @@ mod tests {
         let plan_ov = plan_pending_inits(vec![b_overlap.clone()], &overlap, false, false, false, 10);
         assert!(plan_ov.before_submission.is_empty());
         assert_eq!(plan_ov.deferred, vec![b_overlap]);
+    }
+
+    fn assert_valid_packing(items: &[PackItem], shares: &[Vec<bool>], offsets: &[u64]) {
+        assert_eq!(items.len(), offsets.len());
+        for i in 0..items.len() {
+            let align = items[i].alignment.max(1);
+            assert_eq!(
+                offsets[i] % align,
+                0,
+                "item {i} offset {:#x} not aligned to {:#x}",
+                offsets[i],
+                align
+            );
+            if items[i].size == 0 {
+                continue;
+            }
+            let a_start = offsets[i];
+            let a_end = a_start + items[i].size;
+            for j in (i + 1)..items.len() {
+                if items[j].heap != items[i].heap || items[j].size == 0 {
+                    continue;
+                }
+                let b_start = offsets[j];
+                let b_end = b_start + items[j].size;
+                if a_start < b_end && b_start < a_end {
+                    assert!(
+                        shares[i][j] && shares[j][i],
+                        "forbidden overlap between item {i} [{a_start:#x}..{a_end:#x}) and item {j} [{b_start:#x}..{b_end:#x}) in heap {}",
+                        items[i].heap
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deterministic LCG for reproducible packing stress tests.
+    struct TestRng(u64);
+    impl TestRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn next_usize(&mut self, bound: usize) -> usize {
+            ((self.next_u64() >> 16) as usize) % bound.max(1)
+        }
+    }
+
+    #[test]
+    fn first_fit_linear_scan_matches_legacy_pack_members_exactly() {
+        let mut rng = TestRng(0x5eed_cafe_1234_5678);
+        for &(n, heaps_n, share_pct) in &[(1, 1, 0), (12, 1, 40), (32, 3, 25), (80, 1, 55), (96, 3, 70)] {
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                let align = if rng.next_usize(6) == 0 { 4 << 20 } else { PAGE as u64 };
+                let pages = (rng.next_usize(48) + 1) as u64;
+                let size = (pages * PAGE as u64).next_multiple_of(PAGE as u64);
+                items.push(PackItem {
+                    address: 0x1000_0000 + i * 0x0010_0000,
+                    size,
+                    alignment: align,
+                    heap: rng.next_usize(heaps_n),
+                });
+            }
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if rng.next_usize(100) < share_pct {
+                        shares[i][j] = true;
+                        shares[j][i] = true;
+                    }
+                }
+            }
+            let (legacy_offsets, legacy_placed) = pack_members(&items, &shares, heaps_n);
+            let mut fast_offsets = vec![0u64; n];
+            let mut fast_total = 0u64;
+            let mut legacy_total = 0u64;
+            for h in 0..heaps_n {
+                let mut order: Vec<usize> = (0..n).filter(|&i| items[i].heap == h).collect();
+                order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].address));
+                let placed_h = pack_heap_first_fit(&items, &shares, &order);
+                for &(from, _, idx) in &placed_h {
+                    fast_offsets[idx] = from;
+                }
+                fast_total += rounded_heap_size(&items, &placed_h);
+                legacy_total += rounded_heap_size(&items, &legacy_placed[h]);
+            }
+            assert_eq!(fast_offsets, legacy_offsets, "mismatch for n={n} heaps={heaps_n} pct={share_pct}");
+            assert_eq!(fast_total, legacy_total);
+            assert_valid_packing(&items, &shares, &fast_offsets);
+        }
+    }
+
+    #[test]
+    fn multi_pack_never_violates_pairwise_safety_and_never_exceeds_baseline() {
+        // Edge cases: empty pool, 1 item, and Tier-1 3-heap with an empty heap.
+        let empty = pack_members_multi(&[], &[], &[], 1);
+        assert!(empty.offsets.is_empty());
+        assert_eq!(empty.best_bytes, empty.baseline_bytes);
+
+        let one_item = vec![PackItem {
+            address: 0x1000,
+            size: 2 << 20,
+            alignment: PAGE as u64,
+            heap: 2,
+        }];
+        let one_res = pack_members_multi(&one_item, &[vec![false]], &[(0, 0)], 3);
+        assert_eq!(one_res.offsets, vec![0]);
+        assert_eq!(one_res.best_bytes, one_res.baseline_bytes);
+        assert_valid_packing(&one_item, &[vec![false]], &one_res.offsets);
+
+        // Stress across diverse densities and multi-heap configurations.
+        let mut rng = TestRng(0xbadc_0ffe_e0dd_f00d);
+        for &(n, heaps_n, share_pct) in &[
+            (24, 1, 0),
+            (24, 1, 100),
+            (48, 1, 15),
+            (64, 1, 35),
+            (64, 1, 65),
+            (72, 3, 30),
+            (96, 3, 50),
+        ] {
+            let mut items = Vec::with_capacity(n);
+            let mut hints = Vec::with_capacity(n);
+            for i in 0..n {
+                let align = if rng.next_usize(8) == 0 { 4 << 20 } else { PAGE as u64 };
+                let pages = (rng.next_usize(80) + 1) as u64;
+                items.push(PackItem {
+                    address: 0x2000_0000 + i * 0x0010_0000,
+                    size: pages * PAGE as u64,
+                    alignment: align,
+                    heap: rng.next_usize(heaps_n),
+                });
+                hints.push((0u32, rng.next_usize(512) as u64));
+            }
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if rng.next_usize(100) < share_pct {
+                        shares[i][j] = true;
+                        shares[j][i] = true;
+                    }
+                }
+            }
+
+            let res1 = pack_members_multi(&items, &shares, &hints, heaps_n);
+            let res2 = pack_members_multi(&items, &shares, &hints, heaps_n);
+            assert_eq!(res1.offsets, res2.offsets, "multi-pack must be deterministic");
+            assert_eq!(res1.best_bytes, res2.best_bytes);
+            assert_eq!(res1.winners, res2.winners);
+            assert!(
+                res1.best_bytes <= res1.baseline_bytes,
+                "best {} exceeded baseline {} for n={n} heaps={heaps_n} pct={share_pct}",
+                res1.best_bytes,
+                res1.baseline_bytes
+            );
+            let recomputed: u64 = res1.placed.iter().map(|h| rounded_heap_size(&items, h)).sum();
+            assert_eq!(res1.best_bytes, recomputed);
+            assert_valid_packing(&items, &shares, &res1.offsets);
+        }
+    }
+
+    #[test]
+    fn multi_pack_reclaims_vram_from_alignment_holes_and_fragmented_cliques() {
+        const MIB: u64 = 1 << 20;
+
+        // Case A: 4 MiB-aligned MSAA targets interleaved with 64 KiB-aligned targets
+        // (all disjoint, total 32 MiB):
+        //   Largest-first: 9 MiB [0..9), 8 MiB MSAA [12..20), 8 MiB MSAA [20..28),
+        //                  7 MiB [28..35) -> rounds to 36 MiB (3 MiB hole at [9..12)).
+        //   Alignment-first: 8 MiB MSAA [0..8), 8 MiB MSAA [8..16), 9 MiB [16..25),
+        //                    7 MiB [25..32) -> 32 MiB exact (saves 4 MiB).
+        let align_items = vec![
+            PackItem { address: 0x1000, size: 9 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x2000, size: 8 * MIB, alignment: 4 * MIB, heap: 0 },
+            PackItem { address: 0x3000, size: 8 * MIB, alignment: 4 * MIB, heap: 0 },
+            PackItem { address: 0x4000, size: 7 * MIB, alignment: PAGE as u64, heap: 0 },
+        ];
+        let align_shares = vec![vec![false; 4]; 4];
+        let align_hints = vec![(0, 0), (0, 144), (0, 272), (0, 400)];
+        let align_res = pack_members_multi(&align_items, &align_shares, &align_hints, 1);
+        assert_eq!(align_res.baseline_bytes, 36 * MIB);
+        assert_eq!(align_res.best_bytes, 32 * MIB);
+        assert_valid_packing(&align_items, &align_shares, &align_res.offsets);
+
+        // Case B: Clique fragmentation where largest-first puts two mutually-compatible
+        // large targets on top of each other and locks out their exclusive partners!
+        // T0 (16 MiB) shares with T1 (16 MiB) and T2 (14 MiB).
+        // T1 (16 MiB) shares with T0 (16 MiB) and T3 (14 MiB).
+        // T2 (14 MiB) shares ONLY with T0.
+        // T3 (14 MiB) shares ONLY with T1.
+        // Largest-first: T0 [0..16), T1 [0..16) (shares with T0!), then T2 conflicts with T1 -> [16..30),
+        // then T3 conflicts with T0 and T2 -> [30..44) => 44 MiB!
+        // Fewest-shares / affinity discovers the staggered packing:
+        //   T2 [0..14), T0 [0..16), T1 [14..30), T3 [16..30) => 30 MiB!
+        // Every overlap ({T0,T2}, {T0,T1}, {T1,T3}) is allowed; saves 14 MiB (31.8%)!
+        let clique_items = vec![
+            PackItem { address: 0x1000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 }, // T0
+            PackItem { address: 0x2000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 }, // T1
+            PackItem { address: 0x3000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 }, // T2
+            PackItem { address: 0x4000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 }, // T3
+        ];
+        let mut clique_shares = vec![vec![false; 4]; 4];
+        for &(a, b) in &[(0, 1), (0, 2), (1, 3)] {
+            clique_shares[a][b] = true;
+            clique_shares[b][a] = true;
+        }
+        // Console physical pages had {T0, T2} at page 0 and {T1, T3} at page 256.
+        let clique_hints = vec![(0, 0), (0, 256), (0, 0), (0, 256)];
+        let clique_res = pack_members_multi(&clique_items, &clique_shares, &clique_hints, 1);
+        assert_eq!(clique_res.baseline_bytes, 44 * MIB);
+        assert_eq!(clique_res.best_bytes, 30 * MIB);
+        assert_valid_packing(&clique_items, &clique_shares, &clique_res.offsets);
+    }
+
+    #[test]
+    fn multi_pack_composes_with_strict_and_narrow_style_share_matrices() {
+        const MIB: u64 = 1 << 20;
+        // Build physical page mappings for 7 members:
+        //   0 (HDR A, 16 MiB): pages 0..256
+        //   1 (HDR B, 16 MiB): pages 256..512
+        //   2 (Transient X, 16 MiB): pages 0..128 + 256..384 (50% with 0, 50% with 1)
+        //   3 (Transient Y, 14 MiB): pages 0..224 (100% of Y inside 0)
+        //   4 (Transient Z, 14 MiB): pages 256..480 (100% of Z inside 1)
+        //   5 (Transient W, 16 MiB): pages 0..128 + 256..384 (100% with X, 50% with 0 & 1)
+        //   6 (HDR C, 12 MiB): pages 0..192 (100% inside 0, 67% with X)
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        let mut add_pages = |member: usize, ranges: &[std::ops::Range<usize>]| {
+            for r in ranges {
+                for p in r.clone() {
+                    by_page.entry([0, p]).or_default().push(member);
+                }
+            }
+        };
+        add_pages(0, &[0..256]);
+        add_pages(1, &[256..512]);
+        add_pages(2, &[0..128, 256..384]);
+        add_pages(3, &[0..224]);
+        add_pages(4, &[256..480]);
+        add_pages(5, &[0..128, 256..384]);
+        add_pages(6, &[0..192]);
+
+        let items = vec![
+            PackItem { address: 0x1000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x2000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x3000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x4000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x5000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x6000, size: 16 * MIB, alignment: PAGE as u64, heap: 0 },
+            PackItem { address: 0x7000, size: 12 * MIB, alignment: PAGE as u64, heap: 0 },
+        ];
+        let hints = vec![(0, 0), (0, 256), (0, 0), (0, 0), (0, 256), (0, 0), (0, 0)];
+
+        // 1. Full strict (min = 1.0): HDR targets 0, 1, 6 cannot partially overlap 2 or 5.
+        let strict = compute_share_matrix(items.len(), &by_page, 1.0);
+        assert!(!strict.shares[0][2] && !strict.shares[1][2] && !strict.shares[6][2]);
+        let res_strict = pack_members_multi(&items, &strict.shares, &hints, 1);
+        assert!(res_strict.best_bytes <= res_strict.baseline_bytes);
+        assert_valid_packing(&items, &strict.shares, &res_strict.offsets);
+
+        // 2. Narrow-style matrix (HDR members 0, 1, 6 stay strict; transient members 2, 3, 4, 5 share on any page).
+        let is_hdr = [true, true, false, false, false, false, true];
+        let mut narrow_shares = vec![vec![false; items.len()]; items.len()];
+        for (&(i, j), &n) in &strict.common {
+            let small = strict.own_pages[i].min(strict.own_pages[j]).max(1);
+            let allowed = if is_hdr[i] || is_hdr[j] { n >= small } else { n > 0 };
+            if allowed {
+                narrow_shares[i][j] = true;
+                narrow_shares[j][i] = true;
+            }
+        }
+        assert!(!narrow_shares[0][2] && !narrow_shares[1][2] && !narrow_shares[6][2]);
+        assert!(narrow_shares[2][3] && narrow_shares[2][4]);
+        let res_narrow = pack_members_multi(&items, &narrow_shares, &hints, 1);
+        assert!(res_narrow.best_bytes <= res_narrow.baseline_bytes);
+        assert!(res_narrow.best_bytes <= res_strict.best_bytes);
+        assert_valid_packing(&items, &narrow_shares, &res_narrow.offsets);
+
+        // 3. Legacy loose (min = 0.0).
+        let loose = compute_share_matrix(items.len(), &by_page, 0.0);
+        let res_loose = pack_members_multi(&items, &loose.shares, &hints, 1);
+        assert!(res_loose.best_bytes <= res_loose.baseline_bytes);
+        assert_valid_packing(&items, &loose.shares, &res_loose.offsets);
+    }
+
+    #[test]
+    fn multi_pack_synthetic_1080p_and_1440p_pools_respect_safety_and_save_memory() {
+        // Synthetic physical-page-backed alias pools scaled to the measured 1080p Series S
+        // (644 members over 360 MiB of physical pages) and 1440p (~820 members over 720 MiB)
+        // pools: simulates multi-pass frame-graph allocations with persistent HDR/history
+        // targets, 4 MiB MSAA targets, and fragmented transient resources.
+        fn simulate_pool(seed: u64, n_members: usize, phys_pages: usize, scale_num: usize, scale_den: usize) {
+            let mut rng = TestRng(seed);
+            let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+            let mut items = Vec::with_capacity(n_members);
+            let mut hints = Vec::with_capacity(n_members);
+
+            // Simulate 8 frame-graph epochs sharing the physical page arena, plus persistent targets.
+            let persistent_end = phys_pages / 4;
+            let mut cursor_persistent = 0usize;
+            for i in 0..n_members {
+                let is_msaa = i % 37 == 5;
+                let align = if is_msaa { 4 << 20 } else { PAGE as u64 };
+                let base_pages = match i % 20 {
+                    0 => 192,      // ~12 MiB @ 1080p
+                    1..=2 => 112,  // ~7 MiB
+                    3..=6 => 48,   // ~3 MiB
+                    7..=12 => 16,  // ~1 MiB
+                    _ => 4,        // 256 KiB
+                };
+                let pages = ((base_pages * scale_num) / scale_den).clamp(1, phys_pages / 4);
+                let host_size = ((pages as u64) * PAGE as u64).next_multiple_of(PAGE as u64);
+
+                let min_p = if i < n_members / 10 && cursor_persistent + pages <= persistent_end {
+                    // Persistent cross-frame targets occupy mostly disjoint pages with partial overlaps.
+                    let start = cursor_persistent;
+                    cursor_persistent += pages;
+                    for p in start..(start + pages) {
+                        by_page.entry([0, p]).or_default().push(i);
+                    }
+                    start as u64
+                } else {
+                    // Transient pass targets mapped in 1 or 2 physical runs (producing both full & partial overlaps).
+                    let run_arena = phys_pages.saturating_sub(pages).max(1);
+                    let start1 = rng.next_usize(run_arena);
+                    let split = if rng.next_usize(3) == 0 && pages >= 4 {
+                        pages / 2
+                    } else {
+                        pages
+                    };
+                    for p in start1..(start1 + split) {
+                        by_page.entry([0, p]).or_default().push(i);
+                    }
+                    let mut min_p = start1;
+                    if split < pages {
+                        let rem = pages - split;
+                        let start2 = rng.next_usize(phys_pages.saturating_sub(rem).max(1));
+                        for p in start2..(start2 + rem) {
+                            let entry = by_page.entry([0, p]).or_default();
+                            if entry.last().copied() != Some(i) {
+                                entry.push(i);
+                            }
+                        }
+                        min_p = min_p.min(start2);
+                    }
+                    min_p as u64
+                };
+
+                items.push(PackItem {
+                    address: 0x2_0000_0000 + i * 0x0040_0000,
+                    size: host_size,
+                    alignment: align,
+                    heap: 0,
+                });
+                hints.push((0u32, min_p));
+            }
+
+            for min in [1.0f64, 0.0f64] {
+                let analysis = compute_share_matrix(n_members, &by_page, min);
+                let res = pack_members_multi(&items, &analysis.shares, &hints, 1);
+                assert!(
+                    res.best_bytes <= res.baseline_bytes,
+                    "seed={seed:#x} min={min}: best {} > baseline {}",
+                    res.best_bytes,
+                    res.baseline_bytes
+                );
+                assert_valid_packing(&items, &analysis.shares, &res.offsets);
+            }
+        }
+
+        // 1080p Series S scale (644 members, 360 MiB physical arena).
+        simulate_pool(0x1080_5e11_e550_0001, 644, 5760, 1, 1);
+        // 1440p scale (768 members, 640 MiB physical arena, ~1.78x texture sizes).
+        simulate_pool(0x1440_5e11_e550_0002, 768, 10240, 16, 9);
     }
 }

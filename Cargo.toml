@@ -70,15 +70,17 @@ debug = "line-tables-only"
 # Across crates: every title call enters `xiaohu-hle` and crosses into
 # `xiaohu-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
-# One code generation unit per crate (13 Dec 2026). With the default sixteen,
-# any edit re-splits the gpu crate, and with that the inliner pulled slow
-# paths into hot functions of the submission path (`finals::refresh` into
-# `Shadow::update`, the lane writers into `heapfeed::written`): the same hot
-# code then measured 3.7 or 4.3 ms of preparing per frame from one build to
-# the next. One unit makes the result independent of unrelated edits, and the
-# `#[inline(never)]` marks that name this note keep those slow paths out of
-# line. The first run of a new build is slow whatever the build (4.5 ms):
-# compare from the second run.
+# One code generation unit per crate (since 3.3.0, 13 Dec 2026), and six
+# `#[inline(never)]` marks on slow paths of the submission path that name this
+# note. NOT a measured gain. They were added to explain builds that measured
+# 3.7 or 4.3 ms of preparing per frame "from one build to the next"; that
+# difference was something else: Windows keeps the GPU driver's shader cache
+# per exe launch path, and an exe in a new folder is slower for its first
+# minutes while the driver recompiles shaders in the background (a
+# byte-identical copy of a fast build in a new folder measured slow the same
+# way). Kept because 3.3.0 shipped and was checked with them; to be decided by
+# a fair comparison (both builds started through one fixed path), not by this
+# note.
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`

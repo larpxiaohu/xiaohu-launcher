@@ -290,6 +290,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Sombras do sol em tela",
     "setting.directional_shadow_quality.about": "Qualidade das sombras do sol.",
     "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
+    "setting.draw_scale.about": "Ajusta em conjunto a distância de detalhes de objetos e grama. Abaixo de 100%, objetos pequenos são descartados de forma mais agressiva; acima de 100%, os detalhes de objetos e grama permanecem visíveis a distâncias maiores. Configurações explícitas individuais têm prioridade. Em 100%, os valores originais do jogo não mudam.",
+    "setting.draw_scale.label": "Escala da distância de renderização",
     "setting.dlss_preset.about": "Modelo DLSS Super Resolution: AUTO, K (Transformer), E (CNN rápido), F (CNN), J, M ou L.",
     "setting.dlss_preset.label": "Preset DLSS",
     "setting.ds5_icons.about": "Exibir ícones PlayStation DualSense em vez de Xbox (desativado, ativado ou auto).",

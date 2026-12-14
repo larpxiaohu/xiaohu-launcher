@@ -135,6 +135,11 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// Single pre-made empty 16 MiB spare heap prepared on `alloc_bg` when
+    /// `XIAOHU_ALLOC_OFF_FRAME=1` (`0 MiB` RAM, at most `16 MiB` VRAM).
+    spare: Option<H>,
+    /// True while a background spare creation is queued or running.
+    refill_in_flight: bool,
 }
 
 impl<H: Clone> Slabs<H> {
@@ -152,17 +157,37 @@ impl<H: Clone> Slabs<H> {
         };
         Some((n.heap.clone(), at, placed))
     }
+
+    fn should_trigger_refill(&self, bg_on: bool) -> bool {
+        bg_on
+            && self.spare.is_none()
+            && !self.refill_in_flight
+            && self.now.as_ref().is_some_and(|n| n.next >= HEAP / 2)
+    }
 }
 
-/// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
-/// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
-/// 16 MiB kernel heap creation. Concurrent misses reserve the candidate heap's bytes under the mutex,
-/// counted with the heaps kept, before releasing it, so a burst of misses cannot all pass [`may_grow`]
-/// and commit heaps at once past the budget.
+#[cfg(test)]
 fn place_in<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
     make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    place_in_with_bg(slabs, size, false, make, || false, || {}, || {})
+}
+
+/// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
+/// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
+/// 16 MiB kernel heap creation. When `bg_on` (`XIAOHU_ALLOC_OFF_FRAME=1`) is true, takes a
+/// pre-made spare heap when one is ready and triggers background replenishment ahead of exhaustion;
+/// otherwise falls back to synchronous `make`, counted.
+fn place_in_with_bg<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    bg_on: bool,
+    make: impl FnOnce() -> Option<H>,
+    enqueue_refill: impl FnOnce() -> bool,
+    on_spare_hit: impl FnOnce(),
+    on_sync_fallback: impl FnOnce(),
 ) -> Option<(H, u64, Placed)> {
     if size == 0 || size > LARGEST {
         return None;
@@ -177,6 +202,14 @@ fn place_in<H: Clone>(
     let (counts, reservation) = {
         let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = s.try_fit(bytes) {
+            let trigger = s.should_trigger_refill(bg_on);
+            if trigger {
+                s.refill_in_flight = true;
+            }
+            drop(s);
+            if trigger && !enqueue_refill() {
+                slabs.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+            }
             return Some(hit);
         }
         // A drained current heap cannot serve this copy and must stop pinning its
@@ -193,6 +226,40 @@ fn place_in<H: Clone>(
                 retired.push(heap);
             }
         }
+        // When `XIAOHU_ALLOC_OFF_FRAME=1` and a pre-made spare is ready, install
+        // it directly without any synchronous `CreateHeap` on the caller thread.
+        if bg_on && s.spare.is_some() {
+            let pressure = s
+                .counts
+                .kept
+                .load(Relaxed)
+                .saturating_add(s.counts.reserved.load(Relaxed));
+            if may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+                let spare_heap = s.spare.take().unwrap();
+                let counts = s.counts;
+                counts.kept.fetch_add(HEAP, Relaxed);
+                let replaced = s.now.replace(Now {
+                    heap: spare_heap,
+                    next: 0,
+                    book: Arc::new(Book { counts }),
+                });
+                let result = s.try_fit(bytes);
+                let trigger = !s.refill_in_flight;
+                if trigger {
+                    s.refill_in_flight = true;
+                }
+                drop(s);
+                if let Some(now) = replaced {
+                    drop(now);
+                }
+                drop(retired);
+                on_spare_hit();
+                if trigger && !enqueue_refill() {
+                    slabs.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+                }
+                return result;
+            }
+        }
         // Reserve the candidate under the mutex so concurrent misses cannot all
         // pass the budget check with nothing counted as in flight.
         let pressure = s
@@ -207,10 +274,20 @@ fn place_in<H: Clone>(
         (s.counts, Reservation(s.counts))
     };
     // make runs unlocked; the reservation is released even if the factory panics.
+    on_sync_fallback();
     let heap = make();
     let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
     drop(reservation);
     if let Some(hit) = s.try_fit(bytes) {
+        let trigger = s.should_trigger_refill(bg_on);
+        if trigger {
+            s.refill_in_flight = true;
+        }
+        drop(s);
+        drop(retired);
+        if trigger && !enqueue_refill() {
+            slabs.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        }
         return Some(hit);
     }
     // The heap placed in now does not fit this copy. If its copies are all gone, retire it: its book
@@ -240,17 +317,26 @@ fn place_in<H: Clone>(
         book: Arc::new(Book { counts }),
     });
     let result = s.try_fit(bytes);
+    let trigger = bg_on && s.spare.is_none() && !s.refill_in_flight;
+    if trigger {
+        s.refill_in_flight = true;
+    }
     drop(s);
     if let Some(now) = replaced {
         drop(now);
     }
     drop(retired);
+    if trigger && !enqueue_refill() {
+        slabs.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+    }
     result
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
     now: None,
+    spare: None,
+    refill_in_flight: false,
 });
 
 fn enabled_from(raw: Option<&str>) -> bool {
@@ -287,7 +373,74 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    place_in(&SLABS, size, make)
+    let bg_on = crate::perf_flags::alloc_off_frame();
+    place_in_with_bg(
+        &SLABS,
+        size,
+        bg_on,
+        make,
+        crate::alloc_bg::enqueue_ownedslab_refill,
+        crate::alloc_bg::note_maker_spare_hit,
+        || {
+            if !crate::hitch::in_bg_alloc() {
+                crate::alloc_bg::note_fg_heap_grow(crate::alloc_bg::HeapGrowKind::OwnedSlab, HEAP);
+            }
+        },
+    )
+}
+
+/// Called on the background allocation worker (`xiaohu-alloc-0/1`) when
+/// `XIAOHU_ALLOC_OFF_FRAME=1` to pre-create one 16 MiB `DEFAULT` spare slab
+/// ahead of `SLABS.now` filling up. Respects the 512 MiB VRAM reserve and slab
+/// budget (`may_grow`). Holds at most `16 MiB` VRAM, `0 MiB` RAM.
+pub(crate) fn refill_from_bg() -> bool {
+    if !crate::perf_flags::alloc_off_frame() || !enabled() {
+        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        return false;
+    }
+    let headroom_ok = !crate::cardmem::low_reserve()
+        && crate::cardmem::may_grow(HEAP)
+        && crate::alloc_bg::vram_headroom_allows(HEAP);
+    if !headroom_ok {
+        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        return false;
+    }
+    {
+        let mut s = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let pressure = s
+            .counts
+            .kept
+            .load(Relaxed)
+            .saturating_add(s.counts.reserved.load(Relaxed));
+        if s.spare.is_some() || !may_grow(s.counts.live.load(Relaxed), pressure, ALIGN) {
+            s.refill_in_flight = false;
+            return false;
+        }
+    }
+    let Some(heap) = make() else {
+        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        return false;
+    };
+    let replaced = {
+        let mut s = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        s.refill_in_flight = false;
+        s.spare.replace(heap)
+    };
+    drop(replaced);
+    true
+}
+
+/// Immediately drops any idle pre-made 16 MiB spare slab (under VRAM pressure).
+/// Returns bytes released (`HEAP` or `0`).
+pub(crate) fn release_spare() -> u64 {
+    let released = SLABS.lock().unwrap_or_else(|e| e.into_inner()).spare.take();
+    match released {
+        Some(heap) => {
+            drop(heap);
+            HEAP
+        }
+        None => 0,
+    }
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -361,6 +514,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let a = place_in(&slabs, 1, || Some(1)).unwrap();
         let b = place_in(&slabs, ALIGN + 1, || unreachable!()).unwrap();
@@ -388,6 +543,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
@@ -462,6 +619,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let placed = place_in(&slabs, ALIGN, || {
             assert!(
@@ -486,6 +645,8 @@ mod tests {
         let slabs = Mutex::new(Slabs {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let second = place_in(&slabs, ALIGN, || {
             let first = place_in(&slabs, ALIGN, || Some(7)).expect("other heap");
@@ -504,6 +665,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let mut winner_placed = None;
         let loser_placed = place_in(&slabs, ALIGN, || {
@@ -555,6 +718,8 @@ mod tests {
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         }));
 
         // Install heap #0, then let its copy go: the heap is then claimed only by
@@ -609,6 +774,8 @@ mod tests {
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         }));
         let next = AtomicUsize::new(0);
         let probe = || DropProbe {
@@ -672,6 +839,8 @@ mod tests {
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         }));
         let probe = |id: usize| DropProbe {
             id,
@@ -733,6 +902,8 @@ mod tests {
         let slabs = Arc::new(Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         }));
         let barrier = Arc::new(std::sync::Barrier::new(THREADS));
         let mut handles = Vec::with_capacity(THREADS);
@@ -793,6 +964,8 @@ mod tests {
         let slabs = Arc::new(Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         }));
         let creators = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -854,6 +1027,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let mut pinned = Vec::new();
 
@@ -902,6 +1077,8 @@ mod tests {
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
+            spare: None,
+            refill_in_flight: false,
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = place_in(&slabs, ALIGN, || -> Option<u32> {
@@ -912,5 +1089,142 @@ mod tests {
         assert_eq!(c.reserved.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
         assert_eq!(c.live.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn bg_spare_is_taken_without_calling_sync_make_and_triggers_refill() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            spare: Some(99),
+            refill_in_flight: false,
+        });
+        let refill_calls = AtomicUsize::new(0);
+        let spare_hits = AtomicUsize::new(0);
+        let sync_fallbacks = AtomicUsize::new(0);
+
+        // First placement takes pre-made spare 99 without invoking synchronous `make`.
+        let first = place_in_with_bg(
+            &slabs,
+            LARGEST,
+            true,
+            || panic!("sync make must not run when spare is ready"),
+            || {
+                refill_calls.fetch_add(1, Relaxed);
+                true
+            },
+            || {
+                spare_hits.fetch_add(1, Relaxed);
+            },
+            || {
+                sync_fallbacks.fetch_add(1, Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!((first.0, first.1), (99, 0));
+        assert_eq!(spare_hits.load(Relaxed), 1);
+        assert_eq!(sync_fallbacks.load(Relaxed), 0);
+        assert_eq!(refill_calls.load(Relaxed), 1);
+
+        // Simulate bg refill finishing and installing spare 100.
+        {
+            let mut s = slabs.lock().unwrap();
+            s.spare = Some(100);
+            s.refill_in_flight = false;
+        }
+        // Fill the rest of slab 99 (15 more 1 MiB slices) -> stays in slab 99.
+        let mut hold = vec![first];
+        for _ in 0..15 {
+            let p = place_in_with_bg(&slabs, LARGEST, true, || panic!("unexpected sync"), || false, || {}, || {}).unwrap();
+            assert_eq!(p.0, 99);
+            hold.push(p);
+        }
+        // Next placement rolls into pre-made spare 100, still zero sync fallbacks.
+        let rolled = place_in_with_bg(
+            &slabs,
+            LARGEST,
+            true,
+            || panic!("sync make must not run when spare 100 is ready"),
+            || {
+                refill_calls.fetch_add(1, Relaxed);
+                true
+            },
+            || {
+                spare_hits.fetch_add(1, Relaxed);
+            },
+            || {
+                sync_fallbacks.fetch_add(1, Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!((rolled.0, rolled.1), (100, 0));
+        assert_eq!(spare_hits.load(Relaxed), 2);
+        assert_eq!(sync_fallbacks.load(Relaxed), 0);
+
+        // When no spare is ready, falls back to synchronous make and counts it.
+        let mut hold2 = vec![rolled];
+        for _ in 0..15 {
+            hold2.push(place_in_with_bg(&slabs, LARGEST, true, || panic!("unexpected"), || false, || {}, || {}).unwrap());
+        }
+        let synced = place_in_with_bg(
+            &slabs,
+            LARGEST,
+            true,
+            || Some(101),
+            || false,
+            || {
+                spare_hits.fetch_add(1, Relaxed);
+            },
+            || {
+                sync_fallbacks.fetch_add(1, Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!((synced.0, synced.1), (101, 0));
+        assert_eq!(spare_hits.load(Relaxed), 2);
+        assert_eq!(sync_fallbacks.load(Relaxed), 1);
+
+        drop((hold, hold2, synced));
+        slabs.lock().unwrap().now = None;
+    }
+
+    #[test]
+    fn bg_off_ignores_spare_and_never_triggers_refill() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            spare: None,
+            refill_in_flight: false,
+        });
+        let refill_calls = AtomicUsize::new(0);
+        let sync_fallbacks = AtomicUsize::new(0);
+
+        let mut hold = Vec::new();
+        for _ in 0..10 {
+            let p = place_in_with_bg(
+                &slabs,
+                LARGEST,
+                false,
+                || Some(7),
+                || {
+                    refill_calls.fetch_add(1, Relaxed);
+                    true
+                },
+                || panic!("no spare hit when bg_on is false"),
+                || {
+                    sync_fallbacks.fetch_add(1, Relaxed);
+                },
+            )
+            .unwrap();
+            assert_eq!(p.0, 7);
+            hold.push(p);
+        }
+        // Past HEAP / 2 (10 MiB >= 8 MiB) with bg_on=false: still zero refills triggered.
+        assert_eq!(refill_calls.load(Relaxed), 0);
+        assert_eq!(sync_fallbacks.load(Relaxed), 1);
+        drop(hold);
+        slabs.lock().unwrap().now = None;
     }
 }

@@ -80,6 +80,10 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
     unreplaced_quad: OnceLock<Option<Translated>>,
+    /// Unpromoted ("lean") translation cached per quad variant (`[normal, quad]`)
+    /// when a combined multi-stage pipeline would exceed D3D12's 64-DWORD root
+    /// signature limit with promoted bindings enabled.
+    lean: [OnceLock<Option<Translated>>; 2],
     /// Like `quad_mask_ps`, made from the original translation for a pipeline
     /// whose first stage runs it after its replacement was refused.
     quad_mask_ps_fallback: OnceLock<Option<Arc<Shader>>>,
@@ -144,6 +148,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 tess_domain_mesh: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
+                lean: [OnceLock::new(), OnceLock::new()],
                 quad_mask_ps_fallback: OnceLock::new(),
             })
         })
@@ -193,6 +198,10 @@ impl Shader {
         self.container.len()
     }
 
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Lazily decodes the console container's native program metadata in a
     /// single `gfx10::decode` pass (instead of 3 separate passes on every
     /// shader cache hit).
@@ -210,7 +219,14 @@ impl Shader {
                 let unlifted = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
                 let mut done = catch_translation(self.stage, &self.hash, false, || {
                     if unlifted {
-                        xiaohu_shader::emit::with_hw_rt_lift(false, || translate(&self.container, false))
+                        xiaohu_shader::emit::with_direct_bindings(
+                            xiaohu_shader::emit::DirectBindings::Off,
+                            || {
+                                xiaohu_shader::emit::with_hw_rt_lift(false, || {
+                                    translate(&self.container, false)
+                                })
+                            },
+                        )
                     } else {
                         translate(&self.container, false)
                     }
@@ -365,6 +381,96 @@ impl Shader {
         })
     }
 
+    /// The unpromoted ("lean") translation for `quad` (`false` = normal,
+    /// `true` = quad-masked), cached separately per quad bit in `self.lean[quad]`
+    /// so masked and unmasked fallbacks never collide. Used when a multi-stage
+    /// pipeline would exceed D3D12's 64-DWORD root-signature budget.
+    pub(crate) fn lean_translated(&self, quad: bool) -> Option<&Translated> {
+        let cell = &self.lean[usize::from(quad)];
+        if self.container.is_empty() && cell.get().is_none() {
+            return if quad { self.quad_translated() } else { self.translated() };
+        }
+        timed(cell, || {
+            let zone = xiaohu_tracy::zone!(
+                "shader translation (lean root-budget fallback)",
+                "{} {}",
+                self.stage,
+                self.hash
+            );
+            let done = catch_translation(self.stage, &self.hash, quad, || {
+                xiaohu_shader::emit::with_direct_bindings(
+                    xiaohu_shader::emit::DirectBindings::Off,
+                    || translate(&self.container, quad),
+                )
+            });
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        quad,
+                        %error,
+                        "shader lean fallback translation: does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_lean(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        quad: Option<Translated>,
+        lean_normal: Option<Translated>,
+        lean_quad: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let quad_cell = OnceLock::new();
+        if let Some(q) = quad {
+            let _ = quad_cell.set(Some(q));
+        }
+        let lean = [OnceLock::new(), OnceLock::new()];
+        if let Some(l0) = lean_normal {
+            let _ = lean[0].set(Some(l0));
+        }
+        if let Some(l1) = lean_quad {
+            let _ = lean[1].set(Some(l1));
+        }
+        let native_meta = OnceLock::new();
+        let _ = native_meta.set(NativeMeta {
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        });
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
+            container: Vec::new(),
+            translated: cell,
+            quad: quad_cell,
+            native_meta,
+            quad_mask_ps: OnceLock::new(),
+            tess_domain_mesh: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+            lean,
+            quad_mask_ps_fallback: OnceLock::new(),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         stage: &'static str,
@@ -398,6 +504,7 @@ impl Shader {
             tess_domain_mesh: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
+            lean: [OnceLock::new(), OnceLock::new()],
             quad_mask_ps_fallback: OnceLock::new(),
         })
     }
@@ -562,6 +669,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             tess_domain_mesh: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            lean: [OnceLock::new(), OnceLock::new()],
             quad_mask_ps_fallback: OnceLock::new(),
         }))
     })
@@ -1272,10 +1380,12 @@ mod known;
 mod make;
 pub(crate) use blobs::PIPELINE_SOURCES;
 pub(crate) mod samplers;
+pub(crate) mod spec;
 
 pub(crate) use make::{
-    amd_leave_out_summary, host_memory_status, mesh_warm_summary_line, note_first_mesh_bind,
-    note_first_mesh_draw, pipelines_serialized,
+    InPlaySplit, amd_leave_out_summary, host_memory_status, in_play_since_report,
+    mesh_warm_summary_line, note_first_mesh_bind,
+    note_first_mesh_draw, pipelines_serialized, warm_siblings_summary_line,
 };
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1389,7 +1499,9 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     host::log_oom_refused_summary();
     make::mesh_warm_summary_line(true);
+    make::warm_siblings_summary_line(true);
     crate::mips::tex_ahead_summary_line(true);
+    crate::texevents::refill_dedup_summary_line(true);
     blobs::end();
     blobs::save_created();
 }
@@ -1554,6 +1666,9 @@ mod stream_tests {
                 lds_meetings: [0; 2],
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                packed_shifts: false,
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
             },
             replaced: false,
             plan: OnceLock::new(),

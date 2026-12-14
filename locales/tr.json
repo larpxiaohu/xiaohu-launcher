@@ -291,6 +291,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Güneş ekran gölgeleri",
     "setting.directional_shadow_quality.about": "Güneş gölgelerinin kalitesi.",
     "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
+    "setting.draw_scale.about": "Nesne ve çim ayrıntılarının mesafesini birlikte ölçeklendirir. %100'ün altında küçük nesneler daha agresif biçimde elenir; %100'ün üzerinde nesne ve çim ayrıntıları daha uzak mesafelerden görünür. Tek tek ayarlanan değerler önceliklidir. %100'de oyunun özgün değerleri değişmez.",
+    "setting.draw_scale.label": "Çizim mesafesi ölçeği",
     "setting.dlss_preset.about": "DLSS Super Resolution model ön ayarı: AUTO, K (Transformer), E (hızlı CNN), F (CNN), J, M veya L.",
     "setting.dlss_preset.label": "DLSS ön ayarı",
     "setting.ds5_icons.about": "Xbox yerine PlayStation DualSense düğme simgelerini göster (kapalı, açık veya otomatik).",

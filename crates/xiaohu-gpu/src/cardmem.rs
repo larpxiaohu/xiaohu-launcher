@@ -230,11 +230,11 @@ impl BudgetSmoother {
 fn small_card_overhead() -> u64 {
     static OVERHEAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *OVERHEAD.get_or_init(|| {
-        let raw = std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
+        let raw = std::env::var("XIAOHU_SMALL_CARD_HEADROOM_MB")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                std::env::var("XIAOHU_SMALL_CARD_HEADROOM_MB")
+                std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
@@ -606,6 +606,7 @@ struct Look {
     smoother: BudgetSmoother,
     avail_page_file: Option<u64>,
     pressure_checked: Option<Instant>,
+    watermarks: Watermarks,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -618,6 +619,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     smoother: BudgetSmoother::new(),
     avail_page_file: None,
     pressure_checked: None,
+    watermarks: Watermarks::new(),
 });
 
 /// The card's room under the target at the last look, with the count of
@@ -678,6 +680,237 @@ fn over_target_from_figures(figures: Option<Figures>) -> bool {
 /// Lock-free check of whether the last published VRAM look was at or over target.
 pub(crate) fn is_over_target_cached() -> bool {
     OVER_TARGET_CACHED.load(Ordering::Acquire)
+}
+
+/// Hysteresis band (256 MiB) for both VRAM pressure watermarks so minor DXGI
+/// wobbles never flap trims on and off.
+const WATERMARK_HYSTERESIS: u64 = 256 << 20;
+/// Remaining local DXGI headroom below which `LOW_RESERVE` turns on (`1024 MiB`,
+/// clamped to `budget / 4` for small synthetic budgets).
+const LOW_RESERVE_ENTER_HEADROOM: u64 = 1024 << 20;
+
+/// Two-level VRAM pressure watermark state (`trim_pressure` implies `low_reserve`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WatermarkState {
+    pub(crate) trim_pressure: bool,
+    pub(crate) low_reserve: bool,
+}
+
+/// Pure hysteresis state machine computing [`WatermarkState`] from DXGI local
+/// budget/usage/target and shared/OS-commit tightness.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Watermarks {
+    state: WatermarkState,
+}
+
+impl Watermarks {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: WatermarkState {
+                trim_pressure: false,
+                low_reserve: false,
+            },
+        }
+    }
+
+    pub(crate) fn step_values(
+        &mut self,
+        budget: u64,
+        used: u64,
+        target: u64,
+        shared_or_commit_tight: bool,
+    ) -> WatermarkState {
+        if budget == 0 {
+            self.state = WatermarkState::default();
+            return self.state;
+        }
+        let trim_hyst = WATERMARK_HYSTERESIS.min(target / 4);
+        let local_elevated = used >= (budget / 4).saturating_mul(3);
+        let shared_pressure = shared_or_commit_tight && local_elevated;
+        let trim_pressure = if self.state.trim_pressure {
+            used.saturating_add(trim_hyst) > target || shared_pressure
+        } else {
+            used >= target || shared_pressure
+        };
+
+        let headroom = budget.saturating_sub(used);
+        let low_enter = LOW_RESERVE_ENTER_HEADROOM.min(budget / 4);
+        let low_exit = low_enter.saturating_add(WATERMARK_HYSTERESIS.min(budget / 8));
+        let low_reserve = trim_pressure
+            || if self.state.low_reserve {
+                headroom < low_exit
+            } else {
+                headroom < low_enter
+            };
+
+        self.state = WatermarkState { trim_pressure, low_reserve };
+        self.state
+    }
+
+    fn step(&mut self, figures: Option<Figures>, shared_or_commit_tight: bool) -> WatermarkState {
+        match figures {
+            Some(f) => self.step_values(f.budget, f.used, f.target(), shared_or_commit_tight),
+            None => {
+                self.state = WatermarkState::default();
+                self.state
+            }
+        }
+    }
+}
+
+/// Lock-free published VRAM pressure watermarks, updated on every `cardmem` look
+/// so trimmers never need to take `LOOK`.
+static TRIM_PRESSURE: AtomicBool = AtomicBool::new(false);
+static LOW_RESERVE: AtomicBool = AtomicBool::new(false);
+
+/// Subsystems that reclaim memory under `XIAOHU_VRAM_WATERMARKS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum WatermarkConsumer {
+    Staging = 0,
+    Mips = 1,
+    Sparse = 2,
+    Heaps = 3,
+    FrameGen = 4,
+    Other = 5,
+}
+
+const WATERMARK_CONSUMERS: usize = 6;
+static WATERMARK_SAVED_BYTES: [AtomicU64; WATERMARK_CONSUMERS] =
+    [const { AtomicU64::new(0) }; WATERMARK_CONSUMERS];
+static WATERMARK_TRIM_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static WATERMARK_LOW_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static WATERMARK_LAST_LOGGED_MB: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free high pressure watermark (`true` when `XIAOHU_VRAM_WATERMARKS=1` and
+/// local VRAM is at/over `target` with 256 MiB exit hysteresis). Returns `false`
+/// immediately when `XIAOHU_VRAM_WATERMARKS` is off.
+#[inline(always)]
+pub(crate) fn trim_pressure() -> bool {
+    crate::perf_flags::vram_watermarks() && TRIM_PRESSURE.load(Relaxed)
+}
+
+/// Lock-free early low-reserve watermark (`true` when `XIAOHU_VRAM_WATERMARKS=1`
+/// and local headroom is `< 1024 MiB` with `1280 MiB` exit hysteresis, or
+/// whenever `trim_pressure` is active). Returns `false` immediately when off.
+#[inline(always)]
+pub(crate) fn low_reserve() -> bool {
+    crate::perf_flags::vram_watermarks() && LOW_RESERVE.load(Relaxed)
+}
+
+/// Raw lock-free `trim_pressure` state independent of `XIAOHU_VRAM_WATERMARKS`,
+/// for independent opt-in switches such as `XIAOHU_FG_COMPACT`.
+#[inline(always)]
+pub(crate) fn trim_pressure_raw() -> bool {
+    TRIM_PRESSURE.load(Relaxed)
+}
+
+/// Records `bytes` reclaimed by `consumer` under `XIAOHU_VRAM_WATERMARKS` and
+/// logs a summary line each time cumulative savings cross another 16 MiB step.
+pub(crate) fn note_watermark_saved(consumer: WatermarkConsumer, bytes: u64) {
+    if bytes == 0 || !crate::perf_flags::vram_watermarks() {
+        return;
+    }
+    WATERMARK_SAVED_BYTES[consumer as usize].fetch_add(bytes, Relaxed);
+    let total = watermark_total_saved_bytes();
+    let total_mb = total >> 20;
+    let prev_mb = WATERMARK_LAST_LOGGED_MB.load(Relaxed);
+    if total_mb >= prev_mb.saturating_add(16)
+        && WATERMARK_LAST_LOGGED_MB
+            .compare_exchange(prev_mb, total_mb, Relaxed, Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            saved_mb = total_mb,
+            staging_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::Staging as usize].load(Relaxed) >> 20,
+            mips_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::Mips as usize].load(Relaxed) >> 20,
+            sparse_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::Sparse as usize].load(Relaxed) >> 20,
+            heaps_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::Heaps as usize].load(Relaxed) >> 20,
+            fg_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::FrameGen as usize].load(Relaxed) >> 20,
+            other_mb = WATERMARK_SAVED_BYTES[WatermarkConsumer::Other as usize].load(Relaxed) >> 20,
+            "vram watermarks: reclaimed memory under pressure (XIAOHU_VRAM_WATERMARKS)"
+        );
+    }
+}
+
+fn watermark_total_saved_bytes() -> u64 {
+    WATERMARK_SAVED_BYTES
+        .iter()
+        .map(|a| a.load(Relaxed))
+        .fold(0u64, u64::saturating_add)
+}
+
+fn publish_watermarks(
+    wm: &mut Watermarks,
+    figures: Option<Figures>,
+    tight: bool,
+) -> Option<(WatermarkState, WatermarkState)> {
+    let prev = wm.state;
+    let next = wm.step(figures, tight);
+    TRIM_PRESSURE.store(next.trim_pressure, Ordering::Release);
+    LOW_RESERVE.store(next.low_reserve, Ordering::Release);
+    if next != prev {
+        if next.trim_pressure && !prev.trim_pressure {
+            WATERMARK_TRIM_ENTRIES.fetch_add(1, Relaxed);
+        }
+        if next.low_reserve && !prev.low_reserve {
+            WATERMARK_LOW_ENTRIES.fetch_add(1, Relaxed);
+        }
+        Some((prev, next))
+    } else {
+        None
+    }
+}
+
+fn log_watermark_transition(
+    figures: Option<Figures>,
+    prev: WatermarkState,
+    next: WatermarkState,
+) {
+    if !crate::perf_flags::vram_watermarks() {
+        return;
+    }
+    let (used_mb, budget_mb, target_mb, headroom_mb) = figures.map_or((0, 0, 0, 0), |f| {
+        (
+            f.used >> 20,
+            f.budget >> 20,
+            f.target() >> 20,
+            f.budget.saturating_sub(f.used) >> 20,
+        )
+    });
+    tracing::info!(
+        trim_pressure = next.trim_pressure,
+        low_reserve = next.low_reserve,
+        prev_trim_pressure = prev.trim_pressure,
+        prev_low_reserve = prev.low_reserve,
+        used_mb,
+        budget_mb,
+        target_mb,
+        headroom_mb,
+        saved_mb = watermark_total_saved_bytes() >> 20,
+        "vram watermarks: pressure state changed (XIAOHU_VRAM_WATERMARKS)"
+    );
+}
+
+fn watermark_status_line() -> String {
+    if !crate::perf_flags::vram_watermarks() {
+        return String::new();
+    }
+    let total_mb = watermark_total_saved_bytes() >> 20;
+    format!(
+        "; vram watermarks: trim={}, low_reserve={}, entries={}/{}, saved {} MB (staging {}, mips {}, sparse {}, heaps {}, fg {}, other {})",
+        TRIM_PRESSURE.load(Relaxed),
+        LOW_RESERVE.load(Relaxed),
+        WATERMARK_TRIM_ENTRIES.load(Relaxed),
+        WATERMARK_LOW_ENTRIES.load(Relaxed),
+        total_mb,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::Staging as usize].load(Relaxed) >> 20,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::Mips as usize].load(Relaxed) >> 20,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::Sparse as usize].load(Relaxed) >> 20,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::Heaps as usize].load(Relaxed) >> 20,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::FrameGen as usize].load(Relaxed) >> 20,
+        WATERMARK_SAVED_BYTES[WatermarkConsumer::Other as usize].load(Relaxed) >> 20,
+    )
 }
 
 /// Subtracts `before` from `placed` saturating at zero so bytes placed while an
@@ -817,15 +1050,25 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
         );
     }
     l.heaps = heaps;
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    OVER_TARGET_CACHED.store(over_target_from_figures(l.figures), Ordering::Release);
+    let figs = l.figures;
+    publish_room(&ROOM_LOOK, figs.map(|f| f.target().saturating_sub(f.used)));
+    OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
+    let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     subtract_placed_since(&PLACED_SINCE, placed_before);
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let out = (l.figures, l.heaps);
+    drop(l);
+    if crate::texheap::keep_empty_enabled() {
+        crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
+    }
+    if let Some((prev, next)) = wm_change {
+        log_watermark_transition(out.0, prev, next);
+    }
+    out
 }
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -903,15 +1146,48 @@ fn look() -> (Option<Figures>, u64) {
         );
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    OVER_TARGET_CACHED.store(over_target_from_figures(l.figures), Ordering::Release);
+    let figs = l.figures;
+    publish_room(&ROOM_LOOK, figs.map(|f| f.target().saturating_sub(f.used)));
+    OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
+    let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let out = (l.figures, l.heaps);
+    drop(l);
+    if crate::texheap::keep_empty_enabled() {
+        crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
+    }
+    if let Some((prev, next)) = wm_change {
+        log_watermark_transition(out.0, prev, next);
+    }
+    out
+}
+
+/// The most bytes of empty heaps the streamed textures' pools keep
+/// together, however much room the card has.
+pub(crate) const SPARE_MOST: u64 = 1 << 30;
+/// The bytes of empty heaps the pools keep together however tight the card
+/// is: the two 64 MiB heaps emptied last (128 MiB).
+pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
+
+/// How many bytes of empty heaps the streamed textures' pools keep
+/// together, by the card's room: half of what the use other than the
+/// `kept` empty heaps leaves under the target, between [`SPARE_LEAST`] and
+/// [`SPARE_MOST`]; with no figures, [`SPARE_LEAST`]. The kept heaps are
+/// left out of the use so that keeping them does not shrink their own
+/// allowance, and held to half the room they leave the other half to the
+/// textures to come. Said to the allocator at each look (`crate::texheap`
+/// `keep_empty`), the one place the layer reads the use against the target
+/// once a frame.
+pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    let room = figures.map_or(0, |f| {
+        f.target().saturating_sub(f.used.saturating_sub(kept))
+    });
+    (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -1258,10 +1534,13 @@ pub(crate) fn share_pool() -> bool {
 fn share_asked() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
         let non_empty = |v: &std::ffi::OsString| v.to_str().is_none_or(|s| !s.trim().is_empty());
-        if let Some(v) = std::env::var_os("VICTORY_ALIAS_SHARE").filter(non_empty) {
-            parse_alias_share_override_named("VICTORY_ALIAS_SHARE", Some(v.as_os_str()))
+        if let Some(v) = std::env::var_os("XIAOHU_ALIAS_SHARE").filter(non_empty) {
+            parse_alias_share_override(Some(v.as_os_str()))
         } else {
-            parse_alias_share_override(std::env::var_os("XIAOHU_ALIAS_SHARE").as_deref())
+            parse_alias_share_override_named(
+                "VICTORY_ALIAS_SHARE",
+                std::env::var_os("VICTORY_ALIAS_SHARE").filter(non_empty).as_deref(),
+            )
         }
     });
     *ASKED
@@ -1463,19 +1742,38 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+    let heaps = if crate::texheap::keep_empty_enabled() {
+        crate::texheap::blocks().zip(crate::texheap::empty_since_line()).map_or(
+            String::new(),
+            |([blocks, pooled, all, spare], [most, ceiling, oldest])| {
+                format!(
+                    "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept (the oldest for {} s; \
+                     at most {} MB of empty heaps at a look since the last line, under a ceiling of {} MB now), {} MB in \
+                     heaps of one texture",
+                    mb(crate::texheap::block()),
+                    oldest / 1000,
+                    mb(most),
+                    mb(ceiling),
+                    mb(all.saturating_sub(pooled))
+                )
+            },
         )
-    });
+    } else {
+        crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, _spare]| {
+            format!(
+                "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+                mb(crate::texheap::block()),
+                mb(all.saturating_sub(pooled))
+            )
+        })
+    };
     let gov = crate::vram_governor::status_line();
+    let wm = watermark_status_line();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{gov}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{gov}{wm}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -1941,5 +2239,165 @@ mod tests {
         assert!(over_target_from_figures(Some(at_target)));
         let over = Figures { budget, system: budget, used: under.target() + MIB };
         assert!(over_target_from_figures(Some(over)));
+    }
+
+    #[test]
+    fn watermarks_6gb_and_8gb_two_level_hysteresis_and_invariant() {
+        let mut wm = Watermarks::new();
+        // Zero / missing budget always clears both watermarks.
+        assert_eq!(wm.step(None, false), WatermarkState::default());
+        assert_eq!(wm.step_values(0, 4096 * MIB, 0, true), WatermarkState::default());
+
+        // 6 GB card: DXGI budget = 5160 MiB, target = 4648 MiB (512 MiB overhead).
+        let budget = 5_160 * MIB;
+        let target = 4_648 * MIB;
+
+        // Comfortable: 3800 MiB used (1360 MiB headroom >= 1024 MiB).
+        let s = wm.step_values(budget, 3_800 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: false });
+
+        // Cross below 1024 MiB headroom: 4200 MiB used (960 MiB headroom < 1024 MiB) -> low_reserve ON, trim_pressure OFF.
+        let s = wm.step_values(budget, 4_200 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: true });
+
+        // Hysteresis holds low_reserve while headroom is between 1024 and 1280 MiB (4000 MiB used -> 1160 MiB headroom).
+        let s = wm.step_values(budget, 4_000 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: true });
+
+        // Drops to 3880 MiB used (1280 MiB headroom >= 1280 MiB) -> low_reserve clears.
+        let s = wm.step_values(budget, 3_880 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: false });
+
+        // Jump straight to target (4648 MiB): BOTH trim_pressure and low_reserve turn ON.
+        let s = wm.step_values(budget, target, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: true, low_reserve: true });
+
+        // 100 MiB below target (4548 MiB): 256 MiB hysteresis keeps trim_pressure ON.
+        let s = wm.step_values(budget, target - 100 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: true, low_reserve: true });
+
+        // Exactly 256 MiB below target (4392 MiB): trim_pressure clears, low_reserve stays ON (headroom 768 MiB < 1280 MiB).
+        let s = wm.step_values(budget, target - 256 * MIB, target, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: true });
+
+        // Shared/commit tightness on an 8 GB card only raises trim_pressure when local usage >= 75%.
+        let mut wm8 = Watermarks::new();
+        let b8 = 7_168 * MIB;
+        let t8 = 6_656 * MIB;
+        // 50% local usage + shared tight -> no false trigger.
+        let s = wm8.step_values(b8, 3_584 * MIB, t8, true);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: false });
+        // 80% local usage (5734 MiB >= 5376 MiB) + shared tight -> triggers trim_pressure (and implies low_reserve).
+        let s = wm8.step_values(b8, 5_734 * MIB, t8, true);
+        assert_eq!(s, WatermarkState { trim_pressure: true, low_reserve: true });
+        // Once shared tight clears, 5734 MiB is well below target - 256 MiB and has 1434 MiB >= 1280 MiB headroom -> both clear.
+        let s = wm8.step_values(b8, 5_734 * MIB, t8, false);
+        assert_eq!(s, WatermarkState { trim_pressure: false, low_reserve: false });
+    }
+
+    const SPARE_GB: u64 = 1 << 30;
+    const SPARE_MB: u64 = 1 << 20;
+
+    fn spare_figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures {
+            budget,
+            system: budget,
+            used,
+        })
+    }
+
+    fn spare_target(budget: u64) -> u64 {
+        spare_figures(budget, 0).unwrap().target()
+    }
+
+    #[test]
+    fn the_ceiling_is_half_the_room_on_cards_of_4_8_and_16_gib() {
+        for (budget, used) in [
+            (4 * SPARE_GB, 3 * SPARE_GB),
+            (8 * SPARE_GB, 6 * SPARE_GB),
+            (16 * SPARE_GB, 14 * SPARE_GB),
+        ] {
+            let expected = (spare_target(budget).saturating_sub(used) / 2)
+                .clamp(SPARE_LEAST, SPARE_MOST);
+            assert_eq!(spare_bytes(spare_figures(budget, used), 0), expected);
+        }
+        assert_eq!(spare_bytes(spare_figures(8 * SPARE_GB, 6 * SPARE_GB), 0), 896 * SPARE_MB);
+        assert_eq!(spare_bytes(spare_figures(16 * SPARE_GB, 14 * SPARE_GB), 0), 768 * SPARE_MB);
+    }
+
+    #[test]
+    fn the_ceiling_never_passes_its_most_in_bytes() {
+        assert_eq!(spare_bytes(spare_figures(16 * SPARE_GB, 8 * SPARE_GB), 0), SPARE_MOST);
+        assert_eq!(spare_bytes(spare_figures(16 * SPARE_GB, 0), 0), SPARE_MOST);
+    }
+
+    #[test]
+    fn the_ceiling_drops_to_its_least_at_the_target_and_past_it() {
+        for budget in [4 * SPARE_GB, 8 * SPARE_GB, 16 * SPARE_GB] {
+            for used in [
+                spare_target(budget),
+                spare_target(budget) + 1,
+                budget,
+                2 * budget,
+            ] {
+                assert_eq!(
+                    spare_bytes(spare_figures(budget, used), 0),
+                    SPARE_LEAST,
+                    "{} GiB card, {} MB in use",
+                    budget / SPARE_GB,
+                    used / SPARE_MB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_its_least_with_no_figures() {
+        assert_eq!(spare_bytes(None, 0), SPARE_LEAST);
+        assert_eq!(spare_bytes(None, 4 * SPARE_GB), SPARE_LEAST);
+    }
+
+    #[test]
+    fn the_ceiling_is_bounded_in_bytes_for_every_use() {
+        for budget in [4 * SPARE_GB, 8 * SPARE_GB, 16 * SPARE_GB] {
+            for used in (0..=budget).step_by(32 << 20) {
+                let most = spare_bytes(spare_figures(budget, used), 0);
+                let half_room = spare_target(budget).saturating_sub(used) / 2;
+                assert!(
+                    (SPARE_LEAST..=SPARE_MOST).contains(&most)
+                        && most <= half_room.max(SPARE_LEAST),
+                    "{} GiB card, {} MB in use: {} MB",
+                    budget / SPARE_GB,
+                    used / SPARE_MB,
+                    most / SPARE_MB
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_heaps_kept_do_not_shrink_their_own_ceiling() {
+        let without = spare_bytes(spare_figures(8 * SPARE_GB, 6 * SPARE_GB), 0);
+        assert_eq!(
+            spare_bytes(spare_figures(8 * SPARE_GB, 6 * SPARE_GB + without), without),
+            without
+        );
+    }
+
+    #[test]
+    fn heaps_kept_at_the_ceiling_leave_the_use_under_the_target() {
+        for budget in [4 * SPARE_GB, 8 * SPARE_GB, 16 * SPARE_GB] {
+            for other in (0..=spare_target(budget)).step_by(32 << 20) {
+                let kept = spare_bytes(spare_figures(budget, other), 0);
+                if (spare_target(budget) - other) / 2 >= SPARE_LEAST {
+                    assert!(
+                        other + kept <= spare_target(budget),
+                        "{} GiB card, {} MB in use besides the heaps",
+                        budget / SPARE_GB,
+                        other / SPARE_MB
+                    );
+                }
+            }
+        }
     }
 }

@@ -257,6 +257,12 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), persists newly drawn early-pipeline keys
 /// (`super::make::save_early`), and flushes the warm-skip manifest.
 pub(crate) fn save_created() {
+    if DIR
+        .get()
+        .is_some_and(|dir| !crate::cache_space::allow_write(dir, 0))
+    {
+        return;
+    }
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -511,6 +517,12 @@ impl WarmMap {
             buf.extend_from_slice(pk);
             buf.extend_from_slice(bk);
         }
+        if let Some(parent) = self.path.parent()
+            && !crate::cache_space::allow_write(parent, buf.len() as u64)
+        {
+            self.dirty.store(true, Release);
+            return Ok(0);
+        }
         if let Err(e) = write_atomic(&self.path, &buf) {
             self.dirty.store(true, Release);
             return Err(e);
@@ -631,6 +643,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
     ("pipeline/pso_first.rs", include_str!("pso_first.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("pipeline/spec.rs", include_str!("spec.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),
@@ -2440,6 +2453,12 @@ static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::n
 /// Inserts `record` into `queued_map` and hands it to its bounded writer shard
 /// when a scoped disk folder is active (otherwise retains it in-process only).
 pub(super) fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
+    let disk_dir = entries();
+    if let Some(dir) = disk_dir.as_ref()
+        && !crate::cache_space::allow_enqueue(dir)
+    {
+        return;
+    }
     {
         let mut map = queued_shard(&key).write().unwrap_or_else(|e| e.into_inner());
         map.entry(key)
@@ -2449,7 +2468,7 @@ pub(super) fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
             })
             .or_insert_with(|| (Arc::clone(&record), 1));
     }
-    if entries().is_none() {
+    if disk_dir.is_none() {
         return;
     }
     COUNTS
@@ -2498,24 +2517,27 @@ fn writers() -> &'static [Option<SyncSender<Job>>; WRITER_SHARDS] {
                                 return;
                             }
                             if let (Some(w), Some(s)) = (writer.as_mut(), store()) {
-                                let _zone = xiaohu_tracy::zone!("pipeline blob: write");
-                                let began = Instant::now();
-                                match w.write_batch_to(s, batch) {
-                                    Ok((written, bytes)) => {
-                                        COUNTS.write.add(began.elapsed());
-                                        if written > 0 {
-                                            COUNTS.written.fetch_add(written, Relaxed);
-                                            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+                                let planned_bytes = (*batch_bytes + batch.len() * IDX_REC_SIZE) as u64;
+                                if crate::cache_space::allow_write(&s.dir, planned_bytes) {
+                                    let _zone = xiaohu_tracy::zone!("pipeline blob: write");
+                                    let began = Instant::now();
+                                    match w.write_batch_to(s, batch) {
+                                        Ok((written, bytes)) => {
+                                            COUNTS.write.add(began.elapsed());
+                                            if written > 0 {
+                                                COUNTS.written.fetch_add(written, Relaxed);
+                                                COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+                                            }
                                         }
-                                    }
-                                    Err(e) => {
-                                        COUNTS.write.add(began.elapsed());
-                                        if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                                            tracing::warn!(
-                                                error = %e,
-                                                path = %w.pak_path.display(),
-                                                "pipeline blobs: a pack batch was not written"
-                                            );
+                                        Err(e) => {
+                                            COUNTS.write.add(began.elapsed());
+                                            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    path = %w.pak_path.display(),
+                                                    "pipeline blobs: a pack batch was not written"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3335,6 +3357,66 @@ mod tests {
             assert!(
                 !fp_body.contains(needle),
                 "warm_map_fingerprint must not depend on {needle}"
+            );
+        }
+    }
+
+    /// Host-runtime knobs (descriptor striping, copy memo, untouched-list
+    /// skipping, and runtime-only perf/diagnostic switches) never reach a
+    /// pipeline's description or a shader's translation, so flipping any of
+    /// them keeps the warm-skip manifest intact. Shader-key switches
+    /// (`XIAOHU_DIRECT_BINDINGS`, `XIAOHU_DXIL_OPT`) stay in the identity.
+    #[test]
+    fn changing_runtime_knobs_reuses_the_warm_manifest() {
+        const RUNTIME_KNOBS: &[&str] = &[
+            "DESCRIPTOR_STRIPES",
+            "COPY_MEMO",
+            "OPT_SKIP_UNTOUCHED_LISTS",
+            "DIRECT_BINDINGS_FAST",
+            "COMPUTE_SPEC",
+            "SCOPED_BARRIERS",
+            "POOL_PACK",
+            "ALIAS_SHARE_NARROW",
+            "BUF_COMMIT_POOL",
+            "ALLOC_OFF_FRAME",
+            "VRAM_WATERMARKS",
+            "FG_COMPACT",
+            "KEEP_EMPTY_TEX_HEAPS",
+            "SAMPLER_SANITIZE",
+            "HITCH_EXPLAIN",
+            "GAME_CLOCK_LOG",
+            "BG_COMMIT",
+            "FRAME_RATE",
+        ];
+        let src = include_str!("blobs.rs");
+        let fp_body = src
+            .split_once("fn warm_map_fingerprint()")
+            .and_then(|(_, rest)| rest.split_once("static WARM_MAP"))
+            .map(|(body, _)| body)
+            .expect("warm_map_fingerprint body");
+        assert!(!fp_body.contains("env::vars"), "warm_map_fingerprint must stay an explicit allowlist");
+        for stem in RUNTIME_KNOBS {
+            assert!(
+                !fp_body.contains(stem),
+                "warm_map_fingerprint must not depend on runtime-only knob {stem}"
+            );
+            for prefix in ["XIAOHU_", "VICTORY_"] {
+                let key = format!("{prefix}{stem}");
+                assert!(
+                    !xiaohu_shader::SWITCHES.contains(&key.as_str()),
+                    "{key} is runtime-only and must not be hashed into shader build digest or warm manifest"
+                );
+            }
+        }
+        for required in [
+            "XIAOHU_DIRECT_BINDINGS",
+            "VICTORY_DIRECT_BINDINGS",
+            "XIAOHU_DXIL_OPT",
+            "VICTORY_DXIL_OPT",
+        ] {
+            assert!(
+                xiaohu_shader::SWITCHES.contains(&required),
+                "{required} reaches shader translation and must stay in the manifest identity"
             );
         }
     }

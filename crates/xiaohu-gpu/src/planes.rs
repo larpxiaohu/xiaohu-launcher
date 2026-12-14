@@ -407,7 +407,7 @@ pub(crate) fn fitted_viewport_for(buf: [u32; 2], pic: [u32; 2]) -> Option<D3D12_
 
 fn stretch_requested() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    *STRETCH.get_or_init(|| std::env::var("XIAOHU_STRETCH").is_ok_and(|v| v.trim() == "1"))
+    *STRETCH.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STRETCH", "VICTORY_STRETCH"))
 }
 
 pub(crate) fn picture_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {

@@ -104,8 +104,10 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
+mod bary_gs;
 mod container;
 mod counted;
+mod direct;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -128,19 +130,28 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use direct::{
+    DirectBindings, HIGHEST_DIRECT_BINDINGS, MAX_PROMOTED_CBVS, MAX_PROMOTED_RAW_SRVS,
+    MAX_PROMOTED_SRVS, MAX_ROOT_SIGNATURE_DWORDS, PACKED_SHIFT_BIT, PACKED_SHIFT_MASK,
+    PACKED_SLOT_MASK, PROMOTED_SPACE, PromotedCbv, PromotedSrv, direct_bindings,
+    parse_direct_bindings, root_dwords_of, stage_root_cap, startup_direct_bindings,
+    with_direct_bindings,
+};
 pub use sampler::StaticSampler;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
-    EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE,
-    INTEL_TABLE_ATOMICS, TableAtomicsScope, host_float_bits, host_nvidia, host_uses_wave32,
-    intel_forms, lds_wave_fence_on, nvidia_user_zero, nvidia_user_zero_override,
-    parse_nvidia_user_zero_override, parse_table_atomics_scope, ps_keep_waterfall_enabled,
+    EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
+    INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
+    host_float_bits, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on,
+    nvidia_user_zero, nvidia_user_zero_override, parse_nvidia_user_zero_override,
+    parse_table_atomics_scope, ps_keep_waterfall_enabled, set_emulate_barycentrics,
     set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default, set_wave_lane_count_min,
     table_atomics, table_atomics_scope, table_atomics_scope_key, wave_lane_count_min,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ATOMIC_INT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     VIEW_STRIDE_BITS_ATOMIC, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
     view_title_limit,
@@ -171,7 +182,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `XIAOHU_LOOP_REPORT` set (not `0`),
+/// with the `diagnostics` feature and `XIAOHU_LOOP_REPORT` on,
 /// the back edge that stops it stores the program's hash and the loop
 /// header's console offset into the host's report buffer
 /// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
@@ -184,19 +195,7 @@ pub fn loop_limit() -> u32 {
 /// card may run without early depth tests.
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("XIAOHU_LOOP_REPORT").as_deref())
-    })
-}
-
-/// Whether `XIAOHU_LOOP_REPORT`'s value `value` enables the report: any set
-/// value other than `0` (the documented literal) once its surrounding
-/// whitespace is gone -- which cmd keeps, so `set XIAOHU_LOOP_REPORT=0 && ...`
-/// stores `"0 "` and must still disable. A value that is not text is not
-/// the literal `0` either, so it enables, as any other set value does;
-/// unset does not.
-fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && xiaohu_core::switch::on("XIAOHU_LOOP_REPORT"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -347,6 +346,176 @@ pub fn extra_shader_fixes() -> bool {
     })
 }
 
+/// Pure parser for `XIAOHU_EARLY_DEPTH_RECOVER` / `VICTORY_EARLY_DEPTH_RECOVER`
+/// (default off). Primary wins when non-blank; accepts `1`/`on`/`true`/`yes`
+/// (case-insensitive, trimmed).
+pub fn parse_early_depth_recover(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|v| !v.is_empty()));
+    raw.is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_EARLY_DEPTH_RECOVER: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether opt-in pixel-shader hardware early-Z recovery (`EARLY_DEPTH`) and
+/// exact `dx.viewIdState` / `PSV0` input-to-output dependency masks are enabled
+/// (`XIAOHU_EARLY_DEPTH_RECOVER=1` / `VICTORY_EARLY_DEPTH_RECOVER=1`, default
+/// off). Read once at startup; folded into the shader cache key.
+pub fn early_depth_recover() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_EARLY_DEPTH_RECOVER.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_EARLY_DEPTH_RECOVER").ok();
+        let alias = std::env::var("VICTORY_EARLY_DEPTH_RECOVER").ok();
+        parse_early_depth_recover(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Pure parser for `XIAOHU_SUN_TILE_PACK` / `VICTORY_SUN_TILE_PACK`
+/// (default off). Accepts `1`/`on`/`true`/`yes` (case-insensitive, trimmed).
+pub fn parse_sun_tile_pack(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SUN_TILE_PACK: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the opt-in sunlit-tile material-flag pack fix for title shader
+/// `2f03a2df10503cef` (`XIAOHU_SUN_TILE_PACK=1` / `VICTORY_SUN_TILE_PACK=1`,
+/// default off) is enabled. Read once at startup; folded into the shader cache key.
+pub fn sun_tile_pack() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SUN_TILE_PACK.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_SUN_TILE_PACK", "VICTORY_SUN_TILE_PACK");
+        parse_sun_tile_pack(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
+/// Pure parser for `XIAOHU_DXIL_OPT` / `VICTORY_DXIL_OPT` (default off).
+/// Primary wins when non-blank. Accepts a case-insensitive comma-separated list
+/// of pass names (`barriers`, `mul`, `quad`, `wave`, `regs`) or `all`;
+/// `0`/`off`/`none`/`false` or empty disables all passes.
+pub fn parse_dxil_opt(primary: Option<&str>, alias: Option<&str>) -> u32 {
+    let Some(raw) = primary
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|v| !v.is_empty()))
+    else {
+        return 0;
+    };
+    let mut mask = 0u32;
+    for tok in raw.split(',') {
+        let t = tok.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "" | "0" | "off" | "none" | "false" => {}
+            "all" => mask |= bitcode::opt::DXIL_ALL,
+            "barriers" => mask |= bitcode::opt::DXIL_BARRIERS,
+            "mul" => mask |= bitcode::opt::DXIL_MUL,
+            "quad" => mask |= bitcode::opt::DXIL_QUAD,
+            "wave" => mask |= bitcode::opt::DXIL_WAVE,
+            "regs" => mask |= bitcode::opt::DXIL_REGS,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Applies host-vendor gating to a parsed `XIAOHU_DXIL_OPT` bitmask.
+/// `wave` inserts new `waveAnyTrue`-gated CFG diamonds and is restricted to
+/// NVIDIA hosts inside the switch to avoid non-NVIDIA driver CFG traps.
+pub fn dxil_opt_effective_for(requested: u32, is_nvidia: bool) -> u32 {
+    let mut mask = requested & bitcode::opt::DXIL_ALL;
+    if !is_nvidia {
+        mask &= !bitcode::opt::DXIL_WAVE;
+    }
+    mask
+}
+
+/// Canonical sorted comma-separated cache/log key for an effective
+/// `XIAOHU_DXIL_OPT` bitmask, or `None` when no passes are active.
+pub fn dxil_opt_canonical(mask: u32) -> Option<String> {
+    let mut names = Vec::new();
+    if mask & bitcode::opt::DXIL_BARRIERS != 0 {
+        names.push("barriers");
+    }
+    if mask & bitcode::opt::DXIL_MUL != 0 {
+        names.push("mul");
+    }
+    if mask & bitcode::opt::DXIL_QUAD != 0 {
+        names.push("quad");
+    }
+    if mask & bitcode::opt::DXIL_WAVE != 0 {
+        names.push("wave");
+    }
+    if mask & bitcode::opt::DXIL_REGS != 0 {
+        names.push("regs");
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(","))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_DXIL_OPT: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Requested `XIAOHU_DXIL_OPT` / `VICTORY_DXIL_OPT` bitmask (default `0`, off).
+/// Read once at startup; folded into the shader cache and preload readiness keys.
+pub fn dxil_opt_requested() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_DXIL_OPT.get() {
+        return v;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_DXIL_OPT").ok();
+        let alias = std::env::var("VICTORY_DXIL_OPT").ok();
+        parse_dxil_opt(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Effective `XIAOHU_DXIL_OPT` bitmask for the active host GPU.
+pub fn dxil_opt_effective() -> u32 {
+    #[cfg(test)]
+    let is_nvidia = lower::TEST_HOST_NVIDIA.get().unwrap_or_else(host_nvidia);
+    #[cfg(not(test))]
+    let is_nvidia = host_nvidia();
+    dxil_opt_effective_for(dxil_opt_requested(), is_nvidia)
+}
+
+/// Canonical cache/log key for the active `XIAOHU_DXIL_OPT` passes (`None` when off).
+pub fn dxil_opt_key() -> Option<String> {
+    dxil_opt_canonical(dxil_opt_effective())
+}
+
 /// `XIAOHU_SHADER_HOIST`: `1` / `on` / `true` / `yes` adds handle hoisting
 /// (`bitcode::opt::HOIST`) to [`shader_opt`]; anything else, or unset, adds nothing.
 fn shader_hoist_asked(value: Option<&std::ffi::OsStr>) -> bool {
@@ -456,8 +625,18 @@ pub fn set_host_intel(is_intel: bool) {
     HOST_IS_INTEL.store(is_intel, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`host_is_intel`].
+    pub(crate) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Returns whether the active host GPU is Intel.
 pub fn host_is_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1338,6 +1517,15 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Whether `t<SLOT_TABLES>` table words carry 2-bit packed raw-view shifts
+    /// in bits `28..29` (`XIAOHU_DIRECT_BINDINGS` Phase A).
+    pub packed_shifts: bool,
+    /// Table-bound constant buffers promoted to native root CBVs in
+    /// [`PROMOTED_SPACE`] (`b<reg>, space 2`).
+    pub promoted_cbvs: Vec<PromotedCbv>,
+    /// Table-bound SRVs (textures and raw buffers) promoted to 1-descriptor
+    /// root descriptor tables in [`PROMOTED_SPACE`] (`t<reg>, space 2`).
+    pub promoted_srvs: Vec<PromotedSrv>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -1414,6 +1602,36 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a compute program's container with the given
+/// `(root_slot, dword, value)` root constants folded as compile-time immediates
+/// so constant branches, dead arms, and folded user-data reads disappear.
+///
+/// Empty `assumptions` or non-compute containers translate identically to
+/// [`translate`].
+pub fn translate_assuming(
+    container: &[u8],
+    assumptions: &[(u8, u32, u32)],
+) -> Result<HostShader, ShaderError> {
+    if assumptions.is_empty() {
+        return translate(container);
+    }
+    lower::with_assumed_root_constants(assumptions, || translate(container))
+}
+
+/// Translates `container` (normal or `quad`-masked) with direct-binding
+/// promotion disabled (`DirectBindings::Off`), used as the unpromoted ("lean")
+/// fallback when a combined multi-stage pipeline would exceed D3D12's 64-DWORD
+/// root-signature limit.
+pub fn translate_lean(container: &[u8], quad: bool) -> Result<HostShader, ShaderError> {
+    with_direct_bindings(DirectBindings::Off, || {
+        if quad {
+            translate_quad_masked(container)
+        } else {
+            translate(container)
+        }
+    })
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -1455,6 +1673,9 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
     })
 }
 
@@ -1720,22 +1941,28 @@ fn paired_or_refused(
     hash: u64,
     host_wave32: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // `emit` retries ONLY_DATA with measured descriptors. Preserve the lane-pair
+    // refusal and its original offset instead of wrapping it in the generic barrier refusal.
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
     let why = match paired {
         None => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok((shader, wave)),
-        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is the fallback)
+        // A 64-lane host falls back to the original 32-lane form when pairing is refused.
         Some(_) if !host_wave32 => return chosen,
         Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
         Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
         Some(Err(e)) => e.to_string(),
     };
-    Err(ShaderError::Unsupported {
-        offset: 0,
-        what: kept_text(format!(
-            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
-             console wave run as two 32-lane host waves; lane pairs refused: {why}"
-        )),
-    })
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+                 console wave run as two 32-lane host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
 }
 
 /// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
@@ -1872,6 +2099,10 @@ fn forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    // A lane-pair refusal that names a descriptor only measured (`lower::ONLY_DATA`): [`emit`]
+    // retries on that refusal alone, so it must reach the program's final result rather than be
+    // dropped here when the paired form does not take the program at 32 lanes.
+    let mut paired_err: Option<(usize, &'static str)> = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>, Vec<usize>), ShaderError>| {
             matches!(r, Ok((_, wave, _)) if *wave != Some(64))
@@ -1883,6 +2114,7 @@ fn forms(
             if done(&paired) {
                 return paired.map(|(shader, wave, _)| (shader, wave));
             }
+            paired_err = lane_pair_data_refusal(&paired);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -2105,11 +2337,11 @@ fn forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original, paired_err);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original, paired_err);
     }
     let threaded = (|| -> Result<(HostShader, Option<u32>), ShaderError> {
         let tp = ir::thread_edges(p, &edges)?;
@@ -2146,10 +2378,13 @@ fn forms(
         out.map(|(shader, wave, _)| (shader, wave))
     })();
     if threaded.is_err() && deferred_split_joins {
-        return lower::with_split_joins(|| emit_program(c, native, p, st, io, res))
-            .map(|(shader, wave, _)| (shader, wave));
+        return settled(
+            lower::with_split_joins(|| emit_program(c, native, p, st, io, res))
+                .map(|(shader, wave, _)| (shader, wave)),
+            paired_err,
+        );
     }
-    threaded
+    settled(threaded, paired_err)
 }
 
 #[cfg(test)]
@@ -2700,6 +2935,36 @@ fn lane_pairs(
     r
 }
 
+/// The refusal [`lane_pairs`] gives when it is the one [`emit`] retries: a descriptor read
+/// only as data ([`lower::ONLY_DATA`]), with the place it was refused at. Every other refusal names
+/// nothing the retry acts on, and a success refuses nothing, so both give none and the later forms
+/// keep their own refusals.
+fn lane_pair_data_refusal<T>(paired: &Result<T, ShaderError>) -> Option<(usize, &'static str)> {
+    match paired {
+        Err(ShaderError::Unsupported { offset, what }) if *what == lower::ONLY_DATA => {
+            Some((*offset, *what))
+        }
+        _ => None,
+    }
+}
+
+/// The program's final result with a lane-pair [`lower::ONLY_DATA`] refusal preferred over any
+/// other refusal, at the place that refusal was given: [`emit`] retries that refusal alone
+/// with [`lower::with_measured_descriptors`], and `MEASURED` is set only there, so dropping it here
+/// would leave the retry never taken. A success and a refusal with no such lane-pair refusal pass
+/// through as they are.
+fn settled<T>(
+    r: Result<T, ShaderError>,
+    paired_err: Option<(usize, &'static str)>,
+) -> Result<T, ShaderError> {
+    match (r, paired_err) {
+        (Err(ShaderError::Unsupported { .. }), Some((offset, what))) => {
+            Err(ShaderError::Unsupported { offset, what })
+        }
+        (r, _) => r,
+    }
+}
+
 /// The translated program, the wave size it requires of the host, and the IR blocks
 /// where a group barrier was emitted.
 fn emit_program(
@@ -2826,6 +3091,9 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        packed_shifts: l.packed_shifts,
+        promoted_cbvs: l.promoted_cbvs,
+        promoted_srvs: l.promoted_srvs,
     };
     Ok((shader, wave_size, meets))
 }
@@ -3156,44 +3424,6 @@ mod tests {
 mod loop_report_tests {
     use super::*;
     use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use std::ffi::OsStr;
-
-    fn enabled(value: &str) -> bool {
-        loop_report_enabled(Some(OsStr::new(value)))
-    }
-
-    #[test]
-    fn loop_report_is_disabled_only_by_trimmed_zero() {
-        // Unset, and the literal `0` -- with the trailing space cmd keeps
-        // (`set XIAOHU_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
-        assert!(!loop_report_enabled(None), "unset");
-        for value in ["0", "0 ", " 0", " 0\r"] {
-            assert!(!enabled(value), "{value:?} should disable the loop report");
-        }
-        // Any other set value enables it, as documented -- the literal `0`
-        // is the only off word here, so even `off` and the empty value do.
-        for value in ["1", "", "00", "0 0", "off"] {
-            assert!(enabled(value), "{value:?} should enable the loop report");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        // Not the literal `0`, so it enables, as any other set value does.
-        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
-        use std::os::windows::ffi::OsStringExt;
-        // `0` with a lone surrogate in it: not the literal `0`, so it
-        // enables, as any other set value does.
-        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
-        assert!(loop_report_enabled(Some(&value)));
-    }
 
     /// Stale thread-local `NEEDS` left by an earlier lowering on the same worker thread must be
     /// cleared before the un-seeded `emit_program` call in `emit_forms`, so they cannot
@@ -3264,7 +3494,7 @@ mod loop_report_tests {
             (native, p, st, io, res)
         };
 
-        let c = Container {
+        let c = crate::dxbc::Container {
             digest: [0; 16],
             version: (0, 0),
             size: 0,
@@ -3363,6 +3593,141 @@ mod loop_report_tests {
         assert_eq!(WIDENED.get(), 0);
         assert_eq!(WIDEN_PASSES.get(), 0);
         assert!(lower::take_needs().is_empty());
+    }
+
+    /// A minimal translated program: what these decisions weigh is which result the program
+    /// carries, not what it holds.
+    fn host_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            packed_shifts: false,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+        }
+    }
+
+    /// What the lane-pair capture keeps: a refusal naming a descriptor read only as data
+    /// ([`lower::ONLY_DATA`]) -- the one refusal [`emit`] retries with
+    /// [`lower::with_measured_descriptors`] -- at the place it was refused at. Every other
+    /// refusal names nothing that retry acts on, and a success refuses nothing, so neither
+    /// is kept.
+    #[test]
+    fn lane_pair_capture_keeps_only_data_at_its_place() {
+        let data_refused: Result<(HostShader, Option<u32>), ShaderError> =
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            });
+        assert_eq!(
+            lane_pair_data_refusal(&data_refused),
+            Some((0x2F, lower::ONLY_DATA)),
+            "the data refusal is kept, at the place it was refused at",
+        );
+        // Another refusal names nothing the retry acts on.
+        let other_refused: Result<(HostShader, Option<u32>), ShaderError> =
+            Err(ShaderError::Unsupported {
+                offset: 0x18,
+                what: lower::MASK_ELSEWHERE,
+            });
+        assert_eq!(
+            lane_pair_data_refusal(&other_refused),
+            None,
+            "a refusal naming anything else is not kept",
+        );
+        // A success refuses nothing.
+        let done: Result<(HostShader, Option<u32>), ShaderError> = Ok((host_shader(), Some(32)));
+        assert_eq!(lane_pair_data_refusal(&done), None, "a success refuses nothing");
+    }
+
+    /// The final form's own refusal, for the [`settled`] tests.
+    fn own_refusal() -> Result<(HostShader, Option<u32>), ShaderError> {
+        Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        })
+    }
+
+    /// The final result with the lane-pair refusal preferred: the [`lower::ONLY_DATA`]
+    /// refusal stands in for the final form's own refusal -- [`emit`] retries it
+    /// alone, and `MEASURED` is set only there -- at the place the lane-pair form was
+    /// refused at. Everything else stands as it is.
+    #[test]
+    fn settled_prefers_the_lane_pair_data_refusal() {
+        let paired = Some((0x2F, lower::ONLY_DATA));
+        // The retry acts on the lane-pair refusal, so it is the one that stands.
+        assert_eq!(
+            settled(own_refusal(), paired),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "the lane-pair data refusal stands, at its own place",
+        );
+        // With no lane-pair refusal, the final form's own refusal stands as it is.
+        assert_eq!(
+            settled(own_refusal(), None),
+            own_refusal(),
+            "with nothing to prefer, the final form's refusal stands",
+        );
+        // A success is never stood in for.
+        assert_eq!(
+            settled(Ok((host_shader(), None::<u32>)), paired),
+            Ok((host_shader(), None)),
+            "a success stands",
+        );
+        // The retry acts on an `Unsupported` refusal alone: any other result stands as it is.
+        assert_eq!(
+            settled::<(HostShader, Option<u32>)>(
+                Err(ShaderError::Isa {
+                    offset: 0x4,
+                    reason: "bad isa",
+                }),
+                paired,
+            ),
+            Err(ShaderError::Isa {
+                offset: 0x4,
+                reason: "bad isa",
+            }),
+            "a refusal that is not `Unsupported` stands",
+        );
+    }
+    #[test]
+    fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        assert_eq!(
+            paired_or_refused(Ok((host_shader(), None)), paired, 0x1234, true),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "emit_forms must preserve the paired form data-only refusal for emit measured retry",
+        );
+    }
+
+    #[test]
+    fn emit_forms_keeps_wave64_fallback_when_lane_pair_data_is_refused() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        let result = paired_or_refused(Ok((host_shader(), None)), paired, 0x1234, false);
+        assert!(matches!(result, Ok((shader, None)) if shader.stage == HwStage::Cs));
     }
 }
 
@@ -3911,5 +4276,532 @@ mod widen_tests {
             !super::barrier_in_wide(&p, &st, &wide),
             "acyclic post-dominator q=2 -> exit must not refuse widening",
         );
+    }
+
+    #[test]
+    fn translate_assuming_folds_synthetic_compute_mode_branch() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, RootParam, StageIo, UsedResource};
+
+        // Compute shader reading a table pointer in s4 (slot 1) and mode flag in s0 (slot 0, dword 0).
+        // If s0 == 0, stores 11 to UAV[0]; else stores 22 to UAV[0].
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let s_mov_b32 = |sdst: u32, ssrc: u32| 0xBE80_0000 | (sdst << 16) | (0x03 << 8) | ssrc;
+        let s_load_dwordx4 =
+            |sdst: u32, sbase: u32| [0x3D << 26 | 0x02 << 18 | sdst << 6 | (sbase >> 1), 125 << 25];
+        let s_cmp_eq_u32 = |s: u32, k: u32| 0xBF00_0000 | (0x06 << 16) | ((128 + k) << 8) | s;
+        let s_cbranch_scc0 = |rel: u32| 0xBF80_0000 | (0x04 << 16) | (rel & 0xFFFF);
+        let s_branch = |rel: u32| 0xBF80_0000 | (0x02 << 16) | (rel & 0xFFFF);
+        let v_mov_imm = |vdst: u32, k: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | (128 + k);
+        let buffer_store_dword = |vdata: u32, srsrc: u32, byte_off: u32| {
+            [
+                0x38 << 26 | 0x1C << 18 | (byte_off & 0xFFF),
+                0x80 << 24 | ((srsrc >> 2) & 0x1F) << 16 | vdata << 8,
+            ]
+        };
+
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // if (s0 != 0) goto else_arm (skip 2 dwords: v_mov + s_branch)
+        words.push(s_cmp_eq_u32(0, 0));
+        words.push(s_cbranch_scc0(2));
+        // then arm: v1 = 11; goto join (skip 1 dword: v_mov)
+        words.push(v_mov_imm(1, 11));
+        words.push(s_branch(1));
+        // else arm: v1 = 22
+        words.push(v_mov_imm(1, 22));
+        // join: store v1 to buffer s[8:11]
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+
+        let generic = super::emit(&c, &native, &p, &st, &io, &res).expect("generic emit");
+        let generic_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+        let spec = super::lower::with_assumed_root_constants(&[(0, 0, 1)], || {
+            super::emit(&c, &native, &p, &st, &io, &res)
+        })
+        .expect("specialized emit");
+        let spec_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+        // Generic shader reads the root constant (slot 0, dword 0); specialized omits it.
+        assert!(
+            generic
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Constants && u.slot == 0 && u.dword == 0),
+            "generic shader must read root constant (0, 0)"
+        );
+        assert!(
+            !spec
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Constants && u.slot == 0 && u.dword == 0),
+            "specialized shader must fold away root constant (0, 0)"
+        );
+        // Every remaining user_data entry in specialized matches generic at the exact same index.
+        for u in &spec.user_data {
+            assert!(
+                generic.user_data.contains(u),
+                "specialized user_data {u:?} must match generic {:?}",
+                generic.user_data
+            );
+        }
+        assert!(spec.user_data_dwords() <= generic.user_data_dwords());
+        assert_eq!(spec.samplers, generic.samplers);
+        assert_eq!(spec.root_cbvs, generic.root_cbvs);
+        assert_eq!(spec.root_srvs, generic.root_srvs);
+        assert_eq!(spec.root_uavs, generic.root_uavs);
+        assert_eq!(spec.packed_shifts, generic.packed_shifts);
+        assert_eq!(spec.promoted_cbvs, generic.promoted_cbvs);
+        assert_eq!(spec.promoted_srvs, generic.promoted_srvs);
+
+        // The conditional branch on s0 == 0 must disappear in the specialized listing.
+        let count_cond_br = |txt: &str| txt.lines().filter(|l| l.contains("CondBr(")).count();
+        let count_blocks = |txt: &str| txt.lines().filter(|l| l.starts_with("block ")).count();
+        assert!(
+            count_cond_br(&spec_listing) < count_cond_br(&generic_listing),
+            "expected fewer CondBr after folding (generic={}, spec={})\n--- generic ---\n{generic_listing}\n--- spec ---\n{spec_listing}",
+            count_cond_br(&generic_listing),
+            count_cond_br(&spec_listing),
+        );
+        assert!(
+            count_blocks(&spec_listing) < count_blocks(&generic_listing),
+            "expected fewer reachable blocks after folding (generic={}, spec={})",
+            count_blocks(&generic_listing),
+            count_blocks(&spec_listing),
+        );
+        assert!(
+            spec.dxil.len() < generic.dxil.len(),
+            "expected smaller DXIL after folding: generic={} spec={}",
+            generic.dxil.len(),
+            spec.dxil.len()
+        );
+    }
+
+    #[test]
+    fn translate_assuming_folds_real_corpus_lighting_compute_shader() {
+        // Real corpus shader: rank #2 compute program `8d7bf99583310094` (0.289 ms/frame,
+        // phase 1: lighting), which switches across 4 mode arms on root constant (slot=2, dword=1).
+        let path = std::path::Path::new(r"E:\vt\tmp\night-compute\in\8d7bf99583310094");
+        let Ok(container) = std::fs::read(path) else {
+            // Skip cleanly on environments without the local corpus checkout.
+            return;
+        };
+
+        let generic = super::translate(&container).expect("generic translate of 8d7bf99583310094");
+        let generic_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+        let spec = super::translate_assuming(&container, &[(2, 1, 1)])
+            .expect("specialized translate of 8d7bf99583310094 with mode=1");
+        let spec_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+        // Generic reads (slot=2, dword=1); specialized folds it away completely.
+        assert!(
+            generic
+                .user_data
+                .iter()
+                .any(|u| u.root == crate::RootType::Constants && u.slot == 2 && u.dword == 1),
+            "expected generic 8d7bf99583310094 to read root constant (slot=2, dword=1)"
+        );
+        assert!(
+            !spec
+                .user_data
+                .iter()
+                .any(|u| u.root == crate::RootType::Constants && u.slot == 2 && u.dword == 1),
+            "expected specialized 8d7bf99583310094 to fold away root constant (slot=2, dword=1)"
+        );
+        // Binding interface compatibility with generic pipeline.
+        assert_eq!(spec.stage, generic.stage);
+        assert!(spec.user_data_dwords() <= generic.user_data_dwords());
+        for u in &spec.user_data {
+            assert!(
+                generic.user_data.contains(u),
+                "specialized user_data {u:?} missing from generic"
+            );
+        }
+        assert_eq!(spec.samplers, generic.samplers);
+        assert_eq!(spec.static_samplers, generic.static_samplers);
+        assert_eq!(spec.root_cbvs, generic.root_cbvs);
+        assert_eq!(spec.root_srvs, generic.root_srvs);
+        assert_eq!(spec.root_uavs, generic.root_uavs);
+        assert_eq!(spec.half_views, generic.half_views);
+        assert_eq!(spec.root_indexed_views, generic.root_indexed_views);
+        assert_eq!(spec.packed_shifts, generic.packed_shifts);
+        assert_eq!(spec.promoted_cbvs, generic.promoted_cbvs);
+        assert_eq!(spec.promoted_srvs, generic.promoted_srvs);
+
+        // Folding mode=1 eliminates dead mode arms and conditional branches.
+        let count_cond_br = |txt: &str| txt.lines().filter(|l| l.contains("CondBr(")).count();
+        let count_blocks = |txt: &str| txt.lines().filter(|l| l.starts_with("block ")).count();
+        assert!(
+            count_cond_br(&spec_listing) < count_cond_br(&generic_listing),
+            "expected fewer CondBr in folded 8d7bf99583310094 (generic={}, spec={})",
+            count_cond_br(&generic_listing),
+            count_cond_br(&spec_listing),
+        );
+        assert!(
+            count_blocks(&spec_listing) < count_blocks(&generic_listing),
+            "expected fewer reachable blocks in folded 8d7bf99583310094 (generic={}, spec={})",
+            count_blocks(&generic_listing),
+            count_blocks(&spec_listing),
+        );
+        assert!(
+            spec.dxil.len() < generic.dxil.len(),
+            "expected smaller DXIL for folded 8d7bf99583310094 (generic={} B, spec={} B)",
+            generic.dxil.len(),
+            spec.dxil.len(),
+        );
+
+        // Validate the folded DXIL container with dxil.dll if installed on this host.
+        let validator_path = super::validator::Validator::default_path();
+        if let Ok(mut validator) = super::validator::Validator::load(validator_path.as_deref()) {
+            let mut copy = spec.dxil.clone();
+            validator
+                .validate(&mut copy)
+                .expect("folded 8d7bf99583310094 DXIL must pass dxil.dll validation");
+        }
+    }
+
+    #[test]
+    fn translate_assuming_preserves_binding_form_under_direct_bindings_a() {
+        const CHILD: &str = "XIAOHU_TEST_COMPUTE_SPEC_DIRECT_A";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env("XIAOHU_DIRECT_BINDINGS", "a")
+                .env_remove("VICTORY_DIRECT_BINDINGS")
+                .status()
+                .expect("spawn direct-bindings=a child test");
+            assert!(status.success(), "direct-bindings=a child test failed");
+            return;
+        }
+
+        assert_eq!(
+            super::direct_bindings(),
+            super::DirectBindings::PhaseA,
+            "child test must run with XIAOHU_DIRECT_BINDINGS=a active"
+        );
+
+        // 1. Always-running synthetic compute shader: promotes table CBV (entry 0) to
+        //    root CBV `b0, space 2`, packs shifts for table UAV (entry 1), and branches
+        //    on root constant `s0` (slot 0, dword 0).
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, RootParam, StageIo, UsedResource};
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let s_mov_b32 = |sdst: u32, ssrc: u32| 0xBE80_0000 | (sdst << 16) | (0x03 << 8) | ssrc;
+        let s_load_dwordx4_off = |sdst: u32, sbase: u32, byte_off: u32| {
+            [
+                (0x3D << 26) | (0x02 << 18) | (sdst << 6) | (sbase >> 1),
+                (125 << 25) | (byte_off & 0x1F_FFFF),
+            ]
+        };
+        let s_buffer_load_dword_off = |sdst: u32, sbase: u32, byte_off: u32| {
+            [
+                (0x3D << 26) | (0x08 << 18) | (sdst << 6) | (sbase >> 1),
+                (125 << 25) | (byte_off & 0x1F_FFFF),
+            ]
+        };
+        let s_cmp_eq_u32 = |s: u32, k: u32| 0xBF00_0000 | (0x06 << 16) | ((128 + k) << 8) | s;
+        let s_cbranch_scc0 = |rel: u32| 0xBF80_0000 | (0x04 << 16) | (rel & 0xFFFF);
+        let s_branch = |rel: u32| 0xBF80_0000 | (0x02 << 16) | (rel & 0xFFFF);
+        let v_mov_b32 = |vdst: u32, ssrc: u32| 0x7E00_0000 | (vdst << 17) | (0x01 << 9) | ssrc;
+        let buffer_store_dword = |vdata: u32, srsrc: u32, byte_off: u32| {
+            [
+                (0x38 << 26) | (0x1C << 18) | (byte_off & 0xFFF),
+                (0x80 << 24) | (((srsrc >> 2) & 0x1F) << 16) | (vdata << 8),
+            ]
+        };
+
+        let mut words = vec![s_mov_b32(5, 128)];
+        words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0)); // table entry 0: CBV
+        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // table entry 1: UAV
+        // if (s0 != 0) goto else_arm (skip 3 dwords: s_buffer_load_dword (2) + s_branch (1))
+        words.push(s_cmp_eq_u32(0, 0));
+        words.push(s_cbranch_scc0(3));
+        // then arm: read CBV offset 16 into s16; jump past else arm (2 dwords)
+        words.extend_from_slice(&s_buffer_load_dword_off(16, 8, 16));
+        words.push(s_branch(2));
+        // else arm: read CBV offset 32 into s16
+        words.extend_from_slice(&s_buffer_load_dword_off(16, 8, 32));
+        // join: store s16 to UAV
+        words.push(v_mov_b32(1, 16));
+        words.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+
+        let generic = super::emit(&c, &native, &p, &st, &io, &res).expect("generic emit (Phase A)");
+        let generic_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+        let spec = super::lower::with_assumed_root_constants(&[(0, 0, 1)], || {
+            super::emit(&c, &native, &p, &st, &io, &res)
+        })
+        .expect("specialized emit (Phase A)");
+        let spec_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+        assert!(generic.packed_shifts, "Phase A generic must enable packed_shifts");
+        assert!(
+            !generic.promoted_cbvs.is_empty(),
+            "Phase A generic must promote table CBV"
+        );
+        assert_eq!(spec.packed_shifts, generic.packed_shifts);
+        assert_eq!(spec.promoted_cbvs, generic.promoted_cbvs);
+        assert_eq!(spec.promoted_srvs, generic.promoted_srvs);
+        assert_eq!(spec.root_cbvs, generic.root_cbvs);
+        assert_eq!(spec.root_srvs, generic.root_srvs);
+        assert_eq!(spec.root_uavs, generic.root_uavs);
+        assert_eq!(spec.samplers, generic.samplers);
+        assert!(spec.user_data_dwords() <= generic.user_data_dwords());
+        assert!(spec.user_data.iter().all(|u| generic.user_data.contains(u)));
+        assert!(!spec.user_data.iter().any(|u| u.root == RootType::Constants && u.slot == 0 && u.dword == 0));
+
+        let count_cond_br = |txt: &str| txt.lines().filter(|l| l.contains("CondBr(")).count();
+        assert!(
+            count_cond_br(&spec_listing) < count_cond_br(&generic_listing),
+            "Phase A specialized shader must fold away mode CondBr"
+        );
+        assert!(spec.dxil.len() < generic.dxil.len());
+
+        let validator_path = super::validator::Validator::default_path();
+        if let Ok(mut validator) = super::validator::Validator::load(validator_path.as_deref()) {
+            let mut copy = spec.dxil.clone();
+            validator
+                .validate(&mut copy)
+                .expect("Phase A specialized synthetic CS must pass dxil.dll validation");
+        }
+
+        // 2. Real corpus rank #2 lighting compute shader under XIAOHU_DIRECT_BINDINGS=a.
+        let path = std::path::Path::new(r"E:\vt\tmp\night-compute\in\8d7bf99583310094");
+        if let Ok(container) = std::fs::read(path) {
+            let gen_real = super::translate(&container).expect("Phase A generic 8d7bf99583310094");
+            let gen_real_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+            let spec_real = super::translate_assuming(&container, &[(2, 1, 1)])
+                .expect("Phase A specialized 8d7bf99583310094");
+            let spec_real_listing = super::shader::LISTING.with(|l| l.borrow().clone());
+
+            assert!(gen_real.packed_shifts, "Phase A corpus shader must pack shifts");
+            assert_eq!(spec_real.packed_shifts, gen_real.packed_shifts);
+            assert_eq!(spec_real.promoted_cbvs, gen_real.promoted_cbvs);
+            assert_eq!(spec_real.promoted_srvs, gen_real.promoted_srvs);
+            assert_eq!(spec_real.samplers, gen_real.samplers);
+            assert_eq!(spec_real.static_samplers, gen_real.static_samplers);
+            assert_eq!(spec_real.root_cbvs, gen_real.root_cbvs);
+            assert_eq!(spec_real.root_srvs, gen_real.root_srvs);
+            assert_eq!(spec_real.root_uavs, gen_real.root_uavs);
+            assert_eq!(spec_real.half_views, gen_real.half_views);
+            assert_eq!(spec_real.root_indexed_views, gen_real.root_indexed_views);
+            assert!(spec_real.user_data_dwords() <= gen_real.user_data_dwords());
+            assert!(spec_real.user_data.iter().all(|u| gen_real.user_data.contains(u)));
+            assert!(count_cond_br(&spec_real_listing) < count_cond_br(&gen_real_listing));
+            assert!(spec_real.dxil.len() < gen_real.dxil.len());
+
+            if let Ok(mut validator) = super::validator::Validator::load(validator_path.as_deref()) {
+                let mut copy = spec_real.dxil.clone();
+                validator
+                    .validate(&mut copy)
+                    .expect("Phase A folded 8d7bf99583310094 DXIL must pass dxil.dll validation");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_dxil_opt_handles_aliases_case_and_canonical_key() {
+        use super::{
+            bitcode::opt::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE},
+            dxil_opt_canonical, dxil_opt_effective_for, parse_dxil_opt,
+        };
+        assert_eq!(parse_dxil_opt(None, None), 0);
+        assert_eq!(parse_dxil_opt(Some(""), None), 0);
+        assert_eq!(parse_dxil_opt(Some("0"), None), 0);
+        assert_eq!(parse_dxil_opt(Some("off"), None), 0);
+        assert_eq!(parse_dxil_opt(Some("none"), Some("barriers")), 0);
+        assert_eq!(parse_dxil_opt(Some("  "), Some("BARRIERS")), DXIL_BARRIERS);
+        assert_eq!(parse_dxil_opt(Some("barriers"), None), DXIL_BARRIERS);
+        assert_eq!(parse_dxil_opt(Some("mul"), None), DXIL_MUL);
+        assert_eq!(parse_dxil_opt(Some("quad"), None), DXIL_QUAD);
+        assert_eq!(parse_dxil_opt(Some("wave"), None), DXIL_WAVE);
+        assert_eq!(parse_dxil_opt(Some("regs"), None), DXIL_REGS);
+        assert_eq!(
+            parse_dxil_opt(Some("regs, wave, quad, mul, barriers"), None),
+            DXIL_ALL
+        );
+        assert_eq!(parse_dxil_opt(Some("all"), None), DXIL_ALL);
+        assert_eq!(parse_dxil_opt(Some("unknown,barriers"), None), DXIL_BARRIERS);
+        assert_eq!(dxil_opt_canonical(0), None);
+        assert_eq!(dxil_opt_canonical(DXIL_BARRIERS), Some("barriers".into()));
+        assert_eq!(
+            dxil_opt_canonical(DXIL_ALL),
+            Some("barriers,mul,quad,wave,regs".into())
+        );
+        // `wave` is NVIDIA-only inside the switch; `regs` is generic across vendors.
+        assert_eq!(dxil_opt_effective_for(DXIL_WAVE, false), 0);
+        assert_eq!(dxil_opt_effective_for(DXIL_WAVE, true), DXIL_WAVE);
+        assert_eq!(dxil_opt_effective_for(DXIL_REGS, false), DXIL_REGS);
+        assert_eq!(
+            dxil_opt_effective_for(DXIL_ALL, false),
+            DXIL_ALL & !DXIL_WAVE
+        );
+        assert_eq!(dxil_opt_effective_for(DXIL_ALL, true), DXIL_ALL);
+    }
+}
+
+/// `XIAOHU_LOOP_REPORT`'s words, in a build with the `diagnostics` feature
+/// (without it the report is always off): `cargo test -p xiaohu-shader
+/// --features diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod loop_report_word_tests {
+    const EXPECT: &str = "TEST_LOOP_REPORT_EXPECT";
+
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "emit::loop_report_word_tests::loop_report_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("XIAOHU_LOOP_REPORT", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    #[test]
+    fn loop_report_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::loop_report()),
+            Ok("off") => assert!(!super::loop_report()),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", " 0 ", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
     }
 }

@@ -232,6 +232,22 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Spare-arena idle timeout under `XIAOHU_VRAM_WATERMARKS` `low_reserve` (1 s).
+const LOW_RESERVE_IDLE_MS: u64 = 1_000;
+
+/// Effective spare-arena idle timeout (ms) given the two lock-free VRAM
+/// watermarks: `0` under `trim_pressure` (release reusable spares immediately),
+/// `1000 ms` under `low_reserve`, and the original `5000 ms` otherwise.
+#[inline]
+const fn effective_idle_ms(trim_pressure: bool, low_reserve: bool) -> u64 {
+    if trim_pressure {
+        0
+    } else if low_reserve {
+        LOW_RESERVE_IDLE_MS
+    } else {
+        IDLE_MS
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -279,8 +295,19 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        if !self.reusable(finished) {
+            return false;
+        }
+        if idle_ms == 0 {
+            return true;
+        }
+        now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -569,11 +596,20 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let trim_pressure = crate::cardmem::trim_pressure();
+        let low_reserve = crate::cardmem::low_reserve();
+        let idle_ms = effective_idle_ms(trim_pressure, low_reserve);
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms)) {
                 released.push(slot.take().unwrap().buffer);
             }
+        }
+        if (trim_pressure || low_reserve) && !released.is_empty() {
+            crate::cardmem::note_watermark_saved(
+                crate::cardmem::WatermarkConsumer::Staging,
+                (released.len() as u64).saturating_mul(ARENA),
+            );
         }
         released
     }
@@ -680,5 +716,28 @@ mod tests {
         let mut active = mu.lock().unwrap();
         assert_eq!(table.reap_and_find_overlap(&mut active, 0x1000, 0x2000), None);
         assert_eq!(*active, 0);
+    }
+
+    #[test]
+    fn watermarks_tighten_spare_arena_idle_timeout_without_touching_in_flight() {
+        assert_eq!(effective_idle_ms(false, false), IDLE_MS);
+        assert_eq!(effective_idle_ms(false, true), LOW_RESERVE_IDLE_MS);
+        assert_eq!(effective_idle_ms(true, false), 0);
+        assert_eq!(effective_idle_ms(true, true), 0);
+
+        // Under trim_pressure (idle_ms = 0), a busy or in-flight arena still never expires.
+        let mut busy = Usage { waiting: 1, sent_in: 10, idle_since: None };
+        assert!(!busy.expired_after(10, 0, 0));
+        busy.waiting = 0;
+        busy.sent_in = 12;
+        assert!(!busy.expired_after(11, 0, 0));
+        // Once submission 12 lands, it expires immediately under trim_pressure.
+        assert!(busy.expired_after(12, 0, 0));
+
+        // Under low_reserve (1000 ms), it waits 1 s instead of 5 s.
+        let mut low = Usage { waiting: 0, sent_in: 12, idle_since: None };
+        assert!(!low.expired_after(12, 100, LOW_RESERVE_IDLE_MS));
+        assert!(!low.expired_after(12, 100 + LOW_RESERVE_IDLE_MS - 1, LOW_RESERVE_IDLE_MS));
+        assert!(low.expired_after(12, 100 + LOW_RESERVE_IDLE_MS, LOW_RESERVE_IDLE_MS));
     }
 }

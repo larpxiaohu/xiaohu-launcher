@@ -113,6 +113,18 @@ pub(super) fn decide(asked: &str) -> Decision {
     }
 }
 
+fn parse_thin_flag(primary: Option<&str>, alias: Option<&str>) -> bool {
+    primary
+        .or(alias)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn thin_flag(primary: &str, alias: &str) -> bool {
+    let p = std::env::var(primary).ok();
+    let a = std::env::var(alias).ok();
+    parse_thin_flag(p.as_deref(), a.as_deref())
+}
+
 /// Whether the title's lists are translated by threads of ours: see
 /// [`decide`] (`XIAOHU_THIN_LISTS=1`, also `VICTORY_THIN_LISTS`, turns it on).
 /// Decided and said once, with the reason, when the first list is made
@@ -138,12 +150,8 @@ pub(crate) fn on() -> bool {
             tracing::warn!("perf: XIAOHU_THIN_LISTS asked for before the host device was made: off for this run");
             return false;
         }
-        let enabled = |name: &str| {
-            let value = std::env::var(format!("XIAOHU_{name}")).or_else(|_| std::env::var(format!("VICTORY_{name}")));
-            value.is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-        };
-        let bind = enabled("THIN_BIND");
-        let load = enabled("THIN_LOAD");
+        let bind = thin_flag("XIAOHU_THIN_BIND", "VICTORY_THIN_BIND");
+        let load = thin_flag("XIAOHU_THIN_LOAD", "VICTORY_THIN_LOAD");
         static ORDER: OnceLock<bool> = OnceLock::new();
         let order_var = if std::env::var("XIAOHU_THIN_SUBMIT_ORDER").is_err()
             && std::env::var_os("VICTORY_THIN_SUBMIT_ORDER").is_some()
@@ -160,7 +168,7 @@ pub(crate) fn on() -> bool {
             return false;
         };
         SUBMIT_ORDER.store(submit_order, Ordering::Relaxed);
-        let self_translate = enabled("THIN_SELF");
+        let self_translate = thin_flag("XIAOHU_THIN_SELF", "VICTORY_THIN_SELF");
         THREADS_N.store(threads.get(), Ordering::Relaxed);
         SELF_ON.store(self_translate, Ordering::Relaxed);
         crate::frame::enable_override();
@@ -274,9 +282,55 @@ impl Drop for Block {
 
 static POOL: Mutex<Vec<Box<Block>>> = Mutex::new(Vec::new());
 
-fn take_block(words: usize) -> *mut Block {
+/// Per-queue-type (`[direct, compute]`) stream-block pools used when
+/// `XIAOHU_THIN_POOL_SPLIT=1` so direct and compute thin-list threads never
+/// contend on one `POOL` mutex. Each bucket caps at `POOL_MOST / 2` blocks
+/// (preserving the same 256-block / 8 MiB total ceiling).
+#[repr(align(64))]
+struct BlockBucket(Mutex<Vec<Box<Block>>>);
+
+struct SplitBlockPools {
+    buckets: [BlockBucket; 2],
+    cap_per_bucket: usize,
+}
+
+impl SplitBlockPools {
+    const fn new(cap_per_bucket: usize) -> Self {
+        Self {
+            buckets: [BlockBucket(Mutex::new(Vec::new())), BlockBucket(Mutex::new(Vec::new()))],
+            cap_per_bucket,
+        }
+    }
+
+    fn pop(&self, compute: bool) -> Option<Box<Block>> {
+        held(&self.buckets[usize::from(compute)].0).pop()
+    }
+
+    fn push_all(&self, compute: bool, keep: Vec<Box<Block>>) {
+        let mut pool = held(&self.buckets[usize::from(compute)].0);
+        let room = self.cap_per_bucket.saturating_sub(pool.len());
+        pool.extend(keep.into_iter().take(room));
+    }
+}
+
+static POOL_SPLIT: SplitBlockPools = SplitBlockPools::new(POOL_MOST / 2);
+
+/// Whether title list `this` is a compute-queue list (`D3D12_COMMAND_LIST_TYPE_COMPUTE == 2`).
+fn is_compute_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists; its kind is set when it is made.
+    unsafe { (*this.cast::<List>()).kind == 2 }
+}
+
+fn take_block(words: usize, compute: bool) -> *mut Block {
     let block = if words <= BLOCK_WORDS {
-        held(&POOL).pop().unwrap_or_else(|| Block::new(BLOCK_WORDS))
+        if crate::perf_flags::thin_pool_split() {
+            POOL_SPLIT.pop(compute).unwrap_or_else(|| Block::new(BLOCK_WORDS))
+        } else {
+            held(&POOL).pop().unwrap_or_else(|| Block::new(BLOCK_WORDS))
+        }
     } else {
         Block::new(words)
     };
@@ -285,7 +339,7 @@ fn take_block(words: usize) -> *mut Block {
 }
 
 /// Frees a chain of blocks from `first` on (standard ones kept for reuse).
-fn give_back(mut first: *mut Block) {
+fn give_back(mut first: *mut Block, compute: bool) {
     let mut keep = Vec::new();
     while !first.is_null() {
         // SAFETY: made by `take_block`; nobody reads the chain any more.
@@ -296,9 +350,13 @@ fn give_back(mut first: *mut Block) {
         }
     }
     if !keep.is_empty() {
-        let mut pool = held(&POOL);
-        let room = POOL_MOST.saturating_sub(pool.len());
-        pool.extend(keep.into_iter().take(room));
+        if crate::perf_flags::thin_pool_split() {
+            POOL_SPLIT.push_all(compute, keep);
+        } else {
+            let mut pool = held(&POOL);
+            let room = POOL_MOST.saturating_sub(pool.len());
+            pool.extend(keep.into_iter().take(room));
+        }
     }
 }
 
@@ -330,6 +388,9 @@ struct Reader {
 /// translated, and who translates it.
 pub(super) struct Rec {
     list: usize,
+    /// Queue kind (`true`: compute list, `false`: direct list) for returning
+    /// stream blocks to the matching split pool bucket.
+    compute: bool,
     /// The list's front, for a writer that waits on itself
     /// ([`before_view_write`]); valid while the recording is registered.
     front: *mut Front,
@@ -361,7 +422,7 @@ unsafe impl Sync for Rec {}
 
 impl Drop for Rec {
     fn drop(&mut self) {
-        give_back(self.first);
+        give_back(self.first, self.compute);
         release_refs(std::mem::take(self.refs.get_mut().unwrap_or_else(|e| e.into_inner())));
     }
 }
@@ -389,6 +450,8 @@ pub(super) struct Front {
     last_table: (u64, u128),
     /// A recording is open (reset and not closed).
     open: bool,
+    /// Queue kind of the current recording (`true`: compute, `false`: direct).
+    compute: bool,
     /// The thread that wrote the last call ([`me`]): a list may be reset on
     /// one thread and recorded on another.
     writer: usize,
@@ -410,6 +473,7 @@ impl Front {
             tables: 0,
             last_table: (0, 0),
             open: false,
+            compute: false,
             writer: 0,
         })
     }
@@ -438,7 +502,7 @@ impl Front {
             // SAFETY: the word at `pos` is free (one is always kept).
             unsafe { block.words.add(self.pos).write(u64::from(NEXT)) };
             self.written += 1;
-            let fresh = take_block(n + 1);
+            let fresh = take_block(n + 1, self.compute);
             block.next.store(fresh, Ordering::Release);
             self.block = fresh;
             self.pos = 0;
@@ -519,11 +583,13 @@ impl Front {
 
     /// Starts a recording (the list was reset at once).
     pub(super) fn begin(&mut self, list: This) {
-        let first = take_block(BLOCK_WORDS);
+        let compute = is_compute_list(list);
+        let first = take_block(BLOCK_WORDS, compute);
         let frame = crate::frame::global_plus_one();
         let scope = crate::cardzones::recording_scope();
         let rec = Arc::new(Rec {
             list: list as usize,
+            compute,
             front: std::ptr::from_mut(self),
             first,
             published: AtomicU64::new(0),
@@ -552,6 +618,7 @@ impl Front {
         self.tables = 0;
         self.last_table = (0, 0);
         self.open = true;
+        self.compute = compute;
         self.writer = me();
     }
 

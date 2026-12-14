@@ -877,6 +877,9 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// The last present was tagged with a colour without the layer's panels.
     hudless_tagged: bool,
+    /// Consecutive presents with no overlay HUD-less texture tagged (for
+    /// retiring idle `OVERLAY_HUDLESS` textures under `XIAOHU_FG_COMPACT`).
+    overlay_idle_presents: u32,
     /// Focus-regain / stuck-FG two-frame re-arm and out-of-VRAM warning state
     /// (`XIAOHU_SL_AUTO_REARM`).
     rearm: RearmState,
@@ -924,11 +927,99 @@ fn overlay_hudless_on(value: Option<&str>) -> bool {
 struct OverlayHudless {
     size: [u32; 2],
     format: i32,
+    bytes_each: u64,
     textures: Vec<ID3D12Resource>,
     next: usize,
 }
 
 static OVERLAY_HUDLESS: Mutex<Option<OverlayHudless>> = Mutex::new(None);
+/// Last `(width, height, format)` for which sharing `sl_title` avoided
+/// allocating `OVERLAY_HUDLESS` (so avoided bytes are reported once per shape).
+static SHARED_HUDLESS_LOGGED: Mutex<Option<([u32; 2], i32)>> = Mutex::new(None);
+
+/// Pure decision: skip allocating/copying `OVERLAY_HUDLESS` and share the title
+/// HUD-less render target directly when `XIAOHU_FG_COMPACT` is on and the title
+/// HUD-less capture already covers the back buffer.
+#[inline]
+pub(crate) const fn should_skip_overlay_hudless_copy(
+    fg_compact: bool,
+    title_hudless_fits: bool,
+) -> bool {
+    fg_compact && title_hudless_fits
+}
+
+/// Pure threshold of consecutive overlay-free presents before retiring idle
+/// `OVERLAY_HUDLESS` textures under `XIAOHU_FG_COMPACT`: always at least
+/// `swapchain_buffers + 4` so every in-flight Streamline present has landed,
+/// and 60 presents (~1 s) when calm to avoid reallocating on brief menu toggles.
+#[inline]
+const fn overlay_idle_trim_threshold(swapchain_buffers: u32, under_pressure: bool) -> u32 {
+    let safe_min = swapchain_buffers.saturating_add(4);
+    if under_pressure {
+        safe_min
+    } else if safe_min > 60 {
+        safe_min
+    } else {
+        60
+    }
+}
+
+/// Returns `true` when `title_hudless` (`crate::hudless`) already matches
+/// `back_size` and fills the back buffer, so Streamline will tag it as the
+/// HUD-less colour and no separate `OVERLAY_HUDLESS` copy is needed.
+pub(crate) fn title_hudless_covers_overlay(
+    title_hudless: Option<&ID3D12Resource>,
+    back_size: [u32; 2],
+) -> bool {
+    title_hudless.is_some_and(|t| {
+        // SAFETY: a live texture of ours.
+        let desc = unsafe { t.GetDesc() };
+        let picture = picture_in(crate::planes::aspect_viewport(back_size), back_size);
+        title_hudless_fits([desc.Width as u32, desc.Height], back_size, picture)
+    })
+}
+
+/// Records the `OVERLAY_HUDLESS` ring bytes avoided once per `(size, format)`
+/// when `XIAOHU_FG_COMPACT` shares `sl_title` across both HUD-less paths.
+pub(crate) fn note_shared_hudless_avoided(back: &ID3D12Resource) {
+    if !crate::perf_flags::fg_compact() {
+        return;
+    }
+    // SAFETY: a live backbuffer texture.
+    let mut desc = unsafe { back.GetDesc() };
+    let key = ([desc.Width as u32, desc.Height], desc.Format.0);
+    let mut logged = SHARED_HUDLESS_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if *logged == Some(key) {
+        return;
+    }
+    *logged = Some(key);
+    drop(logged);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.Alignment = 0;
+    let count = u64::from(buffers()).saturating_add(2);
+    let avoided = crate::dlssfg::texture_alloc_bytes(&desc).saturating_mul(count);
+    if avoided > 0 {
+        crate::dlssfg::note_fg_compact_saved("shared_hudless_rt", avoided);
+    }
+}
+
+/// Retires the idle `OVERLAY_HUDLESS` ring outside its lock once enough
+/// overlay-free presents have passed for every Streamline tag to have landed.
+fn trim_overlay_hudless_idle() {
+    let taken = {
+        let Ok(mut ring) = OVERLAY_HUDLESS.try_lock() else {
+            return;
+        };
+        ring.take()
+    };
+    if let Some(old) = taken {
+        let bytes = old.bytes_each.saturating_mul(old.textures.len() as u64);
+        crate::host::retire(old.textures);
+        if bytes > 0 {
+            crate::dlssfg::note_fg_compact_saved("overlay_hudless_idle", bytes);
+        }
+    }
+}
 
 /// Records into `list` a copy of `back`, the back buffer of Streamline's swap
 /// chain in `COPY_SOURCE` with the frame's picture and planes but none of the
@@ -942,26 +1033,38 @@ pub(crate) fn copy_overlay_hudless(list: &ID3D12GraphicsCommandList, back: &ID3D
     // SAFETY: a live texture.
     let desc = unsafe { back.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
-    let mut ring = OVERLAY_HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
-    if ring.as_ref().is_none_or(|r| r.size != size || r.format != desc.Format.0) {
-        *ring = None;
-        let mut ours = desc;
-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-        ours.Alignment = 0;
-        let count = buffers() as usize + 2;
-        let made = (0..count)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
-            .collect::<Option<Vec<_>>>();
-        let Some(textures) = made else {
-            once!(warn, ?size, format = desc.Format.0, "Streamline: no texture for the colour without the layer's panels; they stay in the generated frames");
-            return None;
-        };
-        once!(info, ?size, format = desc.Format.0, count, "Streamline: the colour without the layer's panels is tagged as HUD-less while a panel shows");
-        *ring = Some(OverlayHudless { size, format: desc.Format.0, textures, next: 0 });
+    let mut retired_prev: Option<Vec<ID3D12Resource>> = None;
+    let copy = {
+        let mut ring = OVERLAY_HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.as_ref().is_none_or(|r| r.size != size || r.format != desc.Format.0) {
+            retired_prev = ring.take().map(|old| old.textures);
+            let mut ours = desc;
+            ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+            ours.Alignment = 0;
+            let bytes_each = crate::dlssfg::texture_alloc_bytes(&ours);
+            let count = buffers() as usize + 2;
+            let made = (0..count)
+                .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                .collect::<Option<Vec<_>>>();
+            let Some(textures) = made else {
+                drop(ring);
+                if let Some(old) = retired_prev {
+                    crate::host::retire(old);
+                }
+                once!(warn, ?size, format = desc.Format.0, "Streamline: no texture for the colour without the layer's panels; they stay in the generated frames");
+                return None;
+            };
+            once!(info, ?size, format = desc.Format.0, count, "Streamline: the colour without the layer's panels is tagged as HUD-less while a panel shows");
+            *ring = Some(OverlayHudless { size, format: desc.Format.0, bytes_each, textures, next: 0 });
+        }
+        let r = ring.as_mut()?;
+        let copy = r.textures[r.next].clone();
+        r.next = (r.next + 1) % r.textures.len();
+        copy
+    };
+    if let Some(old) = retired_prev {
+        crate::host::retire(old);
     }
-    let r = ring.as_mut()?;
-    let copy = r.textures[r.next].clone();
-    r.next = (r.next + 1) % r.textures.len();
     // SAFETY: an open list; `back` is in COPY_SOURCE, ours rests in
     // NON_PIXEL_SHADER_RESOURCE (the state it is tagged with); same size and
     // format.
@@ -1407,6 +1510,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
     }
     state.hudless_tagged = tagged && (hudless.is_some() || title.is_some());
+    if hudless.is_some() {
+        state.overlay_idle_presents = 0;
+    } else if crate::perf_flags::fg_compact() {
+        state.overlay_idle_presents = state.overlay_idle_presents.saturating_add(1);
+        let threshold =
+            overlay_idle_trim_threshold(buffers(), crate::cardmem::trim_pressure_raw());
+        if state.overlay_idle_presents >= threshold {
+            trim_overlay_hudless_idle();
+        }
+    }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
@@ -1508,6 +1621,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         if !on {
             FG_PER.store(1, Relaxed);
             QUIET.store(0, Relaxed);
+            crate::dlssfg::on_streamline_fg_off();
         }
         return;
     }
@@ -1958,6 +2072,23 @@ mod tests {
         assert!(!title_hudless_fits([2560, 1440], [2560, 1440], pillar));
         // Its tag names the state the capture rests in (COPY_DEST).
         assert_eq!(TITLE_HUDLESS_STATE, 0x400);
+    }
+
+    #[test]
+    fn fg_compact_shares_title_hudless_and_bounds_overlay_idle_retirement() {
+        // Off: never skips overlay copy.
+        assert!(!should_skip_overlay_hudless_copy(false, true));
+        assert!(!should_skip_overlay_hudless_copy(false, false));
+        // On: skips duplicate overlay copy iff title HUD-less fits the back buffer.
+        assert!(should_skip_overlay_hudless_copy(true, true));
+        assert!(!should_skip_overlay_hudless_copy(true, false));
+
+        // Idle retirement always waits past swapchain_buffers + 4 (in-flight Streamline tags),
+        // and uses 60 presents when calm to avoid reallocating on quick menu toggles.
+        assert_eq!(overlay_idle_trim_threshold(3, true), 7);
+        assert_eq!(overlay_idle_trim_threshold(4, true), 8);
+        assert_eq!(overlay_idle_trim_threshold(3, false), 60);
+        assert_eq!(overlay_idle_trim_threshold(4, false), 60);
     }
 
     #[test]

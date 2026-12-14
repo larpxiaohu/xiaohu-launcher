@@ -300,10 +300,12 @@ struct MemoryStatusEx {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetPhysicallyInstalledSystemMemory(total_memory_in_kilobytes: *mut u64) -> i32;
 }
 
-/// Queries `(total_phys_bytes, avail_phys_bytes)` via `GlobalMemoryStatusEx`.
-fn query_host_memory() -> Option<(u64, u64)> {
+/// Queries `(total_phys_bytes, avail_phys_bytes, avail_page_file_bytes)` via
+/// `GlobalMemoryStatusEx`.
+fn query_host_memory_full() -> Option<(u64, u64, u64)> {
     let mut ms = MemoryStatusEx {
         dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
         dw_memory_load: 0,
@@ -317,10 +319,15 @@ fn query_host_memory() -> Option<(u64, u64)> {
     };
     // SAFETY: properly sized `MEMORYSTATUSEX` struct.
     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-        Some((ms.ull_total_phys, ms.ull_avail_phys))
+        Some((ms.ull_total_phys, ms.ull_avail_phys, ms.ull_avail_page_file))
     } else {
         None
     }
+}
+
+/// Queries `(total_phys_bytes, avail_phys_bytes)` via `GlobalMemoryStatusEx`.
+fn query_host_memory() -> Option<(u64, u64)> {
+    query_host_memory_full().map(|(total, avail, _)| (total, avail))
 }
 
 /// Total host physical RAM in bytes (0 if unavailable).
@@ -329,31 +336,61 @@ fn total_phys_bytes() -> u64 {
     *TOTAL.get_or_init(|| query_host_memory().map_or(0, |(t, _)| t))
 }
 
+/// Total installed physical RAM in bytes (0 if unavailable). Uses
+/// `GetPhysicallyInstalledSystemMemory` so BIOS/iGPU hardware-reserved memory
+/// does not push a 16 GiB or 24 GiB PC below its installed-RAM tier, falling
+/// back to `GlobalMemoryStatusEx` rounded up to whole GiB.
+fn installed_ram_bytes() -> u64 {
+    static INSTALLED: OnceLock<u64> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let mut kib: u64 = 0;
+        // SAFETY: `kib` is a valid aligned `u64` out-pointer for Win32.
+        if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 && kib > 0 {
+            return kib.saturating_mul(1024);
+        }
+        let total = total_phys_bytes();
+        if total == 0 {
+            0
+        } else {
+            total.div_ceil(1 << 30).saturating_mul(1 << 30)
+        }
+    })
+}
+
 /// True on systems with less than 20 GiB total physical RAM (e.g., 16 GB PCs).
 fn is_low_ram_host() -> bool {
     let total = total_phys_bytes();
     total > 0 && total < (20 << 30)
 }
 
+/// Cached `(avail_phys_bytes, avail_page_file_bytes)` refreshed at most every
+/// 250 ms so hot paths never spam `GlobalMemoryStatusEx`.
+fn cached_avail_memory() -> (u64, u64) {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static CACHED_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    let cached_phys = CACHED_PHYS.load(Ordering::Relaxed);
+    let cached_commit = CACHED_COMMIT.load(Ordering::Relaxed);
+    if cached_phys != u64::MAX && now.saturating_sub(last) < 250 {
+        return (cached_phys, cached_commit);
+    }
+    if let Some((_, avail_phys, avail_commit)) = query_host_memory_full() {
+        CACHED_PHYS.store(avail_phys, Ordering::Relaxed);
+        CACHED_COMMIT.store(avail_commit, Ordering::Relaxed);
+        LAST_MS.store(now, Ordering::Relaxed);
+        (avail_phys, avail_commit)
+    } else {
+        (cached_phys, cached_commit)
+    }
+}
+
 /// Cached available physical RAM (refreshed at most every 250 ms) so hot paths
 /// never spam `GlobalMemoryStatusEx`.
 fn avail_phys_bytes() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    static CACHED: AtomicU64 = AtomicU64::new(u64::MAX);
-    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let last = LAST_MS.load(Ordering::Relaxed);
-    let cached = CACHED.load(Ordering::Relaxed);
-    if cached != u64::MAX && now.saturating_sub(last) < 250 {
-        return cached;
-    }
-    if let Some((_, avail)) = query_host_memory() {
-        CACHED.store(avail, Ordering::Relaxed);
-        LAST_MS.store(now, Ordering::Relaxed);
-        avail
-    } else {
-        cached
-    }
+    cached_avail_memory().0
 }
 
 /// The staging size override in MiB, clamped to the documented 16..512
@@ -368,8 +405,8 @@ fn staging_mb(value: Option<&str>) -> Option<u64> {
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let value = std::env::var("VICTORY_DSTORAGE_STAGING_MB")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_STAGING_MB"))
+        let value = std::env::var("XIAOHU_DSTORAGE_STAGING_MB")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_STAGING_MB"))
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
             .ok();
         staging_mb(value.as_deref()).map(|mb| mb << 20)
@@ -383,8 +420,8 @@ fn staging_override() -> Option<u64> {
 fn staging_cap() -> Option<u64> {
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let explicit = std::env::var("VICTORY_DSTORAGE_STAGING_CAP_MB")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_STAGING_CAP_MB"))
+        let explicit = std::env::var("XIAOHU_DSTORAGE_STAGING_CAP_MB")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_STAGING_CAP_MB"))
             .ok();
         match explicit.as_deref().map(str::trim) {
             Some("0") => None,
@@ -426,37 +463,181 @@ fn effective_staging_limit(configured: u64) -> u64 {
     limit
 }
 
+/// Parses `XIAOHU_DSTORAGE_STAGING_WARM` / `VICTORY_DSTORAGE_STAGING_WARM`.
+/// Default is off (`Ok(false)`); returns `Err(raw)` for unrecognized values.
+fn parse_staging_warm(raw: Option<&str>) -> Result<bool, &str> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        Ok(false)
+    } else if v.eq_ignore_ascii_case("1")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        Ok(true)
+    } else {
+        Err(v)
+    }
+}
+
+/// Hard cap in bytes for warm DirectStorage scratch buffers retained across
+/// idle periods, chosen from installed physical RAM:
+/// - `< 16 GiB` (or unknown `0`): `0` (nothing extra under 16 GiB installed)
+/// - `16 GiB .. < 24 GiB`: `64 MiB`
+/// - `>= 24 GiB`: `128 MiB`
+fn warm_cap_bytes_for_ram(installed_ram_bytes: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    if installed_ram_bytes < 16 * GIB {
+        0
+    } else if installed_ram_bytes < 24 * GIB {
+        64 << 20
+    } else {
+        128 << 20
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WARM_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WARM_CAP_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Resolves `XIAOHU_DSTORAGE_STAGING_WARM` (alias `VICTORY_DSTORAGE_STAGING_WARM`,
+/// default OFF) once at startup and logs its state once.
+pub fn init_staging_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_DSTORAGE_STAGING_WARM")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_STAGING_WARM"))
+            .ok();
+        let on = match parse_staging_warm(raw.as_deref()) {
+            Ok(v) => v,
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "dstorage: unrecognized XIAOHU_DSTORAGE_STAGING_WARM value; using default off"
+                );
+                false
+            }
+        };
+        let ram = installed_ram_bytes();
+        let cap_mb = if on { warm_cap_bytes_for_ram(ram) >> 20 } else { 0 };
+        tracing::info!(
+            on,
+            ram_gib = ram >> 30,
+            warm_cap_mb = cap_mb,
+            "dstorage: warm staging scratch pool (XIAOHU_DSTORAGE_STAGING_WARM)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn staging_warm_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WARM_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    init_staging_warm()
+}
+
+/// Releases any warm DirectStorage scratch buffers if memory pressure is active.
+pub fn release_warm_on_pressure() {
+    buffer_pool::release_under_pressure();
+}
+
 /// Reusable scratch buffer pool (`VICTORY_DSTORAGE_BUFFER_BUDGET` / `XIAOHU_DSTORAGE_BUFFER_BUDGET`
 /// in MiB; default 48 MiB on `<20 GB` RAM hosts, 64 MiB otherwise; `0` disables pooling).
 /// Eliminates per-read VirtualAlloc/page-fault churn while strictly bounding spare RAM
 /// under memory pressure and draining idle spares back to the OS after 30 s.
+///
+/// With `XIAOHU_DSTORAGE_STAGING_WARM=1` (alias `VICTORY_DSTORAGE_STAGING_WARM=1`,
+/// default OFF), idle drains retain a bounded set of already-touched (committed and
+/// faulted-in) scratch buffers across idle periods up to a RAM-tiered hard cap
+/// (`0 MiB` under `16 GiB`, `64 MiB` from `16 GiB`, `128 MiB` from `24 GiB`),
+/// releasing the entire warm set immediately under physical-RAM, OS-commit, or
+/// pager streaming memory pressure.
 mod buffer_pool {
     use super::*;
 
-    const ONE_MIB: usize = 1 << 20;
-    const SPARE_MAX: usize = 16 << 20;
-    const IDLE_DRAIN: Duration = Duration::from_secs(30);
+    pub(super) const ONE_MIB: usize = 1 << 20;
+    pub(super) const SPARE_MAX: usize = 16 << 20;
+    pub(super) const IDLE_DRAIN: Duration = Duration::from_secs(30);
+
+    /// Warm scratch size classes (ascending). Every request in `1..=SPARE_MAX`
+    /// rounds up to one of these six classes, and `max_fit = (2 * needed).max(1 MiB)`
+    /// matches every request size to its class without cross-bucket fragmentation.
+    pub(super) const WARM_SIZES: [usize; 6] = [
+        256 << 10, // 256 KiB
+        1 << 20,   // 1 MiB
+        2 << 20,   // 2 MiB
+        4 << 20,   // 4 MiB
+        8 << 20,   // 8 MiB
+        16 << 20,  // 16 MiB
+    ];
+
+    /// Per-class warm quotas for the 64 MiB tier (`16 GiB <= installed RAM < 24 GiB`):
+    /// 16x256 KiB (4 MiB) + 12x1 MiB (12 MiB) + 6x2 MiB (12 MiB) + 5x4 MiB (20 MiB)
+    /// + 2x8 MiB (16 MiB) + 0x16 MiB = 41 buffers, 64 MiB max idle held.
+    pub(super) const WARM_QUOTA_64: [usize; 6] = [16, 12, 6, 5, 2, 0];
+
+    /// Per-class warm quotas for the 128 MiB tier (`installed RAM >= 24 GiB`):
+    /// 32x256 KiB (8 MiB) + 24x1 MiB (24 MiB) + 12x2 MiB (24 MiB) + 10x4 MiB (40 MiB)
+    /// + 2x8 MiB (16 MiB) + 1x16 MiB (16 MiB) = 81 buffers, 128 MiB max idle held.
+    pub(super) const WARM_QUOTA_128: [usize; 6] = [32, 24, 12, 10, 2, 1];
+
+    /// Memory-pressure floors for warm retention: `< 2 GiB` available physical RAM
+    /// (matching `pressure_limits()` and the 16 GB RAM guard) or `< 2 GiB` available
+    /// OS commit headroom (matching `cardmem::COMMIT_TIGHT_BYTES`), or any active
+    /// pager/cardmem streaming pressure (`xiaohu_gpu::cardmem::pressure_level() > 0`).
+    pub(super) const WARM_MIN_AVAIL_PHYS: u64 = 2 << 30;
+    pub(super) const WARM_MIN_AVAIL_COMMIT: u64 = 2 << 30;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BufferBudget {
+        Explicit(usize),
+        Default(usize),
+    }
+
+    impl BufferBudget {
+        #[inline]
+        const fn bytes(self) -> usize {
+            match self {
+                Self::Explicit(b) | Self::Default(b) => b,
+            }
+        }
+    }
+
+    fn configured_budget_kind() -> BufferBudget {
+        static BUDGET: OnceLock<BufferBudget> = OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            let env = std::env::var("XIAOHU_DSTORAGE_BUFFER_BUDGET")
+                .or_else(|_| std::env::var("VICTORY_DSTORAGE_BUFFER_BUDGET"))
+                .ok();
+            match env.as_deref().and_then(|s| s.trim().parse::<usize>().ok()) {
+                Some(0) => BufferBudget::Explicit(0),
+                Some(v) => {
+                    let mb = v.clamp(8, 256);
+                    tracing::debug!(budget_mb = mb, "dstorage: scratch buffer pool budget");
+                    BufferBudget::Explicit(mb << 20)
+                }
+                None => {
+                    let mb = if is_low_ram_host() { 48 } else { 64 };
+                    tracing::debug!(budget_mb = mb, "dstorage: scratch buffer pool budget");
+                    BufferBudget::Default(mb << 20)
+                }
+            }
+        })
+    }
 
     fn configured_budget() -> usize {
-        static BUDGET: OnceLock<usize> = OnceLock::new();
-        *BUDGET.get_or_init(|| {
-            let env = std::env::var("VICTORY_DSTORAGE_BUFFER_BUDGET")
-                .or_else(|_| std::env::var("XIAOHU_DSTORAGE_BUFFER_BUDGET"))
-                .ok();
-            let mb = match env.as_deref().and_then(|s| s.trim().parse::<usize>().ok()) {
-                Some(0) => return 0,
-                Some(v) => v.clamp(8, 256),
-                None => {
-                    if is_low_ram_host() {
-                        48
-                    } else {
-                        64
-                    }
-                }
-            };
-            tracing::debug!(budget_mb = mb, "dstorage: scratch buffer pool budget");
-            mb << 20
-        })
+        configured_budget_kind().bytes()
     }
 
     fn pressure_limits() -> (usize, usize) {
@@ -474,10 +655,59 @@ mod buffer_pool {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct PressureSample {
+        pub(super) avail_phys: u64,
+        pub(super) avail_commit: u64,
+        pub(super) pager_pressure_level: u32,
+    }
+
     #[inline]
-    fn round_cap(needed: usize) -> usize {
+    pub(super) fn current_pressure_sample() -> PressureSample {
+        let (avail_phys, avail_commit) = cached_avail_memory();
+        PressureSample {
+            avail_phys,
+            avail_commit,
+            pager_pressure_level: xiaohu_gpu::cardmem::pressure_level(),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_memory_pressure(sample: PressureSample) -> bool {
+        sample.avail_phys < WARM_MIN_AVAIL_PHYS
+            || sample.avail_commit < WARM_MIN_AVAIL_COMMIT
+            || sample.pager_pressure_level > 0
+    }
+
+    #[inline]
+    pub(super) const fn warm_quotas_for_cap(warm_cap: usize) -> [usize; 6] {
+        if warm_cap == 0 {
+            [0; 6]
+        } else if warm_cap < (128 << 20) {
+            WARM_QUOTA_64
+        } else {
+            WARM_QUOTA_128
+        }
+    }
+
+    #[inline]
+    pub(super) fn warm_class_index(cap: usize) -> Option<usize> {
+        if cap == 0 || cap > SPARE_MAX {
+            return None;
+        }
+        WARM_SIZES.iter().position(|&size| cap <= size)
+    }
+
+    #[inline]
+    pub(super) fn round_cap_for(needed: usize, warm_active: bool) -> usize {
         if needed == 0 {
             0
+        } else if warm_active {
+            WARM_SIZES
+                .iter()
+                .copied()
+                .find(|&size| size >= needed)
+                .unwrap_or_else(|| needed.next_multiple_of(ONE_MIB))
         } else if needed >= ONE_MIB {
             needed.next_multiple_of(ONE_MIB)
         } else {
@@ -485,14 +715,148 @@ mod buffer_pool {
         }
     }
 
-    struct Pool {
-        spares: Vec<Vec<u8>>,
-        bytes: usize,
-        last_used: Option<Instant>,
+    fn effective_warm_cap() -> usize {
+        if !staging_warm_enabled() {
+            return 0;
+        }
+        let ram_cap = {
+            #[cfg(test)]
+            {
+                TEST_WARM_CAP_OVERRIDE
+                    .with(std::cell::Cell::get)
+                    .unwrap_or_else(|| warm_cap_bytes_for_ram(installed_ram_bytes()))
+            }
+            #[cfg(not(test))]
+            {
+                warm_cap_bytes_for_ram(installed_ram_bytes())
+            }
+        };
+        if ram_cap == 0 {
+            return 0;
+        }
+        let mut cap = match configured_budget_kind() {
+            BufferBudget::Explicit(0) => return 0,
+            BufferBudget::Explicit(b) => ram_cap.min(b),
+            BufferBudget::Default(_) => ram_cap,
+        };
+        if let Some(sc) = staging_cap() {
+            cap = cap.min(sc as usize);
+        }
+        cap
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct WarmConfig {
+        pub(super) enabled: bool,
+        pub(super) warm_cap: usize,
+        pub(super) active_budget: usize,
+        pub(super) max_single: usize,
+    }
+
+    fn live_config() -> WarmConfig {
+        let warm_cap = effective_warm_cap();
+        if warm_cap > 0 {
+            let active_budget = match configured_budget_kind() {
+                BufferBudget::Explicit(b) => b,
+                BufferBudget::Default(b) => b.max(warm_cap),
+            };
+            WarmConfig {
+                enabled: true,
+                warm_cap,
+                active_budget,
+                max_single: SPARE_MAX,
+            }
+        } else {
+            let (budget, max_single) = pressure_limits();
+            WarmConfig {
+                enabled: false,
+                warm_cap: 0,
+                active_budget: budget,
+                max_single,
+            }
+        }
+    }
+
+    /// Touches one byte per 4 KiB OS page across `0..buf.len()` so every page
+    /// is committed and faulted into physical RAM (defeating lazy demand-zero
+    /// `VirtualAlloc` pages from `alloc_zeroed`).
+    pub(super) fn touch_pages(buf: &mut [u8]) {
+        const PAGE: usize = 4096;
+        let mut off = 0usize;
+        while off < buf.len() {
+            // SAFETY: `off < buf.len()`, valid mutable initialized byte.
+            unsafe {
+                let p = buf.as_mut_ptr().add(off);
+                let b = std::ptr::read_volatile(p);
+                std::ptr::write_volatile(p, b);
+            }
+            off += PAGE;
+        }
+        if let Some(last) = buf.last_mut() {
+            // SAFETY: `last` points to a valid initialized byte inside `buf`.
+            unsafe {
+                let p = std::ptr::from_mut(last);
+                let b = std::ptr::read_volatile(p);
+                std::ptr::write_volatile(p, b);
+            }
+        }
+    }
+
+    /// Ensures `buf` is initialized to its full capacity and every 4 KiB page
+    /// has been faulted in at least once.
+    pub(super) fn prepare_warm_buf(buf: &mut Vec<u8>, touched: &mut bool) {
+        let cap = buf.capacity();
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        if !*touched {
+            touch_pages(buf);
+            *touched = true;
+        }
+    }
+
+    pub(super) struct WarmCounters {
+        pub(super) hits: AtomicU64,
+        pub(super) misses: AtomicU64,
+        pub(super) pressure_releases: AtomicU64,
+        pub(super) pressure_released_bufs: AtomicU64,
+    }
+
+    impl WarmCounters {
+        pub(super) const fn new() -> Self {
+            Self {
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                pressure_releases: AtomicU64::new(0),
+                pressure_released_bufs: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WarmStats {
+        pub(super) held_count: usize,
+        pub(super) held_bytes: usize,
+        pub(super) cap_bytes: usize,
+        pub(super) hits: u64,
+        pub(super) misses: u64,
+        pub(super) pressure_releases: u64,
+        pub(super) pressure_released_bufs: u64,
+    }
+
+    pub(super) struct Spare {
+        pub(super) buf: Vec<u8>,
+        pub(super) touched: bool,
+    }
+
+    pub(super) struct Pool {
+        pub(super) spares: Vec<Spare>,
+        pub(super) bytes: usize,
+        pub(super) last_used: Option<Instant>,
     }
 
     impl Pool {
-        const fn new() -> Self {
+        pub(super) const fn new() -> Self {
             Self {
                 spares: Vec::new(),
                 bytes: 0,
@@ -508,9 +872,9 @@ mod buffer_pool {
             }
             let mut i = 0;
             while i < self.spares.len() {
-                if self.spares[i].capacity() > max_single {
+                if self.spares[i].buf.capacity() > max_single {
                     let v = self.spares.swap_remove(i);
-                    self.bytes = self.bytes.saturating_sub(v.capacity());
+                    self.bytes = self.bytes.saturating_sub(v.buf.capacity());
                 } else {
                     i += 1;
                 }
@@ -520,16 +884,183 @@ mod buffer_pool {
                     self.bytes = 0;
                     break;
                 };
-                self.bytes = self.bytes.saturating_sub(v.capacity());
+                self.bytes = self.bytes.saturating_sub(v.buf.capacity());
+            }
+        }
+
+        pub(super) fn release_for_pressure(&mut self, counters: &WarmCounters) -> usize {
+            let count = self.spares.len();
+            if count > 0 {
+                let released_bytes = self.bytes;
+                self.spares.clear();
+                self.bytes = 0;
+                counters.pressure_releases.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .pressure_released_bufs
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                tracing::debug!(
+                    released_bufs = count,
+                    released_mb = released_bytes >> 20,
+                    "dstorage: released warm staging buffers under memory pressure"
+                );
+            }
+            count
+        }
+
+        /// Trims the pool down to the bounded per-class warm set and hard byte
+        /// cap (`warm_cap`) across idle periods, keeping already-touched buffers.
+        pub(super) fn trim_warm_idle(&mut self, warm_cap: usize) {
+            if warm_cap == 0 {
+                self.spares.clear();
+                self.bytes = 0;
+                return;
+            }
+            let quotas = warm_quotas_for_cap(warm_cap);
+            let mut kept_per_class = [0usize; WARM_SIZES.len()];
+            // Prefer keeping buffers that are already page-touched.
+            let old = std::mem::take(&mut self.spares);
+            let mut touched_first = Vec::with_capacity(old.len());
+            let mut untouched = Vec::new();
+            for s in old {
+                if s.touched {
+                    touched_first.push(s);
+                } else {
+                    untouched.push(s);
+                }
+            }
+            touched_first.extend(untouched);
+            self.bytes = 0;
+            for mut s in touched_first {
+                let cap = s.buf.capacity();
+                if let Some(cls) = warm_class_index(cap)
+                    && kept_per_class[cls] < quotas[cls]
+                {
+                    prepare_warm_buf(&mut s.buf, &mut s.touched);
+                    kept_per_class[cls] += 1;
+                    self.bytes += s.buf.capacity();
+                    self.spares.push(s);
+                }
+            }
+            // Enforce the hard total byte cap, dropping largest spares first so
+            // hot small/medium size classes survive under tighter explicit caps.
+            while self.bytes > warm_cap {
+                let Some((idx, _)) = self
+                    .spares
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, s)| s.buf.capacity())
+                else {
+                    self.bytes = 0;
+                    break;
+                };
+                let dropped = self.spares.swap_remove(idx);
+                self.bytes = self.bytes.saturating_sub(dropped.buf.capacity());
+            }
+        }
+
+        pub(super) fn take_raw(
+            &mut self,
+            needed: usize,
+            now: Instant,
+            cfg: WarmConfig,
+            pressure: PressureSample,
+            counters: &WarmCounters,
+        ) -> Option<Spare> {
+            if cfg.enabled && cfg.warm_cap > 0 && is_memory_pressure(pressure) {
+                self.release_for_pressure(counters);
+                return None;
+            }
+            if cfg.active_budget == 0 || needed == 0 || needed > cfg.max_single {
+                return None;
+            }
+            self.trim(cfg.active_budget, cfg.max_single);
+            self.last_used = Some(now);
+            let max_fit = needed.saturating_mul(2).max(ONE_MIB);
+            let best = self
+                .spares
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.buf.capacity() >= needed && s.buf.capacity() <= max_fit)
+                .min_by_key(|(_, s)| s.buf.capacity())
+                .map(|(i, _)| i);
+            if let Some(idx) = best {
+                let spare = self.spares.swap_remove(idx);
+                self.bytes = self.bytes.saturating_sub(spare.buf.capacity());
+                if cfg.enabled {
+                    counters.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(spare);
+            }
+            None
+        }
+
+        pub(super) fn return_raw(
+            &mut self,
+            spare: Spare,
+            now: Instant,
+            cfg: WarmConfig,
+            pressure: PressureSample,
+            counters: &WarmCounters,
+        ) {
+            let cap = spare.buf.capacity();
+            if cap == 0 {
+                return;
+            }
+            if cfg.enabled && cfg.warm_cap > 0 && is_memory_pressure(pressure) {
+                self.release_for_pressure(counters);
+                return;
+            }
+            if cfg.active_budget == 0 || cap > cfg.max_single {
+                return;
+            }
+            self.trim(cfg.active_budget, cfg.max_single);
+            self.last_used = Some(now);
+            if self.bytes.saturating_add(cap) <= cfg.active_budget {
+                self.bytes += cap;
+                self.spares.push(spare);
+            }
+        }
+
+        pub(super) fn drain_idle_at(
+            &mut self,
+            now: Instant,
+            cfg: WarmConfig,
+            pressure: PressureSample,
+            counters: &WarmCounters,
+        ) {
+            if cfg.enabled && cfg.warm_cap > 0 {
+                if is_memory_pressure(pressure) {
+                    self.release_for_pressure(counters);
+                    return;
+                }
+                if !self.spares.is_empty()
+                    && self
+                        .last_used
+                        .is_none_or(|t| now.saturating_duration_since(t) >= IDLE_DRAIN)
+                {
+                    self.trim_warm_idle(cfg.warm_cap);
+                }
+                return;
+            }
+            if !self.spares.is_empty()
+                && self
+                    .last_used
+                    .is_none_or(|t| now.saturating_duration_since(t) >= IDLE_DRAIN)
+            {
+                self.spares.clear();
+                self.bytes = 0;
             }
         }
     }
 
     static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+    static POOL_BYTES_APPROX: AtomicUsize = AtomicUsize::new(0);
+    static WARM_COUNTERS: WarmCounters = WarmCounters::new();
 
     pub(super) struct PooledBuf {
         buf: Vec<u8>,
         used: usize,
+        touched: bool,
     }
 
     impl PooledBuf {
@@ -538,32 +1069,43 @@ mod buffer_pool {
         /// without re-zeroing already-initialized bytes and avoids zero-filling
         /// unused capacity slack `[needed..alloc]`.
         pub(super) fn take(needed: usize) -> Self {
-            let (budget, max_single) = pressure_limits();
-            if budget > 0 && needed > 0 && needed <= max_single {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                pool.trim(budget, max_single);
-                pool.last_used = Some(Instant::now());
-                let max_fit = needed.saturating_mul(2).max(ONE_MIB);
-                let best = pool
-                    .spares
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.capacity() >= needed && v.capacity() <= max_fit)
-                    .min_by_key(|(_, v)| v.capacity())
-                    .map(|(i, _)| i);
-                if let Some(idx) = best {
-                    let mut buf = pool.spares.swap_remove(idx);
-                    pool.bytes = pool.bytes.saturating_sub(buf.capacity());
-                    drop(pool);
-                    // Only zero-initialize any newly exposed tail beyond previous `len`.
-                    if buf.len() < needed {
-                        buf.resize(needed, 0);
-                    }
-                    return Self { buf, used: needed };
+            let cfg = live_config();
+            let pressure = if cfg.enabled {
+                current_pressure_sample()
+            } else {
+                PressureSample {
+                    avail_phys: u64::MAX,
+                    avail_commit: u64::MAX,
+                    pager_pressure_level: 0,
                 }
+            };
+            let pressed = cfg.enabled && is_memory_pressure(pressure);
+            if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let found = pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS);
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                drop(pool);
+                if let Some(mut spare) = found {
+                    // Only zero-initialize any newly exposed tail beyond previous `len`.
+                    if spare.buf.len() < needed {
+                        spare.buf.resize(needed, 0);
+                    }
+                    return Self {
+                        buf: spare.buf,
+                        used: needed,
+                        touched: spare.touched,
+                    };
+                }
+            } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = pool.release_for_pressure(&WARM_COUNTERS);
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
             }
-            let alloc = if budget > 0 && needed <= max_single {
-                round_cap(needed)
+            if cfg.enabled && needed > 0 {
+                WARM_COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            let alloc = if !pressed && cfg.active_budget > 0 && needed <= cfg.max_single {
+                round_cap_for(needed, cfg.enabled)
             } else {
                 needed
             };
@@ -576,42 +1118,58 @@ mod buffer_pool {
                 v.resize(needed, 0);
                 v
             };
-            Self { buf, used: needed }
+            Self {
+                buf,
+                used: needed,
+                touched: false,
+            }
         }
 
         /// Acquires a buffer with at least `needed` bytes of uninitialized capacity
         /// (`len == 0`) so callers like `zlib_rs::Inflate::decompress_uninit` can
         /// populate it without zero-filling freshly allocated or grown buffers.
         pub(super) fn take_uninit(needed: usize) -> Self {
-            let (budget, max_single) = pressure_limits();
-            if budget > 0 && needed > 0 && needed <= max_single {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                pool.trim(budget, max_single);
-                pool.last_used = Some(Instant::now());
-                let max_fit = needed.saturating_mul(2).max(ONE_MIB);
-                let best = pool
-                    .spares
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.capacity() >= needed && v.capacity() <= max_fit)
-                    .min_by_key(|(_, v)| v.capacity())
-                    .map(|(i, _)| i);
-                if let Some(idx) = best {
-                    let mut buf = pool.spares.swap_remove(idx);
-                    pool.bytes = pool.bytes.saturating_sub(buf.capacity());
-                    drop(pool);
-                    buf.clear();
-                    return Self { buf, used: 0 };
+            let cfg = live_config();
+            let pressure = if cfg.enabled {
+                current_pressure_sample()
+            } else {
+                PressureSample {
+                    avail_phys: u64::MAX,
+                    avail_commit: u64::MAX,
+                    pager_pressure_level: 0,
                 }
+            };
+            let pressed = cfg.enabled && is_memory_pressure(pressure);
+            if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let found = pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS);
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                drop(pool);
+                if let Some(mut spare) = found {
+                    spare.buf.clear();
+                    return Self {
+                        buf: spare.buf,
+                        used: 0,
+                        touched: spare.touched,
+                    };
+                }
+            } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = pool.release_for_pressure(&WARM_COUNTERS);
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
             }
-            let alloc = if budget > 0 && needed <= max_single {
-                round_cap(needed)
+            if cfg.enabled && needed > 0 {
+                WARM_COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            let alloc = if !pressed && cfg.active_budget > 0 && needed <= cfg.max_single {
+                round_cap_for(needed, cfg.enabled)
             } else {
                 needed
             };
             Self {
                 buf: Vec::with_capacity(alloc),
                 used: 0,
+                touched: false,
             }
         }
 
@@ -657,35 +1215,142 @@ mod buffer_pool {
 
     impl Drop for PooledBuf {
         fn drop(&mut self) {
-            let buf = std::mem::take(&mut self.buf);
+            let mut buf = std::mem::take(&mut self.buf);
             let cap = buf.capacity();
             if cap == 0 {
                 return;
             }
-            let (budget, max_single) = pressure_limits();
-            if budget == 0 || cap > max_single {
+            let cfg = live_config();
+            if cfg.enabled {
+                let pressure = current_pressure_sample();
+                if is_memory_pressure(pressure) {
+                    if POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
+                        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = pool.release_for_pressure(&WARM_COUNTERS);
+                        POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                if cfg.active_budget == 0 || cap > cfg.max_single {
+                    return;
+                }
+                if POOL_BYTES_APPROX.load(Ordering::Relaxed).saturating_add(cap) > cfg.active_budget {
+                    return;
+                }
+                // Commit and fault every 4 KiB page outside the pool mutex so
+                // the next batch reuses warm pages with zero page faults.
+                let mut touched = self.touched;
+                prepare_warm_buf(&mut buf, &mut touched);
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.return_raw(
+                    Spare { buf, touched },
+                    Instant::now(),
+                    cfg,
+                    pressure,
+                    &WARM_COUNTERS,
+                );
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                return;
+            }
+            if cfg.active_budget == 0 || cap > cfg.max_single {
                 return;
             }
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.trim(budget, max_single);
+            pool.trim(cfg.active_budget, cfg.max_single);
             pool.last_used = Some(Instant::now());
-            if pool.bytes + cap <= budget {
+            if pool.bytes + cap <= cfg.active_budget {
                 pool.bytes += cap;
-                pool.spares.push(buf);
+                pool.spares.push(Spare { buf, touched: false });
             }
+            POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
         }
     }
 
     /// Returns idle pooled buffers back to the OS once the pool has been
-    /// unused for at least 30 seconds.
+    /// unused for at least 30 seconds (or trims to the warm set / releases
+    /// under pressure when `XIAOHU_DSTORAGE_STAGING_WARM=1`).
     pub(super) fn drain_idle() {
+        let cfg = live_config();
+        let pressure = if cfg.enabled {
+            current_pressure_sample()
+        } else {
+            PressureSample {
+                avail_phys: u64::MAX,
+                avail_commit: u64::MAX,
+                pager_pressure_level: 0,
+            }
+        };
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if !pool.spares.is_empty()
-            && pool.last_used.is_none_or(|t| t.elapsed() >= IDLE_DRAIN)
-        {
-            pool.spares.clear();
-            pool.bytes = 0;
+        pool.drain_idle_at(Instant::now(), cfg, pressure, &WARM_COUNTERS);
+        POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+        drop(pool);
+        maybe_log_warm_stats();
+    }
+
+    pub(super) fn release_under_pressure() {
+        let cfg = live_config();
+        if !cfg.enabled {
+            return;
         }
+        let pressure = current_pressure_sample();
+        if is_memory_pressure(pressure) {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = pool.release_for_pressure(&WARM_COUNTERS);
+            POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn warm_stats() -> WarmStats {
+        let (held_count, held_bytes) = {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            (pool.spares.len(), pool.bytes)
+        };
+        WarmStats {
+            held_count,
+            held_bytes,
+            cap_bytes: effective_warm_cap(),
+            hits: WARM_COUNTERS.hits.load(Ordering::Relaxed),
+            misses: WARM_COUNTERS.misses.load(Ordering::Relaxed),
+            pressure_releases: WARM_COUNTERS.pressure_releases.load(Ordering::Relaxed),
+            pressure_released_bufs: WARM_COUNTERS.pressure_released_bufs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Periodic 30-second status line emitted only when
+    /// `XIAOHU_DSTORAGE_STAGING_WARM=1`.
+    pub(super) fn maybe_log_warm_stats() {
+        if !staging_warm_enabled() {
+            return;
+        }
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        static NEXT_MS: AtomicU64 = AtomicU64::new(10_000);
+        let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let next = NEXT_MS.load(Ordering::Relaxed);
+        if now < next {
+            return;
+        }
+        if NEXT_MS
+            .compare_exchange(
+                next,
+                now.saturating_add(30_000),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let s = warm_stats();
+        tracing::info!(
+            warm_held_count = s.held_count,
+            warm_held_mb = format_args!("{:.2}", s.held_bytes as f64 / (1024.0 * 1024.0)),
+            warm_cap_mb = s.cap_bytes >> 20,
+            hits = s.hits,
+            misses = s.misses,
+            pressure_releases = s.pressure_releases,
+            pressure_released_bufs = s.pressure_released_bufs,
+            "dstorage: warm staging buffers (XIAOHU_DSTORAGE_STAGING_WARM)"
+        );
     }
 }
 
@@ -931,8 +1596,8 @@ impl Deref for SourceBytes {
 fn bcpack_fast_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = std::env::var("VICTORY_BCPACK_FAST")
-            .or_else(|_| std::env::var("XIAOHU_BCPACK_FAST"))
+        let v = std::env::var("XIAOHU_BCPACK_FAST")
+            .or_else(|_| std::env::var("VICTORY_BCPACK_FAST"))
             .ok();
         let on = !matches!(v.as_deref().map(str::trim), Some("0"));
         tracing::debug!(on, "dstorage: fast zero-alloc BCPack decoder (VICTORY_BCPACK_FAST)");
@@ -962,8 +1627,8 @@ pub(super) fn bcpack_crate_enabled() -> bool {
 fn bcpack_mt_pipeline_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_DSTORAGE_MT")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_MT"))
+        let on = std::env::var("XIAOHU_DSTORAGE_MT")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_MT"))
             .ok()
             .is_some_and(|v| v.trim() == "1");
         if on {
@@ -1579,9 +2244,10 @@ struct BlockedWinner {
 fn lpt_batch_sort_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = ["VICTORY_DSTORAGE_LPT", "XIAOHU_DSTORAGE_LPT"]
-            .iter()
-            .any(|k| std::env::var(k).ok().is_some_and(|v| v.trim() == "0"));
+        let off = std::env::var("XIAOHU_DSTORAGE_LPT")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_LPT"))
+            .ok()
+            .is_some_and(|v| v.trim() == "0");
         !off
     })
 }
@@ -1728,8 +2394,8 @@ fn configured_worker_count() -> usize {
     *WORKERS.get_or_init(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        std::env::var("VICTORY_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_WORKERS"))
+        std::env::var("XIAOHU_DSTORAGE_WORKERS")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_WORKERS"))
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1770,8 +2436,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = configured_worker_count();
-        let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_PRIORITY"))
+        let priority = std::env::var("XIAOHU_DSTORAGE_PRIORITY")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_PRIORITY"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .map_or(-1, |p| p.clamp(-2, 2));
@@ -1785,12 +2451,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         scheduler.workers.store(started, Ordering::Release);
         let own_handles = own_handles_enabled();
+        let staging_warm = staging_warm_enabled();
         tracing::info!(
             workers = started,
             priority,
             low_ram = is_low_ram_host(),
             lpt_sort = lpt_batch_sort_enabled(),
             own_handles,
+            staging_warm,
             "dstorage: workers started"
         );
         #[cfg(feature = "diagnostics")]
@@ -2392,9 +3060,12 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let entry = status.entry();
+            xiaohu_gpu::hitch_wait_signalled(
+                entry as *const AtomicI32 as usize,
+                xiaohu_gpu::WaitSignaller::Dstorage,
+            );
+            entry.store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
         }
     }
@@ -2457,12 +3128,22 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let wait_t0 = xiaohu_gpu::hitch_waits().then(std::time::Instant::now);
         lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
         lanes.finished_waiters -= 1;
+        if let Some(t0) = wait_t0 {
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::CondVar,
+                xiaohu_gpu::WaitSignaller::Dstorage,
+                id as usize,
+                0,
+                t0.elapsed(),
+            );
+        }
     }
     lanes.lanes.remove(&id);
     if lanes.finished_waiters > 0 {
@@ -2707,12 +3388,22 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.wake_workers(added, lanes.idle_workers);
             continue;
         }
+        let wait_t0 = xiaohu_gpu::hitch_waits().then(std::time::Instant::now);
         lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
         lanes.finished_waiters -= 1;
+        if let Some(t0) = wait_t0 {
+            xiaohu_gpu::hitch_wait_record(
+                xiaohu_gpu::WaitKind::CondVar,
+                xiaohu_gpu::WaitSignaller::Dstorage,
+                id as usize,
+                0,
+                t0.elapsed(),
+            );
+        }
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -2740,6 +3431,7 @@ extern "system" fn submit(this: QueueRef) {
     };
     scheduler.wake_workers(added, idle);
     maybe_log_handle_stats();
+    buffer_pool::maybe_log_warm_stats();
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -3273,6 +3965,10 @@ fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT>
         return Err(END_OF_FILE);
     }
     let mut bytes = buffer_pool::PooledBuf::take(size);
+    // Test-only pause after allocation; the probe retains its lifetime guard
+    // in worker TLS until the enclosing execute call has finished.
+    #[cfg(test)]
+    queue_tests::observe_plain_payload(bytes.len());
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
@@ -3377,6 +4073,7 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
         },
         hEvent: event,
     };
+    xiaohu_gpu::hitch_wait_signalled(event as usize, xiaohu_gpu::WaitSignaller::Dstorage);
     let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     let mut transferred: u32 = 0;
     // SAFETY: `handle` is a live `FILE_FLAG_OVERLAPPED` file handle, `out` has
@@ -5324,6 +6021,703 @@ mod queue_tests {
         assert_eq!(COALESCED_LIVE_BYTES.load(Ordering::Relaxed), before_live);
 
         release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // --- #6477: scheduler-level staging-budget coverage. ---
+    // The probe pauses a plain read after `read_file_bytes` has cached the
+    // file length and allocated its bounce buffer, so a test can inspect
+    // the scheduler (and, for the truncation case, cut the file) while the
+    // payload is genuinely live.
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer buffer, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
+    }
+
+    struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
+        let payload = LivePayload { live: Arc::clone(&probe.live), len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases
+            // the worker: `resume.recv()` then errs instead of blocking.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        LIVE_PAYLOAD.set(Some(payload));
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref(), job.request.coalesced.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
+        (job, result)
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-6477-{}-{id}", std::process::id()));
+        let mut content = Vec::new();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            content.extend(std::iter::repeat_n(pattern, size));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let handle = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // `Some(true)`: this drive is taken to seek, so reads go through the
+        // one handle (no reopened readers) -- the truncation test relies on it.
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        (file.cast::<Instance<File>>(), path)
+    }
+
+    fn staging_request(source: *const c_void, offset: u64, destination: &mut [u8], options: u64) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn submit_staging_read(lanes: &mut Lanes, id: u64, array: Array, index: u32, request: Request) {
+        lanes.lanes.insert(id, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    fn check_file_batch(sizes: &[usize], scenario: &str) {
+        let patterns = [0x13u8, 0xa9, 0x53];
+        let (file, path) = patterned_file(sizes, &patterns);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let array = status_array_for_test(sizes.len() as u32);
+        let mut lanes = test_lanes_with_staging(8 << 20);
+        let mut offset = 0u64;
+        for (index, bytes) in destinations.iter_mut().enumerate() {
+            let request = staging_request(source, offset, bytes, 0);
+            offset += u64::from(request.source_size);
+            submit_staging_read(&mut lanes, index as u64 + 1, array, index as u32, request);
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its file bounce buffer: {e}"));
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "{scenario}: one plain read holds its live bounce buffer and staging reservation while later reads wait"
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(array, index), E_PENDING, "{scenario}: status {index} still pending");
+            }
+            let (release, worker) = workers.pop().expect("the first worker");
+            release.send(()).expect("resume the first worker");
+            let (job, result) = worker.join().expect("the first worker panicked");
+            (job, result)
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first plain read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released");
+        assert_eq!(lanes.staged, sizes[0] as u64, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: reservation returned by finish");
+
+        for index in 1..sizes.len() {
+            let job = lanes
+                .start()
+                .unwrap_or_else(|| panic!("{scenario}: read {index} starts once staging is returned"));
+            assert_eq!(job.staging, sizes[index] as u64, "{scenario}: read {index} staging charge");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(result, Ok(()), "{scenario}: read {index} succeeds");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: read {index} payload released");
+            lanes.finish(&job, result);
+            drop(job);
+            assert_eq!(lanes.staged, 0, "{scenario}: read {index} reservation returned");
+        }
+        for (index, bytes) in destinations.iter().enumerate() {
+            assert_eq!(status_result(array, index as u32), S_OK, "{scenario}: status {index}");
+            assert!(bytes.iter().all(|&b| b == patterns[index]), "{scenario}: destination {index} pattern");
+        }
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
+        check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn one_oversized_plain_file_read_is_admitted_from_idle_and_blocks_later_reads() {
+        check_file_batch(&[9 << 20, 6 << 20], "oversized-plain-file");
+    }
+
+    #[test]
+    fn a_plain_read_truncated_after_its_bounce_buffer_is_allocated_releases_payload_and_staging() {
+        let scenario = "truncated-after-bounce-allocation";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes_with_staging(8 << 20);
+        // Read 0 takes the second half; read 1 takes the first half, which
+        // survives the truncation below and so can still succeed afterwards.
+        let first = staging_request(source, 6 << 20, &mut destinations[0], 0);
+        let second = staging_request(source, 0, &mut destinations[1], 0);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("the first read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            // Length already cached (that is what let the 6 MiB range past
+            // the coming truncation pass the up-front check) and bounce
+            // buffer already allocated (the payload is live).
+            // SAFETY: the file created above, still held by this test.
+            let state = &unsafe { &*file }.state;
+            assert_eq!(state.len.get(), Some(&(12u64 << 20)), "{scenario}: length cached");
+            assert_eq!(
+                (lanes.lanes.values().map(|l| l.running.len()).sum::<usize>(),
+                 lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>(),
+                 lanes.staged,
+                 live.load(Ordering::Relaxed)),
+                (1, 1, 6u64 << 20, 6 << 20),
+                "{scenario}: running, waiting, staged, live payload"
+            );
+            state.file.set_len(6u64 << 20).expect("truncate the second half away");
+            release.send(()).expect("resume the worker");
+            worker.join().expect("the worker panicked")
+        });
+        assert_eq!(result, Err(END_OF_FILE), "{scenario}: the truncated read fails with END_OF_FILE");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released on the error path");
+        assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staged reservation released");
+        assert_eq!(status_result(array, 0), END_OF_FILE, "{scenario}: status reports END_OF_FILE");
+        assert!(destinations[0].iter().all(|&b| b == 0xcc), "{scenario}: destination unchanged");
+
+        let job = lanes.start().expect("the surviving read starts after the release");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the surviving read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: surviving status");
+        assert!(destinations[1].iter().all(|&b| b == 0x13), "{scenario}: surviving destination pattern");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_read_is_not_charged_against_file_staging() {
+        let scenario = "memory-source-uncharged";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let memory_source = vec![0x5au8; 6 << 20];
+        let mut memory_destination = vec![0u8; 6 << 20];
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes_with_staging(8 << 20);
+        let first = staging_request(source, 0, &mut destinations[0], 0);
+        let second = staging_request(source, 6 << 20, &mut destinations[1], 0);
+        let memory = staging_request(memory_source.as_ptr().cast(), 0, &mut memory_destination, MEMORY_SOURCE);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+        submit_staging_read(&mut lanes, 3, array, 2, memory);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("the first file read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: file read holds staging");
+
+            // The waiting second file read (6 MiB into a 2 MiB remainder)
+            // cannot start, but the memory read is charged nothing for file
+            // staging, so it starts ahead of it.
+            let memory_job = lanes.start().expect("the memory read starts while the file read waits");
+            assert_eq!(memory_job.lane, 3, "{scenario}: the memory lane bypasses the waiting file lane");
+            assert_eq!(memory_job.staging, 0, "{scenario}: memory source charged no staging");
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: starting it charges nothing");
+            let memory_result = execute(&memory_job.request, memory_job.into.as_ref(), memory_job.request.coalesced.as_ref()).map(drop);
+            assert_eq!(memory_result, Ok(()), "{scenario}: the memory copy succeeds");
+            lanes.finish(&memory_job, memory_result);
+            drop(memory_job);
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: the file reservation is untouched");
+            assert_eq!(status_result(array, 2), S_OK, "{scenario}: memory status");
+            assert_eq!(status_result(array, 0), E_PENDING, "{scenario}: first file status pending");
+            assert_eq!(status_result(array, 1), E_PENDING, "{scenario}: second file status pending");
+            assert!(memory_destination.iter().all(|&b| b == 0x5a), "{scenario}: memory destination copied");
+
+            release.send(()).expect("resume the file worker");
+            worker.join().expect("the file worker panicked")
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first file read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: file payload released");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staging returned");
+        assert_eq!(status_result(array, 0), S_OK, "{scenario}: first file status");
+        assert!(destinations[0].iter().all(|&b| b == 0x13), "{scenario}: first file destination");
+
+        let job = lanes.start().expect("the second file read starts afterwards");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the second file read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: second file status");
+        assert!(destinations[1].iter().all(|&b| b == 0xa9), "{scenario}: second file destination");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn staging_warm_switch_parses_values() {
+        assert_eq!(parse_staging_warm(None), Ok(false));
+        assert_eq!(parse_staging_warm(Some("")), Ok(false));
+        assert_eq!(parse_staging_warm(Some("   ")), Ok(false));
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 "] {
+            assert_eq!(parse_staging_warm(Some(off)), Ok(false), "{off}");
+        }
+        for on in ["1", "on", "ON", "true", "True", "yes", "YES", " 1 "] {
+            assert_eq!(parse_staging_warm(Some(on)), Ok(true), "{on}");
+        }
+        for bad in ["2", "auto", "maybe", "64"] {
+            assert_eq!(parse_staging_warm(Some(bad)), Err(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn staging_warm_cap_scales_by_installed_ram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: usize = 1 << 20;
+
+        // Under 16 GiB installed (including unknown 0): nothing extra.
+        assert_eq!(warm_cap_bytes_for_ram(0), 0);
+        assert_eq!(warm_cap_bytes_for_ram(8 * GIB), 0);
+        assert_eq!(warm_cap_bytes_for_ram(12 * GIB), 0);
+        assert_eq!(warm_cap_bytes_for_ram(16 * GIB - 1), 0);
+
+        // From 16 GiB up to <24 GiB: 64 MiB hard cap.
+        assert_eq!(warm_cap_bytes_for_ram(16 * GIB), 64 * MIB);
+        assert_eq!(warm_cap_bytes_for_ram(20 * GIB), 64 * MIB);
+        assert_eq!(warm_cap_bytes_for_ram(24 * GIB - 1), 64 * MIB);
+
+        // From 24 GiB upward: 128 MiB hard cap.
+        assert_eq!(warm_cap_bytes_for_ram(24 * GIB), 128 * MIB);
+        assert_eq!(warm_cap_bytes_for_ram(32 * GIB), 128 * MIB);
+        assert_eq!(warm_cap_bytes_for_ram(64 * GIB), 128 * MIB);
+
+        // Verify per-class warm schedules match each tier's hard cap exactly.
+        let sum_64: usize = buffer_pool::WARM_SIZES
+            .iter()
+            .zip(buffer_pool::WARM_QUOTA_64)
+            .map(|(&sz, n)| sz * n)
+            .sum();
+        assert_eq!(sum_64, 64 * MIB);
+        let sum_128: usize = buffer_pool::WARM_SIZES
+            .iter()
+            .zip(buffer_pool::WARM_QUOTA_128)
+            .map(|(&sz, n)| sz * n)
+            .sum();
+        assert_eq!(sum_128, 128 * MIB);
+        assert_eq!(buffer_pool::warm_quotas_for_cap(0), [0; 6]);
+        assert_eq!(buffer_pool::warm_quotas_for_cap(64 * MIB), buffer_pool::WARM_QUOTA_64);
+        assert_eq!(buffer_pool::warm_quotas_for_cap(128 * MIB), buffer_pool::WARM_QUOTA_128);
+    }
+
+    #[test]
+    fn staging_warm_keeps_and_reuses_touched_buffers_across_idle() {
+        const MIB: usize = 1 << 20;
+        let calm = buffer_pool::PressureSample {
+            avail_phys: 8 << 30,
+            avail_commit: 8 << 30,
+            pager_pressure_level: 0,
+        };
+        let t0 = Instant::now();
+        let t_idle = t0 + buffer_pool::IDLE_DRAIN + Duration::from_secs(5);
+
+        // 1. Default OFF: idle drain drops every buffer.
+        let off_cfg = buffer_pool::WarmConfig {
+            enabled: false,
+            warm_cap: 0,
+            active_budget: 64 * MIB,
+            max_single: buffer_pool::SPARE_MAX,
+        };
+        let off_counters = buffer_pool::WarmCounters::new();
+        let mut off_pool = buffer_pool::Pool::new();
+        off_pool.return_raw(
+            buffer_pool::Spare {
+                buf: vec![0u8; MIB],
+                touched: false,
+            },
+            t0,
+            off_cfg,
+            calm,
+            &off_counters,
+        );
+        assert_eq!(off_pool.spares.len(), 1);
+        off_pool.drain_idle_at(t_idle, off_cfg, calm, &off_counters);
+        assert!(off_pool.spares.is_empty(), "default OFF must drain all idle spares");
+        assert_eq!(off_pool.bytes, 0);
+
+        // 2. Warm ON (64 MiB tier): buffers stay committed, faulted, and reusable across idle.
+        let warm_cfg = buffer_pool::WarmConfig {
+            enabled: true,
+            warm_cap: 64 * MIB,
+            active_budget: 64 * MIB,
+            max_single: buffer_pool::SPARE_MAX,
+        };
+        let counters = buffer_pool::WarmCounters::new();
+        let mut pool = buffer_pool::Pool::new();
+
+        // Populate a representative set of buffers and record their backing pointers.
+        let requests = [64 << 10, 512 << 10, 1536 << 10, 3 * MIB];
+        let mut ptrs = Vec::new();
+        for &needed in &requests {
+            assert!(pool.take_raw(needed, t0, warm_cfg, calm, &counters).is_none());
+            let alloc = buffer_pool::round_cap_for(needed, true);
+            let mut buf = Vec::with_capacity(alloc);
+            let mut touched = false;
+            buffer_pool::prepare_warm_buf(&mut buf, &mut touched);
+            assert!(touched);
+            assert_eq!(buf.len(), buf.capacity());
+            ptrs.push(buf.as_ptr() as usize);
+            pool.return_raw(
+                buffer_pool::Spare { buf, touched },
+                t0,
+                warm_cfg,
+                calm,
+                &counters,
+            );
+        }
+        let held_before_idle = pool.spares.len();
+        let bytes_before_idle = pool.bytes;
+        assert_eq!(held_before_idle, requests.len());
+        assert!(bytes_before_idle <= warm_cfg.warm_cap);
+
+        // Simulate a 35-second idle period; warm buffers survive and stay touched.
+        pool.drain_idle_at(t_idle, warm_cfg, calm, &counters);
+        assert_eq!(pool.spares.len(), held_before_idle);
+        assert_eq!(pool.bytes, bytes_before_idle);
+        assert!(pool.spares.iter().all(|s| s.touched && s.buf.len() == s.buf.capacity()));
+
+        // Next batch after idle hits every buffer and reuses the exact same allocations.
+        let t_next = t_idle + Duration::from_secs(1);
+        for (&needed, &expected_ptr) in requests.iter().zip(&ptrs) {
+            let spare = pool
+                .take_raw(needed, t_next, warm_cfg, calm, &counters)
+                .expect("post-idle request must hit warm buffer");
+            assert!(spare.touched);
+            assert!(spare.buf.len() >= needed);
+            assert_eq!(
+                spare.buf.as_ptr() as usize,
+                expected_ptr,
+                "post-idle take must reuse the existing warm allocation"
+            );
+        }
+        assert_eq!(counters.hits.load(Ordering::Relaxed), requests.len() as u64);
+        assert_eq!(counters.pressure_releases.load(Ordering::Relaxed), 0);
+
+        // 3. Hard byte cap enforcement when warm_cap is tighter than active_budget.
+        let tight_cfg = buffer_pool::WarmConfig {
+            enabled: true,
+            warm_cap: 4 * MIB,
+            active_budget: 16 * MIB,
+            max_single: buffer_pool::SPARE_MAX,
+        };
+        let mut capped_pool = buffer_pool::Pool::new();
+        for _ in 0..8 {
+            let mut buf = Vec::with_capacity(MIB);
+            let mut touched = false;
+            buffer_pool::prepare_warm_buf(&mut buf, &mut touched);
+            capped_pool.return_raw(
+                buffer_pool::Spare { buf, touched },
+                t0,
+                tight_cfg,
+                calm,
+                &counters,
+            );
+        }
+        assert_eq!(capped_pool.bytes, 8 * MIB);
+        capped_pool.drain_idle_at(t_idle, tight_cfg, calm, &counters);
+        assert!(capped_pool.bytes <= tight_cfg.warm_cap);
+        assert_eq!(capped_pool.spares.len(), 4);
+    }
+
+    #[test]
+    fn staging_warm_releases_immediately_under_memory_pressure() {
+        const MIB: usize = 1 << 20;
+        let warm_cfg = buffer_pool::WarmConfig {
+            enabled: true,
+            warm_cap: 64 * MIB,
+            active_budget: 64 * MIB,
+            max_single: buffer_pool::SPARE_MAX,
+        };
+        let calm = buffer_pool::PressureSample {
+            avail_phys: 8 << 30,
+            avail_commit: 8 << 30,
+            pager_pressure_level: 0,
+        };
+        let pressure_cases = [
+            (
+                "low physical RAM (<2 GiB)",
+                buffer_pool::PressureSample {
+                    avail_phys: (2 << 30) - 1,
+                    avail_commit: 8 << 30,
+                    pager_pressure_level: 0,
+                },
+            ),
+            (
+                "low OS commit (<2 GiB)",
+                buffer_pool::PressureSample {
+                    avail_phys: 8 << 30,
+                    avail_commit: (2 << 30) - 1,
+                    pager_pressure_level: 0,
+                },
+            ),
+            (
+                "pager streaming pressure (>0)",
+                buffer_pool::PressureSample {
+                    avail_phys: 8 << 30,
+                    avail_commit: 8 << 30,
+                    pager_pressure_level: 1,
+                },
+            ),
+        ];
+
+        assert!(!buffer_pool::is_memory_pressure(calm));
+        let t0 = Instant::now();
+        for (label, pressed) in pressure_cases {
+            assert!(buffer_pool::is_memory_pressure(pressed), "{label}");
+            let counters = buffer_pool::WarmCounters::new();
+            let mut pool = buffer_pool::Pool::new();
+            for _ in 0..3 {
+                let mut buf = Vec::with_capacity(MIB);
+                let mut touched = false;
+                buffer_pool::prepare_warm_buf(&mut buf, &mut touched);
+                pool.return_raw(
+                    buffer_pool::Spare { buf, touched },
+                    t0,
+                    warm_cfg,
+                    calm,
+                    &counters,
+                );
+            }
+            assert_eq!(pool.spares.len(), 3, "{label}: populated before pressure");
+
+            // Pressure releases immediately even before the 30 s idle timeout.
+            pool.drain_idle_at(t0 + Duration::from_secs(1), warm_cfg, pressed, &counters);
+            assert!(pool.spares.is_empty(), "{label}: warm set released");
+            assert_eq!(pool.bytes, 0, "{label}: bytes zeroed");
+            assert_eq!(counters.pressure_releases.load(Ordering::Relaxed), 1, "{label}: counted once");
+            assert_eq!(
+                counters.pressure_released_bufs.load(Ordering::Relaxed),
+                3,
+                "{label}: released buffer count"
+            );
+
+            // Repeated pressure checks while empty do not double-count.
+            pool.drain_idle_at(t0 + Duration::from_secs(2), warm_cfg, pressed, &counters);
+            assert_eq!(counters.pressure_releases.load(Ordering::Relaxed), 1, "{label}: no double-count");
+
+            // Returning a buffer while still under pressure does not re-populate the warm pool.
+            let mut extra = Vec::with_capacity(MIB);
+            let mut touched = false;
+            buffer_pool::prepare_warm_buf(&mut extra, &mut touched);
+            pool.return_raw(
+                buffer_pool::Spare { buf: extra, touched },
+                t0 + Duration::from_secs(3),
+                warm_cfg,
+                pressed,
+                &counters,
+            );
+            assert!(pool.spares.is_empty(), "{label}: stays empty while pressed");
+            assert_eq!(pool.bytes, 0);
+
+            // Once pressure clears, returning buffers warms the pool again.
+            let mut recovered = Vec::with_capacity(MIB);
+            let mut recovered_touched = false;
+            buffer_pool::prepare_warm_buf(&mut recovered, &mut recovered_touched);
+            pool.return_raw(
+                buffer_pool::Spare {
+                    buf: recovered,
+                    touched: recovered_touched,
+                },
+                t0 + Duration::from_secs(4),
+                warm_cfg,
+                calm,
+                &counters,
+            );
+            assert_eq!(pool.spares.len(), 1, "{label}: warms again after recovery");
+        }
+    }
+
+    #[test]
+    fn staging_warm_read_output_is_byte_identical_on_and_off() {
+        struct WarmTestGuard {
+            prev_on: Option<bool>,
+            prev_cap: Option<usize>,
+        }
+        impl WarmTestGuard {
+            fn set(on: bool, cap: usize) -> Self {
+                let prev_on = TEST_WARM_OVERRIDE.with(|c| c.replace(Some(on)));
+                let prev_cap = TEST_WARM_CAP_OVERRIDE.with(|c| c.replace(Some(cap)));
+                Self { prev_on, prev_cap }
+            }
+        }
+        impl Drop for WarmTestGuard {
+            fn drop(&mut self) {
+                TEST_WARM_OVERRIDE.with(|c| c.set(self.prev_on));
+                TEST_WARM_CAP_OVERRIDE.with(|c| c.set(self.prev_cap));
+            }
+        }
+
+        // Build a file holding a plain payload followed by a zlib-compressed payload.
+        let plain_len: usize = 300 * 1024;
+        let plain_raw: Vec<u8> = (0..plain_len)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let zlib_unpacked_len: usize = 512 * 1024;
+        let zlib_raw: Vec<u8> = (0..zlib_unpacked_len)
+            .map(|i| ((i.wrapping_mul(17) + (i >> 7)) & 0xff) as u8)
+            .collect();
+        let mut zlib_packed_buf = vec![0u8; zlib_rs::compress_bound(zlib_raw.len())];
+        let (zlib_packed, rc) = zlib_rs::compress_slice(
+            &mut zlib_packed_buf,
+            &zlib_raw,
+            zlib_rs::DeflateConfig::new(6),
+        );
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let zlib_offset = plain_raw.len() as u64;
+        let zlib_packed_len = zlib_packed.len();
+
+        let mut file_bytes = Vec::with_capacity(plain_raw.len() + zlib_packed_len);
+        file_bytes.extend_from_slice(&plain_raw);
+        file_bytes.extend_from_slice(zlib_packed);
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-warm-parity-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state)
+            .cast::<Instance<File>>();
+        let source = file.cast_const().cast::<c_void>();
+
+        let run_pair = |on: bool| -> (Vec<u8>, Vec<u8>) {
+            let _guard = WarmTestGuard::set(on, if on { 64 << 20 } else { 0 });
+            let mut plain_out = vec![0xCCu8; plain_len];
+            let plain_req = Request {
+                options: 0,
+                destination: plain_out.as_mut_ptr().cast(),
+                _page_offset: 0,
+                destination_size: plain_len as u32,
+                source,
+                offset: 0,
+                source_size: plain_len as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            assert!(execute(&plain_req, Some(&Destination::Title), None).is_ok());
+
+            let mut zlib_out = vec![0xDDu8; zlib_unpacked_len];
+            let zlib_req = Request {
+                options: ZLIB,
+                destination: zlib_out.as_mut_ptr().cast(),
+                _page_offset: 0,
+                destination_size: zlib_unpacked_len as u32,
+                source,
+                offset: zlib_offset,
+                source_size: zlib_packed_len as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            assert!(execute(&zlib_req, Some(&Destination::Title), None).is_ok());
+            (plain_out, zlib_out)
+        };
+
+        let (plain_off, zlib_off) = run_pair(false);
+        let (plain_on_cold, zlib_on_cold) = run_pair(true);
+        let (plain_on_warm, zlib_on_warm) = run_pair(true);
+
+        assert_eq!(plain_off, plain_raw);
+        assert_eq!(plain_on_cold, plain_off, "plain read cold ON must be byte-identical to OFF");
+        assert_eq!(plain_on_warm, plain_off, "plain read warm-reused ON must be byte-identical to OFF");
+        assert_eq!(zlib_off, zlib_raw);
+        assert_eq!(zlib_on_cold, zlib_off, "zlib read cold ON must be byte-identical to OFF");
+        assert_eq!(zlib_on_warm, zlib_off, "zlib read warm-reused ON must be byte-identical to OFF");
+
+        release::<File>(file);
         std::fs::remove_file(&path).unwrap();
     }
 }

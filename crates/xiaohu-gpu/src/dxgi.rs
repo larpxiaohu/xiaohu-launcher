@@ -249,8 +249,23 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// Parses `XIAOHU_DISPLAY_SIZE` / `VICTORY_DISPLAY_SIZE` (`<W>x<H>` within
+/// `640..=7680` x `360..=4320`), defaulting to `3840x2160`.
+fn resolve_display_size(primary: Option<&str>, alias: Option<&str>) -> (u32, u32) {
+    let parse_one = |v: &str| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        let w = w.trim().parse::<u32>().ok()?;
+        let h = h.trim().parse::<u32>().ok()?;
+        ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+    };
+    let raw = primary
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| alias.filter(|v| !v.trim().is_empty()));
+    raw.and_then(parse_one).unwrap_or((3840, 2160))
+}
+
 /// The size of the display the console reports: the verified native output if
-/// set, else `VICTORY_DISPLAY_MODE=WxH` (or `XIAOHU_DISPLAY_SIZE=WxH`) if set
+/// set, else `XIAOHU_DISPLAY_SIZE=WxH` (or `VICTORY_DISPLAY_SIZE=WxH`) if set
 /// (as a console reports the television it is plugged into: a Series X on a
 /// 1080p set lists a 1080p mode), else 3840x2160.
 fn display_size() -> (u32, u32) {
@@ -263,32 +278,24 @@ fn display_size() -> (u32, u32) {
     }
     static SIZE: OnceLock<(u32, u32)> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_DISPLAY_MODE")
-            .or_else(|_| std::env::var("XIAOHU_DISPLAY_SIZE"))
-            .ok()
-            .and_then(|v| {
-                let (w, h) = v.trim().split_once(['x', 'X'])?;
-                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-            });
-        let size = match asked {
-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
-            _ => (3840, 2160),
-        };
+        let primary = std::env::var("XIAOHU_DISPLAY_SIZE").ok();
+        let alias = std::env::var("VICTORY_DISPLAY_SIZE").ok();
+        let size = resolve_display_size(primary.as_deref(), alias.as_deref());
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
 }
 
 /// The refresh rates the mode list offers: 60 Hz, and with
-/// `VICTORY_DISPLAY_REFRESH=<hz>` / `XIAOHU_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120)
+/// `XIAOHU_DISPLAY_REFRESH=<hz>` / `VICTORY_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120)
 /// that rate too, as a console on a television with a faster mode lists it.
 /// The title looks for a 120 Hz mode to allow 120 Hz frame intervals.
 fn refresh_rates() -> &'static [u32] {
     static RATES: OnceLock<Vec<u32>> = OnceLock::new();
     RATES.get_or_init(|| {
         let mut rates = vec![60];
-        if let Some(hz) = std::env::var("VICTORY_DISPLAY_REFRESH")
-            .or_else(|_| std::env::var("XIAOHU_DISPLAY_REFRESH"))
+        if let Some(hz) = std::env::var("XIAOHU_DISPLAY_REFRESH")
+            .or_else(|_| std::env::var("VICTORY_DISPLAY_REFRESH"))
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
         {
@@ -718,8 +725,8 @@ pub fn cap_dxgi_budget_bytes(real_budget_bytes: u64) -> u64 {
 pub fn vram_budget_override_mb() -> Option<u64> {
     static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_VRAM_BUDGET_MB")
-            .or_else(|_| std::env::var("XIAOHU_VRAM_BUDGET_MB"))
+        let raw = std::env::var("XIAOHU_VRAM_BUDGET_MB")
+            .or_else(|_| std::env::var("VICTORY_VRAM_BUDGET_MB"))
             .ok()?;
         let mb = raw.trim().parse::<u64>().ok()?;
         if mb < 2048 {
@@ -877,11 +884,11 @@ fn is_discrete_candidate<A>(c: &AdapterCandidate<A>) -> bool {
     c.dedicated_bytes >= CARD_MEMORY || is_known_discrete_name(&c.name.to_ascii_uppercase())
 }
 
-/// Optional adapter name substring override from `VICTORY_ADAPTER` (preferred)
-/// or `XIAOHU_ADAPTER`.
+/// Optional adapter name substring override from `XIAOHU_ADAPTER` (preferred)
+/// or `VICTORY_ADAPTER`.
 pub fn adapter_override() -> Option<String> {
-    std::env::var("VICTORY_ADAPTER")
-        .or_else(|_| std::env::var("XIAOHU_ADAPTER"))
+    std::env::var("XIAOHU_ADAPTER")
+        .or_else(|_| std::env::var("VICTORY_ADAPTER"))
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -1415,19 +1422,19 @@ pub mod focus {
     pub fn real_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("VICTORY_FOCUS_REAL")
-                .or_else(|_| std::env::var("XIAOHU_FOCUS_REAL"))
+            std::env::var("XIAOHU_FOCUS_REAL")
+                .or_else(|_| std::env::var("VICTORY_FOCUS_REAL"))
                 .is_ok_and(|v| v.trim() == "1")
         })
     }
 
-    /// `VICTORY_FOCUS_PAUSE=1` / `XIAOHU_FOCUS_PAUSE=1`: opt-in pause/throttle
+    /// `XIAOHU_FOCUS_PAUSE=1` / `VICTORY_FOCUS_PAUSE=1`: opt-in pause/throttle
     /// when the game window is not the foreground window.
     pub fn pause_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("VICTORY_FOCUS_PAUSE")
-                .or_else(|_| std::env::var("XIAOHU_FOCUS_PAUSE"))
+            std::env::var("XIAOHU_FOCUS_PAUSE")
+                .or_else(|_| std::env::var("VICTORY_FOCUS_PAUSE"))
                 .is_ok_and(|v| v.trim() == "1")
         })
     }
@@ -2063,5 +2070,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn display_size_prefers_xiaohu_over_victory_and_defaults_to_4k() {
+        assert_eq!(resolve_display_size(None, None), (3840, 2160));
+        assert_eq!(resolve_display_size(Some("2560x1440"), Some("1920x1080")), (2560, 1440));
+        assert_eq!(resolve_display_size(None, Some("1920x1080")), (1920, 1080));
+        assert_eq!(resolve_display_size(Some("  "), Some("1920x1080")), (1920, 1080));
+        assert_eq!(resolve_display_size(Some("borderless"), None), (3840, 2160));
     }
 }

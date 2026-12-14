@@ -309,12 +309,12 @@ pub fn file() -> io::Result<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        let controls_file = std::env::var_os("VICTORY_CONTROLS_FILE")
+        let controls_file = std::env::var_os("XIAOHU_CONTROLS_FILE")
             .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var_os("XIAOHU_CONTROLS_FILE").filter(|s| !s.is_empty()));
-        let home = std::env::var_os("VICTORY_HOME")
+            .or_else(|| std::env::var_os("VICTORY_CONTROLS_FILE").filter(|s| !s.is_empty()));
+        let home = std::env::var_os("XIAOHU_HOME")
             .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var_os("XIAOHU_HOME").filter(|s| !s.is_empty()));
+            .or_else(|| std::env::var_os("VICTORY_HOME").filter(|s| !s.is_empty()));
         let path = controls_path(controls_file, home, std::env::var_os("LOCALAPPDATA"))?;
         ensure_file(path)
     }

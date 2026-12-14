@@ -372,6 +372,43 @@ function Read-SettingsMenuFile([string]$Path) {
     }
     return $map
 }
+# Clears stale XIAOHU_* aliases in $Settings when the launcher / F1 menu has chosen an explicit
+# frame-rate pacing or frame-generation mode via VICTORY_* (unless the caller passed XIAOHU_* in -More).
+function Clear-ShadowedXiaohuSettings([hashtable]$Settings, $Menu, [hashtable]$More, [bool]$FixedStep, [int]$FpsWanted) {
+    if ($FixedStep -and $FpsWanted -gt 0 -and -not ($More -and $More.ContainsKey('XIAOHU_FRAME_INTERVAL_US'))) {
+        $Settings.Remove('XIAOHU_FRAME_INTERVAL_US')
+    }
+    if (-not $FixedStep -and $FpsWanted -gt 60 -and -not ($More -and $More.ContainsKey('XIAOHU_FRAME_INTERVAL_MS'))) {
+        $Settings.Remove('XIAOHU_FRAME_INTERVAL_MS')
+    }
+    if ($Menu -and $Menu.Contains('VICTORY_MENU_FRAMEGEN') -and "$($Menu['VICTORY_MENU_FRAMEGEN'])".Trim()) {
+        if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) {
+            $Settings.Remove('XIAOHU_FRAMEGEN')
+        }
+        if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN_X'))) {
+            $Settings.Remove('XIAOHU_FRAMEGEN_X')
+        }
+    }
+}
+# Merges the AMD breakable-glass alpha prepass hash (cad3ecfdcdcf2a7d) into VICTORY_LEAVE_OUT and,
+# when XIAOHU_LEAVE_OUT is already set in $Settings or the environment, into XIAOHU_LEAVE_OUT too so
+# XIAOHU_-first lookup keeps both the player's hashes and the AMD workaround.
+function Merge-AmdGlassLeaveOut([hashtable]$Settings, [bool]$AmdCard, [string]$EnvXiaohuLeaveOut = '', [string]$EnvXiaohuGlass = '', [string]$EnvVictoryGlass = '') {
+    if (-not $AmdCard) { return }
+    if ($EnvXiaohuGlass -eq '1' -or $Settings['XIAOHU_AMD_GLASS_PREPASS'] -eq '1' -or $EnvVictoryGlass -eq '1' -or $Settings['VICTORY_AMD_GLASS_PREPASS'] -eq '1') { return }
+    $curLeave = "$($Settings['VICTORY_LEAVE_OUT'])".Trim()
+    $parts = @($curLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not ($parts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
+        $Settings['VICTORY_LEAVE_OUT'] = if ($parts.Count) { ($parts + 'cad3ecfdcdcf2a7d') -join ',' } else { 'cad3ecfdcdcf2a7d' }
+    }
+    $curXiaohuLeave = if ($Settings.ContainsKey('XIAOHU_LEAVE_OUT')) { "$($Settings['XIAOHU_LEAVE_OUT'])".Trim() } else { "$EnvXiaohuLeaveOut".Trim() }
+    if ($curXiaohuLeave) {
+        $xParts = @($curXiaohuLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not ($xParts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
+            $Settings['XIAOHU_LEAVE_OUT'] = ($xParts + 'cad3ecfdcdcf2a7d') -join ','
+        }
+    }
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
@@ -387,6 +424,19 @@ $given = @{
 # Get-LaunchReadings, Format-LaunchChecks). Without that file: no checks and no profile by itself; the start goes on.
 $checks = $false
 try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
+# XIAOHU_STABLE_PATH=1 (off by default): start the game through one fixed path, a junction to this folder, so the GPU
+# driver's per-program shader cache carries over to the next release instead of starting empty in every new folder
+# (Get-StableRepo). Everything below that is built from $repo (the exe, the settings file, the working folder) then
+# goes through the link; $repoReal stays the folder itself. Read from XIAOHU_ only: the VICTORY_ switches of a start
+# are cleared before the game, and a restart from the F1 menu must come back to the same path.
+$repoReal = $repo
+if ($checks -and "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(1|on|true|yes)$' -and (Get-Command Get-StableRepo -ErrorAction SilentlyContinue)) {
+    $repo = Get-StableRepo $repo
+    $viaLink = $env:LOCALAPPDATA -and ($repo.TrimEnd('\') -ieq (Join-Path $env:LOCALAPPDATA 'victory-run'))
+    if ($viaLink -and $repo -ne $repoReal) { Write-Host "Fixed launch path (XIAOHU_STABLE_PATH): $repo -> $repoReal" }
+    elseif ($viaLink) { Write-Host "Fixed launch path (XIAOHU_STABLE_PATH): $repo" }
+    else { Write-Host 'Fixed launch path (XIAOHU_STABLE_PATH) asked for, but the link could not be made; starting from this folder.' }
+}
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
@@ -1151,6 +1201,7 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
 $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
 Join-Settings $settings $menu $More
 Resolve-ReflexSettings $settings $menu $More
+Clear-ShadowedXiaohuSettings $settings $menu $More ([bool]$FixedStep) $fpsWanted
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
 # is active or on Series S (where unhooked Xbox FSR returns E_NOTIMPL -> black screen).
 if ($settings.VICTORY_UPSCALER -eq 'off' -and -not ($More -and $More.ContainsKey('VICTORY_UPSCALER')) -and ($settings.VICTORY_DLSS -eq '1' -or $settings.VICTORY_PC_FSR -eq '1' -or $SeriesS)) {
@@ -1284,14 +1335,8 @@ if (($settings.VICTORY_MFG_UNLOCKER -eq '1' -or $settings.XIAOHU_MFG_UNLOCKER -e
     }
 }
 # AMD breakable-glass alpha prepass fix (Darner `8796899`, GPL-3.0-or-later):
-# leave out pixel shader cad3ecfdcdcf2a7d on AMD cards unless VICTORY_AMD_GLASS_PREPASS=1 keeps it.
-if ($amdCard -and $env:VICTORY_AMD_GLASS_PREPASS -ne '1' -and $settings.VICTORY_AMD_GLASS_PREPASS -ne '1') {
-    $curLeave = "$($settings.VICTORY_LEAVE_OUT)".Trim()
-    $parts = @($curLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (-not ($parts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
-        $settings.VICTORY_LEAVE_OUT = if ($parts.Count) { ($parts + 'cad3ecfdcdcf2a7d') -join ',' } else { 'cad3ecfdcdcf2a7d' }
-    }
-}
+# leave out pixel shader cad3ecfdcdcf2a7d on AMD cards unless XIAOHU_AMD_GLASS_PREPASS=1 or VICTORY_AMD_GLASS_PREPASS=1 keeps it.
+Merge-AmdGlassLeaveOut $settings ([bool]$amdCard) "$env:XIAOHU_LEAVE_OUT" "$env:XIAOHU_AMD_GLASS_PREPASS" "$env:VICTORY_AMD_GLASS_PREPASS"
 if ($smallRamWindows) {
     $grid = if ($settings.VICTORY_WINDOW_KB) { $settings.VICTORY_WINDOW_KB } else { 'default' }
     $tails = if ($settings.VICTORY_WINDOW_TAILS) { $settings.VICTORY_WINDOW_TAILS } else { 'default' }
@@ -1306,11 +1351,13 @@ if ($noDlss -and -not $pcFsr) {
     foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P', 'VICTORY_RENDER_1080P') {
         $settings.Remove($key)
     }
+    if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
 }
 if ($pcFsr) {
     foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN') {
         $settings.Remove($key)
     }
+    if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
     if (-not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
         $settings.Remove('VICTORY_VFG_X')
     }
@@ -1600,8 +1647,14 @@ if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and 
 # Switches left over in this window are cleared; path settings and the named card stay.
 $paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET', 'VICTORY_SIMULATE_VRAM_MB'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-foreach ($stale in 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR') {
+foreach ($stale in 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X') {
     Remove-Item "Env:$stale" -ErrorAction SilentlyContinue
+}
+if ($settings.ContainsKey('VICTORY_FRAME_INTERVAL_MS') -and -not $settings.ContainsKey('XIAOHU_FRAME_INTERVAL_MS')) {
+    Remove-Item 'Env:XIAOHU_FRAME_INTERVAL_MS' -ErrorAction SilentlyContinue
+}
+if ($settings.ContainsKey('VICTORY_FRAME_INTERVAL_US') -and -not $settings.ContainsKey('XIAOHU_FRAME_INTERVAL_US')) {
+    Remove-Item 'Env:XIAOHU_FRAME_INTERVAL_US' -ErrorAction SilentlyContinue
 }
 if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Trim() -and -not $settings.ContainsKey('XIAOHU_UPSCALER_SCALE')) {
     Remove-Item 'Env:XIAOHU_UPSCALER_SCALE' -ErrorAction SilentlyContinue

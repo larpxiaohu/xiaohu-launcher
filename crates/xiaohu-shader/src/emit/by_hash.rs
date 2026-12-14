@@ -81,27 +81,75 @@ fn tess_mesh_fix_enabled() -> bool {
     })
 }
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+/// Opt-in 2-instruction GFX10 patch for the 16x16 sun-shadow tile material-flag
+/// packer (`2f03a2df10503cef`, len `7424`, fnv `0x7c6d_ae8c_1b0c_607b`), gated
+/// by `XIAOHU_SUN_TILE_PACK=1` (default off).
+///
+/// The OR-reduced upper material-flag field in `s20` can carry bit 5; shifting
+/// it into the `R8_UINT` tile output saturates the packed byte to `255` and
+/// falsely sets bit 1 ("skip shadow classification"), causing flickering black
+/// squares on sunlit railings, docks, and foliage. Masking `s20` to its low 4
+/// bits (`s_and_b32 s9, s20, 15`) before packing (`s_lshl4_add_u32 s46, s9, s8`)
+/// prevents overflow while leaving both dead SCC outputs harmless.
+const SUN_TILE_PACK_LEN: usize = 7424;
+const SUN_TILE_PACK_FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+const SUN_TILE_PACK_CODE: [Code; 2] = [
+    // +0x1330: s_and_b32 s9, s20, 15  (SOP2 op=0x0e, sdst=9, ssrc0=20, ssrc1=128+15)
+    Code {
+        len: SUN_TILE_PACK_LEN,
+        fnv: SUN_TILE_PACK_FNV,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14],
+        every_host: true,
+    },
+    // +0x1354: s_lshl4_add_u32 s46, s9, s8  (SOP2 op=0x31, sdst=46, ssrc0=9, ssrc1=8)
+    Code {
+        len: SUN_TILE_PACK_LEN,
+        fnv: SUN_TILE_PACK_FNV,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809],
+        every_host: true,
+    },
+];
+
+/// The rules of [`CODE`] (plus opt-in code patches) matching `(len, fnv)` on
+/// this host, in table order.
+fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let skip_tess = tess_mesh_fix_enabled();
+    let sun_pack: &'static [Code] = if super::sun_tile_pack() {
+        &SUN_TILE_PACK_CODE
+    } else {
+        &[]
+    };
     CODE.iter()
+        .chain(sun_pack.iter())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| !(skip_tess && (r.len, r.fnv) == TESS_CHUNK_OFFSETS_KEY))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// order: a program may have several, each a stretch of its own.
+fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_for_key(code.len(), code_key(code))
+}
+
+fn apply_code_rules<'a>(code: &mut [u8], rules: impl IntoIterator<Item = &'a Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
+}
+
+/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
+/// this host.
+pub(crate) fn replace_code(code: &mut [u8]) {
+    let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -919,7 +967,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 7);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1373,5 +1421,86 @@ mod tests {
         );
 
         TEST_EXTRA_SHADER_FIXES.set(prev);
+    }
+
+    #[test]
+    fn sun_tile_pack_switch_encodings_and_patch_application() {
+        use super::super::{TEST_SUN_TILE_PACK, parse_sun_tile_pack};
+        use crate::gfx10::{Encoding, Fields, Operand, decode};
+
+        // Switch parser: default off, accepts standard truthy words.
+        assert!(!parse_sun_tile_pack(None));
+        for off in ["", " ", "0", "off", "false", "no", "junk"] {
+            assert!(!parse_sun_tile_pack(Some(off)), "expected off for {off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(parse_sun_tile_pack(Some(on)), "expected on for {on:?}");
+        }
+
+        // Verify the two patched GFX10 SOP2 words decode to the exact instructions.
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let mut bytes = Vec::with_capacity(12);
+        bytes.extend_from_slice(&SUN_TILE_PACK_CODE[0].words[0].to_le_bytes());
+        bytes.extend_from_slice(&SUN_TILE_PACK_CODE[1].words[0].to_le_bytes());
+        bytes.extend_from_slice(&S_ENDPGM.to_le_bytes());
+        let decoded = decode(&bytes).expect("sun-tile-pack GFX10 words decode cleanly");
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[2].name(), Some("s_endpgm"));
+
+        assert_eq!(decoded[0].encoding, Encoding::Sop2);
+        assert_eq!(decoded[0].name(), Some("s_and_b32"));
+        assert_eq!(
+            decoded[0].fields(true),
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: 9, dwords: 1 }),
+                src: vec![
+                    Operand::Scalar { code: 20, dwords: 1 },
+                    Operand::Const(128 + 15),
+                ],
+                imm: None,
+            }
+        );
+
+        assert_eq!(decoded[1].encoding, Encoding::Sop2);
+        assert_eq!(decoded[1].name(), Some("s_lshl4_add_u32"));
+        assert_eq!(
+            decoded[1].fields(true),
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: 46, dwords: 1 }),
+                src: vec![
+                    Operand::Scalar { code: 9, dwords: 1 },
+                    Operand::Scalar { code: 8, dwords: 1 },
+                ],
+                imm: None,
+            }
+        );
+
+        // Default off: zero rules match and code bytes remain untouched.
+        let prev = TEST_SUN_TILE_PACK.replace(Some(false));
+        assert_eq!(code_rules_for_key(SUN_TILE_PACK_LEN, SUN_TILE_PACK_FNV).count(), 0);
+
+        // Opt-in on: matches exactly the two stretches on (7424, 0x7c6d_ae8c_1b0c_607b).
+        TEST_SUN_TILE_PACK.set(Some(true));
+        let rules: Vec<&Code> = code_rules_for_key(SUN_TILE_PACK_LEN, SUN_TILE_PACK_FNV).collect();
+        assert_eq!(rules.len(), 2);
+        assert_eq!((rules[0].from, rules[0].to), (0x1330, 0x1334));
+        assert_eq!((rules[1].from, rules[1].to), (0x1354, 0x1358));
+        assert!(rules[0].every_host && rules[1].every_host);
+
+        // Unrelated shader lengths/hashes never match.
+        assert_eq!(code_rules_for_key(SUN_TILE_PACK_LEN, SUN_TILE_PACK_FNV ^ 1).count(), 0);
+        assert_eq!(code_rules_for_key(SUN_TILE_PACK_LEN + 4, SUN_TILE_PACK_FNV).count(), 0);
+
+        // Applying the rules patches only the two 4-byte offsets and leaves every other byte intact.
+        let orig = vec![0xAAu8; SUN_TILE_PACK_LEN];
+        let mut patched = orig.clone();
+        apply_code_rules(&mut patched, rules);
+        assert_eq!(&patched[0x1330..0x1334], &0x8709_8F14u32.to_le_bytes());
+        assert_eq!(&patched[0x1354..0x1358], &0x98AE_0809u32.to_le_bytes());
+        assert_eq!(&patched[..0x1330], &orig[..0x1330]);
+        assert_eq!(&patched[0x1334..0x1354], &orig[0x1334..0x1354]);
+        assert_eq!(&patched[0x1358..], &orig[0x1358..]);
+
+        TEST_SUN_TILE_PACK.set(prev);
     }
 }

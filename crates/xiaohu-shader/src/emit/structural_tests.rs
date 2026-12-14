@@ -1846,3 +1846,407 @@ fn intel_wave_lane_count_min_emits_wave_size_32_for_lds_and_wave_ops() {
         }
     }
 }
+
+struct EarlyDepthGuard(Option<bool>);
+
+impl EarlyDepthGuard {
+    fn set(on: bool) -> Self {
+        Self(super::TEST_EARLY_DEPTH_RECOVER.replace(Some(on)))
+    }
+}
+
+impl Drop for EarlyDepthGuard {
+    fn drop(&mut self) {
+        super::TEST_EARLY_DEPTH_RECOVER.set(self.0);
+    }
+}
+
+#[test]
+fn gfx10_early_depth_recovery_enables_for_opaque_ps_and_skips_depth_export_ps() {
+    let _hw = HostWave::set(32);
+
+    // 1. Opaque PS with db_shader_control = 0 (console did not set DEPTH_BEFORE_SHADER).
+    let mut w_opaque = vec![
+        vop1(0x01, 0, 0),
+        vop1(0x01, 1, 1),
+        vop1(0x01, 2, 2),
+        vop1(0x01, 3, 3),
+    ];
+    w_opaque.extend(exp_inst(0, 0xF, true, true, [0, 1, 2, 3]));
+    w_opaque.push(sopp(0x01, 0));
+
+    let off = {
+        let _g = EarlyDepthGuard::set(false);
+        let mut l = lower_native(&ps_native(&w_opaque, 4 << 1, 0), vec![sv_target(4, 9)])
+            .expect("opaque PS lowers (off)");
+        validate_dxil(&mut l.dxil);
+        l.dxil
+    };
+    let on = {
+        let _g = EarlyDepthGuard::set(true);
+        let mut l = lower_native(&ps_native(&w_opaque, 4 << 1, 0), vec![sv_target(4, 9)])
+            .expect("opaque PS lowers (on)");
+        validate_dxil(&mut l.dxil);
+        l.dxil
+    };
+    assert_ne!(
+        off, on,
+        "opaque GFX10 PS without discard/UAV-writes/depth-write must emit EARLY_DEPTH when enabled"
+    );
+
+    // 2. Depth-exporting PS (`exp mrtd`, target = 8, SV_Depth): must stay unchanged (no EARLY_DEPTH).
+    let mut w_depth = vec![vop1(0x01, 0, 0)];
+    w_depth.extend(exp_inst(8, 0x1, true, true, [0, 0, 0, 0]));
+    w_depth.push(sopp(0x01, 0));
+
+    let depth_off = {
+        let _g = EarlyDepthGuard::set(false);
+        let mut l = lower_native(&ps_native(&w_depth, 4 << 1, 1), vec![sv_depth()])
+            .expect("depth PS lowers (off)");
+        validate_dxil(&mut l.dxil);
+        l.dxil
+    };
+    let depth_on = {
+        let _g = EarlyDepthGuard::set(true);
+        let mut l = lower_native(&ps_native(&w_depth, 4 << 1, 1), vec![sv_depth()])
+            .expect("depth PS lowers (on)");
+        validate_dxil(&mut l.dxil);
+        l.dxil
+    };
+    assert_eq!(
+        depth_off, depth_on,
+        "depth-exporting GFX10 PS must NOT get EARLY_DEPTH"
+    );
+}
+
+struct DxilOptGuard(Option<u32>);
+
+impl DxilOptGuard {
+    fn set(mask: u32) -> Self {
+        Self(super::TEST_DXIL_OPT.replace(Some(mask)))
+    }
+}
+
+impl Drop for DxilOptGuard {
+    fn drop(&mut self) {
+        super::TEST_DXIL_OPT.set(self.0);
+    }
+}
+
+#[test]
+fn gfx10_dxil_opt_barriers_dedups_back_to_back_s_barrier_and_validates() {
+    let _hw = HostWave::set(32);
+    // Compute shader with LDS write, two back-to-back s_barriers, LDS read, and UAV store.
+    let mut w = load_srv_uav();
+    w.push(vop1(0x01, 1, 128)); // v1 = 0
+    w.push(vop1(0x01, 2, 128 + 7)); // v2 = 7
+    w.extend(ds_inst(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.push(sopp(0x0A, 0)); // duplicate s_barrier
+    w.extend(ds_inst(0x36, 3, 1, 0, 0, 0, 0)); // ds_read_b32 v3, v1
+    w.extend(buffer_store_dword(3, 1, 12)); // store to UAV
+    w.push(sopp(0x0A, 0)); // trailing orphan s_barrier
+    w.push(sopp(0x01, 0)); // s_endpgm
+
+    let native = cs_native(&w, false, [32, 1, 1], 512);
+
+    let (off_dxil, off_listing) = {
+        let _g = DxilOptGuard::set(0);
+        let mut l = lower_native(&native, Vec::new()).expect("cs lowers (off)");
+        validate_dxil(&mut l.dxil);
+        (l.dxil, super::shader::LISTING.with(|s| s.take()))
+    };
+    let (on_dxil, on_listing) = {
+        let _g = DxilOptGuard::set(super::bitcode::opt::DXIL_BARRIERS);
+        let mut l = lower_native(&native, Vec::new()).expect("cs lowers (barriers)");
+        validate_dxil(&mut l.dxil);
+        (l.dxil, super::shader::LISTING.with(|s| s.take()))
+    };
+    let count_barriers = |s: &str| {
+        s.lines()
+            .filter(|l| l.contains(" = Call(") && l.contains("[Int(80), "))
+            .count()
+    };
+    assert!(
+        count_barriers(&on_listing) < count_barriers(&off_listing),
+        "barriers pass must reduce barrier count:\noff:\n{off_listing}\non:\n{on_listing}"
+    );
+    assert_ne!(off_dxil, on_dxil);
+}
+
+#[test]
+fn gfx10_dxil_opt_quad_folds_pixel_fine_derivatives_and_validates() {
+    let _hw = HostWave::set(32);
+    // ds_swizzle_b32 opcode is 0x35 (offset = 16-bit split across off0/off1).
+    let swizzle = |vdst: u32, vsrc: u32, offset: u16| -> [u32; 2] {
+        ds_inst(0x35, vdst, vsrc, 0, 0, (offset & 0xFF) as u8, (offset >> 8) as u8)
+    };
+    let mut w = vec![];
+    // Fine X: [1,1,3,3] (0x80F5) - [0,0,2,2] (0x80A0) on v0 -> v4
+    w.extend(swizzle(1, 0, 0x80F5));
+    w.extend(swizzle(2, 0, 0x80A0));
+    w.push(vop2(0x04, 4, vgpr(1), 2)); // v_sub_f32 v4, v1, v2
+    // Fine Y: [2,3,2,3] (0x80EE) - [0,1,0,1] (0x8044) on v0 -> v5
+    w.extend(swizzle(1, 0, 0x80EE));
+    w.extend(swizzle(2, 0, 0x8044));
+    w.push(vop2(0x04, 5, vgpr(1), 2)); // v_sub_f32 v5, v1, v2
+    w.extend(exp_inst(0, 0xF, true, true, [4, 5, 0, 0]));
+    w.push(sopp(0x01, 0));
+
+    let native = ps_native(&w, 4 << 1, 0);
+    let (off_dxil, off_listing) = {
+        let _g = DxilOptGuard::set(0);
+        let mut l = lower_native(&native, vec![sv_target(4, 9)]).expect("ps lowers (off)");
+        validate_dxil(&mut l.dxil);
+        (l.dxil, super::shader::LISTING.with(|s| s.take()))
+    };
+    let (on_dxil, on_listing) = {
+        let _g = DxilOptGuard::set(super::bitcode::opt::DXIL_QUAD);
+        let mut l = lower_native(&native, vec![sv_target(4, 9)]).expect("ps lowers (quad)");
+        validate_dxil(&mut l.dxil);
+        (l.dxil, super::shader::LISTING.with(|s| s.take()))
+    };
+    assert!(
+        off_listing.contains("[Int(123), "),
+        "baseline must emit quadOp (123):\n{off_listing}"
+    );
+    assert!(
+        on_listing.contains("[Int(85), ") && on_listing.contains("[Int(86), "),
+        "quad pass must fold to DerivFineX (85) and DerivFineY (86):\n{on_listing}"
+    );
+    assert!(
+        !on_listing.contains("[Int(123), ") && !on_listing.contains("[Int(122), "),
+        "quad pass must eliminate all dead quad ops and quad_position:\n{on_listing}"
+    );
+    assert_ne!(off_dxil, on_dxil);
+}
+
+#[test]
+fn dxil_opt_all_with_direct_bindings_phase_a_corpus_validates() {
+    use super::bitcode::opt::DXIL_ALL;
+    use super::direct::{DirectBindings, with_direct_bindings};
+    use crate::native::{ResourceType, RootType};
+
+    let candidates = [
+        r"E:\vt\tmp\shaderdiff\corpus\created-shaders.bin",
+        r"E:\vt\localappdata-victory\cache\pipelines\created-shaders.bin",
+    ];
+    let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+        eprintln!("no real title corpus on E:\\vt; skipping direct-bindings + dxil-opt check");
+        return;
+    };
+    if data.len() < 8 || &data[..8] != b"VICPSHD1" {
+        return;
+    }
+
+    struct NvGuard(Option<bool>);
+    impl Drop for NvGuard {
+        fn drop(&mut self) {
+            super::lower::TEST_HOST_NVIDIA.set(self.0);
+        }
+    }
+    let _hw = HostWave::set(32);
+    let _nv = NvGuard(super::lower::TEST_HOST_NVIDIA.replace(Some(true)));
+
+    let mut validator =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+            .ok();
+
+    let mut off = 8usize;
+    let mut tested = 0usize;
+    let mut promoted_and_opted = 0usize;
+    let mut validated = 0usize;
+    while off + 4 <= data.len() && tested < 4 {
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + len > data.len() {
+            break;
+        }
+        let blob = &data[off..off + len];
+        off += len;
+
+        // Quickly pick corpus shaders that have a table-bound CBV so Phase A promotes bindings.
+        let Ok(c) = crate::dxbc::Container::parse(blob) else {
+            continue;
+        };
+        let Ok(parsed) = super::translated_program(&c) else {
+            continue;
+        };
+        if !parsed
+            .used
+            .iter()
+            .any(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv)
+        {
+            continue;
+        }
+
+        let Ok(base) = ({
+            let _g = DxilOptGuard::set(0);
+            with_direct_bindings(DirectBindings::Off, || super::translate(blob))
+        }) else {
+            continue;
+        };
+        let Ok(promoted_only) = ({
+            let _g = DxilOptGuard::set(0);
+            with_direct_bindings(DirectBindings::PhaseA, || super::translate(blob))
+        }) else {
+            continue;
+        };
+        if promoted_only.promoted_cbvs.is_empty() || promoted_only.dxil == base.dxil {
+            continue;
+        }
+
+        let mut combined = {
+            let _g = DxilOptGuard::set(DXIL_ALL);
+            with_direct_bindings(DirectBindings::PhaseA, || super::translate(blob))
+        }
+        .expect("translate with XIAOHU_DIRECT_BINDINGS=a and XIAOHU_DXIL_OPT=all");
+
+        let mut combined_b = {
+            let _g = DxilOptGuard::set(DXIL_ALL);
+            with_direct_bindings(DirectBindings::PhaseB, || super::translate(blob))
+        }
+        .expect("translate with XIAOHU_DIRECT_BINDINGS=b and XIAOHU_DXIL_OPT=all");
+        assert!(combined_b.packed_shifts);
+
+        assert!(combined.packed_shifts);
+        assert_eq!(combined.promoted_cbvs, promoted_only.promoted_cbvs);
+        if combined.dxil != promoted_only.dxil {
+            promoted_and_opted += 1;
+        }
+        if let Some(v) = validator.as_mut() {
+            let mut base_check = base.dxil.clone();
+            if v.validate(&mut base_check).is_ok() {
+                v.validate(&mut combined.dxil).unwrap_or_else(|e| {
+                    panic!("dxil.dll rejected XIAOHU_DIRECT_BINDINGS=a + XIAOHU_DXIL_OPT=all: {e}")
+                });
+                v.validate(&mut combined_b.dxil).unwrap_or_else(|e| {
+                    panic!("dxil.dll rejected XIAOHU_DIRECT_BINDINGS=b + XIAOHU_DXIL_OPT=all: {e}")
+                });
+                validated += 1;
+            }
+        }
+        tested += 1;
+    }
+
+    assert!(
+        tested > 0,
+        "expected at least one corpus shader with promoted CBVs"
+    );
+    assert!(
+        promoted_and_opted > 0,
+        "expected XIAOHU_DXIL_OPT=all to modify at least one binding-promoted corpus shader"
+    );
+    if validator.is_some() {
+        assert!(
+            validated > 0,
+            "expected at least one combined shader to validate via dxil.dll"
+        );
+    }
+}
+
+#[test]
+#[ignore = "offline corpus coverage measurement on E:\\vt\\tmp\\shaderdiff\\corpus\\created-shaders.bin"]
+fn corpus_dxil_opt_coverage() {
+    use super::bitcode::opt::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
+    let path = std::env::var("XIAOHU_CORPUS_FILE")
+        .unwrap_or_else(|_| r"E:\vt\tmp\shaderdiff\corpus\created-shaders.bin".to_string());
+    let limit: usize = std::env::var("XIAOHU_CORPUS_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let data = std::fs::read(&path).expect("read created-shaders.bin");
+    assert_eq!(&data[..8], b"VICPSHD1");
+    let mut blobs = Vec::new();
+    let mut off = 8usize;
+    while off + 4 <= data.len() && blobs.len() < limit {
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + len > data.len() {
+            break;
+        }
+        blobs.push(&data[off..off + len]);
+        off += len;
+    }
+
+    let _hw = HostWave::set(32);
+    let prev_nv = super::lower::TEST_HOST_NVIDIA.replace(Some(true));
+    let mut validator =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+            .ok();
+
+    let count_insts = |listing: &str| listing.lines().filter(|l| l.starts_with("  %")).count();
+
+    let passes: &[(&str, u32)] = &[
+        ("barriers", DXIL_BARRIERS),
+        ("mul", DXIL_MUL),
+        ("quad", DXIL_QUAD),
+        ("wave", DXIL_WAVE),
+        ("regs", DXIL_REGS),
+        ("all", DXIL_ALL),
+    ];
+
+    let mut translated = 0usize;
+    let mut base_insts_total = 0usize;
+    let mut touched = [0usize; 6];
+    let mut validated_ok = [0usize; 6];
+    let mut validated_fail = [0usize; 6];
+    let mut base_insts_touched = [0usize; 6];
+    let mut opt_insts_touched = [0usize; 6];
+
+    for (idx, blob) in blobs.iter().enumerate() {
+        if idx > 0 && idx % 250 == 0 {
+            eprintln!("CORPUS progress {idx}/{} (translated={translated})", blobs.len());
+        }
+        let (base_dxil, base_insts) = {
+            let _g = DxilOptGuard::set(0);
+            let Ok(hs) = super::translate(blob) else {
+                continue;
+            };
+            let listing = super::shader::LISTING.with(|s| s.take());
+            (hs.dxil, count_insts(&listing))
+        };
+        translated += 1;
+        base_insts_total += base_insts;
+
+        for (pi, &(_, mask)) in passes.iter().enumerate() {
+            let _g = DxilOptGuard::set(mask);
+            let Ok(mut hs) = super::translate(blob) else {
+                continue;
+            };
+            let listing = super::shader::LISTING.with(|s| s.take());
+            if hs.dxil != base_dxil {
+                let opt_insts = count_insts(&listing);
+                touched[pi] += 1;
+                base_insts_touched[pi] += base_insts;
+                opt_insts_touched[pi] += opt_insts;
+                if let Some(v) = validator.as_mut()
+                    && validated_ok[pi] + validated_fail[pi] < 64
+                {
+                    match v.validate(&mut hs.dxil) {
+                        Ok(()) => validated_ok[pi] += 1,
+                        Err(e) => {
+                            eprintln!("VALIDATION FAIL pass={} err={e}", passes[pi].0);
+                            validated_fail[pi] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+    eprintln!("CORPUS total_blobs={} translated={} base_insts_total={}", blobs.len(), translated, base_insts_total);
+    for (pi, &(name, _)) in passes.iter().enumerate() {
+        let delta = opt_insts_touched[pi] as isize - base_insts_touched[pi] as isize;
+        eprintln!(
+            "PASS {name}: touched={}/{translated} base_insts={} opt_insts={} delta={delta:+} validated={}/{}",
+            touched[pi],
+            base_insts_touched[pi],
+            opt_insts_touched[pi],
+            validated_ok[pi],
+            validated_ok[pi] + validated_fail[pi],
+        );
+        assert_eq!(validated_fail[pi], 0, "DXIL validation failed for pass {name}");
+    }
+}

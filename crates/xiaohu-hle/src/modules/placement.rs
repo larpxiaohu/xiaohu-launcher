@@ -610,17 +610,19 @@ pub fn ccd_topology() -> &'static CcdTopology {
 pub fn hybrid_pcore_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HYBRID_PCORE").is_some_and(|v| v == "1")
-            || std::env::var_os("XIAOHU_HYBRID_PCORE").is_some_and(|v| v == "1")
+        std::env::var_os("XIAOHU_HYBRID_PCORE")
+            .or_else(|| std::env::var_os("VICTORY_HYBRID_PCORE"))
+            .is_some_and(|v| v == "1")
     })
 }
 
-/// Opt-in dual-CCD AMD X3D switch (`VICTORY_X3D_CCD_PIN=1`).
+/// Opt-in dual-CCD AMD X3D switch (`XIAOHU_X3D_CCD_PIN=1` / `VICTORY_X3D_CCD_PIN=1`).
 pub fn x3d_ccd_pin_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_X3D_CCD_PIN").is_some_and(|v| v == "1")
-            || std::env::var_os("XIAOHU_X3D_CCD_PIN").is_some_and(|v| v == "1")
+        std::env::var_os("XIAOHU_X3D_CCD_PIN")
+            .or_else(|| std::env::var_os("VICTORY_X3D_CCD_PIN"))
+            .is_some_and(|v| v == "1")
     })
 }
 
@@ -689,11 +691,11 @@ fn parse_e_core_offload_enabled(raw: Option<&str>) -> bool {
 pub fn e_core_offload_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_E_CORE_OFFLOAD")
+        let raw = std::env::var("XIAOHU_E_CORE_OFFLOAD")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                std::env::var("XIAOHU_E_CORE_OFFLOAD")
+                std::env::var("VICTORY_E_CORE_OFFLOAD")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
@@ -750,8 +752,8 @@ fn title_affinity_mode() -> TitleAffinityMode {
     static MODE: OnceLock<TitleAffinityMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         parse_title_affinity_mode(
-            std::env::var("VICTORY_HYBRID_TITLE_AFFINITY")
-                .or_else(|_| std::env::var("XIAOHU_HYBRID_TITLE_AFFINITY"))
+            std::env::var("XIAOHU_HYBRID_TITLE_AFFINITY")
+                .or_else(|_| std::env::var("VICTORY_HYBRID_TITLE_AFFINITY"))
                 .ok()
                 .as_deref(),
         )
@@ -2153,6 +2155,10 @@ fn log_topology_plan(m: Mode, topo: &CpuTopology, ccd: &CcdTopology, pools: Hybr
         Some(TitleAffinityMode::Keep) => ("pass through", "pass through"),
         Some(TitleAffinityMode::Free) => ("ignore", "ignore"),
         Some(TitleAffinityMode::Remap) => ("hybrid pool remap", "group 0 hybrid pool remap"),
+        None if affinity_mask_all_modes_enabled() && m == Mode::Title => {
+            ("translate console cores", "translate console cores")
+        }
+        None if affinity_mask_all_modes_enabled() => ("ignore", "ignore"),
         None if m == Mode::Title => ("pass through", "translate console cores"),
         None if bound.is_some() => ("ignore", "ignore"),
         None => ("pass through", "ignore"),
@@ -2383,8 +2389,8 @@ const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let keep = std::env::var("VICTORY_DENORMALS")
-            .or_else(|_| std::env::var("XIAOHU_DENORMALS"))
+        let keep = std::env::var("XIAOHU_DENORMALS")
+            .or_else(|_| std::env::var("VICTORY_DENORMALS"))
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
         tracing::info!(
             flush = !keep,
@@ -2458,7 +2464,9 @@ struct Start {
 extern "system" fn title_start(start: *mut c_void) -> u32 {
     // SAFETY: created by `CreateThread` with `Box::into_raw` for this thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
-    register_protected_tid(current_thread_id());
+    let tid = current_thread_id();
+    register_protected_tid(tid);
+    xiaohu_gpu::hitch_note_guest_thread(tid);
     crate::runtime::disable_current_thread_ecoqos();
     enable_ftz_daz();
     start(parameter)
@@ -2468,7 +2476,9 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// threads run (the module's text) and enables console float mode
 /// ([`enable_ftz_daz`]). Called first by such a thread.
 pub fn title_thread() {
-    register_protected_tid(current_thread_id());
+    let tid = current_thread_id();
+    register_protected_tid(tid);
+    xiaohu_gpu::hitch_note_guest_thread(tid);
     crate::runtime::disable_current_thread_ecoqos();
     enable_ftz_daz();
     if mode() == Mode::Hybrid {
@@ -2665,11 +2675,91 @@ fn clamp_to_process(mask: usize) -> usize {
     }
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in [`Mode::Hybrid`] remapped onto compute-tile cores when
-/// `remap` is active (honoring [`HybridPoolsPolicy`]); in other modes the
-/// host's call as it is.
+fn parse_affinity_mask_all_modes(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Opt-in switch (`XIAOHU_AFFINITY_MASK_ALL_MODES=1` / `VICTORY_AFFINITY_MASK_ALL_MODES=1`,
+/// default OFF) applying the all-mode `SetThreadAffinityMask` policy (drop non-zero masks
+/// in `Fast`/`Free`, translate console masks in `Title`, pass `mask == 0` through, and return
+/// the thread's live mask via `GetThreadGroupAffinity`). Off by default so uniform CPUs
+/// (e.g. 8c/16t where `bound_to()` is `None`) keep passing `SetThreadAffinityMask` through.
+fn affinity_mask_all_modes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_AFFINITY_MASK_ALL_MODES")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_AFFINITY_MASK_ALL_MODES")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        parse_affinity_mask_all_modes(raw.as_deref())
+    })
+}
+
+fn place_affinity_mask(
+    mode: Mode,
+    mask: usize,
+    place_title: impl FnOnce(u64) -> Placed,
+) -> Placed {
+    if mask == 0 {
+        return Placed::AsItIs;
+    }
+    match mode {
+        Mode::Title => place_title(mask as u64),
+        Mode::Fast | Mode::Hybrid | Mode::Free => Placed::Dropped,
+    }
+}
+
+fn apply_affinity_mask(
+    thread: *mut c_void,
+    mask: usize,
+    action: Placed,
+    set: impl FnOnce(*mut c_void, usize) -> usize,
+    current: impl FnOnce(*mut c_void) -> usize,
+    note: impl FnOnce(u64, Option<u64>, bool),
+) -> usize {
+    match action {
+        Placed::AsItIs => set(thread, mask),
+        Placed::Host(host_mask) => {
+            let previous = set(thread, host_mask as usize);
+            note(mask as u64, Some(host_mask), previous != 0);
+            previous
+        }
+        Placed::Dropped => {
+            note(mask as u64, None, true);
+            current(thread)
+        }
+    }
+}
+
+/// The mask `thread` currently runs on, as `SetThreadAffinityMask` would have
+/// returned had it changed it (`0` if `thread` is not a valid thread handle).
+fn current_thread_mask(thread: *mut c_void) -> usize {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut previous = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+    if get(thread, &mut previous) == 0 { 0 } else { previous.mask }
+}
+
+/// A title image's mask for a thread: in [`Mode::Hybrid`] remapped onto
+/// compute-tile cores when `remap` is active (honoring [`HybridPoolsPolicy`]);
+/// with `XIAOHU_AFFINITY_MASK_ALL_MODES=1` dropped in [`Mode::Fast`] /
+/// [`Mode::Free`] (returning the thread's live mask) and translated in
+/// [`Mode::Title`] just like [`SetThreadGroupAffinity`]; by default in
+/// [`Mode::Fast`] dropped only when `bound_to()` is set and passed through
+/// otherwise.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: Once = Once::new();
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
@@ -2735,6 +2825,10 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             }
         }
     }
+    if affinity_mask_all_modes_enabled() {
+        let action = place_affinity_mask(mode(), mask, placed);
+        return apply_affinity_mask(thread, mask, action, |t, m| set(t, m), current_thread_mask, said);
+    }
     match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
@@ -2787,18 +2881,17 @@ fn listed(mask: u64) -> String {
     out.join(", ")
 }
 
-/// What the layer does with a mask the title places a thread with, in
-/// [`Mode::Title`].
+/// What the layer does with a mask the title places a thread with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placed {
-    /// A mask of console processors: these host processors.
+    /// A mask of console processors, in [`Mode::Title`]: these host processors.
     Host(u64),
-    /// A mask of console processors on a host with no core for each: the
-    /// thread is not placed.
+    /// Not passed on: in [`Mode::Fast`], [`Mode::Hybrid`], [`Mode::Free`], or in
+    /// [`Mode::Title`] when the host has no core for each console processor.
     Dropped,
-    /// Not console processors (no processor, or one past the console's:
-    /// the title's mask of "all", which it makes from the host's own
-    /// count): to the host as it is.
+    /// Passed to the host as it is: `mask == 0`, or in [`Mode::Title`] a mask
+    /// naming processors past the console's (the title's mask of "all", built
+    /// from the host's own count).
     AsItIs,
 }
 
@@ -4101,5 +4194,155 @@ mod symmetric_l3_tests {
         let l3_hybrid = [(36 << 20, 0xFFFF_FFFFu64)];
         assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, true), Some(0x0000_FFFF));
         assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, false), Some(0x0000_FFFF));
+    }
+}
+
+#[cfg(test)]
+mod affinity_mask_tests {
+    use super::*;
+
+    #[test]
+    fn affinity_mask_all_modes_switch_defaults_off() {
+        assert!(!parse_affinity_mask_all_modes(None));
+        assert!(!parse_affinity_mask_all_modes(Some("")));
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!parse_affinity_mask_all_modes(Some(off)), "{off}");
+        }
+        for on in ["1", " 1 ", "true", "ON", "yes"] {
+            assert!(parse_affinity_mask_all_modes(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_drops_console_masks_in_fast_hybrid_and_free() {
+        let slot_a = 0u8;
+        let slot_b = 1u8;
+        let thread_a = (&raw const slot_a).cast_mut().cast::<c_void>();
+        let thread_b = (&raw const slot_b).cast_mut().cast::<c_void>();
+
+        for mode in [Mode::Fast, Mode::Hybrid, Mode::Free] {
+            for mask in [1 << 4, 0x1f00, 0xffff] {
+                let action = place_affinity_mask(mode, mask, |_| {
+                    unreachable!("only Title translates console masks")
+                });
+                assert_eq!(action, Placed::Dropped, "{mode:?} mask {mask:#x}");
+
+                for (thread, live_mask) in [(thread_a, 0x303c03), (thread_b, 0x00ff_ffff)] {
+                    let mut noted = None;
+                    let returned = apply_affinity_mask(
+                        thread,
+                        mask,
+                        action,
+                        |_, _| panic!("must not pass mask through in {mode:?}"),
+                        |t| {
+                            assert_eq!(t, thread);
+                            live_mask
+                        },
+                        |asked, host, done| noted = Some((asked, host, done)),
+                    );
+                    assert_eq!(returned, live_mask, "{mode:?} must return thread's live mask");
+                    assert_eq!(noted, Some((mask as u64, None, true)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_passes_zero_through_in_every_mode() {
+        let slot = 0u8;
+        let thread = (&raw const slot).cast_mut().cast::<c_void>();
+
+        for mode in [Mode::Fast, Mode::Hybrid, Mode::Title, Mode::Free] {
+            let action = place_affinity_mask(mode, 0, |_| {
+                unreachable!("mask == 0 must pass through without consulting cores")
+            });
+            assert_eq!(action, Placed::AsItIs, "{mode:?}");
+
+            let mut forwarded = None;
+            let returned = apply_affinity_mask(
+                thread,
+                0,
+                action,
+                |t, m| {
+                    forwarded = Some((t, m));
+                    0
+                },
+                |_| panic!("mask == 0 must not fall back to current_thread_mask"),
+                |_, _, _| panic!("mask == 0 must not log via said"),
+            );
+            assert_eq!(forwarded, Some((thread, 0)), "{mode:?}");
+            assert_eq!(returned, 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_translates_drops_or_passes_through_in_title_mode() {
+        let slot = 0u8;
+        let thread = (&raw const slot).cast_mut().cast::<c_void>();
+
+        let translated = place_affinity_mask(Mode::Title, 1 << 2, |asked| {
+            assert_eq!(asked, 1 << 2);
+            Placed::Host(0x30)
+        });
+        assert_eq!(translated, Placed::Host(0x30));
+        for (host_prev, expected_accepted) in [(0xffffusize, true), (0usize, false)] {
+            let mut forwarded = None;
+            let mut noted = None;
+            let returned = apply_affinity_mask(
+                thread,
+                1 << 2,
+                translated,
+                |t, m| {
+                    forwarded = Some((t, m));
+                    host_prev
+                },
+                |_| panic!("Host translation must not query current_thread_mask"),
+                |asked, host, done| noted = Some((asked, host, done)),
+            );
+            assert_eq!(forwarded, Some((thread, 0x30)));
+            assert_eq!(noted, Some((1 << 2, Some(0x30), expected_accepted)));
+            assert_eq!(returned, host_prev);
+        }
+
+        let dropped = place_affinity_mask(Mode::Title, 1 << 2, |_| Placed::Dropped);
+        assert_eq!(dropped, Placed::Dropped);
+        let mut noted = None;
+        let returned = apply_affinity_mask(
+            thread,
+            1 << 2,
+            dropped,
+            |_, _| panic!("Dropped must not call host SetThreadAffinityMask"),
+            |t| {
+                assert_eq!(t, thread);
+                0x0fff
+            },
+            |asked, host, done| noted = Some((asked, host, done)),
+        );
+        assert_eq!(noted, Some((1 << 2, None, true)));
+        assert_eq!(returned, 0x0fff);
+
+        let all_host = 1usize << CONSOLE_PROCESSORS;
+        let as_it_is = place_affinity_mask(Mode::Title, all_host, placed);
+        assert_eq!(as_it_is, Placed::AsItIs);
+        let mut forwarded = None;
+        let returned = apply_affinity_mask(
+            thread,
+            all_host,
+            as_it_is,
+            |t, m| {
+                forwarded = Some((t, m));
+                0xffff
+            },
+            |_| panic!("AsItIs must not query current_thread_mask"),
+            |_, _, _| panic!("AsItIs must not log via said"),
+        );
+        assert_eq!(forwarded, Some((thread, all_host)));
+        assert_eq!(returned, 0xffff);
+    }
+
+    #[test]
+    fn current_thread_mask_reports_live_non_zero_affinity_and_rejects_null() {
+        assert_ne!(current_thread_mask(current_thread()), 0);
+        assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
     }
 }

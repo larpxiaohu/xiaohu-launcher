@@ -5,6 +5,15 @@ use super::*;
 use std::sync::atomic::AtomicU32;
 
 #[test]
+fn thin_flags_default_off_and_prefer_xiaohu_over_victory() {
+    assert!(!parse_thin_flag(None, None));
+    assert!(parse_thin_flag(Some("1"), None));
+    assert!(parse_thin_flag(Some("yes"), Some("0")));
+    assert!(!parse_thin_flag(Some("0"), Some("1")));
+    assert!(parse_thin_flag(None, Some("true")));
+}
+
+#[test]
 fn submit_order_promotes_only_queued_recordings_in_batch_order() {
     let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
     let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
@@ -895,4 +904,38 @@ fn a_recording_thread_translates_its_own_list_while_ours_are_behind() {
     assert_eq!(list.uploads.lock().unwrap().len(), 30);
     FORCE_SELF.set(false);
     assert_eq!(crate::tablefill::noted(0x1234_0000), Some(0x5678), "the title's own note is kept");
+}
+
+#[test]
+fn split_block_pools_separate_direct_and_compute_and_enforce_bucket_cap() {
+    let pools = SplitBlockPools::new(2);
+    let b_direct_1 = Block::new(16);
+    let b_direct_2 = Block::new(16);
+    let b_direct_3 = Block::new(16);
+    let b_compute_1 = Block::new(16);
+    // Tag each block's first word to identify its provenance.
+    // SAFETY: newly allocated 16-word blocks owned exclusively by this test.
+    unsafe {
+        b_direct_1.words.write(0xD1);
+        b_direct_2.words.write(0xD2);
+        b_direct_3.words.write(0xD3);
+        b_compute_1.words.write(0xC1);
+    }
+    pools.push_all(false, vec![b_direct_1, b_direct_2, b_direct_3]);
+    pools.push_all(true, vec![b_compute_1]);
+
+    // Compute pop returns only the compute block, never a direct block.
+    let c = pools.pop(true).expect("compute block");
+    // SAFETY: owned block written above.
+    assert_eq!(unsafe { c.words.read() }, 0xC1);
+    assert!(pools.pop(true).is_none());
+
+    // Direct bucket kept at most cap_per_bucket (2) blocks in LIFO order.
+    let d2 = pools.pop(false).expect("direct block 2");
+    let d1 = pools.pop(false).expect("direct block 1");
+    // SAFETY: owned blocks written above.
+    assert_eq!(unsafe { d2.words.read() }, 0xD2);
+    // SAFETY: owned blocks written above.
+    assert_eq!(unsafe { d1.words.read() }, 0xD1);
+    assert!(pools.pop(false).is_none());
 }

@@ -1371,6 +1371,9 @@ extern "system" fn present<const MODS: bool>(
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());
+    if crate::replay::is_enabled() {
+        crate::replay::on_present(frame, crate::draw::drawn());
+    }
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);

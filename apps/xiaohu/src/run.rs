@@ -99,9 +99,7 @@ pub fn run(
         rt_decision.reason_short()
     );
     let keep = xiaohu_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("XIAOHU_KEEP_GRAPHICS_PIPELINES")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("VICTORY_KEEP_GRAPHICS_PIPELINES"));
+    let keep_env = env_os_non_blank("XIAOHU_KEEP_GRAPHICS_PIPELINES", "VICTORY_KEEP_GRAPHICS_PIPELINES");
     xiaohu_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
         keep_env.as_deref(),
         keep.as_deref(),
@@ -131,7 +129,7 @@ pub fn run(
         if xiaohu_gpu::prewarm_xma_codebooks() {
             xiaohu_hle::modules::audio::prewarm_codebooks();
         }
-        crate::preload::spawn_auto_stamp_after_warmup(cfg.cache_dir.clone());
+        crate::preload::spawn_auto_stamp_after_warmup(cfg.effective_cache_dir().to_path_buf());
     }
     // DirectStorage's decoded results, beside the translations.
     xiaohu_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
@@ -253,9 +251,9 @@ pub fn run(
     //   XIAOHU_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   XIAOHU_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var_os("VICTORY_PROMPTS")
+        let prompts_env = std::env::var_os("XIAOHU_PROMPTS")
             .filter(|v| !v.to_string_lossy().trim().is_empty())
-            .or_else(|| std::env::var_os("XIAOHU_PROMPTS"));
+            .or_else(|| std::env::var_os("VICTORY_PROMPTS"));
         let live_prompts_on = live_prompts_asked(
             std::env::var_os("XIAOHU_LIVE_PROMPTS").as_deref(),
             std::env::var_os("VICTORY_LIVE_PROMPTS").as_deref(),
@@ -265,6 +263,7 @@ pub fn run(
             "XIAOHU_LIVE_PROMPTS: {}",
             if live_prompts_on { "on" } else { "off (default)" }
         );
+        let _ = xiaohu_hle::modules::gameinput::mouse::controls_follow_device();
         let asked = prompts_asked(prompts_env.as_deref());
         let style = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
@@ -570,6 +569,22 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
+/// Returns the first value that is non-empty after trimming UTF-8 whitespace.
+/// Non-UTF-8 values are kept verbatim when non-empty.
+fn first_non_blank_os<'a>(
+    primary: Option<&'a std::ffi::OsStr>,
+    alias: Option<&'a std::ffi::OsStr>,
+) -> Option<&'a std::ffi::OsStr> {
+    let non_blank = |v: &&std::ffi::OsStr| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty());
+    primary.filter(non_blank).or_else(|| alias.filter(non_blank))
+}
+
+fn env_os_non_blank(primary: &str, alias: &str) -> Option<std::ffi::OsString> {
+    let p = std::env::var_os(primary);
+    let a = std::env::var_os(alias);
+    first_non_blank_os(p.as_deref(), a.as_deref()).map(std::ffi::OsStr::to_os_string)
+}
+
 /// The folder compiled pipelines are kept in: `XIAOHU_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
@@ -578,9 +593,7 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
 fn pipelines_dir(cfg: &xiaohu_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use xiaohu_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = xiaohu_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    let env = env_os_non_blank("XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR");
     if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
         let by = match from {
             PipelinesFrom::Env => "XIAOHU_PIPELINE_CACHE_DIR".to_owned(),
@@ -670,7 +683,7 @@ fn preload_threads_setting(setting: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod pipeline_residency_tests {
-    use super::keep_graphics_pipelines;
+    use super::{first_non_blank_os, keep_graphics_pipelines};
     use std::ffi::OsStr;
 
     #[test]
@@ -692,6 +705,65 @@ mod pipeline_residency_tests {
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
+    }
+
+    #[test]
+    fn blank_env_overrides_fall_through_to_alias_and_settings() {
+        use xiaohu_core::config::{PipelinesFrom, pipelines_override};
+
+        // Blank or whitespace primary falls through to alias; blank alias falls through to None.
+        assert_eq!(first_non_blank_os(None, None), None);
+        assert_eq!(first_non_blank_os(Some(OsStr::new("")), None), None);
+        assert_eq!(first_non_blank_os(Some(OsStr::new(" \t\r\n")), None), None);
+        assert_eq!(first_non_blank_os(None, Some(OsStr::new(""))), None);
+        assert_eq!(first_non_blank_os(None, Some(OsStr::new("   "))), None);
+        assert_eq!(
+            first_non_blank_os(Some(OsStr::new("   ")), Some(OsStr::new("1"))),
+            Some(OsStr::new("1"))
+        );
+        // Correctly-set primary still wins over alias.
+        assert_eq!(
+            first_non_blank_os(Some(OsStr::new("0")), Some(OsStr::new("1"))),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            first_non_blank_os(Some(OsStr::new(" 1 ")), Some(OsStr::new("0"))),
+            Some(OsStr::new(" 1 "))
+        );
+
+        // End-to-end with keep_graphics_pipelines: blank/whitespace env preserves settings.ini.
+        assert!(keep_graphics_pipelines(
+            first_non_blank_os(Some(OsStr::new("   ")), None),
+            Some("on")
+        ));
+        assert!(keep_graphics_pipelines(
+            first_non_blank_os(None, Some(OsStr::new(""))),
+            Some("on")
+        ));
+        assert!(keep_graphics_pipelines(
+            first_non_blank_os(None, Some(OsStr::new(" \t "))),
+            Some("on")
+        ));
+        assert!(keep_graphics_pipelines(
+            first_non_blank_os(Some(OsStr::new("   ")), Some(OsStr::new(" 1 "))),
+            Some("off")
+        ));
+        assert!(!keep_graphics_pipelines(
+            first_non_blank_os(Some(OsStr::new("0")), Some(OsStr::new("1"))),
+            Some("on")
+        ));
+
+        // End-to-end with pipelines_override: whitespace primary falls through to alias.
+        let picked = first_non_blank_os(Some(OsStr::new("   ")), Some(OsStr::new(r"D:\pipes")));
+        assert_eq!(
+            pipelines_override(picked, Some(r"D:\ini")),
+            Some((std::path::PathBuf::from(r"D:\pipes"), PipelinesFrom::Env))
+        );
+        let both_blank = first_non_blank_os(Some(OsStr::new(" ")), Some(OsStr::new("\t")));
+        assert_eq!(
+            pipelines_override(both_blank, Some(r"D:\ini")),
+            Some((std::path::PathBuf::from(r"D:\ini"), PipelinesFrom::Settings))
+        );
     }
 }
 

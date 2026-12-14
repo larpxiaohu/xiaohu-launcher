@@ -120,9 +120,9 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         let skip_bink = std::env::var_os("XIAOHU_SKIP_BINK")
             .or_else(|| std::env::var_os("VICTORY_SKIP_BINK"));
         let mut mode = parse_mode(skip_bink.as_deref());
-        let skip_intro = std::env::var("XIAOHU_SKIP_INTRO")
-            .or_else(|_| std::env::var("VICTORY_SKIP_INTRO"));
-        if mode == Mode::Off && skip_intro.is_ok_and(|v| v.trim() == "1") {
+        if mode == Mode::Off
+            && xiaohu_core::switch::on_either("XIAOHU_SKIP_INTRO", "VICTORY_SKIP_INTRO")
+        {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {

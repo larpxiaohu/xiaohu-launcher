@@ -42,7 +42,12 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        barycentrics_emulated: false,
+        early_depth_recover: false,
         extra_shader_fixes: false,
+        sun_tile_pack: false,
+        direct_bindings: 0,
+        dxil_opt: None,
         sampler_sec_bias: None,
         extra_switches,
     }
@@ -56,8 +61,16 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_LOOP_REPORT",
         "XIAOHU_MESH_EDGE_FLAGS",
         "XIAOHU_DEFER_DISCARDS",
+        "XIAOHU_DIRECT_BINDINGS",
+        "VICTORY_DIRECT_BINDINGS",
+        "XIAOHU_DXIL_OPT",
+        "VICTORY_DXIL_OPT",
+        "XIAOHU_EARLY_DEPTH_RECOVER",
+        "VICTORY_EARLY_DEPTH_RECOVER",
         "XIAOHU_EXTRA_SHADER_FIXES",
         "VICTORY_EXTRA_SHADER_FIXES",
+        "XIAOHU_SUN_TILE_PACK",
+        "VICTORY_SUN_TILE_PACK",
         "XIAOHU_NVIDIA_USER_ZERO",
         "XIAOHU_NAN_SCRUB",
         "XIAOHU_TESS_MESH_FIX",
@@ -65,8 +78,16 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
     let got = collect_extra_switches(&names, |name| match name {
         "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
         "XIAOHU_MESH_EDGE_FLAGS" => Some(OsString::from("1")),
+        "XIAOHU_DIRECT_BINDINGS" => Some(OsString::from("a")),
+        "VICTORY_DIRECT_BINDINGS" => Some(OsString::from("a")),
+        "XIAOHU_DXIL_OPT" => Some(OsString::from("barriers")),
+        "VICTORY_DXIL_OPT" => Some(OsString::from("barriers")),
+        "XIAOHU_EARLY_DEPTH_RECOVER" => Some(OsString::from("1")),
+        "VICTORY_EARLY_DEPTH_RECOVER" => Some(OsString::from("1")),
         "XIAOHU_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
         "VICTORY_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
+        "XIAOHU_SUN_TILE_PACK" => Some(OsString::from("1")),
+        "VICTORY_SUN_TILE_PACK" => Some(OsString::from("1")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
     });
@@ -75,8 +96,16 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
     assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
     assert!(!got.contains_key("XIAOHU_SHADER_OPT"));
     assert!(!got.contains_key("XIAOHU_MESH_EDGE_FLAGS"));
+    assert!(!got.contains_key("XIAOHU_DIRECT_BINDINGS"));
+    assert!(!got.contains_key("VICTORY_DIRECT_BINDINGS"));
+    assert!(!got.contains_key("XIAOHU_DXIL_OPT"));
+    assert!(!got.contains_key("VICTORY_DXIL_OPT"));
+    assert!(!got.contains_key("XIAOHU_EARLY_DEPTH_RECOVER"));
+    assert!(!got.contains_key("VICTORY_EARLY_DEPTH_RECOVER"));
     assert!(!got.contains_key("XIAOHU_EXTRA_SHADER_FIXES"));
     assert!(!got.contains_key("VICTORY_EXTRA_SHADER_FIXES"));
+    assert!(!got.contains_key("XIAOHU_SUN_TILE_PACK"));
+    assert!(!got.contains_key("VICTORY_SUN_TILE_PACK"));
 }
 
 #[test]
@@ -98,9 +127,88 @@ fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() 
     wf.ps_keep_waterfall_enabled = true;
     assert_ne!(settings_digest_from(&wf), base_digest);
 
+    let mut bary = base;
+    bary.barycentrics_emulated = true;
+    assert_ne!(settings_digest_from(&bary), base_digest);
+
+    let mut early_depth = base;
+    early_depth.early_depth_recover = true;
+    assert_ne!(settings_digest_from(&early_depth), base_digest);
+
+    let mut dxil_opt = base;
+    dxil_opt.dxil_opt = Some("barriers");
+    assert_ne!(settings_digest_from(&dxil_opt), base_digest);
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: early_depth,
+        }),
+        base_build
+    );
+
     let mut extra_fixes = base;
     extra_fixes.extra_shader_fixes = true;
     assert_ne!(settings_digest_from(&extra_fixes), base_digest);
+
+    let mut sun_pack = base;
+    sun_pack.sun_tile_pack = true;
+    assert_ne!(settings_digest_from(&sun_pack), base_digest);
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: sun_pack,
+        }),
+        base_build
+    );
+
+    let mut direct_a = base;
+    direct_a.direct_bindings = 1;
+    let mut direct_b = base;
+    direct_b.direct_bindings = 2;
+    assert_ne!(settings_digest_from(&direct_a), base_digest);
+    assert_ne!(settings_digest_from(&direct_b), base_digest);
+    assert_ne!(settings_digest_from(&direct_a), settings_digest_from(&direct_b));
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: direct_a,
+        }),
+        base_build
+    );
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: direct_b,
+        }),
+        base_build
+    );
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: direct_a,
+        }),
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: direct_b,
+        })
+    );
+    let mut direct_and_dxil = direct_a;
+    direct_and_dxil.dxil_opt = Some("barriers");
+    assert_ne!(
+        settings_digest_from(&direct_and_dxil),
+        settings_digest_from(&direct_a)
+    );
+    assert_ne!(
+        settings_digest_from(&direct_and_dxil),
+        settings_digest_from(&dxil_opt)
+    );
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: [0x11u8; 32],
+            settings: dxil_opt,
+        }),
+        base_build
+    );
     let mut sec_title = base;
     sec_title.sampler_sec_bias = Some("title");
     let mut sec_upscaler = base;
@@ -155,7 +263,42 @@ fn dummy_host_shader(dxil: Vec<u8>) -> HostShader {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
     }
+}
+
+#[test]
+fn encode_decode_roundtrips_promoted_cbvs_and_srvs() {
+    let mut s = dummy_host_shader(vec![1, 2, 3, 4]);
+    s.packed_shifts = true;
+    s.promoted_cbvs.push(PromotedCbv {
+        reg: 0,
+        table_slot: 1,
+        table_dword: 0,
+    });
+    s.promoted_srvs.push(PromotedSrv {
+        reg: 0,
+        table_slot: 1,
+        table_dword: 8,
+        dxil_kind: 2,
+        elem_type: 9,
+        shift_slot: u8::MAX,
+    });
+    s.promoted_srvs.push(PromotedSrv {
+        reg: 1,
+        table_slot: 1,
+        table_dword: 16,
+        dxil_kind: 11,
+        elem_type: 0,
+        shift_slot: 0,
+    });
+    let bytes = encode(&s);
+    let back = decode(&bytes).expect("decode round-trip");
+    assert!(back.packed_shifts);
+    assert_eq!(back.promoted_cbvs, s.promoted_cbvs);
+    assert_eq!(back.promoted_srvs, s.promoted_srvs);
 }
 
 #[test]
@@ -318,6 +461,9 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            packed_shifts: false,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
         }
     };
 

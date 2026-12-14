@@ -100,12 +100,13 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
+    let (Some(to_copy), Some(from)) = (
+        crate::resource::host_copy(placed),
         crate::resource::host_resource(source),
     ) else {
         return false;
     };
+    let to = &to_copy.texture;
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -288,12 +289,37 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        let alias_layout = (crate::perf_flags::scoped_barriers() && to_copy.rest().is_none())
+            .then(|| list.layout_of_now(&to_copy, 0))
+            .flatten();
+        if let Some(layout) = alias_layout {
+            crate::barriers::copy_texture_same_layout(
+                list,
+                to,
+                crate::barriers::WHOLE,
+                layout,
+                crate::barriers::ACCESS_COPY_DEST,
+                true,
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        if let Some(layout) = alias_layout {
+            crate::barriers::copy_texture_same_layout(
+                list,
+                to,
+                crate::barriers::WHOLE,
+                layout,
+                crate::barriers::ACCESS_COPY_DEST,
+                false,
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }

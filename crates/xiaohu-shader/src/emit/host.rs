@@ -89,7 +89,7 @@ impl Host {
         unsafe {
             // `XIAOHU_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if std::env::var_os("XIAOHU_D3D12_DEBUG").is_some() {
+            if xiaohu_core::switch::on("XIAOHU_D3D12_DEBUG") {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
@@ -103,21 +103,26 @@ impl Host {
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                super::set_host_intel(false);
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
+                let mut intel = false;
                 if let Some(made) = &device {
                     let factory: IDXGIFactory4 =
                         CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                     if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                         && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                     {
-                        return Err("the default device is the software adapter".to_owned());
+                        if desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
+                            return Err("the default device is the software adapter".to_owned());
+                        }
+                        intel = desc.VendorId == 0x8086;
                     }
                 }
+                super::set_host_intel(intel);
             }
             let device = device.ok_or("no device")?;
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -200,6 +205,55 @@ impl Host {
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        let mut promoted: Vec<(u8, D3D12_SHADER_VISIBILITY)> = stages
+            .iter()
+            .flat_map(|&(s, vis)| s.promoted_cbvs.iter().map(move |c| (c.reg, vis)))
+            .collect();
+        promoted.sort_unstable_by_key(|&(reg, vis)| (reg, vis.0));
+        promoted.dedup();
+        for (reg, vis) in promoted {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(reg),
+                        RegisterSpace: super::PROMOTED_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                    },
+                },
+                ShaderVisibility: vis,
+            });
+        }
+        let mut promoted_srvs: Vec<(u8, D3D12_SHADER_VISIBILITY)> = stages
+            .iter()
+            .flat_map(|&(s, vis)| s.promoted_srvs.iter().map(move |srv| (srv.reg, vis)))
+            .collect();
+        promoted_srvs.sort_unstable_by_key(|&(reg, vis)| (reg, vis.0));
+        promoted_srvs.dedup();
+        let srv_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = promoted_srvs
+            .iter()
+            .map(|&(reg, _)| D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(reg),
+                RegisterSpace: super::PROMOTED_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            })
+            .collect();
+        for (i, &(_, vis)) in promoted_srvs.iter().enumerate() {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &srv_ranges[i],
+                    },
+                },
+                ShaderVisibility: vis,
             });
         }
         let mut samplers = Vec::new();
@@ -610,6 +664,9 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
     }
 }
 

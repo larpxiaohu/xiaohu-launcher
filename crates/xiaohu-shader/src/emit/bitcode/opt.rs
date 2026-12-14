@@ -54,12 +54,16 @@
 
 use std::hash::{Hash, Hasher};
 
+mod dxil_passes;
 mod guarded_facts;
+
+pub use dxil_passes::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
+use crate::emit::container::SigElement;
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 use crate::fx::FxMap;
 
@@ -176,12 +180,12 @@ pub(crate) struct Usage {
 }
 
 /// Precomputed per-function facts hoisted across optimisation rounds.
-struct FuncInfo {
-    effects: Vec<Effect>,
-    buf_writes: Vec<bool>,
-    buf_loads: Vec<bool>,
-    annotate_fn: Option<u32>,
-    binding_fn: Option<u32>,
+pub(super) struct FuncInfo {
+    pub(super) effects: Vec<Effect>,
+    pub(super) buf_writes: Vec<bool>,
+    pub(super) buf_loads: Vec<bool>,
+    pub(super) annotate_fn: Option<u32>,
+    pub(super) binding_fn: Option<u32>,
 }
 
 impl FuncInfo {
@@ -449,13 +453,13 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
 }
 
 /// Whether block `a` dominates block `b` in the dominator tree `idom`.
@@ -691,6 +695,13 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with_dxil(passes, 0, false);
+    }
+
+    /// Runs the clean-up passes named in `passes` plus any opt-in
+    /// `XIAOHU_DXIL_OPT` passes in `dxil_opt` (`0` = byte-identical to
+    /// [`Self::optimise`]).
+    pub(crate) fn optimise_with_dxil(&mut self, passes: u32, dxil_opt: u32, is_pixel: bool) {
         let run_merge = passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0;
         let run_licm = passes & LICM != 0;
         let run_hoist = passes & HOIST != 0;
@@ -698,7 +709,7 @@ impl Module {
         let run_cfg = passes & CFG_SIMPLIFY != 0;
         let run_float_bc = passes & FLOAT_BITCAST_OPT != 0;
         let run_guarded = passes & GUARDED != 0;
-        if !run_merge && !run_licm && !run_hoist && !run_dead && !run_guarded {
+        if !run_merge && !run_licm && !run_hoist && !run_dead && !run_guarded && dxil_opt == 0 {
             return;
         }
         let info = FuncInfo::of(self);
@@ -778,9 +789,25 @@ impl Module {
                 }
             }
         }
-        if run_dead {
-            if !dead_clean {
+        if dxil_opt != 0 && !self.blocks.is_empty() {
+            if run_dead && !dead_clean {
                 self.drop_dead_insts(&info.effects);
+                dead_clean = true;
+            }
+            if self.run_dxil_passes(dxil_opt, &info, is_pixel) {
+                dead_clean = false;
+            }
+        }
+        if run_dead {
+            let dead_effects;
+            let effects = if dxil_opt != 0 {
+                dead_effects = self.effects();
+                dead_effects.as_slice()
+            } else {
+                info.effects.as_slice()
+            };
+            if !dead_clean {
+                self.drop_dead_insts(effects);
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
@@ -811,7 +838,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1865,7 +1892,7 @@ impl Module {
     /// any buffer read where the program stores to none (`every`), else a
     /// read of one of the host's own tables, which no view of the title's
     /// lies in.
-    fn fixed_read(&self, info: &FuncInfo, i: u32, every: bool) -> bool {
+    pub(super) fn fixed_read(&self, info: &FuncInfo, i: u32, every: bool) -> bool {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
         };
@@ -3415,6 +3442,536 @@ impl Module {
             }
         }
         u
+    }
+
+    /// Whether any reachable block contains a side effect that prevents
+    /// recovering hardware early depth-stencil (`EARLY_DEPTH`) on a pixel
+    /// shader: `dx.op.discard`, memory/LDS stores or atomics, or any
+    /// `Effect::Writes` call other than stage output stores (`storeOutput*`,
+    /// whose depth/stencil/coverage kinds are checked on `Shader::outputs`)
+    /// and read-only inline ray queries (`allocateRayQuery` / `rayQuery_*`).
+    pub(crate) fn has_early_depth_blockers(&self) -> bool {
+        let reached = self.reached();
+        let call_blocks: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                if name == "discard" {
+                    return true;
+                }
+                if effect(f) != Effect::Writes {
+                    return false;
+                }
+                !(name.starts_with("storeOutput")
+                    || name == "allocateRayQuery"
+                    || name.starts_with("rayQuery_"))
+            })
+            .collect();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return true,
+                    Op::Call(f, _) if call_blocks[*f as usize] => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Computes exact input-to-output scalar dependency masks for
+    /// `dx.viewIdState` and `PSV0` over reachable blocks, tracking both data
+    /// flow and control dependence (post-dominator reverse dominance
+    /// frontiers, `Phi` edge selection, `discard`, wave/quad/derivative
+    /// operations, and memory writes).
+    ///
+    /// Returns `Some(words)` with `ni * no.div_ceil(32)` `u32` words (empty if
+    /// `ni == 0 || no == 0`), or `None` when the shader exceeds 128 input
+    /// scalars or has a reachable block that never reaches a `Ret`, in which
+    /// case the caller falls back to the conservative all-ones table.
+    pub(crate) fn view_id_dependencies(
+        &self,
+        inputs: &[SigElement],
+        outputs: &[SigElement],
+    ) -> Option<Vec<u32>> {
+        let scalars = |els: &[SigElement]| {
+            els.iter()
+                .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
+                .max()
+                .unwrap_or(0)
+        };
+        let (ni, no) = (scalars(inputs), scalars(outputs));
+        if ni == 0 || no == 0 {
+            return Some(Vec::new());
+        }
+        if ni > 128 {
+            return None;
+        }
+        let n = self.blocks.len();
+        let words_per_in = no.div_ceil(32) as usize;
+        if n == 0 {
+            return Some(vec![0u32; ni as usize * words_per_in]);
+        }
+
+        // Forward reverse post-order of reachable blocks from entry 0.
+        let mut reached = vec![false; n];
+        let mut fwd_post = Vec::with_capacity(n);
+        let mut stack = vec![(0usize, 0usize)];
+        reached[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if !reached[s] => {
+                    reached[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    fwd_post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        fwd_post.reverse();
+        let fwd_order = fwd_post;
+
+        // Reverse CFG rooted at virtual exit node `exit = n`.
+        let exit = n;
+        let mut rev_succs = vec![Vec::<usize>::new(); n + 1];
+        let mut rev_preds = vec![Vec::<usize>::new(); n + 1];
+        for &b in &fwd_order {
+            match self.blocks[b].term {
+                None | Some(Term::Ret) => {
+                    rev_succs[exit].push(b);
+                    rev_preds[b].push(exit);
+                }
+                Some(Term::Br(t)) => {
+                    rev_succs[t].push(b);
+                    rev_preds[b].push(t);
+                }
+                Some(Term::CondBr(_, t, f)) => {
+                    rev_succs[t].push(b);
+                    rev_preds[b].push(t);
+                    if f != t {
+                        rev_succs[f].push(b);
+                        rev_preds[b].push(f);
+                    }
+                }
+            }
+        }
+
+        // Reverse post-order on the reverse CFG starting from `exit`.
+        let mut rev_seen = vec![false; n + 1];
+        let mut rev_post = Vec::with_capacity(n + 1);
+        let mut rev_stack = vec![(exit, 0usize)];
+        rev_seen[exit] = true;
+        while let Some(top) = rev_stack.last_mut() {
+            let (u, k) = *top;
+            top.1 += 1;
+            match rev_succs[u].get(k) {
+                Some(&v) if !rev_seen[v] => {
+                    rev_seen[v] = true;
+                    rev_stack.push((v, 0));
+                }
+                Some(_) => {}
+                None => {
+                    rev_post.push(u);
+                    rev_stack.pop();
+                }
+            }
+        }
+        if fwd_order.iter().any(|&b| !rev_seen[b]) {
+            return None;
+        }
+        rev_post.reverse();
+        let rev_order = rev_post;
+        let mut rev_num = vec![usize::MAX; n + 1];
+        for (k, &u) in rev_order.iter().enumerate() {
+            rev_num[u] = k;
+        }
+
+        // Immediate post-dominators (Cooper, Harvey & Kennedy on reverse CFG).
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[exit] = exit;
+        let mut pd_changed = true;
+        while pd_changed {
+            pd_changed = false;
+            for &u in &rev_order[1..] {
+                let mut new = usize::MAX;
+                for &p in &rev_preds[u] {
+                    if ipdom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new == usize::MAX {
+                        new = p;
+                        continue;
+                    }
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while rev_num[x] > rev_num[y] {
+                            x = ipdom[x];
+                        }
+                        while rev_num[y] > rev_num[x] {
+                            y = ipdom[y];
+                        }
+                    }
+                    new = x;
+                }
+                if ipdom[u] != new {
+                    ipdom[u] = new;
+                    pd_changed = true;
+                }
+            }
+        }
+
+        // Control-dependence parents: reverse dominance frontiers of conditional
+        // branches `x -> {t, f}` (`t != f`).
+        let mut ctrl_parents = vec![Vec::<usize>::new(); n];
+        for &x in &fwd_order {
+            let Some(Term::CondBr(_, t, f)) = self.blocks[x].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let stop = ipdom[x];
+            for s in [t, f] {
+                let mut cur = s;
+                while cur != stop && cur != exit {
+                    if !ctrl_parents[cur].contains(&x) {
+                        ctrl_parents[cur].push(x);
+                    }
+                    cur = ipdom[cur];
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ViewCall {
+            LoadInput,
+            StoreOutput,
+            Discard,
+            EmitOrCutStream,
+            IsHelperLane,
+            Lanes,
+            MaybeDeriv,
+            UavWrite,
+            MemRead,
+            Other,
+        }
+
+        let call_kinds: Vec<ViewCall> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                if name.starts_with("loadInput")
+                    || name.starts_with("attributeAtVertex")
+                    || name.starts_with("evalSnapped")
+                    || name.starts_with("evalSampleIndex")
+                    || name.starts_with("evalCentroid")
+                {
+                    ViewCall::LoadInput
+                } else if name.starts_with("storeOutput") {
+                    ViewCall::StoreOutput
+                } else if name == "discard" {
+                    ViewCall::Discard
+                } else if name == "emitStream" || name == "cutStream" {
+                    ViewCall::EmitOrCutStream
+                } else if name.starts_with("isHelperLane") {
+                    ViewCall::IsHelperLane
+                } else if effect(f) == Effect::Lanes {
+                    ViewCall::Lanes
+                } else if name == "unary.f32" {
+                    ViewCall::MaybeDeriv
+                } else if name.starts_with("bufferStore")
+                    || name.starts_with("rawBufferStore")
+                    || name.starts_with("textureStore")
+                    || name.starts_with("atomic")
+                    || name == "bufferUpdateCounter"
+                {
+                    ViewCall::UavWrite
+                } else if effect(f) == Effect::Reads {
+                    ViewCall::MemRead
+                } else {
+                    ViewCall::Other
+                }
+            })
+            .collect();
+
+        let all_inputs_mask: u128 = if ni == 128 {
+            u128::MAX
+        } else {
+            (1u128 << ni) - 1
+        };
+
+        let load_input_mask = |args: &[V]| -> u128 {
+            let Some((_, id)) = args.get(1).and_then(|&v| self.int_k(v)) else {
+                return all_inputs_mask;
+            };
+            let Some(e) = inputs.get(id as usize) else {
+                return all_inputs_mask;
+            };
+            let Some(r) = e.row else {
+                return 0;
+            };
+            let row_off = args
+                .get(2)
+                .and_then(|&v| self.int_k(v))
+                .map(|(_, k)| k as u32)
+                .unwrap_or(0);
+            let base_row = r.saturating_add(row_off);
+            let mut m = 0u128;
+            match args.get(3).and_then(|&v| self.int_k(v)) {
+                Some((_, c)) if c < u64::from(e.cols) => {
+                    let idx = base_row * 4 + u32::from(e.col) + c as u32;
+                    if idx < ni {
+                        m |= 1u128 << idx;
+                    }
+                }
+                _ => {
+                    for c in 0..u32::from(e.cols) {
+                        let idx = base_row * 4 + u32::from(e.col) + c;
+                        if idx < ni {
+                            m |= 1u128 << idx;
+                        }
+                    }
+                }
+            }
+            m
+        };
+
+        let root_global = |mut v: V| -> Option<usize> {
+            for _ in 0..8 {
+                match v {
+                    V::Global(g) => return Some(g as usize),
+                    V::Inst(id) => match self.insts[id as usize].op {
+                        Op::Gep(_, base, _) => v = base,
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        let mut inst_deps = vec![0u128; self.insts.len()];
+        let mut ctrl_deps = vec![0u128; n];
+        let mut global_deps = vec![0u128; self.globals.len()];
+        let mut all_global_deps = 0u128;
+        let mut any_global_written = false;
+        let mut uav_mem_deps = 0u128;
+        let mut discard_deps = 0u128;
+        let mut stream_deps = 0u128;
+
+        let val_dep = |v: V, deps: &[u128]| -> u128 {
+            match v {
+                V::Inst(i) => deps[i as usize],
+                _ => 0,
+            }
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &fwd_order {
+                let mut cd = ctrl_deps[b];
+                for &p in &ctrl_parents[b] {
+                    cd |= ctrl_deps[p];
+                    if let Some(Term::CondBr(cond, _, _)) = self.blocks[p].term {
+                        cd |= val_dep(cond, &inst_deps);
+                    }
+                }
+                if cd != ctrl_deps[b] {
+                    ctrl_deps[b] = cd;
+                    changed = true;
+                }
+
+                let blk = &self.blocks[b];
+                for &i in &blk.phis {
+                    let Op::Phi(inc) = &self.insts[i as usize].op else {
+                        continue;
+                    };
+                    let mut d = inst_deps[i as usize];
+                    for &(v, pred_b) in inc {
+                        if !reached[pred_b] {
+                            continue;
+                        }
+                        d |= val_dep(v, &inst_deps);
+                        d |= ctrl_deps[pred_b];
+                        if let Some(Term::CondBr(cond, t, f)) = self.blocks[pred_b].term
+                            && t != f
+                        {
+                            d |= val_dep(cond, &inst_deps);
+                        }
+                    }
+                    if d != inst_deps[i as usize] {
+                        inst_deps[i as usize] = d;
+                        changed = true;
+                    }
+                }
+
+                for &i in &blk.body {
+                    let inst = &self.insts[i as usize];
+                    let mut d = inst_deps[i as usize];
+                    for_each_operand(&inst.op, |v| {
+                        d |= val_dep(v, &inst_deps);
+                    });
+                    match &inst.op {
+                        Op::Load(ptr) => {
+                            if let Some(g) = root_global(*ptr) {
+                                d |= global_deps[g];
+                            } else if any_global_written {
+                                d |= all_global_deps;
+                            }
+                        }
+                        Op::Store(ptr, _)
+                        | Op::AtomicRmw(_, ptr, _)
+                        | Op::CmpXchg(ptr, _, _) => {
+                            any_global_written = true;
+                            let w = d | ctrl_deps[b];
+                            if let Some(g) = root_global(*ptr)
+                                && (global_deps[g] | w) != global_deps[g]
+                            {
+                                global_deps[g] |= w;
+                                changed = true;
+                            }
+                            if (all_global_deps | w) != all_global_deps {
+                                all_global_deps |= w;
+                                changed = true;
+                            }
+                            if !matches!(inst.op, Op::Store(..)) {
+                                d |= ctrl_deps[b];
+                                if let Some(g) = root_global(*ptr) {
+                                    d |= global_deps[g];
+                                } else {
+                                    d |= all_global_deps;
+                                }
+                            }
+                        }
+                        Op::Call(f, args) => match call_kinds[*f as usize] {
+                            ViewCall::LoadInput => {
+                                d |= load_input_mask(args);
+                            }
+                            ViewCall::Discard => {
+                                let w = d | ctrl_deps[b];
+                                if (discard_deps | w) != discard_deps {
+                                    discard_deps |= w;
+                                    changed = true;
+                                }
+                            }
+                            ViewCall::EmitOrCutStream => {
+                                let w = d | ctrl_deps[b];
+                                if (stream_deps | w) != stream_deps {
+                                    stream_deps |= w;
+                                    changed = true;
+                                }
+                            }
+                            ViewCall::IsHelperLane => {
+                                d |= ctrl_deps[b] | discard_deps;
+                            }
+                            ViewCall::Lanes => {
+                                d |= ctrl_deps[b];
+                            }
+                            ViewCall::MaybeDeriv => {
+                                if args
+                                    .first()
+                                    .and_then(|&op| self.int_k(op))
+                                    .is_some_and(|(_, op)| (83..=86).contains(&op))
+                                {
+                                    d |= ctrl_deps[b];
+                                }
+                            }
+                            ViewCall::UavWrite => {
+                                let w = d | ctrl_deps[b];
+                                if (uav_mem_deps | w) != uav_mem_deps {
+                                    uav_mem_deps |= w;
+                                    changed = true;
+                                }
+                                d |= uav_mem_deps;
+                            }
+                            ViewCall::MemRead => {
+                                d |= uav_mem_deps;
+                            }
+                            ViewCall::StoreOutput | ViewCall::Other => {}
+                        },
+                        _ => {}
+                    }
+                    if d != inst_deps[i as usize] {
+                        inst_deps[i as usize] = d;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let mut output_deps = vec![0u128; no as usize];
+        for &b in &fwd_order {
+            for &i in &self.blocks[b].body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if call_kinds[*f as usize] != ViewCall::StoreOutput {
+                    continue;
+                }
+                let dep = inst_deps[i as usize] | ctrl_deps[b] | discard_deps | stream_deps;
+                let Some((_, id)) = args.get(1).and_then(|&v| self.int_k(v)) else {
+                    for slot in &mut output_deps {
+                        *slot |= dep;
+                    }
+                    continue;
+                };
+                let Some(e) = outputs.get(id as usize) else {
+                    for slot in &mut output_deps {
+                        *slot |= dep;
+                    }
+                    continue;
+                };
+                let Some(r) = e.row else {
+                    continue;
+                };
+                let row_off = args
+                    .get(2)
+                    .and_then(|&v| self.int_k(v))
+                    .map(|(_, k)| k as u32)
+                    .unwrap_or(0);
+                let base_row = r.saturating_add(row_off);
+                match args.get(3).and_then(|&v| self.int_k(v)) {
+                    Some((_, c)) if c < u64::from(e.cols) => {
+                        let idx = (base_row * 4 + u32::from(e.col) + c as u32) as usize;
+                        if idx < output_deps.len() {
+                            output_deps[idx] |= dep;
+                        }
+                    }
+                    _ => {
+                        for c in 0..u32::from(e.cols) {
+                            let idx = (base_row * 4 + u32::from(e.col) + c) as usize;
+                            if idx < output_deps.len() {
+                                output_deps[idx] |= dep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut table = vec![0u32; ni as usize * words_per_in];
+        for (o, &mask) in output_deps.iter().enumerate() {
+            let word_idx = o / 32;
+            let out_bit = 1u32 << (o % 32);
+            let mut m = mask;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                table[i * words_per_in + word_idx] |= out_bit;
+                m &= m - 1;
+            }
+        }
+        Some(table)
     }
 
     /// A constant table no remaining load reads leaves the module (the

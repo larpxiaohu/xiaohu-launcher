@@ -12,7 +12,9 @@ use xiaohu_core::pipeline_in_flight::{
     IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS,
     SLOW_THRESHOLD_US as IN_FLIGHT_SLOW_US, ShaderRef, Stage as InFlightStage,
 };
-use xiaohu_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use xiaohu_shader::emit::{
+    MAX_ROOT_SIGNATURE_DWORDS, PROMOTED_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE,
+};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -149,7 +151,15 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// is no integer one and has write mask 0 also gets a blend that writes what
 /// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
-    host_blend_for(blend, targets, crate::host::is_intel())
+    // Off on Alchemist: there the rewrite recompiled pipelines in play.
+    host_blend_for(blend, targets, crate::host::is_intel() && !crate::host::is_intel_xe_hpg())
+}
+
+/// Whether a target of `format` takes the no-op blend when its write mask is 0: a bound colour
+/// target that is not of an integer format. An unbound slot (`DXGI_FORMAT_UNKNOWN`) blends
+/// nothing and must not be given blending.
+fn masked_colour(format: DXGI_FORMAT) -> bool {
+    format.0 != 0 && !integer_format(format)
 }
 
 /// [`host_blend`] for a host that is (`intel`) or is not an Intel card under
@@ -170,7 +180,7 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
     let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
     let masked =
-        intel && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+        intel && (0..count).any(|i| masked_colour(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
     if !integer_blend && !masked {
         return *blend;
     }
@@ -188,7 +198,7 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     }
     if masked {
         for i in 0..count {
-            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+            if masked_colour(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
                 host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
                     BlendEnable: true.into(),
                     LogicOpEnable: false.into(),
@@ -215,6 +225,19 @@ impl GraphicsState {
     /// never get one asked for.
     pub(crate) fn takes_quad_mask(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
+    /// Structural geometry/MSAA invariant for `XIAOHU_WARM_SIBLINGS`: pipelines
+    /// sharing exact shader stages and this tuple differ only in render-pass
+    /// state (blend, depth-stencil, depth format, render-target formats, or
+    /// rasterizer state).
+    pub(crate) fn sibling_invariant(&self) -> (i32, u32, u32, i32) {
+        (
+            self.topology.0,
+            self.samples.Count,
+            self.samples.Quality,
+            self.strip_cut.0,
+        )
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -291,7 +314,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -528,6 +551,11 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Promoted table CBVs (`b<reg>, space 2`): `(table_slot, entry_index, host_param)`.
+    pub(crate) promoted_cbvs: Vec<(u8, u32, u32)>,
+    /// Promoted table SRVs (`t<reg>, space 2`, 1-descriptor table):
+    /// `(table_slot, entry_index, dxil_kind, elem_type, shift_slot, host_param)`.
+    pub(crate) promoted_srvs: Vec<(u8, u32, u8, u8, u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -544,6 +572,10 @@ pub(crate) struct Stage {
     /// Whether this stage uses the shader's cached unreplaced translation after
     /// its replacement was refused by host PSO creation.
     pub(crate) fallback: bool,
+    /// Whether this stage runs the shader's unpromoted ("lean") translation
+    /// after the combined pipeline would have exceeded D3D12's 64-DWORD root
+    /// signature budget (`Shader::lean_translated(quad)`).
+    pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]), shared via `Arc`
     /// across every pipeline using this shader.
     pub(crate) plan: Arc<Plan>,
@@ -570,6 +602,8 @@ pub(crate) enum UserDataOp {
     QuadMask { index: u16 },
     /// `USER_MEMORY_BASE`.
     MemoryBase { index: u16 },
+    /// `USER_PROMOTED_SHIFTS`: 2-bit raw-buffer view shifts for promoted table SRVs.
+    PromotedShifts { index: u16 },
     /// Host word that is always 0 at bind time (`USER_GROUP_BASE`, `USER_ZERO`, `USER_RTAS*`).
     Zero { index: u16 },
     /// Other `RootType::Other(kind)` (`USER_VIEW_ADDRESS`, unknown).
@@ -583,6 +617,9 @@ pub(crate) enum UserDataOp {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// Its `t<SLOT_TABLES>` words pack 2-bit raw-view shifts in bits `28..29`
+    /// (`XIAOHU_DIRECT_BINDINGS` Phase A; false for replacements and lean stages).
+    pub(crate) packed_shifts: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -595,6 +632,7 @@ pub(crate) struct Plan {
     /// release fast path (`XIAOHU_BIND_OWING_INLINE`).
     pub(crate) stores: bool,
     pub(crate) stores_by_address: bool,
+    pub(crate) stores_images: bool,
     pub(crate) has_half_views: bool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
@@ -663,7 +701,7 @@ impl Plan {
         use xiaohu_shader::RootType;
         use xiaohu_shader::emit::{
             SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_MEMORY_BASE,
-            USER_QUAD_MASK, USER_VIEW_BIAS, USER_ZERO, sites,
+            USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_VIEW_BIAS, USER_ZERO, sites,
         };
         let host = &t.host;
         let mut biased = [0u64; 4];
@@ -678,7 +716,32 @@ impl Plan {
                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
                 .map(|u| (u.slot, u.dword));
         }
-        let table_used: Vec<_> = meta.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let is_promoted_cbv = |slot: u8, table_dword: u32| {
+            !host.promoted_cbvs.is_empty()
+                && host
+                    .promoted_cbvs
+                    .iter()
+                    .any(|c| c.table_slot == slot && c.table_dword == table_dword)
+        };
+        let is_promoted_srv = |slot: u8, table_dword: u32| {
+            !host.promoted_srvs.is_empty()
+                && host
+                    .promoted_srvs
+                    .iter()
+                    .any(|s| s.table_slot == slot && s.table_dword == table_dword)
+        };
+        let table_used: Vec<_> = meta
+            .used
+            .iter()
+            .filter(|u| {
+                u.root == RootType::Table
+                    && !(u.kind == xiaohu_shader::ResourceType::Cbv
+                        && is_promoted_cbv(u.slot, u.table_offset_dwords))
+                    && !(u.kind == xiaohu_shader::ResourceType::Srv
+                        && is_promoted_srv(u.slot, u.table_offset_dwords))
+            })
+            .copied()
+            .collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -689,6 +752,7 @@ impl Plan {
         slots.sort_unstable();
         slots.dedup();
         let lists = host.root_srvs.contains(&SLOT_TABLES);
+        let packed_shifts = !t.replaced && host.packed_shifts;
         let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
@@ -757,6 +821,7 @@ impl Plan {
                     RootType::Other(USER_VIEW_BIAS) => UserDataOp::ViewBias { index, slot: u.slot },
                     RootType::Other(USER_QUAD_MASK) => UserDataOp::QuadMask { index },
                     RootType::Other(USER_MEMORY_BASE) => UserDataOp::MemoryBase { index },
+                    RootType::Other(USER_PROMOTED_SHIFTS) => UserDataOp::PromotedShifts { index },
                     RootType::Other(USER_GROUP_BASE | USER_ZERO) => UserDataOp::Zero { index },
                     RootType::Other(kind)
                         if kind == sites::USER_RTAS_HEAP
@@ -787,11 +852,13 @@ impl Plan {
         let user_data_ops_runs = coalesce_user_data_ops(&user_data_ops);
         Plan {
             lists,
+            packed_shifts,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             has_strides: host.root_srvs.contains(&SLOT_STRIDES),
             stores: meta.stores,
             stores_by_address: meta.stores_by_address,
+            stores_images: meta.stores_images || t.replaced,
             has_half_views: !host.half_views.is_empty(),
             biased,
             structure_user,
@@ -860,6 +927,12 @@ pub(crate) fn coalesce_user_data_ops(ops: &[UserDataOp]) -> Vec<UserDataOp> {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if self.lean {
+            return self
+                .shader
+                .lean_translated(self.quad)
+                .expect("lean translation was cached before pipeline construction");
+        }
         if self.fallback {
             return self
                 .shader
@@ -1087,6 +1160,9 @@ pub(crate) struct HostPipeline {
     /// until their first real mesh dispatch (`DispatchMesh` / indirect mesh) on a
     /// recording thread.
     pub(crate) first_mesh_draw_pending: std::sync::atomic::AtomicBool,
+    /// Optional runtime compute root-constant specialization state
+    /// (`XIAOHU_COMPUTE_SPEC`, `None` when off or ineligible).
+    pub(crate) compute_spec: Option<Arc<super::spec::ComputeSpec>>,
 }
 
 impl HostPipeline {
@@ -1161,6 +1237,8 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 struct StageBindings {
     user_data: Option<(u32, u32)>,
     root_cbvs: Vec<(u8, u32)>,
+    promoted_cbvs: Vec<(u8, u32, u32)>,
+    promoted_srvs: Vec<(u8, u32, u8, u8, u8, u32)>,
     root_srvs: Vec<(u8, u32)>,
     root_uavs: Vec<(u8, u32)>,
 }
@@ -1254,6 +1332,8 @@ fn root_for_stages(
         let mut stage_b = StageBindings {
             user_data: user_data[k],
             root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
         };
@@ -1319,6 +1399,54 @@ fn root_for_stages(
                     ShaderVisibility: visibility,
                 });
             }
+        }
+        for cbv in &t.promoted_cbvs {
+            stage_b
+                .promoted_cbvs
+                .push((cbv.table_slot, cbv.table_dword / 8, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(cbv.reg),
+                        RegisterSpace: PROMOTED_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        for srv in &t.promoted_srvs {
+            let range_idx = ranges.len();
+            ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(srv.reg),
+                RegisterSpace: PROMOTED_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            });
+            let param_idx = params.len();
+            stage_b.promoted_srvs.push((
+                srv.table_slot,
+                srv.table_dword / 8,
+                srv.dxil_kind,
+                srv.elem_type,
+                srv.shift_slot,
+                param_idx as u32,
+            ));
+            range_fixups.push((param_idx, range_idx));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: std::ptr::null(),
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
         }
         let (stage_samplers, used_sec_bias) =
             crate::sampler::effective_static_samplers(&t.static_samplers, &t.samplers);
@@ -1430,12 +1558,93 @@ fn cached_rect_list_gs(
     map.entry(key).or_insert_with(|| made.clone()).clone()
 }
 
+/// Exact D3D12 root-signature DWORD cost contributed by one stage in
+/// [`root_for_stages`].
+pub(crate) fn stage_root_dwords(host: &xiaohu_shader::emit::HostShader) -> u32 {
+    let mut dwords = host.user_data_dwords();
+    dwords = dwords.saturating_add((host.root_cbvs.len() as u32).saturating_mul(2));
+    dwords = dwords.saturating_add((host.promoted_cbvs.len() as u32).saturating_mul(2));
+    dwords = dwords.saturating_add(host.promoted_srvs.len() as u32);
+    for &slot in &host.root_srvs {
+        dwords = dwords.saturating_add(if slot == xiaohu_shader::emit::SLOT_TABLES { 1 } else { 2 });
+    }
+    for &slot in &host.root_uavs {
+        let root_desc = slot == xiaohu_shader::emit::SLOT_FAULTS
+            || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
+            || crate::rt::is_positions_slot(slot);
+        dwords = dwords.saturating_add(if root_desc { 2 } else { 1 });
+    }
+    dwords
+}
+
+/// Whether `stages` would exceed D3D12's 64-DWORD root-signature budget while
+/// at least one stage carries promoted direct bindings (`XIAOHU_DIRECT_BINDINGS`).
+pub(crate) fn needs_lean_root_fallback(stages: &[&xiaohu_shader::emit::HostShader]) -> bool {
+    let any_promoted = stages
+        .iter()
+        .any(|h| !h.promoted_cbvs.is_empty() || !h.promoted_srvs.is_empty());
+    if !any_promoted {
+        return false;
+    }
+    let total: u32 = stages.iter().map(|h| stage_root_dwords(h)).sum();
+    total > MAX_ROOT_SIGNATURE_DWORDS
+}
+
+/// Switches promoted stages in `stages` to their quad-indexed unpromoted
+/// ("lean") translations when the combined root signature would exceed 64
+/// DWORDs (or when `force` is true after a root-signature refusal). Returns
+/// `true` if at least one stage switched to lean.
+fn apply_lean_root_fallback<'a>(
+    stages: &mut [(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &'a Translated)],
+    leans: &mut Vec<bool>,
+    force: bool,
+) -> bool {
+    let hosts: Vec<&xiaohu_shader::emit::HostShader> =
+        stages.iter().map(|s| &s.3.host).collect();
+    let any_candidate = hosts.iter().any(|h| {
+        !h.promoted_cbvs.is_empty()
+            || !h.promoted_srvs.is_empty()
+            || (force && h.packed_shifts)
+    });
+    if !any_candidate {
+        return false;
+    }
+    if !force && !needs_lean_root_fallback(&hosts) {
+        return false;
+    }
+    let total: u32 = hosts.iter().map(|h| stage_root_dwords(h)).sum();
+    let mut swapped = false;
+    leans.resize(stages.len(), false);
+    for (k, stage) in stages.iter_mut().enumerate() {
+        let has_promoted = !stage.3.host.promoted_cbvs.is_empty()
+            || !stage.3.host.promoted_srvs.is_empty();
+        if has_promoted || (force && stage.3.host.packed_shifts) {
+            if let Some(lean) = stage.0.lean_translated(stage.2) {
+                stage.3 = lean;
+                leans[k] = true;
+                swapped = true;
+            }
+        }
+    }
+    if swapped {
+        tracing::debug!(
+            total_dwords = total,
+            limit = MAX_ROOT_SIGNATURE_DWORDS,
+            force,
+            "direct bindings: root signature exceeded 64-DWORD budget, fell back to lean unpromoted layout"
+        );
+    }
+    swapped
+}
+
 /// `fallbacks[k]`: stage `k` runs its shader's unreplaced translation
-/// ([`Stage::fallback`]); empty when no stage does.
+/// ([`Stage::fallback`]); `leans[k]`: stage `k` runs its shader's unpromoted
+/// ("lean") translation ([`Stage::lean`]); empty when no stage does.
 fn build_stages(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
     bindings: &[StageBindings],
     fallbacks: &[bool],
+    leans: &[bool],
 ) -> Vec<Stage> {
     stages
         .iter()
@@ -1443,11 +1652,14 @@ fn build_stages(
         .enumerate()
         .map(|(k, (&(shader, _, quad, translated), b))| {
             let fallback = fallbacks.get(k).copied().unwrap_or(false);
+            let lean = leans.get(k).copied().unwrap_or(false);
             let t = &translated.host;
             Stage {
                 shader: shader.clone(),
                 user_data: b.user_data,
                 root_cbvs: b.root_cbvs.clone(),
+                promoted_cbvs: b.promoted_cbvs.clone(),
+                promoted_srvs: b.promoted_srvs.clone(),
                 root_srvs: b.root_srvs.clone(),
                 root_uavs: b.root_uavs.clone(),
                 walks_listed: !t
@@ -1467,6 +1679,7 @@ fn build_stages(
                     }),
                 quad,
                 fallback,
+                lean,
                 plan: translated.plan(shader),
             }
         })
@@ -1609,6 +1822,8 @@ impl HostPipeline {
             let t = if q { s.quad_translated()? } else { s.translated()? };
             stages.push((s, vis, q, t));
         }
+        let mut leans = Vec::new();
+        apply_lean_root_fallback(&mut stages, &mut leans, false);
         let mut slot_shaders = [ShaderRef::EMPTY; IN_FLIGHT_MAX_SHADERS];
         let mut slot_count = 0usize;
         for &(s, _, _, t) in &stages {
@@ -1628,14 +1843,24 @@ impl HostPipeline {
         } else {
             STAGE_KIND_GRAPHICS
         };
-        let cached_root = root_for_stages(
+        let cached_root = match root_for_stages(
             &host.device,
             &stages,
             stage_kind,
             host_is_amd(host),
             &slot_shaders[..slot_count],
-        )
-        .ok()?;
+        ) {
+            Ok(root) => root,
+            Err(_) if apply_lean_root_fallback(&mut stages, &mut leans, true) => root_for_stages(
+                &host.device,
+                &stages,
+                stage_kind,
+                host_is_amd(host),
+                &slot_shaders[..slot_count],
+            )
+            .ok()?,
+            Err(_) => return None,
+        };
         let (stage_ids, stage_count) = if compute.is_some() {
             ([0, 0], 0u8)
         } else {
@@ -1796,8 +2021,10 @@ impl HostPipeline {
         if !retry && !preload_drop {
             pretranslate_pair_if_cold(&stage_refs);
         }
-        // Per stage, whether it runs its fallback (only filled on `retry`).
+        // Per stage, whether it runs its fallback (only filled on `retry`), or
+        // its unpromoted ("lean") translation under the 64-DWORD root guard.
         let mut fallbacks: Vec<bool> = Vec::new();
+        let mut leans: Vec<bool> = Vec::new();
         for (s, vis, q) in stage_refs {
             let fallback = fallback_of(s, q);
             let t = if fallback { s.translate_unreplaced(q) } else { translation(s, q) };
@@ -1809,6 +2036,7 @@ impl HostPipeline {
             }
             stages.push((s, vis, q, t));
         }
+        apply_lean_root_fallback(&mut stages, &mut leans, false);
         if retry {
             if !fallbacks.contains(&true) {
                 return (None, false, None);
@@ -1849,9 +2077,26 @@ impl HostPipeline {
         ) {
             Ok(root) => root,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                *refused = true;
-                return (None, false, None);
+                if apply_lean_root_fallback(&mut stages, &mut leans, true) {
+                    match root_for_stages(
+                        &host.device,
+                        &stages,
+                        stage_kind,
+                        host_is_amd(host),
+                        slot_slice,
+                    ) {
+                        Ok(root) => root,
+                        Err(e2) => {
+                            tracing::warn!(error = %e2, ?shaders, "host root signature: refused even after lean fallback");
+                            *refused = true;
+                            return (None, false, None);
+                        }
+                    }
+                } else {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    *refused = true;
+                    return (None, false, None);
+                }
             }
         };
         let root = cached_root.sig.0;
@@ -1958,8 +2203,23 @@ impl HostPipeline {
             }
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let bound = build_stages(&stages, &bindings, &fallbacks);
+            let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
             let static_meta = StaticDispatchMeta::of(true, false, &bound);
+            let compute_spec = if crate::perf_flags::compute_spec_active() {
+                let lean = bound.first().is_some_and(|s| s.lean);
+                let fallback = bound.first().is_some_and(|s| s.fallback);
+                compute.and_then(|cs| {
+                    super::spec::ComputeSpec::for_compute(
+                        Arc::clone(cs),
+                        lean,
+                        fallback,
+                        root.clone(),
+                        Arc::clone(&root_blob),
+                    )
+                })
+            } else {
+                None
+            };
             return (
                 Some(HostPipeline {
                     compute: true,
@@ -1982,6 +2242,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
+                    compute_spec,
                 }),
                 true,
                 None,
@@ -2057,7 +2318,7 @@ impl HostPipeline {
             }
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let bound = build_stages(&stages, &bindings, &fallbacks);
+            let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
             let static_meta = StaticDispatchMeta::of(false, true, &bound);
             return (
                 Some(HostPipeline {
@@ -2081,6 +2342,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
+                    compute_spec: None,
                 }),
                 true,
                 None,
@@ -2097,13 +2359,35 @@ impl HostPipeline {
         } else {
             None
         };
+        // A pixel shader translated without barycentrics (no `SV_Barycentrics` on the host)
+        // reads inputs of ours in their place, which a title vertex shader does not write: a
+        // geometry stage writes them (`xiaohu_shader::emit::barycentric_gs`). Triangles only.
+        // Only on a host where barycentrics are emulated: elsewhere no pixel shader of ours reads
+        // those inputs (the setting is part of the shader cache key), and parsing every pixel
+        // shader's input signature at each pipeline creation would be work for nothing.
+        let mut bary_gs: Option<Arc<[u8]>> = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && xiaohu_shader::emit::barycentrics_emulated()
+            && let Some(ps) = stages.get(1).map(|&(_, _, _, t)| t)
+            && xiaohu_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+        {
+            let vs = &stages[0].3.host.dxil;
+            match xiaohu_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+                Ok(gs) => bary_gs = Some(Arc::from(gs)),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
+                }
+            }
+        }
+        let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let (c0, c1) = (code(0), code(1));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: c0,
             PS: c1,
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: stage_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -2132,9 +2416,14 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
+        let gs_kind = if bary_gs.is_some() {
+            "graphics barycentrics"
+        } else {
+            "graphics rectangles"
+        };
         let key_for = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name_key(
-                "graphics rectangles",
+                gs_kind,
                 &root_blob,
                 &[code_slice(&c0), code_slice(&c1), &gs[..]],
                 &state,
@@ -2167,7 +2456,7 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let mut blob_key = [0u8; 16];
-        let initial_key = key_for(rect_gs.as_ref());
+        let initial_key = key_for(stage_gs);
         let (pso, shared_pso) = if dedup_live
             && let Some(existing) = shared_pso_get(device_raw, initial_key)
         {
@@ -2175,13 +2464,16 @@ impl HostPipeline {
             PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (existing.0.clone(), Some(existing))
         } else {
+            let rect = rect_gs.is_some();
             let made = with_rect_fallback(
-                rect_gs.is_some(),
+                rect,
                 |with_gs| {
-                    if !with_gs {
+                    // Without the rectangle stage: no geometry stage at all; the barycentric one
+                    // (never with a rectangle stage) always stays.
+                    if rect && !with_gs {
                         desc.GS = D3D12_SHADER_BYTECODE::default();
                     }
-                    blob_key = key_for(rect_gs.as_ref().filter(|_| with_gs));
+                    blob_key = key_for(if rect && !with_gs { None } else { stage_gs });
                     make(&desc, blob_key)
                 },
                 super::blobs::passed_over,
@@ -2236,7 +2528,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let bound = build_stages(&stages, &bindings, &fallbacks);
+        let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
         let static_meta = StaticDispatchMeta::of(false, false, &bound);
         (
             Some(HostPipeline {
@@ -2250,7 +2542,7 @@ impl HostPipeline {
                 name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: g.slots(),
                 inputs: g.elements(),
-                pair_shader_ok: crate::drawpairs::enabled() && rect_gs.is_none()
+                pair_shader_ok: crate::drawpairs::enabled() && rect_gs.is_none() && bary_gs.is_none()
                     && stages.iter().all(|s| crate::drawpairs::shader_ok(&s.3.host.dxil)),
                 rects: rect_gs.is_some(),
                 samples: g.samples.Count.max(1),
@@ -2259,6 +2551,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                 first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
+                compute_spec: None,
                 state_info: Some(StateSummary {
                     depth: g.depth,
                     rasterizer: g.rasterizer,
@@ -3320,6 +3613,17 @@ mod host_blend_tests {
             && t.RenderTargetWriteMask == ALL
     }
 
+    /// An unbound slot (`DXGI_FORMAT_UNKNOWN`) with write mask 0 is left alone: it blends nothing.
+    #[test]
+    fn intel_unbound_slot_keeps_its_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        blend.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN]);
+        assert!(same(&host_blend_for(&blend, &t, true), &blend));
+    }
+
     /// #3990's case: one description per target, the first masked.
     #[test]
     fn intel_zero_write_mask_uses_noop_blend() {
@@ -3453,6 +3757,9 @@ mod replacement_fallback_tests {
                 lds_meetings: [0; 2],
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                packed_shifts: false,
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
             },
             replaced,
             plan: OnceLock::new(),
@@ -3488,18 +3795,21 @@ mod replacement_fallback_tests {
         let bindings = || StageBindings {
             user_data: None,
             root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
         };
         // First attempt: no fallbacks, the stage runs the replacement.
         let stages = [(&ps, D3D12_SHADER_VISIBILITY_PIXEL, false, replaced)];
-        let bound = build_stages(&stages, &[bindings()], &[]);
+        let bound = build_stages(&stages, &[bindings()], &[], &[]);
         assert!(!bound[0].fallback);
+        assert!(!bound[0].lean);
         assert!(bound[0].translated().replaced);
         // Retry: the stage runs the translation kept on the shader, shared by
         // every pipeline that falls back.
         let stages = [(&ps, D3D12_SHADER_VISIBILITY_PIXEL, false, fallback)];
-        let bound = build_stages(&stages, &[bindings()], &[true]);
+        let bound = build_stages(&stages, &[bindings()], &[true], &[]);
         assert!(bound[0].fallback);
         assert!(!bound[0].translated().replaced);
         assert_eq!(bound[0].translated().host.dxil, vec![2]);
@@ -3511,5 +3821,244 @@ mod replacement_fallback_tests {
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(true, false));
         assert!(should_retry_without_replacement(true, true));
+    }
+
+    #[test]
+    fn root_budget_guard_falls_back_to_lean_and_isolates_quad_variant() {
+        let make = |stage: HwStage, dxil: Vec<u8>, user_dwords: u32, n_promoted: u8, packed: bool| {
+            let mut t = translated(stage, dxil, false);
+            if user_dwords > 0 {
+                t.host.user_data.push(xiaohu_shader::emit::UserData {
+                    index: user_dwords - 1,
+                    slot: 0,
+                    root: xiaohu_shader::RootType::Constants,
+                    dword: 0,
+                });
+            }
+            t.host.packed_shifts = packed;
+            t.host.promoted_cbvs = (0..n_promoted)
+                .map(|r| xiaohu_shader::emit::PromotedCbv {
+                    reg: r,
+                    table_slot: 1,
+                    table_dword: u32::from(r) * 8,
+                })
+                .collect();
+            t
+        };
+
+        // VS promoted = 16 user + 10*2 promoted = 36 DW; lean = 16 DW.
+        let vs = Shader::for_test_with_lean(
+            "vertex",
+            "0000000000000010",
+            make(HwStage::Vs, vec![1], 16, 10, true),
+            None,
+            Some(make(HwStage::Vs, vec![2], 16, 0, false)),
+            None,
+        );
+        // PS promoted = 16 user + 9*2 promoted = 34 DW; normal lean = [10], quad lean = [11].
+        let ps = Shader::for_test_with_lean(
+            "pixel",
+            "0000000000000011",
+            make(HwStage::Ps, vec![3], 16, 9, true),
+            None,
+            Some(make(HwStage::Ps, vec![10], 16, 0, false)),
+            Some(make(HwStage::Ps, vec![11], 17, 0, false)),
+        );
+
+        let vs_prom = vs.translated().unwrap();
+        let ps_prom = ps.translated().unwrap();
+        assert_eq!(stage_root_dwords(&vs_prom.host), 36);
+        assert_eq!(stage_root_dwords(&ps_prom.host), 34);
+        assert!(needs_lean_root_fallback(&[&vs_prom.host, &ps_prom.host]));
+
+        // Normal (quad = false) selects lean[0] (dxil=[10]).
+        let mut stages = [
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false, vs_prom),
+            (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false, ps_prom),
+        ];
+        let mut leans = Vec::new();
+        assert!(apply_lean_root_fallback(&mut stages, &mut leans, false));
+        assert_eq!(leans, vec![true, true]);
+        assert_eq!(stages[0].3.host.dxil, vec![2]);
+        assert_eq!(stages[1].3.host.dxil, vec![10]);
+        assert!(
+            stage_root_dwords(&stages[0].3.host) + stage_root_dwords(&stages[1].3.host)
+                <= MAX_ROOT_SIGNATURE_DWORDS
+        );
+
+        // Quad-masked (quad = true) selects lean[1] (dxil=[11]), never colliding with lean[0].
+        let mut quad_stages = [
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false, vs_prom),
+            (&ps, D3D12_SHADER_VISIBILITY_PIXEL, true, ps_prom),
+        ];
+        let mut quad_leans = Vec::new();
+        assert!(apply_lean_root_fallback(&mut quad_stages, &mut quad_leans, false));
+        assert_eq!(quad_leans, vec![true, true]);
+        assert_eq!(quad_stages[1].3.host.dxil, vec![11]);
+        let bindings = || StageBindings {
+            user_data: None,
+            root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+        };
+        let bound = build_stages(&quad_stages, &[bindings(), bindings()], &[], &quad_leans);
+        assert!(bound[1].lean && bound[1].quad);
+        assert_eq!(bound[1].translated().host.dxil, vec![11]);
+
+        // Partner stage with 0 promoted CBVs + packed_shifts=true is preserved on proactive guard,
+        // and only swapped when `force == true`.
+        let ps_packed_only = Shader::for_test_with_lean(
+            "pixel",
+            "0000000000000012",
+            make(HwStage::Ps, vec![20], 30, 0, true),
+            None,
+            Some(make(HwStage::Ps, vec![21], 30, 0, false)),
+            None,
+        );
+        let mut mixed = [
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false, vs_prom),
+            (&ps_packed_only, D3D12_SHADER_VISIBILITY_PIXEL, false, ps_packed_only.translated().unwrap()),
+        ];
+        let mut mixed_leans = Vec::new();
+        assert!(apply_lean_root_fallback(&mut mixed, &mut mixed_leans, false));
+        assert_eq!(mixed_leans, vec![true, false]);
+        assert_eq!(mixed[1].3.host.dxil, vec![20]);
+        assert!(apply_lean_root_fallback(&mut mixed, &mut mixed_leans, true));
+        assert_eq!(mixed_leans, vec![true, true]);
+        assert_eq!(mixed[1].3.host.dxil, vec![21]);
+    }
+
+    #[test]
+    fn plan_omits_promoted_cbvs_and_disables_packed_shifts_on_replaced() {
+        let meta_with = |used| super::super::NativeMeta {
+            used,
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        };
+        let mut t = translated(HwStage::Ps, vec![1], false);
+        let meta = meta_with(vec![
+            xiaohu_shader::UsedResource {
+                kind: xiaohu_shader::ResourceType::Cbv,
+                root: xiaohu_shader::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+            xiaohu_shader::UsedResource {
+                kind: xiaohu_shader::ResourceType::Srv,
+                root: xiaohu_shader::RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+        ]);
+        t.host.root_srvs.push(xiaohu_shader::emit::SLOT_TABLES);
+        t.host.packed_shifts = true;
+        t.host.promoted_cbvs.push(xiaohu_shader::emit::PromotedCbv {
+            reg: 0,
+            table_slot: 1,
+            table_dword: 0,
+        });
+        let plan = Plan::of(&t, &meta);
+        assert!(plan.lists);
+        assert!(plan.packed_shifts);
+        assert_eq!(plan.table_used.len(), 1);
+        assert_eq!(plan.table_used[0].kind, xiaohu_shader::ResourceType::Srv);
+        assert_eq!(plan.tables.len(), 1);
+        assert_eq!(plan.tables[0].named[0], None);
+        assert_eq!(plan.tables[0].named[1], Some(xiaohu_shader::ResourceType::Srv));
+
+        // Replaced shader must never enable packed_shifts in Plan.
+        let mut rep = translated(HwStage::Ps, vec![2], true);
+        rep.host.packed_shifts = true;
+        let rep_plan = Plan::of(&rep, &meta_with(Vec::new()));
+        assert!(!rep_plan.packed_shifts);
+
+        // CBV-only table with all CBVs promoted drops `plan.lists` and `plan.tables`.
+        let mut cbv_only = translated(HwStage::Ps, vec![3], false);
+        let cbv_meta = meta_with(vec![xiaohu_shader::UsedResource {
+            kind: xiaohu_shader::ResourceType::Cbv,
+            root: xiaohu_shader::RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }]);
+        cbv_only.host.packed_shifts = true;
+        cbv_only.host.promoted_cbvs.push(xiaohu_shader::emit::PromotedCbv {
+            reg: 0,
+            table_slot: 1,
+            table_dword: 0,
+        });
+        let cbv_plan = Plan::of(&cbv_only, &cbv_meta);
+        assert!(!cbv_plan.lists);
+        assert!(cbv_plan.tables.is_empty());
+
+        // Phase B: promoting both CBV and SRV entries omits them from `table_used`,
+        // maps `USER_PROMOTED_SHIFTS`, and drops `plan.lists` when no table entry remains.
+        let mut phase_b = translated(HwStage::Ps, vec![4], false);
+        phase_b.host.packed_shifts = true;
+        phase_b.host.user_data.push(xiaohu_shader::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: xiaohu_shader::RootType::Other(xiaohu_shader::emit::USER_PROMOTED_SHIFTS),
+            dword: 0,
+        });
+        phase_b.host.promoted_cbvs.push(xiaohu_shader::emit::PromotedCbv {
+            reg: 0,
+            table_slot: 1,
+            table_dword: 0,
+        });
+        phase_b.host.promoted_srvs.push(xiaohu_shader::emit::PromotedSrv {
+            reg: 0,
+            table_slot: 1,
+            table_dword: 8,
+            dxil_kind: 11,
+            elem_type: 0,
+            shift_slot: 0,
+        });
+        let phase_b_plan = Plan::of(&phase_b, &meta);
+        assert!(!phase_b_plan.lists);
+        assert!(phase_b_plan.table_used.is_empty());
+        assert!(phase_b_plan.tables.is_empty());
+        assert!(
+            phase_b_plan
+                .user_data_ops
+                .contains(&UserDataOp::PromotedShifts { index: 0 })
+        );
+        // 4 user-data dwords (rounded) + 2 (CBV) + 1 (SRV) = 7 DWORDs.
+        assert_eq!(stage_root_dwords(&phase_b.host), 7);
+        // Promoted SRVs alone trigger lean fallback when combined stages exceed 64 DW.
+        let mut srv_heavy = translated(HwStage::Ps, vec![5], false);
+        srv_heavy.host.user_data.push(xiaohu_shader::emit::UserData {
+            index: 27, // 28 user-data dwords
+            slot: 0,
+            root: xiaohu_shader::RootType::Constants,
+            dword: 0,
+        });
+        for r in 0..10u8 {
+            srv_heavy.host.promoted_srvs.push(xiaohu_shader::emit::PromotedSrv {
+                reg: r,
+                table_slot: 1,
+                table_dword: u32::from(r) * 8,
+                dxil_kind: 2,
+                elem_type: 9,
+                shift_slot: u8::MAX,
+            });
+        }
+        assert_eq!(stage_root_dwords(&srv_heavy.host), 38);
+        assert!(needs_lean_root_fallback(&[&srv_heavy.host, &srv_heavy.host]));
     }
 }

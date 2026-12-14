@@ -352,10 +352,13 @@ pub(super) mod victory_txt {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             };
+            // `VICTORY_MENU_FILE` stays first: the launcher sets it so F1 saves
+            // back to the exact settings file it launched from.
             env_path("VICTORY_MENU_FILE")
-                .or_else(|| env_path("VICTORY_SETTINGS_FILE"))
                 .or_else(|| env_path("XIAOHU_SETTINGS_FILE"))
+                .or_else(|| env_path("VICTORY_SETTINGS_FILE"))
                 .or_else(xiaohu_core::config::loaded_settings_file)
+                .or_else(|| env_path("XIAOHU_HOME").map(|home| home.join("victory-settings.txt")))
                 .or_else(|| env_path("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
                 .or_else(|| {
                     env_path("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt"))

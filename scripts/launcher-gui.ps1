@@ -1529,7 +1529,7 @@ function Get-SelfTestSchemaFixture {
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.frame_generation.label", "label_fallback": "Frame Generation",
       "about_key": "setting.frame_generation.about", "about_fallback": "Frame generation multiplier. Frame generation needs an upscaler (DLSS, FSR, or XeSS).",
-      "key": "VICTORY_MENU_FRAMEGEN", "read_keys": ["VICTORY_MENU_FRAMEGEN", "XIAOHU_FRAME_GENERATION"],
+      "key": "VICTORY_MENU_FRAMEGEN", "read_keys": ["VICTORY_MENU_FRAMEGEN", "XIAOHU_FRAME_GENERATION", "XIAOHU_FRAMEGEN", "XIAOHU_FRAMEGEN_X"],
       "kind": "choice", "default": "default", "restart_needed": false,
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.off", "label_detail_fallback": "Off", "label_fallback": "Default (Off)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FRAMEGEN", "value": ""}]},
@@ -1582,7 +1582,7 @@ function Get-SelfTestSchemaFixture {
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.frame_rate.label", "label_fallback": "Frame-Rate Cap",
       "about_key": "setting.frame_rate.about", "about_fallback": "Frame-rate cap.",
-      "key": "VICTORY_MENU_FPS", "read_keys": ["VICTORY_MENU_FPS", "XIAOHU_FRAME_RATE"],
+      "key": "VICTORY_MENU_FPS", "read_keys": ["VICTORY_MENU_FPS", "XIAOHU_FRAME_RATE", "XIAOHU_FRAME_INTERVAL_MS"],
       "kind": "choice", "default": "default", "restart_needed": false,
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FPS", "value": ""}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
@@ -3169,6 +3169,29 @@ function Invoke-SelfTestHeadless {
         Write-SettingsFile $sp $reEntries
         $mVsyncOff = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
         & $check ($mVsyncOff.ItemsById['vsync'].CurrentId -eq 'off') 'vsync=off round-trips via XIAOHU_VSYNC=0'
+
+        # Verify saving fps_pill, frame_generation, and frame_rate clears stale XIAOHU_* aliases in victory-settings.txt.
+        $aliasDir = Join-Path $tmp 'xiaohu-alias-clear'
+        New-Item -ItemType Directory -Force -Path $aliasDir | Out-Null
+        $spAlias = Join-Path $aliasDir $SettingsName
+        $aliasSeed = @(
+            'XIAOHU_FPS_LINE=1',
+            'XIAOHU_FRAMEGEN=1',
+            'XIAOHU_FRAMEGEN_X=4',
+            'XIAOHU_FRAME_INTERVAL_MS=33',
+            'XIAOHU_RT_COUNTERS=1'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($spAlias, ($aliasSeed + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        $aliasEntries = Read-SettingsFile $spAlias
+        Apply-F1SettingToEntries $model0.ItemsById['fps_pill'].Spec 'off' $aliasEntries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec 'off' $aliasEntries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['frame_rate'].Spec 'uncapped' $aliasEntries $model0.Header
+        Write-SettingsFile $spAlias $aliasEntries
+        $aliasLines = @(([IO.File]::ReadAllText($spAlias)) -split "`r`n")
+        & $check (($aliasLines -ccontains 'VICTORY_FPS_LINE=0') -and ($aliasLines -ccontains 'XIAOHU_FPS_LINE=') -and
+            ($aliasLines -ccontains 'VICTORY_MENU_FRAMEGEN=0') -and ($aliasLines -ccontains 'XIAOHU_FRAMEGEN=') -and ($aliasLines -ccontains 'XIAOHU_FRAMEGEN_X=') -and
+            ($aliasLines -ccontains 'VICTORY_FRAME_INTERVAL_MS=0') -and ($aliasLines -ccontains 'XIAOHU_FRAME_INTERVAL_MS=') -and
+            ($aliasLines -ccontains 'XIAOHU_RT_COUNTERS=1')) 'Apply-F1SettingToEntries clears stale XIAOHU_FPS_LINE, XIAOHU_FRAMEGEN/_X, and XIAOHU_FRAME_INTERVAL_MS on save'
         $spLegacy = Join-Path $tmp 'legacy-tearing.txt'
         [IO.File]::WriteAllText($spLegacy, "XIAOHU_TEARING=0`r`n", (New-Object Text.UTF8Encoding($false)))
         $mLegacyVsync = New-F1SettingsModel $schema (Read-SettingsFile $spLegacy) $locEn @{}
@@ -3454,13 +3477,44 @@ function Invoke-SelfTestHeadless {
                 $mU16 = Read-SettingsMenuFile $u16File
                 $u16Ok = ($mU16['XIAOHU_RT_COUNTERS'] -eq '1' -and $mU16['XIAOHU_STREAM_BUDGET'] -eq '2200' -and $mU16['VICTORY_RAM16_PROFILE'] -eq '1')
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok }
+                # Clear-ShadowedXiaohuSettings clears stale XIAOHU_FRAME_INTERVAL_MS/_US and XIAOHU_FRAMEGEN/_X
+                # when menu/launcher sets Uncapped/-FixedStep/VICTORY_MENU_FRAMEGEN, while honoring explicit -More.
+                $sSh1 = @{ VICTORY_FRAME_INTERVAL_MS = '0'; XIAOHU_FRAME_INTERVAL_MS = '33'; XIAOHU_FRAMEGEN = '1'; XIAOHU_FRAMEGEN_X = '4' }
+                Clear-ShadowedXiaohuSettings $sSh1 ([ordered]@{ VICTORY_MENU_FRAMEGEN = '0' }) @{} $false 1000
+                $shUncapOk = ((-not $sSh1.ContainsKey('XIAOHU_FRAME_INTERVAL_MS')) -and (-not $sSh1.ContainsKey('XIAOHU_FRAMEGEN')) -and (-not $sSh1.ContainsKey('XIAOHU_FRAMEGEN_X')) -and ($sSh1['VICTORY_FRAME_INTERVAL_MS'] -eq '0'))
+
+                $sSh2 = @{ VICTORY_FRAME_INTERVAL_US = '16667'; XIAOHU_FRAME_INTERVAL_US = '33333' }
+                Clear-ShadowedXiaohuSettings $sSh2 ([ordered]@{}) @{} $true 60
+                $shFixedOk = ((-not $sSh2.ContainsKey('XIAOHU_FRAME_INTERVAL_US')) -and ($sSh2['VICTORY_FRAME_INTERVAL_US'] -eq '16667'))
+
+                $sSh3 = @{ VICTORY_FRAME_INTERVAL_MS = '0'; XIAOHU_FRAME_INTERVAL_MS = '25' }
+                Clear-ShadowedXiaohuSettings $sSh3 ([ordered]@{}) @{ XIAOHU_FRAME_INTERVAL_MS = '25' } $false 1000
+                $shMoreOk = ($sSh3['XIAOHU_FRAME_INTERVAL_MS'] -eq '25')
+
+                # Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into VICTORY_LEAVE_OUT and also XIAOHU_LEAVE_OUT
+                # when XIAOHU_LEAVE_OUT is set, and respects XIAOHU_AMD_GLASS_PREPASS=1 opt-out.
+                $sAmd1 = @{}
+                Merge-AmdGlassLeaveOut $sAmd1 $true '' '' ''
+                $sAmd2 = @{ XIAOHU_LEAVE_OUT = 'abcdef0123456789' }
+                Merge-AmdGlassLeaveOut $sAmd2 $true '' '' ''
+                $sAmd3 = @{}
+                Merge-AmdGlassLeaveOut $sAmd3 $true '1111222233334444' '' ''
+                $sAmdOptOut = @{}
+                Merge-AmdGlassLeaveOut $sAmdOptOut $true '' '1' ''
+                $amdLeaveOk = (($sAmd1['VICTORY_LEAVE_OUT'] -eq 'cad3ecfdcdcf2a7d') -and (-not $sAmd1.ContainsKey('XIAOHU_LEAVE_OUT')) -and
+                    ($sAmd2['XIAOHU_LEAVE_OUT'] -eq 'abcdef0123456789,cad3ecfdcdcf2a7d') -and
+                    ($sAmd3['XIAOHU_LEAVE_OUT'] -eq '1111222233334444,cad3ecfdcdcf2a7d') -and
+                    (-not $sAmdOptOut.ContainsKey('VICTORY_LEAVE_OUT')))
+
+                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
             & $check ($pfTestRes.NoModsSet -and $pfTestRes.NoModsCleared) 'play-foxhound.ps1 Join-Settings sets XIAOHU_NO_MODS=1 when off and clears it when empty'
             & $check ($pfTestRes.RenderScaleOk) 'play-foxhound.ps1 RenderScale helpers set XIAOHU_UPSCALER_SCALE for 0.5/0.75, respect victory-settings.txt, and survive F1 restart args'
             & $check ($pfTestRes.BomMenuOk -and $pfTestRes.Utf16MenuOk) 'play-foxhound.ps1 Read-SettingsMenuFile reads UTF-8 BOM line 1, UTF-16LE, quoted values, and lowercase keys into Join-Settings'
+            & $check ($pfTestRes.ShadowedOk) 'play-foxhound.ps1 Clear-ShadowedXiaohuSettings clears stale XIAOHU_FRAME_INTERVAL_MS/_US and XIAOHU_FRAMEGEN/_X while respecting -More'
+            & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
@@ -8455,8 +8509,15 @@ function Start-PrebuildOverlay([string]$Choice) {
     Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue
 
     $argStr = if ($wantAll) { "preload --all --cancel-file `"$($script:PbCancelFile)`"" } else { "preload --used --cancel-file `"$($script:PbCancelFile)`"" }
+    # XIAOHU_STABLE_PATH=1: the prebuild runs through the same fixed path the game is then started through
+    # (play-foxhound.ps1), so both use one GPU driver shader cache folder instead of one each.
+    $pbDir = $repo
+    if ("$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(1|on|true|yes)$' -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+        $viaLink = Get-StableExe $exe $repo
+        if ($viaLink -and ($viaLink -ine $exe)) { $exe = $viaLink; $pbDir = Get-StableRepo $repo }
+    }
     $psi = New-Object Diagnostics.ProcessStartInfo($exe, $argStr)
-    $psi.WorkingDirectory = $repo
+    $psi.WorkingDirectory = $pbDir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -8468,7 +8529,9 @@ function Start-PrebuildOverlay([string]$Choice) {
         $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = [string]$st.CacheDir
     }
     $srDir = Join-Path $repo 'target\shader-replace'
-    if (Test-Path -LiteralPath $srDir -PathType Container) { $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir }
+    if ((Test-Path -LiteralPath $srDir -PathType Container) -and (Get-ChildItem -LiteralPath $srDir -Filter '*.dxil' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir
+    }
 
     try {
         $proc = New-Object Diagnostics.Process

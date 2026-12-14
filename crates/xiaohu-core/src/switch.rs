@@ -7,11 +7,13 @@
 //! which reads as off with a warning rather than being lossily decoded into
 //! an unknown word (a lossy decode can only substitute U+FFFD, so it could
 //! never decode into an on word; it only flipped non-text off values on).
-//! A word variable ([`word`]) takes one of the words its reader lists. Both
-//! ignore case, and surrounding whitespace, which cmd keeps:
-//! `set XIAOHU_X=0 && ...` stores `"0 "`. A switch also ignores one pair of
-//! surrounding double quotes (`set XIAOHU_X="0"` stores `"0"`), as the config
-//! paths in [`crate::config`] do.
+//! A switch whose unset value is its reader's default ([`asked`]) keeps that
+//! default for an empty value, and for any other value or one that is not
+//! text (those two with a warning). A word variable ([`word`]) takes one of
+//! the words its reader lists. All ignore case, and surrounding whitespace,
+//! which cmd keeps: `set XIAOHU_X=0 && ...` stores `"0 "`. A switch also
+//! ignores one pair of surrounding double quotes (`set XIAOHU_X="0"` stores
+//! `"0"`), as the config paths in [`crate::config`] do.
 
 use std::ffi::OsStr;
 
@@ -38,6 +40,25 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read a default-on switch from a value already read: on when unset, off for
+/// `0`/`off`/`false`/`no`/empty (after trimming and stripping one pair of double
+/// quotes), on for `1`/`on`/`true`/`yes`, on with a warning for unknown text,
+/// and off with a warning for non-Unicode text.
+pub fn default_on_value(name: &str, value: Option<&OsStr>) -> bool {
+    match said(value) {
+        Said::Unset | Said::On => true,
+        Said::Off => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
+            false
+        }
+    }
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -52,6 +73,103 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
             tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
             false
         }
+    }
+}
+
+/// Whether `value` has content left once surrounding whitespace and one pair
+/// of surrounding double quotes are removed (or is non-Unicode text).
+fn is_non_blank(value: &OsStr) -> bool {
+    value.to_str().is_none_or(|s| !unquoted_once(s).is_empty())
+}
+
+/// Read the switch `primary`, falling back to `alias` when `primary` is unset
+/// or empty, using the shared switch words ([`on`]).
+pub fn on_either(primary: &str, alias: &str) -> bool {
+    on_either_in(
+        primary,
+        std::env::var_os(primary).as_deref(),
+        alias,
+        std::env::var_os(alias).as_deref(),
+    )
+}
+
+/// [`on_either`] of values already read; `primary` and `alias` are only for
+/// warnings.
+pub fn on_either_in(
+    primary: &str,
+    primary_value: Option<&OsStr>,
+    alias: &str,
+    alias_value: Option<&OsStr>,
+) -> bool {
+    if let Some(value) = primary_value.filter(|v| is_non_blank(v)) {
+        value_on(primary, Some(value))
+    } else if let Some(value) = alias_value.filter(|v| is_non_blank(v)) {
+        value_on(alias, Some(value))
+    } else {
+        false
+    }
+}
+
+/// Read a switch whose unset value has a default of the caller's (a
+/// three-state switch): `Some(true)` for an on word, `Some(false)` for an
+/// off word, `None` when unset or empty (a value blanked to clear it), and
+/// `None` with a warning for any other value or one that is not text.
+pub fn asked(name: &str) -> Option<bool> {
+    asked_in(name, std::env::var_os(name).as_deref())
+}
+
+/// [`asked`] of a value already read; `name` is only for the warning.
+pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    if value
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| unquoted_once(v).is_empty())
+    {
+        return None;
+    }
+    match said(value) {
+        Said::Unset => None,
+        Said::Off => Some(false),
+        Said::On => Some(true),
+        Said::Unknown(value) => {
+            tracing::warn!(
+                "{name}: {value:?} is not a switch word, its default is kept; use 1 or 0"
+            );
+            None
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!(
+                "{name}: {value:?} is not Unicode text, its default is kept; use 1 or 0"
+            );
+            None
+        }
+    }
+}
+
+/// Read the three-state switch `primary`, falling back to `alias` when
+/// `primary` is unset or empty, using the shared switch words ([`asked`]).
+pub fn asked_either(primary: &str, alias: &str) -> Option<bool> {
+    asked_either_in(
+        primary,
+        std::env::var_os(primary).as_deref(),
+        alias,
+        std::env::var_os(alias).as_deref(),
+    )
+}
+
+/// [`asked_either`] of values already read; `primary` and `alias` are only for
+/// warnings.
+pub fn asked_either_in(
+    primary: &str,
+    primary_value: Option<&OsStr>,
+    alias: &str,
+    alias_value: Option<&OsStr>,
+) -> Option<bool> {
+    if let Some(value) = primary_value.filter(|v| is_non_blank(v)) {
+        asked_in(primary, Some(value))
+    } else if let Some(value) = alias_value.filter(|v| is_non_blank(v)) {
+        asked_in(alias, Some(value))
+    } else {
+        None
     }
 }
 
@@ -147,16 +265,43 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(text) = value.to_str() else {
         return Said::NonUtf8(value);
     };
-    match unquoted_once(text).to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Said::On,
-        "" | "0" | "off" | "false" | "no" => Said::Off,
-        _ => Said::Unknown(value),
+    let text = unquoted_once(text);
+    match on_off(text) {
+        Some(true) => Said::On,
+        Some(false) => Said::Off,
+        None if text.is_empty() => Said::Off,
+        None => Said::Unknown(value),
     }
 }
 
+/// What `text` says as a switch word, with no warning: `Some(true)` for an
+/// on word, `Some(false)` for an off word, `None` for anything else (an
+/// empty value included). For a reader whose variable takes other values
+/// beside the switch words, as a list.
+pub fn on_off(text: &str) -> Option<bool> {
+    let word = text.trim().to_ascii_lowercase();
+    if ON_WORDS.contains(&word.as_str()) {
+        Some(true)
+    } else if OFF_WORDS.contains(&word.as_str()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The words that turn a switch on, and off (besides an empty value), in
+/// lower case. The module docs above and the rows in
+/// `docs/environment-variables.md` spell the words out too.
+const ON_WORDS: [&str; 4] = ["1", "on", "true", "yes"];
+/// See [`ON_WORDS`].
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
+
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, match_word, said, value_on, word_in};
+    use super::{
+        Said, asked_either_in, asked_in, exact_on_in, match_word, on_either_in, on_off, said,
+        value_on, word_in,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -313,6 +458,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf8_as_off() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"1\xff");
+        assert!(!exact_on_in("XIAOHU_TEST", Some(value), "1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_on_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `1` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+        assert!(!exact_on_in("XIAOHU_TEST", Some(&value), "1"));
+    }
+
     const WORDS: &[&str] = &["fast", "title", "free"];
 
     fn word_str(value: &str) -> Option<&'static str> {
@@ -381,5 +543,104 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("XIAOHU_TEST", Some(OsStr::new("fast")), &[]), None);
+    }
+
+    #[test]
+    fn default_on_value_defaults_on_and_accepts_off_words() {
+        assert!(super::default_on_value("XIAOHU_TEST", None));
+        for v in ["1", "on", "ON", "true", "yes", " 1 ", "\"on\""] {
+            assert!(
+                super::default_on_value("XIAOHU_TEST", Some(OsStr::new(v))),
+                "{v:?} should be on"
+            );
+        }
+        for v in ["0", "off", "OFF", "false", "False", "no", "NO", " off ", "\"0\"", ""] {
+            assert!(
+                !super::default_on_value("XIAOHU_TEST", Some(OsStr::new(v))),
+                "{v:?} should be off"
+            );
+        }
+    }
+
+    #[test]
+    fn asked_reads_three_states() {
+        let asked = |v: Option<&str>| asked_in("A_SWITCH", v.map(OsStr::new));
+        assert_eq!(asked(None), None);
+        assert_eq!(asked(Some(" ON ")), Some(true));
+        assert_eq!(asked(Some("yes")), Some(true));
+        assert_eq!(asked(Some("0 ")), Some(false));
+        assert_eq!(asked(Some("")), None);
+        assert_eq!(asked(Some("  ")), None);
+        assert_eq!(asked(Some("maybe")), None);
+        for on in super::ON_WORDS {
+            assert_eq!(asked(Some(on)), Some(true), "{on:?}");
+        }
+        for off in super::OFF_WORDS {
+            assert_eq!(asked(Some(off)), Some(false), "{off:?}");
+        }
+        assert_eq!(asked(Some("\"0\"")), Some(false));
+        assert_eq!(asked(Some(" \"on\" ")), Some(true));
+        assert_eq!(asked(Some("\"\"")), None);
+        assert_eq!(asked(Some("\" \"")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asked_keeps_the_default_for_a_value_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [&b"0\xFF"[..], b"\xFF", b"1\xFF"] {
+            assert_eq!(
+                asked_in("A_SWITCH", Some(OsStr::from_bytes(bytes))),
+                None,
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn asked_keeps_the_default_for_a_value_that_is_not_utf16_text() {
+        use std::os::windows::ffi::OsStringExt;
+        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x31, 0xD800][..]] {
+            let value = std::ffi::OsString::from_wide(wide);
+            assert_eq!(asked_in("A_SWITCH", Some(&value)), None, "{wide:?}");
+        }
+    }
+
+    #[test]
+    fn on_off_recognizes_only_switch_words() {
+        for word in ["1", "on", "ON", "true", "yes", " yes "] {
+            assert_eq!(on_off(word), Some(true), "{word:?}");
+        }
+        for word in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert_eq!(on_off(word), Some(false), "{word:?}");
+        }
+        for word in ["", "  ", "maybe", "2"] {
+            assert_eq!(on_off(word), None, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn either_helpers_prefer_primary_and_fall_back_when_blank() {
+        let on = |p: Option<&str>, a: Option<&str>| {
+            on_either_in("PRIMARY", p.map(OsStr::new), "ALIAS", a.map(OsStr::new))
+        };
+        assert!(!on(None, None));
+        assert!(on(Some("yes"), Some("0")));
+        assert!(!on(Some("0"), Some("1")));
+        assert!(!on(Some("\"0\""), Some("1")));
+        assert!(on(None, Some("yes")));
+        assert!(on(Some(""), Some("yes")));
+        assert!(on(Some("\"\""), Some("1")));
+
+        let asked = |p: Option<&str>, a: Option<&str>| {
+            asked_either_in("PRIMARY", p.map(OsStr::new), "ALIAS", a.map(OsStr::new))
+        };
+        assert_eq!(asked(None, None), None);
+        assert_eq!(asked(Some("1"), Some("0")), Some(true));
+        assert_eq!(asked(Some("0"), Some("1")), Some(false));
+        assert_eq!(asked(Some(""), Some("0")), Some(false));
+        assert_eq!(asked(Some("maybe"), Some("0")), None);
+        assert_eq!(asked(None, Some("\"off\"")), Some(false));
     }
 }

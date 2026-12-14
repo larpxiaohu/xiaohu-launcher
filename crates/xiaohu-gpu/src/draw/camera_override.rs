@@ -738,6 +738,79 @@ impl State {
         }
         Some(())
     }
+
+    /// Rewrites a promoted root CBV (`XIAOHU_DIRECT_BINDINGS`) when the camera
+    /// override is active, returning a 256-byte aligned scratch GPU address if
+    /// the view was rewritten.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn camera_promoted_cbv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        hash: u64,
+        slot: u8,
+        index: usize,
+        address: u64,
+        len: u64,
+        bind: Bind,
+    ) -> Option<u64> {
+        let Bind { frame, epoch } = bind;
+        let temporal_aa_slot = compute && temporal_aa(hash) && slot == 1 && index == 24;
+        let temporal_resolve = compute
+            && TITLE_CAMERA.load(Ordering::Acquire)
+            && temporal_resolve_slot(hash) == Some((slot, index));
+        let temporal = temporal_aa_slot || temporal_resolve;
+        if !(len == 480 || (temporal && len >= 480)) {
+            return None;
+        }
+        let original = super::camera_cb::snapshot(address, len)?;
+        let seed = slot == 1
+            && matches!(
+                (hash, index),
+                (0xadc5c689b0552cc2, 10)
+                    | (0x89a622617919c92a, 12)
+                    | (0xfd08d25a8c755b78, 9)
+            );
+        let mut edited = edited_words(frame, epoch, &original, seed);
+        if edited.is_some()
+            && hair_strand(hash)
+            && let Some(hair) = hair_words(frame, epoch, &original)
+        {
+            edited = Some(hair);
+        }
+        let cut_frame = crate::dlss::editor_cut_frame(frame);
+        let title_bypass = temporal
+            && TITLE_CAMERA.load(Ordering::Acquire)
+            && (title_active_view(frame, epoch, &original)
+                || (cut_frame && native(&original).is_some()));
+        let out = if title_bypass || (temporal_aa_slot && cut_frame) {
+            let mut copy = edited.unwrap_or(original);
+            reject_taa_history(&mut copy);
+            Some(copy)
+        } else {
+            edited
+        }?;
+        let (_, _, gpu, dst) = list.scratch_view(480)?;
+        // SAFETY: `list.scratch_view(480)` reserves >= 480 writable bytes held until retirement.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().cast::<u8>(), dst, 480) };
+        Some(gpu)
+    }
+}
+
+/// Whether the camera override forces a promoted table SRV at `(slot, index)`
+/// to a null view (matching `CS_ApplyTemporalAA*` entry 13 on cut frames).
+pub(super) fn force_null_srv(
+    compute: bool,
+    hash: u64,
+    slot: u8,
+    index: u32,
+    bind: Bind,
+) -> bool {
+    compute
+        && temporal_aa(hash)
+        && slot == 1
+        && index == 13
+        && crate::dlss::editor_cut_frame(bind.frame)
 }
 
 #[cfg(test)]

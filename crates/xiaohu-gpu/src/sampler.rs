@@ -198,7 +198,72 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    /// Converts console sampler fields into a sanitized D3D12 descriptor.
+    ///
+    /// `aniso_point_mip`: whether the host supports anisotropic filtering
+    /// with point mips ([`aniso_point_mip`]).
+    fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+        let linear = |f: u32| u32::from(f == 1 || f == 3);
+        let aniso = self.mag >= 2 || self.min >= 2;
+        // The console compares when the instruction says so, with the
+        // sampler's function; the host needs a comparison sampler for that.
+        // A sampler given a real test (less ... greater-or-equal) is one;
+        // never, always and none are plain samplers.
+        const LESS: u32 = 2;
+        const GREATER_EQUAL: u32 = 7;
+        let compares = (LESS..=GREATER_EQUAL).contains(&self.compare);
+        let reduction = match self.mode {
+            1 => 2,
+            2 => 3,
+            _ => u32::from(compares),
+        };
+        let filter = if aniso {
+            // Anisotropic with point mips where the host supports it
+            // (`D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`); else
+            // with linear mips (`0x55`), the nearest legal filter.
+            0x54 | u32::from(self.mip == 2 || !aniso_point_mip)
+        } else {
+            linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
+        };
+        let min_lod = finite_lod(self.min_lod, 0.0);
+        // Without a mip filter the console clamps sampling to `min_lod`.
+        let max_lod = if self.mip == 0 {
+            min_lod
+        } else {
+            finite_lod(self.max_lod, min_lod).max(min_lod)
+        };
+        D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
+            AddressU: address_mode(self.address[0]),
+            AddressV: address_mode(self.address[1]),
+            AddressW: address_mode(self.address[2]),
+            MipLODBias: if self.bias.is_nan() {
+                0.0
+            } else {
+                self.bias
+                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+            },
+            MaxAnisotropy: if aniso {
+                self.anisotropy.clamp(1, 16)
+            } else {
+                1
+            },
+            ComparisonFunc: if reduction == 1 {
+                comparison_func(self.compare)
+            } else {
+                D3D12_COMPARISON_FUNC_NEVER
+            },
+            BorderColor: self.border.map(border_component),
+            MinLOD: min_lod,
+            MaxLOD: max_lod,
+        }
+    }
+
+    /// Exact 3.3.0 console-to-D3D12 sampler mapping (rollback path for
+    /// `XIAOHU_SAMPLER_SANITIZE=0`): always emits `0x55` for anisotropic
+    /// filters and forwards address, bias, comparison (`compare.max(1)`),
+    /// border color, and LOD fields without clamping or NaN substitution.
+    fn host_legacy(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -242,11 +307,79 @@ impl Fields {
     }
 }
 
+/// Queries `device` directly for `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`.
+/// Older runtimes may reject `D3D12_FEATURE_D3D12_OPTIONS19`, which means no.
+fn query_aniso_point_mip(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: `device` is a live shared `ID3D12Device` COM reference upheld by
+    // the caller, `options` is an initialized stack-local
+    // `D3D12_FEATURE_DATA_D3D12_OPTIONS19` exclusively owned here, and the
+    // `D3D12_FEATURE_D3D12_OPTIONS19` query matches its exact type and byte
+    // size. Older runtimes may fail the query, which maps to unsupported.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.AnisoFilterWithPointMipSupported.as_bool()
+}
+
+/// Whether `device` filters anisotropically with point mips
+/// (`D3D12_OPTIONS19`, optional): queried once for the host device. Older
+/// runtimes do not know the query, which means no.
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| query_aniso_point_mip(device))
+}
+
+/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+    match mode {
+        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    }
+}
+
+/// Maps a console comparison function (`1..=8`) to host D3D12, falling back to `NEVER`.
+fn comparison_func(func: u32) -> D3D12_COMPARISON_FUNC {
+    match func {
+        1..=8 => D3D12_COMPARISON_FUNC(func as i32),
+        _ => D3D12_COMPARISON_FUNC_NEVER,
+    }
+}
+
+/// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
+fn finite_lod(value: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback
+    } else {
+        value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
+    }
+}
+
+/// Sanitizes a border color component for D3D12, replacing `NaN` with `0.0` and clamping to `[0.0, 1.0]`.
+fn border_component(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(
+            D3D12_MIN_BORDER_COLOR_COMPONENT,
+            D3D12_MAX_BORDER_COLOR_COMPONENT,
+        )
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+///
+/// `aniso_point_mip`: as [`aniso_point_mip`] reports. Ignored when
+/// `XIAOHU_SAMPLER_SANITIZE=0`, which reproduces the exact 3.3.0 description.
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     note_console(words);
     let mode = sec_bias_mode();
     let upscaler_floor = if mode == SecBiasMode::Upscaler {
@@ -254,18 +387,40 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     } else {
         0.0
     };
-    console_with_mode(words, mode, upscaler_floor)
+    console_with_mode_and_sanitize(
+        words,
+        mode,
+        upscaler_floor,
+        aniso_point_mip,
+        crate::perf_flags::sampler_sanitize(),
+    )
 }
 
-/// Pure core of [`console`]: applies `words[12]` (secondary LOD bias) under
-/// `mode` and `upscaler_floor` (untouched when `mode == SecBiasMode::Off`).
+/// Pure core of [`console`] with sanitization enabled (default): applies
+/// `words[12]` (secondary LOD bias) under `mode` and `upscaler_floor`
+/// (untouched when `mode == SecBiasMode::Off`).
+#[cfg(test)]
 pub(crate) fn console_with_mode(
     words: &[u32; 27],
     mode: SecBiasMode,
     upscaler_floor: f32,
+    aniso_point_mip: bool,
+) -> D3D12_SAMPLER_DESC {
+    console_with_mode_and_sanitize(words, mode, upscaler_floor, aniso_point_mip, true)
+}
+
+/// Pure core of [`console`] parameterized over both secondary-bias mode and
+/// `sanitize` (`true` = post/next-331 sanitized + aniso point-mip; `false` =
+/// exact 3.3.0 description).
+pub(crate) fn console_with_mode_and_sanitize(
+    words: &[u32; 27],
+    mode: SecBiasMode,
+    upscaler_floor: f32,
+    aniso_point_mip: bool,
+    sanitize: bool,
 ) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let fields = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -277,8 +432,12 @@ pub(crate) fn console_with_mode(
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
+    };
+    if sanitize {
+        fields.host(aniso_point_mip)
+    } else {
+        fields.host_legacy()
     }
-    .host()
 }
 
 /// Applies the active [`sec_bias_mode`] to a stage's decoded immediate
@@ -494,7 +653,7 @@ mod bias_note_tests {
         words[10] = 13.0f32.to_bits();
         words[11] = 0.5f32.to_bits();
         words[12] = (-2.0f32).to_bits();
-        let before = super::console(&words);
+        let before = super::console(&words, true);
         note_console(&words);
         note_console(&words);
         assert_eq!(before.MipLODBias, 0.5);
@@ -558,35 +717,35 @@ mod bias_note_tests {
         let quality_floor = upscaler_bias_floor(2560, 3840);
         let dlaa_floor = upscaler_bias_floor(3840, 3840);
 
-        assert_eq!(console_with_mode(&words, SecBiasMode::Off, perf_floor).MipLODBias, 0.0);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor).MipLODBias, -2.0);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor).MipLODBias, -1.0);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Off, perf_floor, true).MipLODBias, 0.0);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor, true).MipLODBias, -2.0);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor, true).MipLODBias, -1.0);
         assert!(
-            (console_with_mode(&words, SecBiasMode::Upscaler, quality_floor).MipLODBias
+            (console_with_mode(&words, SecBiasMode::Upscaler, quality_floor, true).MipLODBias
                 - quality_floor)
                 .abs()
                 < 1e-6
         );
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, dlaa_floor).MipLODBias, 0.0);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, dlaa_floor, true).MipLODBias, 0.0);
 
         // Non-zero primary bias combines additively.
         words[11] = 0.5f32.to_bits();
-        assert_eq!(console_with_mode(&words, SecBiasMode::Off, perf_floor).MipLODBias, 0.5);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor).MipLODBias, -1.5);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor).MipLODBias, -0.5);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, dlaa_floor).MipLODBias, 0.5);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Off, perf_floor, true).MipLODBias, 0.5);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor, true).MipLODBias, -1.5);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor, true).MipLODBias, -0.5);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, dlaa_floor, true).MipLODBias, 0.5);
 
         // Secondary bias is clamped to [-2.0, 31/16]; positive secondary is not clipped by upscaler floor.
         words[11] = 0.0f32.to_bits();
         words[12] = (-5.0f32).to_bits();
-        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor).MipLODBias, -2.0);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor, true).MipLODBias, -2.0);
         words[12] = 5.0f32.to_bits();
-        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor).MipLODBias, 1.9375);
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor).MipLODBias, 1.9375);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Title, perf_floor, true).MipLODBias, 1.9375);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor, true).MipLODBias, 1.9375);
 
         // Mild negative secondary (-0.5) stays -0.5 when upscaler floor is -1.0.
         words[12] = (-0.5f32).to_bits();
-        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor).MipLODBias, -0.5);
+        assert_eq!(console_with_mode(&words, SecBiasMode::Upscaler, perf_floor, true).MipLODBias, -0.5);
 
         // Total is clamped to D3D12's [-16.0, 15.99] and NaN secondary never poisons MipLODBias.
         assert_eq!(combine_bias(-15.5, -2.0, SecBiasMode::Title, 0.0), -16.0);
@@ -726,5 +885,625 @@ mod bias_note_tests {
         let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("XIAOHU_SAMPLER_SEC_BIAS"), "missing switch name: {logged}");
         assert!(logged.contains(&format!("mode=\"{expect}\"")), "missing mode: {logged}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Creates an isolated D3D12 device (default adapter, then WARP) without
+    /// touching `crate::host` or `aniso_point_mip`'s `OnceLock`, returning
+    /// `None` when no D3D12 device is available.
+    fn bare_d3d12_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: `None` selects the default adapter and `&mut device` is a
+        // valid stack out-pointer for the newly created COM interface.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
+            && let Some(device) = device
+        {
+            return Some(device);
+        }
+        let mut warp: Option<ID3D12Device> = None;
+        // SAFETY: valid DXGI flags and stack out-pointers; `adapter` stays
+        // live through `D3D12CreateDevice`.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp).ok()?;
+        }
+        warp
+    }
+
+    #[test]
+    fn console_descriptions_decode() {
+        let mut w = [0u32; 27];
+        w[1] = 1; // bilinear magnification
+        w[2] = 0; // point minification
+        w[3] = 2; // linear mips
+        w[6..9].copy_from_slice(&[3, 3, 3]);
+        w[10] = 1000.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
+        assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(d.MaxLOD, 1000.0);
+        // A less-or-equal test makes a comparison sampler; never and always do not.
+        w[16] = 4;
+        assert_eq!(console(&w, true).Filter.0, 0x85);
+        assert_eq!(
+            console(&w, true).ComparisonFunc,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL
+        );
+        w[16] = 1;
+        assert_eq!(console(&w, true).Filter.0, 0x5);
+        w[16] = 8;
+        assert_eq!(console(&w, true).Filter.0, 0x5);
+        assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    }
+
+    #[test]
+    fn anisotropy_is_clamped_to_d3d12_limits() {
+        let mut w = [0u32; 27];
+        w[1] = 2; // anisotropic magnification
+        for (requested, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+            w[13] = requested;
+            assert_eq!(console(&w, true).MaxAnisotropy, expected);
+        }
+
+        w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
+        w[13] = 17;
+        assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn anisotropic_samplers_keep_point_mips_where_the_host_can() {
+        let mut w = [0u32; 27];
+        w[1] = 3; // anisotropic bilinear magnification
+        w[2] = 3; // and minification
+        w[13] = 8;
+        for (mip, supported, filter) in [
+            (1, true, 0x54),
+            (1, false, 0x55),
+            (2, true, 0x55),
+            (2, false, 0x55),
+            (0, true, 0x54),
+            (0, false, 0x55),
+        ] {
+            w[3] = mip;
+            let d = console(&w, supported);
+            assert_eq!(
+                d.Filter.0, filter,
+                "mip filter {mip}, point-mip support {supported}"
+            );
+            assert_eq!(d.MaxAnisotropy, 8);
+        }
+        w[3] = 1;
+        w[16] = 4; // less or equal: a comparison sampler
+        assert_eq!(console(&w, true).Filter.0, 0xd4);
+        assert_eq!(console(&w, false).Filter.0, 0xd5);
+        w[16] = 0;
+        w[5] = 2; // maximum reduction
+        assert_eq!(console(&w, true).Filter.0, 0x1d4);
+        assert_eq!(console(&w, false).Filter.0, 0x1d5);
+        w[5] = 1; // minimum reduction
+        assert_eq!(console(&w, true).Filter.0, 0x154);
+        assert_eq!(console(&w, false).Filter.0, 0x155);
+    }
+
+    #[test]
+    fn the_host_takes_its_anisotropic_samplers() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("skipped: no D3D12 device available");
+            return;
+        };
+        let supported = query_aniso_point_mip(&device);
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[13]) = (3, 3, 1, 16);
+        let point_mip = console(&w, supported);
+        assert_eq!(point_mip.Filter.0, if supported { 0x54 } else { 0x55 });
+
+        w[3] = 2;
+        let linear_mip = console(&w, supported);
+        assert_eq!(linear_mip.Filter.0, 0x55);
+
+        let mut bad = [0u32; 27];
+        bad[6..9].copy_from_slice(&[0, 6, 99]);
+        bad[9] = f32::NAN.to_bits();
+        bad[10] = f32::INFINITY.to_bits();
+        bad[11] = f32::NAN.to_bits();
+        bad[16] = u32::MAX;
+        let sanitized = console(&bad, supported);
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: `device` is a live `ID3D12Device` created above, and `heap`
+        // owns a 1-slot sampler heap whose start handle is valid for
+        // `CreateSampler`.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&heap_desc)
+                .expect("create sampler descriptor heap");
+            let slot = heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateSampler(&point_mip, slot);
+            device.CreateSampler(&linear_mip, slot);
+            device.CreateSampler(&sanitized, slot);
+            let reason = device.GetDeviceRemovedReason();
+            assert!(
+                reason.is_ok(),
+                "point-mip support {supported}: {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
+        let mut w = [0u32; 27];
+        w[3] = 0; // mip none
+        w[9] = 3.0f32.to_bits();
+        w[10] = 8.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
+
+        w[9] = f32::NAN.to_bits();
+        w[10] = 8.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+
+        w[9] = f32::INFINITY.to_bits();
+        w[10] = 8.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
+
+        w[3] = 2; // linear mips
+        w[9] = 4.0f32.to_bits();
+        w[10] = 1.0f32.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
+
+        w[9] = f32::NAN.to_bits();
+        w[10] = f32::INFINITY.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
+
+        w[9] = 2.5f32.to_bits();
+        w[10] = f32::NAN.to_bits();
+        let d = console(&w, true);
+        assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
+
+        w[9] = f32::NEG_INFINITY.to_bits();
+        w[10] = f32::NEG_INFINITY.to_bits();
+        let d = console(&w, true);
+        assert_eq!(
+            (d.MinLOD, d.MaxLOD),
+            (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
+        );
+    }
+
+    #[test]
+    fn bias_address_and_comparison_stay_in_host_bounds() {
+        let mut w = [0u32; 27];
+        w[6..9].copy_from_slice(&[0, 6, 3]);
+        w[11] = 24.0f32.to_bits();
+        w[16] = 99;
+        let d = console(&w, true);
+        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]
+        );
+        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+
+        w[11] = (-24.0f32).to_bits();
+        w[5] = 1; // minimum reduction
+        w[16] = 4; // less-or-equal, ignored when reduction != 1
+        let d = console(&w, true);
+        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+
+        w[11] = f32::NAN.to_bits();
+        w[5] = 0; // plain mode, reduction == 1 from compare == 4
+        w[6..9].copy_from_slice(&[1, 4, 5]);
+        w[16] = 4;
+        let d = console(&w, true);
+        assert_eq!(d.MipLODBias, 0.0);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+            ]
+        );
+        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn comparison_func_rejects_out_of_range_values() {
+        assert_eq!(comparison_func(0), D3D12_COMPARISON_FUNC_NEVER);
+        for valid in 1..=8 {
+            assert_eq!(comparison_func(valid), D3D12_COMPARISON_FUNC(valid as i32));
+        }
+        assert_eq!(comparison_func(9), D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(comparison_func(u32::MAX), D3D12_COMPARISON_FUNC_NEVER);
+
+        let mut w = [0u32; 27];
+        for valid_compare in 2..=7 {
+            w[16] = valid_compare;
+            let d = console(&w, true);
+            assert_eq!(
+                d.ComparisonFunc,
+                D3D12_COMPARISON_FUNC(valid_compare as i32)
+            );
+            assert_eq!(
+                (d.Filter.0 >> 7) & 3,
+                1,
+                "compare={valid_compare} must select comparison reduction"
+            );
+        }
+        for invalid in [0u32, 1, 8, 9, 10, u32::MAX] {
+            w[16] = invalid;
+            let d = console(&w, true);
+            assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+            assert_eq!(
+                (d.Filter.0 >> 7) & 3,
+                0,
+                "compare={invalid} must not set comparison reduction"
+            );
+        }
+    }
+
+    #[test]
+    fn border_color_components_sanitize_nan_inf_and_out_of_range() {
+        let mut w = [0u32; 27];
+        w[6..9].copy_from_slice(&[4, 4, 4]); // BORDER
+        for (i, value) in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 2.5]
+            .into_iter()
+            .enumerate()
+        {
+            w[17 + i] = value.to_bits();
+        }
+        let d = console(&w, true);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [D3D12_TEXTURE_ADDRESS_MODE_BORDER; 3]
+        );
+        assert_eq!(d.BorderColor, [0.0, 0.0, 1.0, 1.0]);
+
+        for (i, value) in [-0.25f32, 0.0, 0.5, 1.0].into_iter().enumerate() {
+            w[17 + i] = value.to_bits();
+        }
+        let d = console(&w, true);
+        assert_eq!(d.BorderColor, [0.0, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn max_anisotropy_clamps_boundary_values() {
+        let mut w = [0u32; 27];
+        w[1] = 3; // anisotropic bilinear magnification
+        w[2] = 3; // and minification
+        for (raw, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+            w[13] = raw;
+            assert_eq!(
+                console(&w, true).MaxAnisotropy,
+                expected,
+                "anisotropic raw anisotropy {raw}"
+            );
+        }
+
+        // Non-anisotropic samplers ignore console anisotropy and clamp to 1.
+        w[1] = 1; // bilinear
+        w[2] = 1;
+        w[13] = 16;
+        assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    /// Proves that every already-valid dynamic sampler keeps the exact same
+    /// D3D12 descriptor as the pre-sanitization mapping (apart from aniso
+    /// point-mip selecting 0x54 when the device advertises OPTIONS19, and
+    /// non-comparison samplers normalizing ignored ComparisonFunc to NEVER).
+    #[test]
+    fn valid_samplers_stay_identical_to_legacy_mapping() {
+        for mag in 0..=3u32 {
+            for min in 0..=3u32 {
+                for mip in 0..=2u32 {
+                    for mode in 0..=2u32 {
+                        for compare in [1u32, 4] {
+                            let mut w = [0u32; 27];
+                            w[1] = mag;
+                            w[2] = min;
+                            w[3] = mip;
+                            w[5] = mode;
+                            w[6..9].copy_from_slice(&[1, 3, 4]);
+                            w[9] = 0.5f32.to_bits();
+                            w[10] = 12.0f32.to_bits();
+                            w[11] = (-0.5f32).to_bits();
+                            w[13] = 8;
+                            w[16] = compare;
+                            w[17..21].copy_from_slice(&[
+                                0.0f32.to_bits(),
+                                0.25f32.to_bits(),
+                                0.5f32.to_bits(),
+                                1.0f32.to_bits(),
+                            ]);
+
+                            let aniso = mag >= 2 || min >= 2;
+                            let linear = |f: u32| u32::from(f == 1 || f == 3);
+                            let compares = (2..=7).contains(&compare);
+                            let reduction = match mode {
+                                1 => 2,
+                                2 => 3,
+                                _ => u32::from(compares),
+                            };
+                            let legacy_filter = if aniso {
+                                0x55
+                            } else {
+                                linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2)
+                            };
+
+                            let d_legacy_aniso = console_with_mode(&w, SecBiasMode::Off, 0.0, false);
+                            assert_eq!(d_legacy_aniso.Filter.0, (reduction << 7 | legacy_filter) as i32);
+                            assert_eq!(
+                                [d_legacy_aniso.AddressU, d_legacy_aniso.AddressV, d_legacy_aniso.AddressW],
+                                [
+                                    D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                    D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                    D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                                ]
+                            );
+                            assert_eq!(d_legacy_aniso.MipLODBias, -0.5);
+                            assert_eq!(d_legacy_aniso.MaxAnisotropy, if aniso { 8 } else { 1 });
+                            assert_eq!(d_legacy_aniso.BorderColor, [0.0, 0.25, 0.5, 1.0]);
+                            assert_eq!(d_legacy_aniso.MinLOD, 0.5);
+                            assert_eq!(d_legacy_aniso.MaxLOD, if mip == 0 { 0.5 } else { 12.0 });
+                            if reduction == 1 {
+                                assert_eq!(d_legacy_aniso.ComparisonFunc, D3D12_COMPARISON_FUNC(compare as i32));
+                            } else {
+                                assert_eq!(d_legacy_aniso.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+                            }
+
+                            let d_opt19 = console_with_mode(&w, SecBiasMode::Off, 0.0, true);
+                            let expected_opt19_filter = if aniso && mip != 2 {
+                                0x54
+                            } else {
+                                legacy_filter
+                            };
+                            assert_eq!(d_opt19.Filter.0, (reduction << 7 | expected_opt19_filter) as i32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_sampler_desc_bitwise_eq(actual: &D3D12_SAMPLER_DESC, expected: &D3D12_SAMPLER_DESC, label: &str) {
+        assert_eq!(actual.Filter, expected.Filter, "{label}: Filter");
+        assert_eq!(actual.AddressU, expected.AddressU, "{label}: AddressU");
+        assert_eq!(actual.AddressV, expected.AddressV, "{label}: AddressV");
+        assert_eq!(actual.AddressW, expected.AddressW, "{label}: AddressW");
+        assert_eq!(
+            actual.MipLODBias.to_bits(),
+            expected.MipLODBias.to_bits(),
+            "{label}: MipLODBias"
+        );
+        assert_eq!(actual.MaxAnisotropy, expected.MaxAnisotropy, "{label}: MaxAnisotropy");
+        assert_eq!(actual.ComparisonFunc, expected.ComparisonFunc, "{label}: ComparisonFunc");
+        for i in 0..4 {
+            assert_eq!(
+                actual.BorderColor[i].to_bits(),
+                expected.BorderColor[i].to_bits(),
+                "{label}: BorderColor[{i}]"
+            );
+        }
+        assert_eq!(actual.MinLOD.to_bits(), expected.MinLOD.to_bits(), "{label}: MinLOD");
+        assert_eq!(actual.MaxLOD.to_bits(), expected.MaxLOD.to_bits(), "{label}: MaxLOD");
+    }
+
+    /// Compares a comprehensive set of console sampler word blocks against the
+    /// exact 3.3.0 (`post/rel-330`) `D3D12_SAMPLER_DESC` descriptions when
+    /// `sanitize = false` (`XIAOHU_SAMPLER_SANITIZE=0`), and confirms the
+    /// contrasting sanitized descriptions when `sanitize = true` (default).
+    #[test]
+    fn sanitize_off_reproduces_exact_330_sampler_descriptions() {
+        // 1. Anisotropic bilinear + point mips (`mip = 1`): 3.3.0 always emits 0x55
+        //    even when the device reports OPTIONS19 (`aniso_point_mip = true`).
+        let mut aniso_point = [0u32; 27];
+        (aniso_point[1], aniso_point[2], aniso_point[3], aniso_point[13]) = (3, 3, 1, 8);
+        aniso_point[6..9].copy_from_slice(&[1, 1, 3]);
+        aniso_point[9] = 0.0f32.to_bits();
+        aniso_point[10] = 12.0f32.to_bits();
+        aniso_point[11] = (-0.5f32).to_bits();
+        aniso_point[16] = 8; // ALWAYS (non-comparison in console; 3.3.0 kept raw ALWAYS)
+        let expected_330_aniso_point = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x55),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MipLODBias: -0.5,
+            MaxAnisotropy: 8,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: 12.0,
+        };
+        let legacy = console_with_mode_and_sanitize(&aniso_point, SecBiasMode::Off, 0.0, true, false);
+        assert_sampler_desc_bitwise_eq(&legacy, &expected_330_aniso_point, "aniso point mip 3.3.0");
+        let sanitized = console_with_mode_and_sanitize(&aniso_point, SecBiasMode::Off, 0.0, true, true);
+        assert_eq!(sanitized.Filter.0, 0x54);
+        assert_eq!(sanitized.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+
+        // 2. Anisotropic comparison / min / max reduction with mip=0 or mip=1 -> 0xd5 / 0x155 / 0x1d5 in 3.3.0.
+        for (mip, mode, compare, expected_330_filter, expected_sanitized_filter, expected_330_cmp, expected_sanitized_cmp) in [
+            (1u32, 0u32, 4u32, 0xd5, 0xd4, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_LESS_EQUAL),
+            (0, 1, 4, 0x155, 0x154, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_NEVER),
+            (1, 2, 0, 0x1d5, 0x1d4, D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_NEVER),
+        ] {
+            let mut w = [0u32; 27];
+            (w[1], w[2], w[3], w[5], w[13], w[16]) = (2, 3, mip, mode, 16, compare);
+            w[6..9].copy_from_slice(&[3, 3, 3]);
+            w[9] = 1.5f32.to_bits();
+            w[10] = 6.0f32.to_bits();
+            let leg = console_with_mode_and_sanitize(&w, SecBiasMode::Off, 0.0, true, false);
+            let exp = D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER(expected_330_filter),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 16,
+                ComparisonFunc: expected_330_cmp,
+                BorderColor: [0.0; 4],
+                MinLOD: 1.5,
+                MaxLOD: if mip == 0 { 1.5 } else { 6.0 },
+            };
+            assert_sampler_desc_bitwise_eq(&leg, &exp, "aniso reduction 3.3.0");
+            let san = console_with_mode_and_sanitize(&w, SecBiasMode::Off, 0.0, true, true);
+            assert_eq!(san.Filter.0, expected_sanitized_filter);
+            assert_eq!(san.ComparisonFunc, expected_sanitized_cmp);
+        }
+
+        // 3. Out-of-range fields, unclamped HDR border colors, inverted LODs,
+        //    and NaN/Inf values: 3.3.0 forwards raw values (with compare.max(1)),
+        //    whereas sanitized mode clamps and replaces NaN/Inf.
+        let mut raw = [0u32; 27];
+        raw[1] = 1; // bilinear mag
+        raw[2] = 0; // point min
+        raw[3] = 2; // linear mips
+        raw[6..9].copy_from_slice(&[0, 6, 99]); // out-of-range address modes
+        raw[9] = 5.0f32.to_bits(); // MinLOD > MaxLOD
+        raw[10] = 2.0f32.to_bits();
+        raw[11] = 24.0f32.to_bits(); // > D3D12_MIP_LOD_BIAS_MAX
+        raw[13] = 17; // non-aniso still clamps MaxAnisotropy to 1 in both modes
+        raw[16] = 99; // out-of-range comparison
+        let hdr_border = [-0.25f32, 2.5, f32::NAN, f32::INFINITY];
+        for (i, v) in hdr_border.into_iter().enumerate() {
+            raw[17 + i] = v.to_bits();
+        }
+        let expected_330_raw = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x5),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(0),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(6),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(99),
+            MipLODBias: 24.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(99),
+            BorderColor: hdr_border,
+            MinLOD: 5.0,
+            MaxLOD: 2.0,
+        };
+        let leg = console_with_mode_and_sanitize(&raw, SecBiasMode::Off, 0.0, true, false);
+        assert_sampler_desc_bitwise_eq(&leg, &expected_330_raw, "unclamped fields 3.3.0");
+
+        let san = console_with_mode_and_sanitize(&raw, SecBiasMode::Off, 0.0, true, true);
+        assert_eq!(san.Filter.0, 0x5);
+        assert_eq!(
+            [san.AddressU, san.AddressV, san.AddressW],
+            [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]
+        );
+        assert_eq!(san.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(san.MaxAnisotropy, 1);
+        assert_eq!(san.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(san.BorderColor, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!((san.MinLOD, san.MaxLOD), (5.0, 5.0));
+
+        // 4. NaN / Inf LODs and NaN bias with mip == 0: 3.3.0 propagates raw NaN/Inf.
+        let mut nan_lod = [0u32; 27];
+        nan_lod[3] = 0; // mip none -> MaxLOD = MinLOD
+        nan_lod[9] = f32::NAN.to_bits();
+        nan_lod[10] = f32::INFINITY.to_bits();
+        nan_lod[11] = f32::NAN.to_bits();
+        nan_lod[16] = 0; // compare 0 -> compare.max(1) == NEVER in 3.3.0
+        let expected_330_nan = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(0),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(0),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(0),
+            MipLODBias: f32::NAN,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: f32::NAN,
+            MaxLOD: f32::NAN,
+        };
+        let leg = console_with_mode_and_sanitize(&nan_lod, SecBiasMode::Off, 0.0, true, false);
+        assert_sampler_desc_bitwise_eq(&leg, &expected_330_nan, "nan lod mip-none 3.3.0");
+        let san = console_with_mode_and_sanitize(&nan_lod, SecBiasMode::Off, 0.0, true, true);
+        assert_eq!(san.MipLODBias, 0.0);
+        assert_eq!((san.MinLOD, san.MaxLOD), (0.0, 0.0));
+    }
+
+    /// End-to-end subprocess check that `console(&words, true)` honours
+    /// `XIAOHU_SAMPLER_SANITIZE` (and `VICTORY_SAMPLER_SANITIZE`) after
+    /// `init_sampler_sanitize()`.
+    #[test]
+    fn console_honors_sampler_sanitize_switch_both_values() {
+        const CHILD: &str = "XIAOHU_TEST_CONSOLE_SANITIZE_CHILD";
+        const EXPECT_SANITIZED: &str = "XIAOHU_TEST_CONSOLE_SANITIZE_EXPECT";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let test = std::thread::current().name().unwrap().to_owned();
+            for (primary, alias, expect_sanitized) in [
+                (None, None, true),
+                (Some("1"), None, true),
+                (Some("0"), None, false),
+                (None, Some("0"), false),
+                (Some("off"), Some("1"), false),
+            ] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", &test])
+                    .env(CHILD, "1")
+                    .env(EXPECT_SANITIZED, if expect_sanitized { "1" } else { "0" })
+                    .env_remove("XIAOHU_SAMPLER_SANITIZE")
+                    .env_remove("VICTORY_SAMPLER_SANITIZE");
+                if let Some(v) = primary {
+                    child.env("XIAOHU_SAMPLER_SANITIZE", v);
+                }
+                if let Some(v) = alias {
+                    child.env("VICTORY_SAMPLER_SANITIZE", v);
+                }
+                assert!(
+                    child.status().unwrap().success(),
+                    "child failed for primary={primary:?} alias={alias:?} expect={expect_sanitized}"
+                );
+            }
+            return;
+        }
+
+        let expect_sanitized = std::env::var(EXPECT_SANITIZED).as_deref() == Ok("1");
+        crate::perf_flags::init_sampler_sanitize();
+
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[13]) = (3, 3, 1, 8);
+        w[6..9].copy_from_slice(&[0, 3, 4]);
+        w[9] = 4.0f32.to_bits();
+        w[10] = 1.0f32.to_bits();
+        w[11] = 20.0f32.to_bits();
+        w[16] = 8;
+        w[17] = 2.5f32.to_bits();
+
+        let d = console(&w, true);
+        if expect_sanitized {
+            assert_eq!(d.Filter.0, 0x54);
+            assert_eq!(d.AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+            assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+            assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+            assert_eq!(d.BorderColor[0], 1.0);
+            assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
+        } else {
+            assert_eq!(d.Filter.0, 0x55);
+            assert_eq!(d.AddressU, D3D12_TEXTURE_ADDRESS_MODE(0));
+            assert_eq!(d.MipLODBias, 20.0);
+            assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+            assert_eq!(d.BorderColor[0], 2.5);
+            assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 1.0));
+        }
     }
 }

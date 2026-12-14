@@ -64,6 +64,7 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bary_gs.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/rayquery_tests.rs",
@@ -370,7 +371,7 @@ fn manifest_sources_covers_every_non_test_and_data_file_once() {
             .to_string_lossy()
             .replace('\\', "/");
         let listed = manifest.iter().any(|s| *s == text);
-        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" {
+        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" && name != "emit/bary_gs.rs" {
             assert!(
                 !listed,
                 "{name}: auxiliary file should not be in `manifest_sources`"

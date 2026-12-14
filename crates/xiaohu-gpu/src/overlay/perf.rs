@@ -40,8 +40,8 @@ fn pill_flag() -> &'static AtomicBool {
     static PILL_ON: OnceLock<AtomicBool> = OnceLock::new();
     PILL_ON.get_or_init(|| {
         // Default ON matching Xiaohu v2.3.1 (`VICTORY_FPS_LINE=0` disables it).
-        let on = env_truthy("VICTORY_FPS_LINE")
-            .or_else(|| env_truthy("XIAOHU_FPS_LINE"))
+        let on = env_truthy("XIAOHU_FPS_LINE")
+            .or_else(|| env_truthy("VICTORY_FPS_LINE"))
             .unwrap_or(true);
         AtomicBool::new(on)
     })
@@ -188,6 +188,8 @@ mod sampler {
     const GRAPH: usize = COLUMNS as usize * 4;
     /// Full telemetry panel refresh interval (4 Hz).
     const REFRESH: Duration = Duration::from_millis(250);
+    /// Video memory (`QueryVideoMemoryInfo`) sampling interval while the full panel is shown (1 Hz).
+    const VRAM_REFRESH: Duration = Duration::from_secs(1);
     /// Compact corner FPS + FG pill refresh interval (strictly 1 Hz).
     const PILL_REFRESH_MS: u64 = 1000;
     const RATE_OVER_MS: f32 = 1000.0;
@@ -429,6 +431,31 @@ mod sampler {
         Panel { columns, rows }
     }
 
+    /// Caches DXGI `video_memory_groups()` for the full stats panel so the present
+    /// thread queries the driver at most once per second instead of on every 4 Hz
+    /// panel refresh.
+    #[derive(Default)]
+    struct VramCache {
+        last: Option<(Instant, Option<[[u64; 4]; 2]>)>,
+    }
+
+    impl VramCache {
+        fn get_or_refresh(
+            &mut self,
+            now: Instant,
+            query: impl FnOnce() -> Option<[[u64; 4]; 2]>,
+        ) -> Option<[[u64; 4]; 2]> {
+            if let Some((at, groups)) = self.last
+                && now.saturating_duration_since(at) < VRAM_REFRESH
+            {
+                return groups;
+            }
+            let groups = query();
+            self.last = Some((now, groups));
+            groups
+        }
+    }
+
     /// What the full stats panel is made from, kept while it shows.
     pub(super) struct Sampler {
         toggles: u32,
@@ -438,6 +465,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         presents: VecDeque<(Instant, u64)>,
+        vram: VramCache,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -520,6 +548,7 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                vram: VramCache::default(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -544,7 +573,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        super::super::show_in_corner(s.panel(now));
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -689,7 +718,7 @@ fn show_physical_memory() -> bool {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&mut self, now: Instant) -> Panel {
             let mut rows = vec![Row {
                 band: Band::Section,
                 spans: vec![
@@ -802,7 +831,9 @@ fn show_physical_memory() -> bool {
                 rows.push(line("CPU", format!("game {game:.0}%  PC {pc:.0}%"), tone));
             }
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let groups = self
+                .vram
+                .get_or_refresh(now, || crate::host::host().and_then(|h| h.video_memory_groups()));
             let warn = sample_memory_warning(groups.map(|g| (g[1][1], g[1][0])));
             if let Some(g) = groups {
                 vram(&mut rows, g[0][0], g[0][1], crate::cardmem::figures().map(|f| f.target()));
@@ -927,6 +958,51 @@ fn show_physical_memory() -> bool {
             assert!(should_emit_log(None, 0));
             assert!(!should_emit_log(Some(1_000), 10_000));
             assert!(should_emit_log(Some(1_000), 31_000));
+        }
+
+        #[test]
+        fn vram_cache_queries_at_most_once_per_second() {
+            fn ask(
+                cache: &mut VramCache,
+                calls: &mut u32,
+                now: Instant,
+                next: Option<[[u64; 4]; 2]>,
+            ) -> Option<[[u64; 4]; 2]> {
+                cache.get_or_refresh(now, || {
+                    *calls += 1;
+                    next
+                })
+            }
+
+            let mut cache = VramCache::default();
+            let t0 = Instant::now();
+            let mut calls = 0u32;
+            let s1 = [[8 * GIB, 5 * GIB, 0, 0], [16 * GIB, 1 * GIB, 0, 0]];
+            let s2 = [[8 * GIB, 6 * GIB, 0, 0], [16 * GIB, 2 * GIB, 0, 0]];
+
+            // First sample runs immediately.
+            assert_eq!(ask(&mut cache, &mut calls, t0, Some(s1)), Some(s1));
+            assert_eq!(calls, 1);
+
+            // Intermediate 4 Hz refreshes within 1 s reuse the cached value.
+            for ms in [250u64, 500, 750, 999] {
+                assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_millis(ms), Some(s2)), Some(s1));
+                assert_eq!(calls, 1);
+            }
+
+            // At 1 s the cache refreshes once, then holds again until 2 s.
+            assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_secs(1), Some(s2)), Some(s2));
+            assert_eq!(calls, 2);
+            assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_millis(1500), Some(s1)), Some(s2));
+            assert_eq!(calls, 2);
+
+            // `None` results are also throttled for 1 s so a failing adapter is not hammered.
+            assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_secs(2), None), None);
+            assert_eq!(calls, 3);
+            assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_millis(2500), Some(s1)), None);
+            assert_eq!(calls, 3);
+            assert_eq!(ask(&mut cache, &mut calls, t0 + Duration::from_secs(3), Some(s1)), Some(s1));
+            assert_eq!(calls, 4);
         }
     }
 

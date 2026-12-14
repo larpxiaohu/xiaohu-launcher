@@ -69,6 +69,11 @@
 //!     behaviour exactly; strictly off when `hw_rt()` is true). Prevents indoor
 //!     diffuse GI, indoor reflections, and volumetric fog inscattering from
 //!     collapsing when lamps or windows rotate off-screen.
+//! - `XIAOHU_AMBIENT_SUN_GUARD` / `VICTORY_AMBIENT_SUN_GUARD`:
+//!   - default OFF (`=1` / `on` / `true` enables when `!hw_rt()`, strictly off
+//!     when `hw_rt()` is true). Stops the RT-off diffuse stand-in from adding
+//!     light on or in a coplanar halo around directly sunlit indoor patches, and
+//!     closes the `title_open` / sky-cell-bleed reflection hole indoors.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -361,6 +366,12 @@ pub fn picture_switches() -> Vec<PictureSwitch> {
             forced_by_rt: hw_rt,
         },
         PictureSwitch {
+            name: "ambient_sun_guard",
+            value: on_off(sun_guard()),
+            env_keys: ("XIAOHU_AMBIENT_SUN_GUARD", "VICTORY_AMBIENT_SUN_GUARD"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
             name: "raymiss_keep",
             value: on_off(raymiss_keep()),
             env_keys: ("XIAOHU_RAYMISS_KEEP", "VICTORY_RAYMISS_KEEP"),
@@ -446,6 +457,33 @@ pub(crate) fn room_fix() -> bool {
 
 fn room_fix_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
     !hw_rt && opt_bool(raw, true)
+}
+
+/// `XIAOHU_AMBIENT_SUN_GUARD` / `VICTORY_AMBIENT_SUN_GUARD`: guards directly
+/// sunlit indoor patches from RT-off diffuse self-bounce halos/washout and
+/// closes the `title_open` / sky-cell-bleed indoor reflection bypass (default
+/// OFF; `=1` / `on` / `true` enables when `!hw_rt()`, strictly OFF whenever
+/// `hw_rt()` is true).
+pub(crate) fn sun_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let on = sun_guard_from(
+            env_os("XIAOHU_AMBIENT_SUN_GUARD", "VICTORY_AMBIENT_SUN_GUARD").as_deref(),
+            hw_rt,
+        );
+        if !hw_rt {
+            tracing::info!(
+                on,
+                "indoor sunlit-patch diffuse halo & reflection sky-bypass guard (XIAOHU_AMBIENT_SUN_GUARD)"
+            );
+        }
+        on
+    })
+}
+
+fn sun_guard_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
+    !hw_rt && opt_bool(raw, false)
 }
 
 /// `XIAOHU_AMBIENT_SPECULAR` / `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>[,<cap>]]`:
@@ -955,15 +993,45 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
+#ifdef AMBIENT_SUN_GUARD
+    cells[at.y * CX + at.x] = float4(sum / 25.0, 0.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#endif
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+#ifdef AMBIENT_SUN_GUARD
+    float log_sum = 0.0;
+    for (uint j = 0; j < CELLS; j++) {
+        float jl = dot(max(cells[j].rgb, 0.0), LUMA);
+        log_sum += log2(max(jl, 1e-4));
+    }
+    float geo = exp2(log_sum / float(CELLS));
+    float sun_cap = max(geo * 3.0, 0.08);
+    float3 sum = 0;
+    float3 raw_sum = 0;
+    float w_sum = 0.0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = max(cells[i].rgb, 0.0);
+        float l = dot(c, LUMA);
+        float excess = smoothstep(sun_cap, sun_cap * 2.0, l);
+        float3 clamped = l > sun_cap ? c * (sun_cap / max(l, 1e-6)) : c;
+        cells[i] = float4(clamped, excess);
+        float w_cell = 1.0 - excess;
+        sum += clamped * w_cell;
+        w_sum += w_cell;
+        raw_sum += clamped;
+    }
+    float4 was = cells[CELLS];
+    float3 now = w_sum > 1e-3 ? sum / w_sum : raw_sum / float(CELLS);
+#else
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
+#endif
 #ifdef AMBIENT_ROOM_FIX
     float was_luma = dot(max(was.rgb, 0.0), LUMA);
     float now_luma = dot(max(now, 0.0), LUMA);
@@ -1005,7 +1073,11 @@ void place(uint3 at : SV_DispatchThreadID) {
 #define TILE_CELLS 64
 #endif
 groupshared float4 tile_pos[TILE_CELLS];
+#ifdef AMBIENT_SUN_GUARD
+groupshared float4 tile_lit[TILE_CELLS];
+#else
 groupshared float3 tile_lit[TILE_CELLS];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
@@ -1016,7 +1088,18 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 #endif
     float2 size = float2(width, height);
     uint2 clamped_at = min(at.xy, uint2(PX - 1, PY - 1));
-    float3 p = seen(int2((float2(clamped_at) + 0.5) * size / float2(PX, PY)), size);
+    int2 p_px = int2((float2(clamped_at) + 0.5) * size / float2(PX, PY));
+    float3 p = seen(p_px, size);
+#ifdef AMBIENT_SUN_GUARD
+    int2 np = clamp(p_px, int2(1, 1), max(int2(size) - 2, int2(1, 1)));
+    float3 pc = seen(np, size);
+    float3 nl = seen(np + int2(-1, 0), size), nr = seen(np + int2(1, 0), size);
+    float3 nu = seen(np + int2(0, -1), size), nd = seen(np + int2(0, 1), size);
+    float3 dx = abs(nl.z - pc.z) < abs(nr.z - pc.z) ? pc - nl : nr - pc;
+    float3 dy = abs(nu.z - pc.z) < abs(nd.z - pc.z) ? pc - nu : nd - pc;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, pc) > 0.0) n = -n;
+#endif
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -1024,21 +1107,37 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     for (uint base = 0; base < CELLS; base += TILE_CELLS) {
         uint idx = base + lid;
         tile_pos[lid] = cells[CELLS + 1 + idx];
+#ifdef AMBIENT_SUN_GUARD
+        tile_lit[lid] = cells[idx];
+#else
         tile_lit[lid] = cells[idx].rgb;
+#endif
 #ifdef AMBIENT_GATHER_TILE128
         // CELLS is a multiple of 128. The same lanes stage the second half.
         tile_pos[lid + 64] = cells[CELLS + 1 + idx + 64];
+#ifdef AMBIENT_SUN_GUARD
+        tile_lit[lid + 64] = cells[idx + 64];
+#else
         tile_lit[lid + 64] = cells[idx + 64].rgb;
+#endif
 #endif
         GroupMemoryBarrierWithGroupSync();
         if (active) {
             for (uint k = 0; k < TILE_CELLS; k++) {
                 float4 c = tile_pos[k];
+#ifdef AMBIENT_SUN_GUARD
+                float4 L4 = tile_lit[k];
+                float3 L = L4.rgb;
+#else
                 float3 L = tile_lit[k];
+#endif
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
                 float w = c.w / (dd + r2);
                 float3 dir = d * rsqrt(dd + 0.25 * r2);
+#ifdef AMBIENT_SUN_GUARD
+                w *= 1.0 - saturate(L4.a) * (1.0 - smoothstep(0.15, 0.45, dot(dir, n)));
+#endif
                 whole += w;
                 toward += w * dir;
                 light += w * L;
@@ -1070,17 +1169,36 @@ void gather(uint3 at : SV_DispatchThreadID) {
     if (cells[CELLS].a == 0.0) return;
 #endif
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    int2 p_px = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+    float3 p = seen(p_px, size);
+#ifdef AMBIENT_SUN_GUARD
+    int2 np = clamp(p_px, int2(1, 1), max(int2(size) - 2, int2(1, 1)));
+    float3 pc = seen(np, size);
+    float3 nl = seen(np + int2(-1, 0), size), nr = seen(np + int2(1, 0), size);
+    float3 nu = seen(np + int2(0, -1), size), nd = seen(np + int2(0, 1), size);
+    float3 dx = abs(nl.z - pc.z) < abs(nr.z - pc.z) ? pc - nl : nr - pc;
+    float3 dy = abs(nu.z - pc.z) < abs(nd.z - pc.z) ? pc - nu : nd - pc;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, pc) > 0.0) n = -n;
+#endif
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
+#ifdef AMBIENT_SUN_GUARD
+        float4 L4 = cells[i];
+        float3 L = L4.rgb;
+#else
         float3 L = cells[i].rgb;
+#endif
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
         float3 dir = d / sqrt(dd + 0.25 * r2);
+#ifdef AMBIENT_SUN_GUARD
+        w *= 1.0 - saturate(L4.a) * (1.0 - smoothstep(0.15, 0.45, dot(dir, n)));
+#endif
         whole += w;
         toward += w * dir;
         light += w * L;
@@ -1450,6 +1568,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
 #endif
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef AMBIENT_SUN_GUARD
+    uint2 sc = min(uint2((float2(p) + 0.5) / size * float2(CX, CY)), uint2(CX - 1, CY - 1));
+    float sun_mask = saturate(cells[sc.y * CX + sc.x].a);
+    found *= (1.0 - sun_mask);
+#endif
 #ifdef INDOOR_BLOOM_CAP
     float room_luma = dot(max(cells[CELLS].rgb, 0.0), LUMA);
     float found_cap = max(room_luma * level * 2.5, 0.25);
@@ -1473,6 +1596,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 #ifdef AMBIENT_ROOM_FIX
     float top = max(max(dot(found, LUMA), mem_l * level) * most, 1e-6);
+#elif defined(AMBIENT_SUN_GUARD)
+    float top = max(max(dot(found, LUMA), dot(max(cells[CELLS].rgb, 0.0), LUMA) * level) * most, 1e-6);
 #else
     float top = max(dot(found, LUMA) * most, 1e-6);
 #endif
@@ -1540,7 +1665,11 @@ void sky_map(uint3 at : SV_DispatchThreadID) {
         cell_found = found_sum / cnt;
         ratio = clamp(cell_was / max(cell_found, 1e-4), 0.0, 4.0);
     }
+#ifdef AMBIENT_SUN_GUARD
+    points[POINTS_SKY + at.y * CX + at.x] = float4(ratio, cell_was, cell_found, cnt);
+#else
     points[POINTS_SKY + at.y * CX + at.x] = float4(ratio, cell_was, cell_found, 1.0);
+#endif
     if (at.x == 0 && at.y == 0) {
         points[POINTS_READY].w = 1.0;
     }
@@ -1606,6 +1735,26 @@ void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
     float2 sf = sg - float2(s0);
     float diff_ratio = 0.0;
     float cell_was = 0.0;
+#ifdef AMBIENT_SUN_GUARD
+    float sky_w_sum = 0.0;
+    for (int sk = 0; sk < 4; sk++) {
+        int2 sq = clamp(s0 + int2(sk & 1, sk >> 1), int2(0, 0), int2(CX, CY) - 1);
+        float bw = (sk & 1 ? sf.x : 1.0 - sf.x) * (sk >> 1 ? sf.y : 1.0 - sf.y);
+        float4 sky_info = points[POINTS_SKY + uint(sq.y * CX + sq.x)];
+        if (sky_info.w > 0.0) {
+            diff_ratio += bw * sky_info.x;
+            cell_was += bw * sky_info.y;
+            sky_w_sum += bw;
+        }
+    }
+    if (sky_w_sum > 1e-6) {
+        diff_ratio /= sky_w_sum;
+        cell_was /= sky_w_sum;
+    }
+    float sky_mismatch = smoothstep(6.0, 14.0, has / max(cell_was, 1e-4));
+    float open_sky = smoothstep(0.6, 1.8, cell_was);
+    float title_open = smoothstep(1.30, 2.20, diff_ratio) * (1.0 - sky_mismatch) * open_sky;
+#else
     for (int sk = 0; sk < 4; sk++) {
         int2 sq = clamp(s0 + int2(sk & 1, sk >> 1), int2(0, 0), int2(CX, CY) - 1);
         float bw = (sk & 1 ? sf.x : 1.0 - sf.x) * (sk >> 1 ? sf.y : 1.0 - sf.y);
@@ -1618,12 +1767,17 @@ void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
     // indoor corner made diff_ratio noisy (outdoors: 1.4..7.3x, indoors: 50..8500x).
     float sky_mismatch = smoothstep(14.0, 32.0, has / max(cell_was, 1e-4));
     float title_open = smoothstep(1.30, 2.20, diff_ratio) * (1.0 - sky_mismatch);
+#endif
     float3 room_rgb = max(cells[CELLS].rgb, 0.0);
     float room_luma = dot(room_rgb, LUMA);
     float cells_now = points[POINTS_READY].z;
     float scene_luma = max(room_luma, cells_now);
     if (title_open >= 0.999) {
+#ifdef AMBIENT_SUN_GUARD
+        float out_cap = max(scene_luma * 16.0, 4.0);
+#else
         float out_cap = max(scene_luma * 16.0, 25.0);
+#endif
         if (has > out_cap) {
             reflected[at.xy] = was * (out_cap / has);
         }
@@ -1681,7 +1835,11 @@ void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
     float local_luma = max(dot(all, LUMA), max(cells_now, 1e-4));
     float pixel_excess = smoothstep(2.5, 8.0, has / local_luma);
     float indoor_leak = (1.0 - title_open) * max(max(daylight_indoor, pixel_excess), sky_mismatch);
+#ifdef AMBIENT_SUN_GUARD
+    float out_cap = max(max(local_luma * 12.0, scene_luma * 16.0), 4.0);
+#else
     float out_cap = max(max(local_luma * 12.0, scene_luma * 16.0), 25.0);
+#endif
     float3 kept = has > out_cap ? was * (out_cap / has) : was;
     reflected[at.xy] = lerp(kept, found, indoor_leak);
 }
@@ -1721,6 +1879,7 @@ struct ShaderOpts {
     clamp_reflect: bool,
     indoor_light: bool,
     room_fix: bool,
+    sun_guard: bool,
 }
 
 impl ShaderOpts {
@@ -1736,6 +1895,7 @@ impl ShaderOpts {
             clamp_reflect: reflect_cap() > 0.0,
             indoor_light: indoor_light(),
             room_fix: room_fix(),
+            sun_guard: sun_guard(),
         }
     }
 }
@@ -1768,6 +1928,9 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     }
     if opts.room_fix {
         src.push_str("#define AMBIENT_ROOM_FIX 1\n");
+    }
+    if opts.sun_guard {
+        src.push_str("#define AMBIENT_SUN_GUARD 1\n");
     }
     src.push_str(SOURCE);
     src
@@ -2401,9 +2564,16 @@ pub(crate) fn after_with(
             l.Dispatch(x, y, z);
             crate::barriers::uav_wait(list);
         };
+        let run_bufs = |pso: &ID3D12PipelineState, x, y, z, bufs: &[&ID3D12Resource]| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            crate::barriers::uav_wait_buffers(list, bufs);
+        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                // `keep` writes only `pass.cells` (`mean` reads `cells` next);
+                // keep the trailing global `uav_wait` after `mean` for WAR on `views.image`.
+                run_bufs(&pass.keep, 8, 9, 1, &[&pass.cells]);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Relaxed);
             }
@@ -2418,8 +2588,11 @@ pub(crate) fn after_with(
             Role::Reflect => {}
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, gx, gy, gz);
+                    // `place` writes only `pass.cells`; `gather` writes only `pass.points`.
+                    // `sky_map` reads `views.image` before `raise` writes it, so `sky_map`
+                    // keeps the global `uav_wait` for WAR on `views.image`.
+                    run_bufs(&pass.place, 8, 9, 1, &[&pass.cells]);
+                    run_bufs(&pass.gather, gx, gy, gz, &[&pass.points]);
                     GATHERED.store(true, Relaxed);
                     if let Some(sky_map) = pass.sky_map.as_ref() {
                         run(sky_map, 8, 9, 1);
@@ -2438,8 +2611,8 @@ pub(crate) fn after_with(
                     GATHERED.load(Relaxed),
                 );
                 if need_gather {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, gx, gy, gz);
+                    run_bufs(&pass.place, 8, 9, 1, &[&pass.cells]);
+                    run_bufs(&pass.gather, gx, gy, gz, &[&pass.points]);
                     GATHERED.store(true, Relaxed);
                 }
                 if use_indoor_miss {
@@ -2537,6 +2710,18 @@ mod tests {
         assert!(!room_fix_from(Some(s("false")), false));
         assert!(!room_fix_from(None, true));
         assert!(!room_fix_from(Some(s("1")), true));
+
+        // Sunlit indoor floor patch & reflection sky-bypass guard: default OFF,
+        // =1/on/true enables when RT is off, strictly OFF when HW RT is on.
+        assert!(!sun_guard_from(None, false));
+        assert!(sun_guard_from(Some(s("1")), false));
+        assert!(sun_guard_from(Some(s("on")), false));
+        assert!(sun_guard_from(Some(s("true")), false));
+        assert!(!sun_guard_from(Some(s("0")), false));
+        assert!(!sun_guard_from(Some(s("off")), false));
+        assert!(!sun_guard_from(Some(s("false")), false));
+        assert!(!sun_guard_from(None, true));
+        assert!(!sun_guard_from(Some(s("1")), true));
 
         assert!(!rt_shadow_skip_from(None, false));
         assert!(!rt_shadow_skip_from(Some(s("0")), false));
@@ -2671,6 +2856,7 @@ mod tests {
             clamp_reflect: true,
             indoor_light: false,
             room_fix: false,
+            sun_guard: false,
         };
         let bloom_fix = ShaderOpts {
             fast: true,
@@ -2683,6 +2869,7 @@ mod tests {
             clamp_reflect: true,
             indoor_light: true,
             room_fix: false,
+            sun_guard: false,
         };
         let launcher_room_fix = ShaderOpts {
             fast: true,
@@ -2695,21 +2882,50 @@ mod tests {
             clamp_reflect: true,
             indoor_light: true,
             room_fix: true,
+            sun_guard: false,
         };
         let legacy_room_fix = ShaderOpts { room_fix: true, ..legacy };
         let bloom_room_fix = ShaderOpts { room_fix: true, ..bloom_fix };
+        let launcher_sun_guard = ShaderOpts { sun_guard: true, ..launcher_room_fix };
+        let legacy_sun_guard = ShaderOpts { sun_guard: true, ..legacy };
         assert!(!shader_source_for("AIR", legacy).contains("#define AMBIENT_ROOM_FIX"));
         assert!(shader_source_for("AIR", launcher_room_fix).contains("#define AMBIENT_ROOM_FIX 1"));
-        for opts in [legacy, bloom_fix, launcher_room_fix, legacy_room_fix, bloom_room_fix] {
+        assert!(!shader_source_for("RAISE", launcher_room_fix).contains("#define AMBIENT_SUN_GUARD"));
+        assert!(shader_source_for("RAISE", launcher_sun_guard).contains("#define AMBIENT_SUN_GUARD 1"));
+        for opts in [
+            legacy,
+            bloom_fix,
+            launcher_room_fix,
+            legacy_room_fix,
+            bloom_room_fix,
+            launcher_sun_guard,
+            legacy_sun_guard,
+        ] {
             for (part, entry) in passes {
                 let src = shader_source_for(part, opts);
                 let code = crate::host::compile(&src, entry, s!("cs_5_1"));
                 assert!(code.is_ok(), "part={part} opts={opts:?}: {:?}", code.err());
             }
         }
+        // Passes untouched by AMBIENT_SUN_GUARD emit byte-identical DXBC with the guard on or off.
+        for (part, entry) in [
+            ("PLACE", s!("place")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("BOUND", s!("bound_light")),
+            ("CLAMP_REFLECT", s!("clamp_reflect")),
+            ("CLAMP_REFLECT_F32", s!("clamp_reflect_f32")),
+            ("MISS_METER", s!("miss_meter")),
+        ] {
+            let off = crate::host::compile(&shader_source_for(part, launcher_room_fix), entry, s!("cs_5_1")).unwrap();
+            let on = crate::host::compile(&shader_source_for(part, launcher_sun_guard), entry, s!("cs_5_1")).unwrap();
+            assert_eq!(off, on, "untouched pass {part} must emit byte-identical DXBC");
+        }
         let wide = ShaderOpts { gather_tile128: true, ..bloom_room_fix };
         let src = shader_source_for("GATHER", wide);
         assert!(crate::host::compile(&src, s!("gather"), s!("cs_5_1")).is_ok());
+        let wide_guard = ShaderOpts { sun_guard: true, ..wide };
+        assert!(crate::host::compile(&shader_source_for("GATHER", wide_guard), s!("gather"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
     }
 
@@ -3223,6 +3439,10 @@ mod tests {
     }
 
     fn launcher_opts(room_fix: bool) -> ShaderOpts {
+        launcher_opts_with_guard(room_fix, false)
+    }
+
+    fn launcher_opts_with_guard(room_fix: bool, sun_guard: bool) -> ShaderOpts {
         ShaderOpts {
             fast: true,
             gather_tile128: false,
@@ -3234,6 +3454,7 @@ mod tests {
             clamp_reflect: false,
             indoor_light: true,
             room_fix,
+            sun_guard,
         }
     }
 
@@ -3279,8 +3500,8 @@ mod tests {
         warp.set_uav_2d(2, &light, DXGI_FORMAT_R32_UINT);
 
         let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
-        let run_scenario = |warp: &mut WarpHarness, room_fix: bool| -> (f32, f32, f32, f32) {
-            let pass = warp.make_pass(launcher_opts(room_fix));
+        let run_scenario = |warp: &mut WarpHarness, room_fix: bool, sun_guard: bool| -> (f32, f32, f32, f32) {
+            let pass = warp.make_pass(launcher_opts_with_guard(room_fix, sun_guard));
             let heap = warp.heap.clone();
             let depth_gpu = warp.gpu(0);
             let rad_gpu = warp.gpu(1);
@@ -3378,13 +3599,13 @@ mod tests {
         };
 
         // Old code (XIAOHU_AMBIENT_ROOM_FIX=0): reproduces the dark-room collapse and crushed title GI.
-        let (old_mem, old_dark, old_gi, _) = run_scenario(&mut warp, false);
+        let (old_mem, old_dark, old_gi, _) = run_scenario(&mut warp, false, false);
         assert!(old_mem < 0.06, "old room memory should collapse when facing away: {old_mem}");
         assert!(old_dark < 0.03, "old diffuse fill should collapse to dark: {old_dark}");
         assert!(old_gi < 0.08, "old raise should crush valid title GI (0.28) down to 4*found: {old_gi}");
 
         // New code (XIAOHU_AMBIENT_ROOM_FIX=1): holds room diffuse light, preserves title GI, clamps spikes to top.
-        let (new_mem, new_dark, new_gi, new_spike) = run_scenario(&mut warp, true);
+        let (new_mem, new_dark, new_gi, new_spike) = run_scenario(&mut warp, true, false);
         assert!(new_mem > 0.22, "new room memory must hold across dark angle: {new_mem}");
         assert!(new_dark > 0.12, "new diffuse fill must stay well-lit when lamp is off-screen: {new_dark}");
         assert!(new_gi >= 0.26, "new raise must preserve valid title GI (0.28): {new_gi}");
@@ -3392,6 +3613,16 @@ mod tests {
         assert!(
             new_spike <= expected_top + 0.03,
             "new raise must still clamp extreme probe spikes to top ({expected_top}): {new_spike}"
+        );
+
+        // With XIAOHU_AMBIENT_SUN_GUARD=1, every 3.3.0 room-fix guarantee still holds identically.
+        let (sg_mem, sg_dark, sg_gi, sg_spike) = run_scenario(&mut warp, true, true);
+        assert!((sg_mem - new_mem).abs() < 1e-3, "sun_guard must preserve room memory hold: {sg_mem} vs {new_mem}");
+        assert!((sg_dark - new_dark).abs() < 5e-3, "sun_guard must preserve dark-angle fill: {sg_dark} vs {new_dark}");
+        assert!(sg_gi >= 0.26, "sun_guard must preserve valid title GI (0.28): {sg_gi}");
+        assert!(
+            sg_spike <= sg_mem * DEFAULT_AMBIENT_LEVEL * 4.0 + 0.03,
+            "sun_guard must still clamp extreme probe spikes: {sg_spike}"
         );
 
         // Outdoor->indoor hard cut: bright outdoor memory (3.0) snaps cleanly to indoor (0.15) on cut.
@@ -3689,8 +3920,8 @@ mod tests {
         warp.set_uav_2d(1, &reflected, DXGI_FORMAT_R32G32B32A32_FLOAT);
 
         let words = default_words(W, H, 0.75);
-        let run_refl = |warp: &mut WarpHarness, room_fix: bool, room_rgb: [f32; 4], cells_now: f32| -> f32 {
-            let pass = warp.make_pass(launcher_opts(room_fix));
+        let run_refl = |warp: &mut WarpHarness, room_fix: bool, sun_guard: bool, room_rgb: [f32; 4], cells_now: f32| -> f32 {
+            let pass = warp.make_pass(launcher_opts_with_guard(room_fix, sun_guard));
             warp.upload_buffer_f32x4(&pass.cells, CELLS, &[room_rgb]);
             let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1 + CELLS as usize];
             for px in 0..(160 * 90) {
@@ -3733,15 +3964,380 @@ mod tests {
         };
 
         // Old code: clamps indoor room_rgb down to 1.5 * cells_now (0.015), killing specular room fill.
-        let old_refl = run_refl(&mut warp, false, [0.40, 0.38, 0.35, 1.0], 0.01);
+        let old_refl = run_refl(&mut warp, false, false, [0.40, 0.38, 0.35, 1.0], 0.01);
         assert!(old_refl < 0.02, "old reflect_light_indoor should collapse at dark angle: {old_refl}");
 
         // New code: preserves indoor room memory at dark viewing angles.
-        let new_refl = run_refl(&mut warp, true, [0.40, 0.38, 0.35, 1.0], 0.01);
+        let new_refl = run_refl(&mut warp, true, false, [0.40, 0.38, 0.35, 1.0], 0.01);
         assert!(new_refl > 0.15, "new reflect_light_indoor must preserve room memory: {new_refl}");
 
         // New code still clamps outdoor-to-indoor cut (room_luma=3.0 > 1.5, cells_now=0.15 < 0.4).
-        let cut_refl = run_refl(&mut warp, true, [3.0, 3.0, 3.0, 1.0], 0.15);
+        let cut_refl = run_refl(&mut warp, true, false, [3.0, 3.0, 3.0, 1.0], 0.15);
         assert!(cut_refl < 0.25, "outdoor->indoor reflection cut must still clamp bright room_rgb: {cut_refl}");
+
+        // With XIAOHU_AMBIENT_SUN_GUARD=1, dark-angle room reflection and cut clamp still hold.
+        let sg_refl = run_refl(&mut warp, true, true, [0.40, 0.38, 0.35, 1.0], 0.01);
+        assert!((sg_refl - new_refl).abs() < 1e-3, "sun_guard must preserve dark-angle reflection: {sg_refl} vs {new_refl}");
+        let sg_cut = run_refl(&mut warp, true, true, [3.0, 3.0, 3.0, 1.0], 0.15);
+        assert!(sg_cut < 0.25, "sun_guard must keep outdoor->indoor reflection cut clamp: {sg_cut}");
+    }
+
+    #[test]
+    fn sun_guard_eliminates_sunlit_floor_patch_addition_and_halo() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        const W: u32 = 64;
+        const H: u32 = 36;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // Dark room with a vertical back wall (rows 0..12, z = 5.0 m) and a flat 3D floor plane
+        // (rows 12..36, camera 1.8 m above floor pitched down 30 deg -> z = 4.72..2.05 m).
+        let sin_t = 0.5f32;
+        let cos_t = 0.866_025_4f32;
+        let tan_y = 0.45f32;
+        let mut d_data = vec![0.02f32; (W * H) as usize];
+        for y in 12..H {
+            let ndc_y = ((y as f32 + 0.5) / H as f32) * 2.0 - 1.0;
+            let z = 1.8f32 / (sin_t + ndc_y * tan_y * cos_t);
+            let d = 0.1f32 / z;
+            for x in 0..W {
+                d_data[(y * W + x) as usize] = d;
+            }
+        }
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &d_data,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let (radiance, rad_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let (light, light_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &radiance, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        warp.set_uav_2d(2, &light, DXGI_FORMAT_R32_UINT);
+
+        let dim = [0.08f32, 0.08, 0.08, 1.0];
+        let sun = [10.0f32, 9.5, 8.5, 1.0];
+        let rad_dim = vec![dim; (W * H) as usize];
+        let mut rad_patch = rad_dim.clone();
+        // Rectangular directly sunlit patch on the floor: x in 22..42, y in 20..30 (200/2304 = 8.7%).
+        for y in 20..30u32 {
+            for x in 22..42u32 {
+                rad_patch[(y * W + x) as usize] = sun;
+            }
+        }
+
+        let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
+        let run_case = |warp: &mut WarpHarness, sun_guard: bool, rad_data: &[[f32; 4]]| -> (f32, Vec<u32>) {
+            let pass = warp.make_pass(launcher_opts_with_guard(true, sun_guard));
+            warp.upload_tex(
+                &radiance,
+                &rad_desc,
+                rad_data,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            // Sky visibility closed indoors: title pre-raise diffuse light is 0.
+            warp.upload_tex(
+                &light,
+                &light_desc,
+                &vec![0u32; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let rad_gpu = warp.gpu(1);
+            let light_gpu = warp.gpu(2);
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, rad_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(&pass.keep);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+                list.SetPipelineState(&pass.mean);
+                list.Dispatch(1, 1, 1);
+                WarpHarness::uav_barrier(list);
+                list.SetPipelineState(&pass.place);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+                let (gx, gy, gz) = gather_dispatch(pass.fast);
+                list.SetPipelineState(&pass.gather);
+                list.Dispatch(gx, gy, gz);
+                WarpHarness::uav_barrier(list);
+                list.SetComputeRootDescriptorTable(2, light_gpu);
+                list.SetPipelineState(&pass.raise);
+                list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+                WarpHarness::uav_barrier(list);
+            });
+            let mem = warp.read_buffer_f32x4(&pass.cells, CELLS, 1)[0];
+            let mem_luma = test_luma([mem[0], mem[1], mem[2]]);
+            let px: Vec<u32> = warp.read_tex(&light, &light_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            (mem_luma, px)
+        };
+
+        let luma_at = |px: &[u32], x: u32, y: u32| test_luma(unpack_rgb9e5(px[(y * W + x) as usize]));
+
+        // Reference dark room without sunlit patch.
+        let (base_mem, base_px) = run_case(&mut warp, false, &rad_dim);
+        let base_floor = luma_at(&base_px, 10, 25);
+        assert!((base_mem - 0.08).abs() < 0.005, "baseline room memory: {base_mem}");
+        assert!((base_floor - 0.064).abs() < 0.005, "baseline shaded floor: {base_floor}");
+
+        // Guard OFF: reproduces the fault — inflated room memory, bright GI added inside the
+        // sunlit patch, and a wide halo across 1..6 cells outside the rectangular patch edge.
+        let (off_mem, off_px) = run_case(&mut warp, false, &rad_patch);
+        let off_patch = luma_at(&off_px, 32, 25);
+        let off_halo1 = luma_at(&off_px, 21, 25);
+        let off_halo2 = luma_at(&off_px, 20, 25);
+        let off_halo4 = luma_at(&off_px, 18, 25);
+        let off_halo6 = luma_at(&off_px, 16, 25);
+        assert!(off_mem > 0.80, "guard off should inflate room memory (>10x): {off_mem}");
+        assert!(off_patch > 2.0, "guard off should add heavy diffuse light inside sunlit patch: {off_patch}");
+        assert!(off_halo1 > 0.80, "guard off should create strong 1-cell halo: {off_halo1}");
+        assert!(off_halo2 > 0.55, "guard off should create strong 2-cell halo: {off_halo2}");
+        assert!(off_halo4 > 0.35, "guard off should create 4-cell halo: {off_halo4}");
+        assert!(off_halo6 > 0.25, "guard off should create 6-cell halo: {off_halo6}");
+
+        // Guard ON: zero light added inside sunlit patch, halo gone across all floor cells
+        // outside the patch, and room memory unchanged within tight tolerance.
+        let (on_mem, on_px) = run_case(&mut warp, true, &rad_patch);
+        let on_patch = luma_at(&on_px, 32, 25);
+        let on_patch_edge = luma_at(&on_px, 22, 25);
+        let on_halo1 = luma_at(&on_px, 21, 25);
+        let on_halo2 = luma_at(&on_px, 20, 25);
+        let on_halo4 = luma_at(&on_px, 18, 25);
+        let on_far_floor = luma_at(&on_px, 10, 25);
+        assert!(
+            on_patch < 1e-3 && on_patch_edge < 1e-3,
+            "guard on must add ~0 light inside sunlit patch: center={on_patch}, edge={on_patch_edge}"
+        );
+        assert!(
+            (on_mem - base_mem).abs() < 0.005,
+            "guard on must keep room memory unchanged: {on_mem} vs {base_mem}"
+        );
+        for (dist, val) in [(1, on_halo1), (2, on_halo2), (4, on_halo4)] {
+            assert!(
+                (val - base_floor).abs() < 0.01,
+                "guard on must eliminate floor halo at {dist} cells outside patch: {val} vs base {base_floor}"
+            );
+        }
+        assert!(
+            (on_far_floor - base_floor).abs() < 0.01,
+            "guard on must keep shaded room floor unchanged: {on_far_floor} vs {base_floor}"
+        );
+    }
+
+    #[test]
+    fn sun_guard_closes_indoor_reflection_title_open_and_sky_bleed_holes() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        const W: u32 = 128;
+        const H: u32 = 72;
+        let mut warp = WarpHarness::new();
+        let (depth, depth_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (light, light_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let (reflected, refl_desc) = warp.make_tex2d(
+            W,
+            H,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &reflected, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        warp.set_uav_2d(2, &light, DXGI_FORMAT_R32_UINT);
+
+        let words = default_words(W, H, 0.75);
+
+        // Case A: glossy indoor floor near a window with modest diffuse probe sky bounce
+        // (cell_was=0.40, cell_found=0.08 -> diff_ratio=4.0) and CS_RayMiss outdoor sky=5.0
+        // (has/cell_was = 12.5 < 14.0). Guard off hits title_open=1.0 early return and leaks 5.0;
+        // guard on closes the bypass via open_sky + tightened sky_mismatch.
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &vec![0.05f32; (W * H) as usize],
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let run_direct_refl = |warp: &mut WarpHarness,
+                               sun_guard: bool,
+                               room_val: f32,
+                               frame_miss_ratio: f32,
+                               sky_cell: [f32; 4],
+                               miss_val: f32|
+         -> f32 {
+            let pass = warp.make_pass(launcher_opts_with_guard(true, sun_guard));
+            warp.upload_buffer_f32x4(&pass.cells, CELLS, &[[room_val, room_val, room_val, 1.0]]);
+            let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1 + CELLS as usize];
+            for px in 0..(160 * 90) {
+                let at0 = px * 3;
+                pts[at0] = [0.0, 0.0, 0.0, sky_cell[2]];
+                pts[at0 + 1] = [0.0, 0.0, 0.0, sky_cell[2]];
+                pts[at0 + 2] = [0.0, 0.0, 0.0, sky_cell[2]];
+            }
+            pts[160 * 90 * 3] = [1.0, frame_miss_ratio, room_val, 1.0];
+            for s in 0..CELLS as usize {
+                pts[160 * 90 * 3 + 1 + s] = sky_cell;
+            }
+            warp.upload_buffer_f32x4(&pass.points, 0, &pts);
+            warp.upload_tex(
+                &reflected,
+                &refl_desc,
+                &vec![[miss_val, miss_val, miss_val, 1.0]; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let refl_gpu = warp.gpu(1);
+            let pso = pass.reflect_indoor.as_ref().expect("reflect_indoor pso");
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, refl_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(pso);
+                list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+                WarpHarness::uav_barrier(list);
+            });
+            let out: Vec<[f32; 4]> = warp.read_tex(&reflected, &refl_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let c = out[((H / 2) * W + (W / 2)) as usize];
+            test_luma([c[0], c[1], c[2]])
+        };
+
+        let off_bypass = run_direct_refl(&mut warp, false, 0.08, 35.0, [4.0, 0.40, 0.08, 9.0], 5.0);
+        assert!(off_bypass > 4.5, "guard off should leak outdoor sky through title_open bypass: {off_bypass}");
+        let on_bypass = run_direct_refl(&mut warp, true, 0.08, 35.0, [4.0, 0.40, 0.08, 9.0], 5.0);
+        assert!(on_bypass < 0.15, "guard on must close indoor title_open reflection bypass: {on_bypass}");
+
+        // Outdoor daylight stays untouched (cell_was=12.0, diff_ratio=3.0, miss=20.0 -> kept).
+        let on_outdoor = run_direct_refl(&mut warp, true, 8.0, 2.5, [3.0, 12.0, 4.0, 9.0], 20.0);
+        assert!(on_outdoor > 19.0, "guard on must keep outdoor daylight sky reflections intact: {on_outdoor}");
+
+        // Night exterior stays untouched (miss=0.02, room=0.015, frame_miss_ratio=0.2 -> kept).
+        let on_night = run_direct_refl(&mut warp, true, 0.015, 0.2, [1.3, 0.02, 0.015, 9.0], 0.02);
+        assert!((on_night - 0.02).abs() < 0.005, "guard on must keep night reflections intact: {on_night}");
+
+        // Case B: pure-sky window cell adjacent to an indoor floor pixel in sky_map.
+        // Left half (x < 64): indoor floor (z=2.5 m, pre-raise light=0.06).
+        // Right half (x >= 64): open sky through a window (d=0 -> z=1000 m).
+        let mut win_depth = vec![0.0f32; (W * H) as usize];
+        let mut win_light = vec![0u32; (W * H) as usize];
+        let indoor_packed = pack_rgb9e5([0.06, 0.06, 0.06]);
+        for y in 0..H {
+            for x in 0..(W / 2) {
+                win_depth[(y * W + x) as usize] = 0.04;
+                win_light[(y * W + x) as usize] = indoor_packed;
+            }
+        }
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &win_depth,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        warp.upload_tex(
+            &light,
+            &light_desc,
+            &win_light,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+
+        let run_window_seam = |warp: &mut WarpHarness, sun_guard: bool| -> f32 {
+            let pass = warp.make_pass(launcher_opts_with_guard(true, sun_guard));
+            warp.upload_buffer_f32x4(&pass.cells, CELLS, &[[0.08, 0.08, 0.08, 1.0]]);
+            let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1 + CELLS as usize];
+            for px in 0..(160 * 90) {
+                let at0 = px * 3;
+                pts[at0] = [0.0, 0.0, 0.0, 0.08];
+                pts[at0 + 1] = [0.0, 0.0, 0.0, 0.08];
+                pts[at0 + 2] = [0.0, 0.0, 0.0, 0.08];
+            }
+            pts[160 * 90 * 3] = [1.0, 35.0, 0.08, 0.0];
+            warp.upload_buffer_f32x4(&pass.points, 0, &pts);
+            warp.upload_tex(
+                &reflected,
+                &refl_desc,
+                &vec![[15.0f32, 15.0, 15.0, 1.0]; (W * H) as usize],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let heap = warp.heap.clone();
+            let depth_gpu = warp.gpu(0);
+            let refl_gpu = warp.gpu(1);
+            let light_gpu = warp.gpu(2);
+            let sky_pso = pass.sky_map.as_ref().expect("sky_map pso");
+            let refl_pso = pass.reflect_indoor.as_ref().expect("reflect_indoor pso");
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, depth_gpu);
+                list.SetComputeRootDescriptorTable(2, light_gpu);
+                list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                list.SetPipelineState(sky_pso);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+                list.SetComputeRootDescriptorTable(2, refl_gpu);
+                list.SetPipelineState(refl_pso);
+                list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+                WarpHarness::uav_barrier(list);
+            });
+            let out: Vec<[f32; 4]> = warp.read_tex(&reflected, &refl_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // Rightmost indoor floor pixel adjacent to the open-sky window seam (x = 63).
+            let c = out[((H / 2) * W + (W / 2 - 1)) as usize];
+            test_luma([c[0], c[1], c[2]])
+        };
+
+        let off_seam = run_window_seam(&mut warp, false);
+        assert!(off_seam > 2.5, "guard off should bleed window sky cell onto adjacent indoor floor: {off_seam}");
+        let on_seam = run_window_seam(&mut warp, true);
+        assert!(on_seam < 0.15, "guard on must block sky-cell bilinear bleed onto indoor floor: {on_seam}");
     }
 }

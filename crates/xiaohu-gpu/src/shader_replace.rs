@@ -2,10 +2,11 @@
 //! chosen by the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
 //! The folder ([`folder`]) is `XIAOHU_SHADER_REPLACE` (or `VICTORY_SHADER_REPLACE`)
-//! when set, else the first that exists of:
+//! when set, else the first holding compiled replacements (`.dxil`) of:
 //! - `<exe_dir>\shader-replace` (release distribution layout)
 //! - `<exe_dir>\..\shader-replace` (`target\<profile>\victory.exe` -> `target\shader-replace`)
 //! - `<exe_dir>\..\..\shader-replace` (`target\<triple>\<profile>\victory.exe` -> `target\shader-replace`)
+//! (falling back to the first existing folder only if none holds `.dxil`).
 //!
 //! The folder taken is logged, with any other set that exists beside it, so a package's older
 //! shaders shadowing a local build are visible instead of inferred.
@@ -904,16 +905,25 @@ pub(super) fn missing_wide_variants() -> usize {
 }
 
 /// The replacements' folder: `XIAOHU_SHADER_REPLACE` (or `VICTORY_SHADER_REPLACE`)
-/// when explicitly set (and not [`switched_off`]), else the first that exists of:
+/// when explicitly set (and not [`switched_off`]), else the first holding compiled
+/// replacements (`.dxil`) of:
 /// - `<exe_dir>\shader-replace`
 /// - `<exe_dir>\..\shader-replace`
 /// - `<exe_dir>\..\..\shader-replace`
+/// (falling back to the first existing directory only when none holds `.dxil`).
 ///
 /// Returns `Ok(None)` when no env var is set and none of those folders exists.
 fn folder() -> Result<Option<PathBuf>, String> {
     for var in ["XIAOHU_SHADER_REPLACE", "VICTORY_SHADER_REPLACE"] {
         if let Some(p) = std::env::var_os(var).as_deref().and_then(named_folder) {
             if p.is_dir() {
+                let files = count_dxil(&p);
+                tracing::info!(
+                    folder = %p.display(),
+                    files,
+                    source = var,
+                    "shader replacements: the folder taken"
+                );
                 return Ok(Some(p));
             }
             return Err(format!(
@@ -934,7 +944,12 @@ fn folder() -> Result<Option<PathBuf>, String> {
         );
         return Ok(None);
     };
-    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
+    let files = count_dxil(&taken);
+    tracing::info!(
+        folder = %taken.display(),
+        files,
+        "shader replacements: the folder taken"
+    );
     let cwd = std::env::current_dir().ok();
     let others = other_sets(&taken, &looked, cwd.as_deref());
     if !others.is_empty() {
@@ -965,9 +980,37 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The first of `looked` that is a folder.
+/// Whether `path` is a compiled replacement file (`.dxil`, any case).
+fn is_dxil_file(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil"))
+}
+
+/// Whether `dir` is an existing folder holding at least one compiled replacement (`.dxil`).
+fn holds_dxil(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| is_dxil_file(&e.path()))
+}
+
+/// Number of compiled replacement files (`.dxil`) directly inside `dir`.
+fn count_dxil(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries.flatten().filter(|e| is_dxil_file(&e.path())).count()
+}
+
+/// The first of `looked` that holds at least one compiled replacement (`.dxil`).
+/// An empty (or `.dxil`-less) folder earlier in the list never beats a populated
+/// set later in the list; falls back to the first existing folder only when none
+/// holds a `.dxil` so [`read`] still warns about it.
 fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
-    looked.iter().find(|d| d.is_dir()).cloned()
+    looked
+        .iter()
+        .find(|d| holds_dxil(d))
+        .or_else(|| looked.iter().find(|d| d.is_dir()))
+        .cloned()
 }
 
 /// The sets that exist and are not `taken`: the candidates after it, and the
@@ -1740,6 +1783,9 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
         lds_meetings: host.lds_meetings,
         constant_reads: host.constant_reads.clone(),
         slot_views: host.slot_views.clone(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     if !views.is_empty() {
         let rtas_end = USER_RTAS + u32::from(RTAS_VIEWS);
@@ -1921,6 +1967,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -2189,6 +2238,40 @@ mod tests {
     }
 
     #[test]
+    fn empty_or_non_dxil_folder_beside_exe_does_not_win_over_populated_set() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("xiaohu-shader-replace-empty-{}-{unique}", std::process::id()));
+        let release = repo.join("target").join("release");
+        let beside = release.join("shader-replace");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        // A subdirectory ending in .dxil and non-.dxil files do not count as compiled replacements.
+        std::fs::create_dir_all(beside.join("not-a-file.dxil")).unwrap();
+        std::fs::write(beside.join("002e93a6cc2aa355.compute.hlsl"), b"// source").unwrap();
+        std::fs::write(built.join("002e93a6cc2aa355.compute.dxil"), b"DXBC").unwrap();
+        std::fs::write(built.join("02737aba304c298a.compute.DXIL"), b"DXBC").unwrap();
+
+        let looked = super::candidates(&release);
+        assert_eq!(super::count_dxil(&beside), 0);
+        assert_eq!(super::count_dxil(&built), 2);
+        assert_eq!(super::first_folder(&looked), Some(built.clone()));
+
+        // Once the folder beside the exe holds a .dxil file, it takes precedence again.
+        std::fs::write(beside.join("002e93a6cc2aa355.compute.dxil"), b"DXBC").unwrap();
+        assert_eq!(super::count_dxil(&beside), 1);
+        assert_eq!(super::first_folder(&looked), Some(beside.clone()));
+
+        // If every candidate is empty, the first existing folder is still returned so `read` warns.
+        std::fs::remove_file(beside.join("002e93a6cc2aa355.compute.dxil")).unwrap();
+        std::fs::remove_file(built.join("002e93a6cc2aa355.compute.dxil")).unwrap();
+        std::fs::remove_file(built.join("02737aba304c298a.compute.DXIL")).unwrap();
+        assert_eq!(super::first_folder(&looked), Some(beside));
+
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
     fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("xiaohu-shader-replace-others-{}-{unique}", std::process::id()));
@@ -2273,6 +2356,9 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            packed_shifts: false,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
         };
         let declared = [
             View { k: 0, slot: 1, dword: 24, positions: true },

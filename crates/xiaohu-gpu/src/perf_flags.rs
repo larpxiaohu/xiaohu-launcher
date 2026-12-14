@@ -119,6 +119,22 @@ pub(crate) fn block_layout_compare() -> bool {
     BLOCK_LAYOUT_COMPARE.get().copied().unwrap_or(false)
 }
 
+static MIPS_WAVE_BARRIERS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_mips_wave_barriers() {
+    env_bool_default_off_with_alias(
+        &MIPS_WAVE_BARRIERS,
+        "XIAOHU_MIPS_WAVE_BARRIERS",
+        "VICTORY_MIPS_WAVE_BARRIERS",
+        "index large mip batches and group independent mip barriers into waves",
+    );
+}
+
+pub(crate) fn mips_wave_barriers() -> bool {
+    MIPS_WAVE_BARRIERS.get().copied().unwrap_or(false)
+}
+
 static ASYNC_PAGING: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_ASYNC_PAGING` once at startup (default ON since 3.2.4;
@@ -325,6 +341,33 @@ pub fn alias_share_strict() -> bool {
         .unwrap_or(false)
 }
 
+static ALIAS_SHARE_NARROW: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_SHARE_NARROW` (alias `VICTORY_ALIAS_SHARE_NARROW`)
+/// on the startup thread (default OFF).
+///
+/// When enabled and `XIAOHU_ALIAS_SHARE` is active, narrows strict
+/// all-pages-of-smaller-member alias-pool sharing to the HDR colour,
+/// reflection, volumetric, and packed-radiance (`R9G9B9E5`-in-`R32_UINT` UAV)
+/// textures that can clobber cross-frame/multi-pass live data under
+/// partial-page overlap (plus mutual-full-page isolation for the shoreline
+/// `RGBA32F` UAV / `R11G11B10_FLOAT` RT+UAV pair), while allowing
+/// any-shared-page overlap for transient buffers, depth/shadow maps, G-buffer,
+/// and mask textures to reclaim most of strict sharing's VRAM overhead.
+pub fn init_alias_share_narrow() {
+    env_bool_default_off_with_alias(
+        &ALIAS_SHARE_NARROW,
+        "XIAOHU_ALIAS_SHARE_NARROW",
+        "VICTORY_ALIAS_SHARE_NARROW",
+        "narrow alias-pool strict sharing (HDR colour/reflection/packed-radiance targets only)",
+    );
+}
+
+#[inline]
+pub fn alias_share_narrow() -> bool {
+    ALIAS_SHARE_NARROW.get().copied().unwrap_or(false)
+}
+
 static ALIAS_SHARE_BY_NEED: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_ALIAS_SHARE_BY_NEED` (alias `VICTORY_ALIAS_SHARE_BY_NEED`)
@@ -374,6 +417,31 @@ pub fn alias_init() -> bool {
     ALIAS_INIT.get().copied().unwrap_or(false)
 }
 
+static POOL_PACK: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_POOL_PACK` (alias `VICTORY_POOL_PACK`) on the startup
+/// thread (default OFF).
+///
+/// When enabled and `XIAOHU_ALIAS_SHARE` is active, runs multiple
+/// deterministic alias-pool bin-packing strategies (size, physical-page hint,
+/// alignment, share degree, address, and compatibility-preserving best-fit)
+/// under the exact same pairwise overlap safety matrix (`XIAOHU_ALIAS_SHARE_STRICT`
+/// / `XIAOHU_ALIAS_SHARE_NARROW` / legacy any-page) and picks the layout with
+/// the smallest rounded host heap footprint. Exact old packing when off.
+pub fn init_pool_pack() {
+    env_bool_default_off_with_alias(
+        &POOL_PACK,
+        "XIAOHU_POOL_PACK",
+        "VICTORY_POOL_PACK",
+        "multi-strategy deterministic alias-pool bin packing",
+    );
+}
+
+#[inline]
+pub fn pool_pack() -> bool {
+    POOL_PACK.get().copied().unwrap_or(false)
+}
+
 static LAZY_DEPTH_TWINS: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_LAZY_DEPTH_TWINS` (alias `VICTORY_LAZY_DEPTH_TWINS`) on
@@ -396,6 +464,426 @@ pub fn init_lazy_depth_twins() {
 #[inline]
 pub fn lazy_depth_twins() -> bool {
     LAZY_DEPTH_TWINS.get().copied().unwrap_or(false)
+}
+
+static FULL_VIEW_CLEAR: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_FULL_VIEW_CLEAR` (alias `VICTORY_FULL_VIEW_CLEAR`) on
+/// the startup thread (default OFF).
+///
+/// When enabled: (1) full-texture single-rect `ClearRenderTargetView` /
+/// `ClearDepthStencilView` calls on 1-mip 2D textures pass `None` so D3D12
+/// drivers can use hardware fast clears; (2) each command list tracks up to 8
+/// synchronized `(depth, twin)` pairs and invalidates per resource on writes
+/// to avoid redundant depth<->twin GPU copies.
+pub fn init_full_view_clear() {
+    env_bool_default_off_with_alias(
+        &FULL_VIEW_CLEAR,
+        "XIAOHU_FULL_VIEW_CLEAR",
+        "VICTORY_FULL_VIEW_CLEAR",
+        "full-view clear normalization and multi-pair depth-twin sync tracking",
+    );
+}
+
+#[inline]
+pub fn full_view_clear() -> bool {
+    FULL_VIEW_CLEAR.get().copied().unwrap_or(false)
+}
+
+static SCOPED_BARRIERS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_SCOPED_BARRIERS` (alias `VICTORY_SCOPED_BARRIERS`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, replaces global `SYNC_ALL` / NULL-UAV drains with
+/// resource-scoped buffer/texture/UAV barriers (card copies, indirect clamps,
+/// depth-twin UAV sync, readback/compare/prelude/card-constants UAV sync,
+/// narrow layout-compatible bracket sync/access, and internal buffer-only
+/// ambient/reflection UAV waits) and coalesces duplicate/subsumed global
+/// barriers and consecutive same-resource texture subresource runs within a
+/// barrier call. When off, emits the exact previous command stream.
+pub fn init_scoped_barriers() {
+    env_bool_default_off_with_alias(
+        &SCOPED_BARRIERS,
+        "XIAOHU_SCOPED_BARRIERS",
+        "VICTORY_SCOPED_BARRIERS",
+        "resource-scoped barriers and within-call barrier coalescing",
+    );
+}
+
+#[inline]
+pub fn scoped_barriers() -> bool {
+    SCOPED_BARRIERS.get().copied().unwrap_or(false)
+}
+
+static THIN_POOL_SPLIT_INIT: OnceLock<bool> = OnceLock::new();
+static THIN_POOL_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_THIN_POOL_SPLIT` (alias `VICTORY_THIN_POOL_SPLIT`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, splits the idle host-list free pool (`list.rs`) and the
+/// thin-list stream-block free pool (`list/thin.rs`) into independent
+/// per-queue-type (`[direct, compute]`) mutexes so direct and compute
+/// recording/submission/landing threads never contend on one shared pool lock.
+pub fn init_thin_pool_split() {
+    let on = env_bool_default_off_with_alias(
+        &THIN_POOL_SPLIT_INIT,
+        "XIAOHU_THIN_POOL_SPLIT",
+        "VICTORY_THIN_POOL_SPLIT",
+        "split idle host-list and thin-list block pools by queue type",
+    );
+    THIN_POOL_SPLIT.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn thin_pool_split() -> bool {
+    THIN_POOL_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TABLE_WORD_INTERN_INIT: OnceLock<bool> = OnceLock::new();
+static TABLE_WORD_INTERN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_TABLE_WORD_INTERN` (alias `VICTORY_TABLE_WORD_INTERN`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, interning of identical immutable `8..=1024`-word descriptor
+/// table payloads in a single append-only 4 MiB GPU upload page avoids
+/// repeated per-list scratch allocations and write-combined copies across
+/// command lists and frames. Uses non-blocking `try_lock` on the hot path and
+/// releases the page under VRAM pressure.
+pub fn init_table_word_intern() {
+    let on = env_bool_default_off_with_alias(
+        &TABLE_WORD_INTERN_INIT,
+        "XIAOHU_TABLE_WORD_INTERN",
+        "VICTORY_TABLE_WORD_INTERN",
+        "intern identical immutable descriptor-table word payloads in a resident upload page",
+    );
+    TABLE_WORD_INTERN.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn table_word_intern() -> bool {
+    TABLE_WORD_INTERN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WARM_SIBLINGS_INIT: OnceLock<bool> = OnceLock::new();
+static WARM_SIBLINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_WARM_SIBLINGS` (alias `VICTORY_WARM_SIBLINGS`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, warms bounded sibling graphics pipelines that share the exact
+/// shader stages and geometry/MSAA invariant of drawn/created pipelines
+/// (differing only in blend, depth-stencil, render-target, or rasterizer state)
+/// at strictly lowest background priority so draw-waiting pipelines are never
+/// delayed.
+pub fn init_warm_siblings() {
+    let on = env_bool_default_off_with_alias(
+        &WARM_SIBLINGS_INIT,
+        "XIAOHU_WARM_SIBLINGS",
+        "VICTORY_WARM_SIBLINGS",
+        "warm bounded sibling graphics pipeline state variants in the background",
+    );
+    WARM_SIBLINGS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn warm_siblings() -> bool {
+    WARM_SIBLINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TEX_REFILL_DEDUP_INIT: OnceLock<bool> = OnceLock::new();
+static TEX_REFILL_DEDUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_TEX_REFILL_DEDUP` (alias `VICTORY_TEX_REFILL_DEDUP`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, retains a bounded (64 MiB max, pressure-evicted) exact raw
+/// byte snapshot of non-mip-handle event textures (`4 KiB..=8 MiB`). Identical
+/// refills skip CPU detiling and GPU uploads after exact byte-for-byte
+/// verification; refills where only finer mips changed skip the provably
+/// identical coarse-mip byte prefix while preserving strict submission-order
+/// (`A -> B -> A`) correctness.
+pub fn init_tex_refill_dedup() {
+    let on = env_bool_default_off_with_alias(
+        &TEX_REFILL_DEDUP_INIT,
+        "XIAOHU_TEX_REFILL_DEDUP",
+        "VICTORY_TEX_REFILL_DEDUP",
+        "exact event-texture refill deduplication and unchanged coarse-mip prefix skip",
+    );
+    TEX_REFILL_DEDUP.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn tex_refill_dedup() -> bool {
+    TEX_REFILL_DEDUP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VRAM_WATERMARKS_INIT: OnceLock<bool> = OnceLock::new();
+static VRAM_WATERMARKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_VRAM_WATERMARKS` (alias `VICTORY_VRAM_WATERMARKS`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, `cardmem` publishes two lock-free VRAM pressure watermarks
+/// (`trim_pressure` with 256 MiB hysteresis around `target` and `low_reserve`
+/// at `< 1024 MiB` / `>= 1280 MiB` headroom) computed from DXGI budget and
+/// usage so existing idle trimmers (`staging`, `mips`, `sparse`, `heaps`,
+/// `dlssfg`, `resident_words`, `texevents_versions`) coordinate reclamation
+/// without taking `cardmem::LOOK` or deciding independently.
+pub fn init_vram_watermarks() {
+    let on = env_bool_default_off_with_alias(
+        &VRAM_WATERMARKS_INIT,
+        "XIAOHU_VRAM_WATERMARKS",
+        "VICTORY_VRAM_WATERMARKS",
+        "lock-free two-level VRAM pressure watermarks for coordinated idle trimming",
+    );
+    VRAM_WATERMARKS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn vram_watermarks() -> bool {
+    VRAM_WATERMARKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static FG_COMPACT_INIT: OnceLock<bool> = OnceLock::new();
+static FG_COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_FG_COMPACT` (alias `VICTORY_FG_COMPACT`) on the startup
+/// thread (default OFF).
+///
+/// When enabled, reduces frame-generation VRAM overhead with zero pacing or
+/// picture impact: evicts idle mismatched input-copy slots immediately, trims
+/// idle input-copy ring slots down to one matching spare under VRAM pressure
+/// (or zero while FG is paused/off), shares the title HUD-less render target
+/// with Streamline overlay exclusion when both paths need one, lazily sizes
+/// the title HUD-less ring, and retires idle Streamline overlay HUD-less
+/// textures after overlays close. Exact old behaviour when off.
+pub fn init_fg_compact() {
+    let on = env_bool_default_off_with_alias(
+        &FG_COMPACT_INIT,
+        "XIAOHU_FG_COMPACT",
+        "VICTORY_FG_COMPACT",
+        "frame-generation input-copy compaction, pressure trimming, and shared HUD-less target",
+    );
+    FG_COMPACT.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn fg_compact() -> bool {
+    FG_COMPACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TWIN_SCRATCH_INIT: OnceLock<bool> = OnceLock::new();
+static TWIN_SCRATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_TWIN_SCRATCH` (alias `VICTORY_TWIN_SCRATCH`) on the startup
+/// thread (default OFF).
+///
+/// When enabled, multi-slice depth-stencil UAV twins allocate their stencil
+/// copy scratch buffer for one array slice (`MipLevels` footprints) instead of
+/// `MipLevels * DepthOrArraySize`, reusing the scratch buffer slice by slice
+/// during stencil twin copies. Single-slice depth textures and default-off
+/// runs keep the exact previous allocation and command stream.
+pub fn init_twin_scratch() {
+    let on = env_bool_default_off_with_alias(
+        &TWIN_SCRATCH_INIT,
+        "XIAOHU_TWIN_SCRATCH",
+        "VICTORY_TWIN_SCRATCH",
+        "compact single-slice stencil scratch buffer for multi-slice depth twins",
+    );
+    TWIN_SCRATCH.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn twin_scratch() -> bool {
+    TWIN_SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SAMPLER_SANITIZE_INIT: OnceLock<bool> = OnceLock::new();
+static SAMPLER_SANITIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Resolve `XIAOHU_SAMPLER_SANITIZE` (alias `VICTORY_SAMPLER_SANITIZE`) on the
+/// startup thread (default ON).
+///
+/// When enabled (default), dynamic console samplers (`CreateSamplerX`) use
+/// `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported` (`0x54`) when supported
+/// and sanitize out-of-range address modes, comparison functions, LOD bounds,
+/// LOD bias, and border color components. Setting `0` / `off` / `false` / `no`
+/// restores the exact 3.3.0 dynamic sampler descriptions (always `0x55` for
+/// anisotropic filters, raw address/comparison/border/LOD/bias fields).
+pub fn init_sampler_sanitize() {
+    let on = env_bool_alias(
+        &SAMPLER_SANITIZE_INIT,
+        "XIAOHU_SAMPLER_SANITIZE",
+        "VICTORY_SAMPLER_SANITIZE",
+        "dynamic console sampler sanitization and anisotropic point-mip filtering",
+    );
+    SAMPLER_SANITIZE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn sampler_sanitize() -> bool {
+    SAMPLER_SANITIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SMALL_CARD_STREAM_GUARD_INIT: OnceLock<bool> = OnceLock::new();
+static SMALL_CARD_STREAM_GUARD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_SMALL_CARD_STREAM_GUARD` (alias
+/// `VICTORY_SMALL_CARD_STREAM_GUARD`) on the startup thread (default OFF).
+///
+/// When enabled:
+/// 1. `pager::lower_budget` keeps small (`<= 16 MiB`) streaming categories
+///    unshrunk whenever the lowered pool budget is at least `1024 MiB`,
+///    avoiding menu/map streaming starvation on 6-8 GB cards.
+/// 2. `mips::Store::trim` caps its default kept-texture ceiling to
+///    `(target / 48).clamp(64 MiB, 128 MiB)` whenever the card's target is
+///    under `6 GiB` and no explicit `XIAOHU_KEPT_CAP_MB` override is set.
+///
+/// Exact old behaviour when off.
+pub fn init_small_card_stream_guard() {
+    let on = env_bool_default_off_with_alias(
+        &SMALL_CARD_STREAM_GUARD_INIT,
+        "XIAOHU_SMALL_CARD_STREAM_GUARD",
+        "VICTORY_SMALL_CARD_STREAM_GUARD",
+        "preserve small streaming categories and tighten <6 GiB kept-mip cap",
+    );
+    SMALL_CARD_STREAM_GUARD.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn small_card_stream_guard() -> bool {
+    SMALL_CARD_STREAM_GUARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Operating mode of `XIAOHU_COMPUTE_SPEC` (alias `VICTORY_COMPUTE_SPEC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComputeSpecMode {
+    Off = 0,
+    On = 1,
+    Report = 2,
+}
+
+static COMPUTE_SPEC_INIT: OnceLock<ComputeSpecMode> = OnceLock::new();
+static COMPUTE_SPEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Pure parser for `XIAOHU_COMPUTE_SPEC` / `VICTORY_COMPUTE_SPEC`:
+/// `1`/`on`/`true`/`yes` -> `On`, `report` -> `Report`, anything else or unset -> `Off`.
+/// Primary takes precedence whenever set, even if malformed.
+pub(crate) fn parse_compute_spec(primary: Option<&str>, alias: Option<&str>) -> ComputeSpecMode {
+    let raw = primary.or(alias).unwrap_or("");
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("report") {
+        ComputeSpecMode::Report
+    } else if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    ) {
+        ComputeSpecMode::On
+    } else {
+        ComputeSpecMode::Off
+    }
+}
+
+/// Resolve `XIAOHU_COMPUTE_SPEC` (alias `VICTORY_COMPUTE_SPEC`) on the startup
+/// thread (default OFF).
+///
+/// When enabled (`1`/`on`), observes compute pipelines whose read root constants
+/// stay invariant across dispatches, compiles constant-folded DXIL variants on a
+/// single background thread (cached in the pipeline blob cache and bounded in
+/// count and memory), and dispatches the specialized PSO whenever live root
+/// constants match exactly. `report` logs qualifying compute shaders without
+/// compiling specialized PSOs.
+pub fn init_compute_spec() {
+    let mode = *COMPUTE_SPEC_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_COMPUTE_SPEC").ok();
+        let alias = std::env::var("VICTORY_COMPUTE_SPEC").ok();
+        let mode = parse_compute_spec(primary.as_deref(), alias.as_deref());
+        let label = match mode {
+            ComputeSpecMode::Off => "off",
+            ComputeSpecMode::On => "on",
+            ComputeSpecMode::Report => "report",
+        };
+        tracing::info!(
+            on = mode == ComputeSpecMode::On,
+            mode = label,
+            "perf: runtime compute root-constant shader specialization (XIAOHU_COMPUTE_SPEC)"
+        );
+        mode
+    });
+    COMPUTE_SPEC.store(mode as u8, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn compute_spec_mode() -> ComputeSpecMode {
+    match COMPUTE_SPEC.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ComputeSpecMode::On,
+        2 => ComputeSpecMode::Report,
+        _ => ComputeSpecMode::Off,
+    }
+}
+
+#[inline(always)]
+pub fn compute_spec() -> bool {
+    COMPUTE_SPEC.load(std::sync::atomic::Ordering::Relaxed) == ComputeSpecMode::On as u8
+}
+
+#[inline(always)]
+pub(crate) fn compute_spec_active() -> bool {
+    COMPUTE_SPEC.load(std::sync::atomic::Ordering::Relaxed) != ComputeSpecMode::Off as u8
+}
+
+static KEEP_EMPTY_TEX_HEAPS_INIT: OnceLock<bool> = OnceLock::new();
+static KEEP_EMPTY_TEX_HEAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_KEEP_EMPTY_TEX_HEAPS` (alias `VICTORY_KEEP_EMPTY_TEX_HEAPS`)
+/// on the startup thread (default OFF).
+///
+/// Intel hosts already keep empty texture heaps under `cardmem::spare_bytes`'s
+/// ceiling by default; setting this switch enables the same kept-empty-heaps
+/// policy on non-Intel hosts (NVIDIA / AMD) to guard against late reads of
+/// freed streamed textures. Exact old allocator behaviour on non-Intel when off.
+pub fn init_keep_empty_tex_heaps() {
+    let on = env_bool_default_off_with_alias(
+        &KEEP_EMPTY_TEX_HEAPS_INIT,
+        "XIAOHU_KEEP_EMPTY_TEX_HEAPS",
+        "VICTORY_KEEP_EMPTY_TEX_HEAPS",
+        "keep empty texture heaps mapped under a card-room byte ceiling on non-Intel adapters",
+    );
+    KEEP_EMPTY_TEX_HEAPS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn keep_empty_tex_heaps() -> bool {
+    KEEP_EMPTY_TEX_HEAPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CAPTURE_FULL_INIT: OnceLock<bool> = OnceLock::new();
+static CAPTURE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_CAPTURE_FULL` (alias `VICTORY_CAPTURE_FULL`) on the
+/// startup thread (default OFF).
+///
+/// When on, presented-frame PNG captures (`XIAOHU_CAPTURE=<folder>`) save at
+/// full resolution instead of half resolution (within the per-capture and
+/// in-flight raw scanline byte caps). Exact old half-size behaviour when off.
+pub fn init_capture_full() {
+    let on = env_bool_default_off_with_alias(
+        &CAPTURE_FULL_INIT,
+        "XIAOHU_CAPTURE_FULL",
+        "VICTORY_CAPTURE_FULL",
+        "save presented-frame PNG captures at full resolution",
+    );
+    CAPTURE_FULL.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn capture_full() -> bool {
+    CAPTURE_FULL.load(std::sync::atomic::Ordering::Relaxed)
 }
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
@@ -452,6 +940,15 @@ fn block_layout_compare_startup_thread() {
         "XIAOHU_BLOCK_LAYOUT_COMPARE",
         init_block_layout_compare,
         block_layout_compare,
+    );
+}
+
+#[test]
+fn mips_wave_barriers_startup_thread() {
+    startup_test::check(
+        "XIAOHU_MIPS_WAVE_BARRIERS",
+        init_mips_wave_barriers,
+        mips_wave_barriers,
     );
 }
 
@@ -658,6 +1155,14 @@ fn alias_share_strict_startup_thread() {
     );
 }
 #[test]
+fn alias_share_narrow_startup_thread() {
+    startup_test::check(
+        "XIAOHU_ALIAS_SHARE_NARROW",
+        init_alias_share_narrow,
+        alias_share_narrow,
+    );
+}
+#[test]
 fn alias_share_by_need_startup_thread() {
     startup_test::check(
         "XIAOHU_ALIAS_SHARE_BY_NEED",
@@ -668,6 +1173,47 @@ fn alias_share_by_need_startup_thread() {
 #[test]
 fn alias_init_startup_thread() {
     startup_test::check("XIAOHU_ALIAS_INIT", init_alias_init, alias_init);
+}
+#[test]
+fn pool_pack_startup_thread() {
+    startup_test::check("XIAOHU_POOL_PACK", init_pool_pack, pool_pack);
+}
+#[test]
+fn pool_pack_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_POOL_PACK_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_POOL_PACK_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_POOL_PACK")
+                .env_remove("VICTORY_POOL_PACK");
+            if let Some(v) = primary {
+                child.env("XIAOHU_POOL_PACK", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_POOL_PACK", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(pool_pack).join().unwrap());
+    init_pool_pack();
+    assert_eq!(std::thread::spawn(pool_pack).join().unwrap(), expect);
 }
 #[test]
 fn lazy_depth_twins_startup_thread() {
@@ -713,6 +1259,706 @@ fn lazy_depth_twins_victory_alias() {
     assert!(!std::thread::spawn(lazy_depth_twins).join().unwrap());
     init_lazy_depth_twins();
     assert_eq!(std::thread::spawn(lazy_depth_twins).join().unwrap(), expect);
+}
+#[test]
+fn full_view_clear_startup_thread() {
+    startup_test::check(
+        "XIAOHU_FULL_VIEW_CLEAR",
+        init_full_view_clear,
+        full_view_clear,
+    );
+}
+
+#[test]
+fn full_view_clear_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_FULL_VIEW_CLEAR_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_FULL_VIEW_CLEAR_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_FULL_VIEW_CLEAR")
+                .env_remove("VICTORY_FULL_VIEW_CLEAR");
+            if let Some(v) = primary {
+                child.env("XIAOHU_FULL_VIEW_CLEAR", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_FULL_VIEW_CLEAR", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(full_view_clear).join().unwrap());
+    init_full_view_clear();
+    assert_eq!(std::thread::spawn(full_view_clear).join().unwrap(), expect);
+}
+
+#[test]
+fn scoped_barriers_startup_thread() {
+    startup_test::check(
+        "XIAOHU_SCOPED_BARRIERS",
+        init_scoped_barriers,
+        scoped_barriers,
+    );
+}
+
+#[test]
+fn scoped_barriers_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_SCOPED_BARRIERS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_SCOPED_BARRIERS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_SCOPED_BARRIERS")
+                .env_remove("VICTORY_SCOPED_BARRIERS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SCOPED_BARRIERS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SCOPED_BARRIERS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(scoped_barriers).join().unwrap());
+    init_scoped_barriers();
+    assert_eq!(std::thread::spawn(scoped_barriers).join().unwrap(), expect);
+}
+
+#[test]
+fn thin_pool_split_startup_thread() {
+    startup_test::check(
+        "XIAOHU_THIN_POOL_SPLIT",
+        init_thin_pool_split,
+        thin_pool_split,
+    );
+}
+#[test]
+fn thin_pool_split_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_THIN_POOL_SPLIT_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_THIN_POOL_SPLIT_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_THIN_POOL_SPLIT")
+                .env_remove("VICTORY_THIN_POOL_SPLIT");
+            if let Some(v) = primary {
+                child.env("XIAOHU_THIN_POOL_SPLIT", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_THIN_POOL_SPLIT", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(thin_pool_split).join().unwrap());
+    init_thin_pool_split();
+    assert_eq!(std::thread::spawn(thin_pool_split).join().unwrap(), expect);
+}
+#[test]
+fn table_word_intern_startup_thread() {
+    startup_test::check(
+        "XIAOHU_TABLE_WORD_INTERN",
+        init_table_word_intern,
+        table_word_intern,
+    );
+}
+#[test]
+fn table_word_intern_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_TABLE_WORD_INTERN_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_TABLE_WORD_INTERN_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_TABLE_WORD_INTERN")
+                .env_remove("VICTORY_TABLE_WORD_INTERN");
+            if let Some(v) = primary {
+                child.env("XIAOHU_TABLE_WORD_INTERN", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_TABLE_WORD_INTERN", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(table_word_intern).join().unwrap());
+    init_table_word_intern();
+    assert_eq!(std::thread::spawn(table_word_intern).join().unwrap(), expect);
+}
+#[test]
+fn warm_siblings_startup_thread() {
+    startup_test::check(
+        "XIAOHU_WARM_SIBLINGS",
+        init_warm_siblings,
+        warm_siblings,
+    );
+}
+#[test]
+fn warm_siblings_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_WARM_SIBLINGS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_WARM_SIBLINGS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_WARM_SIBLINGS")
+                .env_remove("VICTORY_WARM_SIBLINGS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_WARM_SIBLINGS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_WARM_SIBLINGS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(warm_siblings).join().unwrap());
+    init_warm_siblings();
+    assert_eq!(std::thread::spawn(warm_siblings).join().unwrap(), expect);
+}
+#[test]
+fn tex_refill_dedup_startup_thread() {
+    startup_test::check(
+        "XIAOHU_TEX_REFILL_DEDUP",
+        init_tex_refill_dedup,
+        tex_refill_dedup,
+    );
+}
+#[test]
+fn tex_refill_dedup_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_TEX_REFILL_DEDUP_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_TEX_REFILL_DEDUP_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_TEX_REFILL_DEDUP")
+                .env_remove("VICTORY_TEX_REFILL_DEDUP");
+            if let Some(v) = primary {
+                child.env("XIAOHU_TEX_REFILL_DEDUP", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_TEX_REFILL_DEDUP", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(tex_refill_dedup).join().unwrap());
+    init_tex_refill_dedup();
+    assert_eq!(std::thread::spawn(tex_refill_dedup).join().unwrap(), expect);
+}
+#[test]
+fn vram_watermarks_startup_thread() {
+    startup_test::check(
+        "XIAOHU_VRAM_WATERMARKS",
+        init_vram_watermarks,
+        vram_watermarks,
+    );
+}
+#[test]
+fn vram_watermarks_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_VRAM_WATERMARKS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_VRAM_WATERMARKS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_VRAM_WATERMARKS")
+                .env_remove("VICTORY_VRAM_WATERMARKS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_VRAM_WATERMARKS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_VRAM_WATERMARKS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(vram_watermarks).join().unwrap());
+    init_vram_watermarks();
+    assert_eq!(std::thread::spawn(vram_watermarks).join().unwrap(), expect);
+}
+#[test]
+fn fg_compact_startup_thread() {
+    startup_test::check(
+        "XIAOHU_FG_COMPACT",
+        init_fg_compact,
+        fg_compact,
+    );
+}
+#[test]
+fn fg_compact_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_FG_COMPACT_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_FG_COMPACT_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_FG_COMPACT")
+                .env_remove("VICTORY_FG_COMPACT");
+            if let Some(v) = primary {
+                child.env("XIAOHU_FG_COMPACT", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_FG_COMPACT", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(fg_compact).join().unwrap());
+    init_fg_compact();
+    assert_eq!(std::thread::spawn(fg_compact).join().unwrap(), expect);
+}
+#[test]
+fn twin_scratch_startup_thread() {
+    startup_test::check(
+        "XIAOHU_TWIN_SCRATCH",
+        init_twin_scratch,
+        twin_scratch,
+    );
+}
+#[test]
+fn twin_scratch_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_TWIN_SCRATCH_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_TWIN_SCRATCH_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_TWIN_SCRATCH")
+                .env_remove("VICTORY_TWIN_SCRATCH");
+            if let Some(v) = primary {
+                child.env("XIAOHU_TWIN_SCRATCH", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_TWIN_SCRATCH", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(twin_scratch).join().unwrap());
+    init_twin_scratch();
+    assert_eq!(std::thread::spawn(twin_scratch).join().unwrap(), expect);
+}
+
+#[test]
+fn sampler_sanitize_startup_thread_and_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_SAMPLER_SANITIZE_CHILD";
+    const EXPECT: &str = "XIAOHU_TEST_SAMPLER_SANITIZE_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 11] = [
+            (None, None, true),
+            (Some("1"), None, true),
+            (Some("0"), None, false),
+            (Some("off"), None, false),
+            (Some("false"), None, false),
+            (Some("no"), None, false),
+            (None, Some("0"), false),
+            (None, Some("off"), false),
+            (Some("1"), Some("0"), true),
+            (Some("0"), Some("1"), false),
+            (Some("  "), Some("0"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_SAMPLER_SANITIZE")
+                .env_remove("VICTORY_SAMPLER_SANITIZE");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SAMPLER_SANITIZE", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SAMPLER_SANITIZE", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "sampler_sanitize case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    let startup = std::thread::current().id();
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+    #[derive(Clone)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cap_writes = writes.clone();
+    let cap_bytes = bytes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || {
+            assert_eq!(std::thread::current().id(), startup);
+            cap_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Capture(cap_bytes.clone())
+        })
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    // Before startup init, defaults to true without logging or reading env on worker threads.
+    assert!(std::thread::spawn(sampler_sanitize).join().unwrap());
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    init_sampler_sanitize();
+    assert_eq!(std::thread::spawn(sampler_sanitize).join().unwrap(), expect);
+    init_sampler_sanitize();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("XIAOHU_SAMPLER_SANITIZE"),
+        "missing switch name in log: {logged}"
+    );
+}
+
+#[test]
+fn small_card_stream_guard_startup_thread() {
+    startup_test::check(
+        "XIAOHU_SMALL_CARD_STREAM_GUARD",
+        init_small_card_stream_guard,
+        small_card_stream_guard,
+    );
+}
+#[test]
+fn small_card_stream_guard_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_SMALL_CARD_STREAM_GUARD_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_SMALL_CARD_STREAM_GUARD_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_SMALL_CARD_STREAM_GUARD")
+                .env_remove("VICTORY_SMALL_CARD_STREAM_GUARD");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SMALL_CARD_STREAM_GUARD", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SMALL_CARD_STREAM_GUARD", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(small_card_stream_guard).join().unwrap());
+    init_small_card_stream_guard();
+    assert_eq!(std::thread::spawn(small_card_stream_guard).join().unwrap(), expect);
+}
+
+#[test]
+fn compute_spec_parse_cases() {
+    assert_eq!(parse_compute_spec(None, None), ComputeSpecMode::Off);
+    assert_eq!(parse_compute_spec(Some("0"), None), ComputeSpecMode::Off);
+    assert_eq!(parse_compute_spec(Some("off"), Some("1")), ComputeSpecMode::Off);
+    assert_eq!(parse_compute_spec(Some("bogus"), Some("1")), ComputeSpecMode::Off);
+    assert_eq!(parse_compute_spec(Some("1"), None), ComputeSpecMode::On);
+    assert_eq!(parse_compute_spec(Some("ON"), None), ComputeSpecMode::On);
+    assert_eq!(parse_compute_spec(None, Some("true")), ComputeSpecMode::On);
+    assert_eq!(parse_compute_spec(Some("report"), None), ComputeSpecMode::Report);
+    assert_eq!(parse_compute_spec(None, Some("REPORT")), ComputeSpecMode::Report);
+}
+#[test]
+fn compute_spec_startup_thread() {
+    startup_test::check(
+        "XIAOHU_COMPUTE_SPEC",
+        init_compute_spec,
+        compute_spec,
+    );
+}
+#[test]
+fn compute_spec_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_COMPUTE_SPEC_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_COMPUTE_SPEC_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, &str); 4] = [
+            (None, Some("1"), "on"),
+            (None, Some("0"), "off"),
+            (Some("0"), Some("1"), "off"),
+            (None, Some("report"), "report"),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, expect)
+                .env_remove("XIAOHU_COMPUTE_SPEC")
+                .env_remove("VICTORY_COMPUTE_SPEC");
+            if let Some(v) = primary {
+                child.env("XIAOHU_COMPUTE_SPEC", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_COMPUTE_SPEC", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = match std::env::var(EXPECT).as_deref() {
+        Ok("on") => ComputeSpecMode::On,
+        Ok("report") => ComputeSpecMode::Report,
+        _ => ComputeSpecMode::Off,
+    };
+    assert_eq!(
+        std::thread::spawn(compute_spec_mode).join().unwrap(),
+        ComputeSpecMode::Off
+    );
+    init_compute_spec();
+    assert_eq!(
+        std::thread::spawn(compute_spec_mode).join().unwrap(),
+        expect
+    );
+}
+
+#[test]
+fn keep_empty_tex_heaps_startup_thread() {
+    startup_test::check(
+        "XIAOHU_KEEP_EMPTY_TEX_HEAPS",
+        init_keep_empty_tex_heaps,
+        keep_empty_tex_heaps,
+    );
+}
+#[test]
+fn keep_empty_tex_heaps_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_KEEP_EMPTY_TEX_HEAPS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_KEEP_EMPTY_TEX_HEAPS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_KEEP_EMPTY_TEX_HEAPS")
+                .env_remove("VICTORY_KEEP_EMPTY_TEX_HEAPS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_KEEP_EMPTY_TEX_HEAPS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_KEEP_EMPTY_TEX_HEAPS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(keep_empty_tex_heaps).join().unwrap());
+    init_keep_empty_tex_heaps();
+    assert_eq!(std::thread::spawn(keep_empty_tex_heaps).join().unwrap(), expect);
+}
+
+#[test]
+fn capture_full_startup_thread() {
+    startup_test::check("XIAOHU_CAPTURE_FULL", init_capture_full, capture_full);
+}
+
+#[test]
+fn capture_full_victory_alias() {
+    const CHILD: &str = "TEST_CAPTURE_FULL_ALIAS";
+    const EXPECT: &str = "TEST_CAPTURE_FULL_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_CAPTURE_FULL")
+                .env_remove("VICTORY_CAPTURE_FULL");
+            if let Some(v) = primary {
+                child.env("XIAOHU_CAPTURE_FULL", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_CAPTURE_FULL", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(capture_full).join().unwrap());
+    init_capture_full();
+    assert_eq!(std::thread::spawn(capture_full).join().unwrap(), expect);
 }
 /// Where a tri-state CPU fast-path switch got its effective value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,7 +2367,9 @@ pub(crate) fn opt_record_priority() -> u8 {
             let value = std::env::var_os("XIAOHU_OPT_RECORD_PRIORITY")
                 .or_else(|| std::env::var_os("VICTORY_OPT_RECORD_PRIORITY"));
             let mode = record_priority_mode(value.as_deref());
-            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (XIAOHU_OPT_RECORD_PRIORITY)");
+            if let Some(what) = record_priority_text(mode) {
+                tracing::info!(mode, "perf: {what} (XIAOHU_OPT_RECORD_PRIORITY)");
+            }
             mode
         })
     }
@@ -1167,6 +2415,18 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
         Some("1" | "on") => 1,
         Some("ab") => 2,
         _ => 0,
+    }
+}
+
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+#[cfg(any(windows, test))]
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("title recording threads at HIGHEST priority"),
+        2 => Some("title recording threads priority switched at every frame-rate line (ab)"),
+        _ => None,
     }
 }
 
@@ -1598,6 +2858,35 @@ pub(crate) fn mip_read_unlocked() -> bool {
         &ON,
         "XIAOHU_MIP_READ_UNLOCKED",
         "loaded level images copied from upload memory outside the mip lock",
+    )
+}
+
+/// Unsent mip reads from write-combined upload memory (`mips::level_image`)
+/// packed with aligned AVX2 streaming loads (`VMOVNTDQA`) instead of plain
+/// reads (`XIAOHU_MIP_READ_UPLOAD`, alias `VICTORY_MIP_READ_UPLOAD`, default OFF).
+#[inline]
+pub(crate) fn mip_read_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_MIP_READ_UPLOAD",
+        "VICTORY_MIP_READ_UPLOAD",
+        "streaming AVX2 loads for unsent mip reads from upload memory",
+    )
+}
+
+/// Pre-create queued mip-handle host textures on a dedicated `xiaohu-mips-ahead`
+/// worker ahead of the submission drain, using a separate `ahead` cell so the
+/// drain never double-places and transient OOM falls back cleanly to the drain
+/// (`XIAOHU_MIP_HANDLES_AHEAD`, alias `VICTORY_MIP_HANDLES_AHEAD`, default OFF).
+#[inline]
+pub(crate) fn mip_handles_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_MIP_HANDLES_AHEAD",
+        "VICTORY_MIP_HANDLES_AHEAD",
+        "pre-create queued mip-handle textures on a dedicated worker ahead of the drain",
     )
 }
 
@@ -3232,6 +4521,22 @@ mod tests {
     }
 
     #[test]
+    fn record_priority_says_what_each_mode_does() {
+        use super::{record_priority_mode, record_priority_text};
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
+        // Off: the threads keep the title's priority, so no line claims one.
+        for v in ["0", "off", ""] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
+        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("on").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
+    }
+
+    #[test]
     fn opt_in_alias_never_overrides_a_present_primary() {
         // Child processes isolate these environment changes from parallel tests.
         const CHILD: &str = "XIAOHU_TEST_OPT_IN_ALIAS_CHILD";
@@ -3477,4 +4782,479 @@ mod tests {
 pub fn diag_hle_calls() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool_default_off(&ON, "XIAOHU_DIAG_HLE_CALLS", "count calls to HLE exports")
+}
+
+// ============================================================================
+// XIAOHU_DIRECT_BINDINGS_FAST (default off, gated on XIAOHU_DIRECT_BINDINGS)
+// ============================================================================
+
+static DIRECT_BINDINGS_FAST_INIT: OnceLock<bool> = OnceLock::new();
+static DIRECT_BINDINGS_FAST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn resolve_direct_bindings_fast<'a>(
+    direct_bindings_on: bool,
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (bool, Option<&'a str>) {
+    if !direct_bindings_on {
+        return (false, None);
+    }
+    parse_default_off_bool(primary, alias)
+}
+
+/// Initializes `XIAOHU_DIRECT_BINDINGS_FAST` (alias `VICTORY_DIRECT_BINDINGS_FAST`,
+/// default off) on the startup thread. Only reads the switch when
+/// `XIAOHU_DIRECT_BINDINGS` is enabled.
+pub fn init_direct_bindings_fast() {
+    let on = *DIRECT_BINDINGS_FAST_INIT.get_or_init(|| {
+        let direct_on = xiaohu_shader::emit::startup_direct_bindings()
+            != xiaohu_shader::emit::DirectBindings::Off;
+        if !direct_on {
+            return false;
+        }
+        let primary = std::env::var("XIAOHU_DIRECT_BINDINGS_FAST").ok();
+        let alias = std::env::var("VICTORY_DIRECT_BINDINGS_FAST").ok();
+        let (on, bad) = resolve_direct_bindings_fast(direct_on, primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_DIRECT_BINDINGS_FAST: unrecognized value (defaulting to off)"
+            );
+        }
+        tracing::info!(
+            on,
+            "perf: direct-bindings draw-side fast path (stage skip, promoted arg cache, pre-sized scratch) (XIAOHU_DIRECT_BINDINGS_FAST)"
+        );
+        on
+    });
+    DIRECT_BINDINGS_FAST.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn direct_bindings_fast() -> bool {
+    DIRECT_BINDINGS_FAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_bindings_fast_gating_and_parsing() {
+    // Gated off whenever XIAOHU_DIRECT_BINDINGS is off, even if FAST=1.
+    assert_eq!(resolve_direct_bindings_fast(false, Some("1"), Some("1")), (false, None));
+    assert_eq!(resolve_direct_bindings_fast(false, None, Some("on")), (false, None));
+    // Default off when XIAOHU_DIRECT_BINDINGS is on.
+    assert_eq!(resolve_direct_bindings_fast(true, None, None), (false, None));
+    assert_eq!(resolve_direct_bindings_fast(true, Some("0"), Some("1")), (false, None));
+    assert_eq!(resolve_direct_bindings_fast(true, Some("off"), None), (false, None));
+    assert_eq!(resolve_direct_bindings_fast(true, Some("bogus"), Some("1")), (false, Some("bogus")));
+    // Enabled via primary or alias when XIAOHU_DIRECT_BINDINGS is on.
+    assert_eq!(resolve_direct_bindings_fast(true, Some("1"), None), (true, None));
+    assert_eq!(resolve_direct_bindings_fast(true, Some("ON"), None), (true, None));
+    assert_eq!(resolve_direct_bindings_fast(true, None, Some("1")), (true, None));
+    assert_eq!(resolve_direct_bindings_fast(true, Some("  "), Some("true")), (true, None));
+}
+
+// ============================================================================
+// XIAOHU_HITCH_SUBPHASE (default off, gated on XIAOHU_HITCH_EXPLAIN)
+// ============================================================================
+
+static HITCH_SUBPHASE_INIT: OnceLock<bool> = OnceLock::new();
+static HITCH_SUBPHASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn resolve_hitch_subphase<'a>(
+    explain_on: bool,
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (bool, Option<&'a str>) {
+    if !explain_on {
+        return (false, None);
+    }
+    parse_default_off_bool(primary, alias)
+}
+
+/// Initializes `XIAOHU_HITCH_SUBPHASE` (alias `VICTORY_HITCH_SUBPHASE`, default
+/// off) on the startup thread. Only activates when `XIAOHU_HITCH_EXPLAIN` is
+/// also enabled.
+pub fn init_hitch_subphase() {
+    let on = *HITCH_SUBPHASE_INIT.get_or_init(|| {
+        let explain_on = flag_on_default_off(std::env::var_os("XIAOHU_HITCH_EXPLAIN").as_deref());
+        let primary = std::env::var("XIAOHU_HITCH_SUBPHASE").ok();
+        let alias = std::env::var("VICTORY_HITCH_SUBPHASE").ok();
+        let (on, bad) = resolve_hitch_subphase(explain_on, primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_HITCH_SUBPHASE: unrecognized value (defaulting to off)"
+            );
+        }
+        if !explain_on && parse_default_off_bool(primary.as_deref(), alias.as_deref()).0 {
+            tracing::info!(
+                on = false,
+                explain_on = false,
+                "perf: hitch subphase breakdown requested without XIAOHU_HITCH_EXPLAIN; staying off (XIAOHU_HITCH_SUBPHASE)"
+            );
+        } else {
+            tracing::info!(
+                on,
+                "perf: hitch subphase breakdown (submit split, system vs process cpu, top threads) (XIAOHU_HITCH_SUBPHASE)"
+            );
+        }
+        on
+    });
+    HITCH_SUBPHASE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn hitch_subphase() -> bool {
+    HITCH_SUBPHASE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn hitch_subphase_gating_and_parsing() {
+    // Gated off whenever XIAOHU_HITCH_EXPLAIN is off, even if SUBPHASE=1.
+    assert_eq!(resolve_hitch_subphase(false, Some("1"), Some("1")), (false, None));
+    assert_eq!(resolve_hitch_subphase(false, None, Some("on")), (false, None));
+    assert_eq!(resolve_hitch_subphase(false, Some("yes"), None), (false, None));
+    // Default off when XIAOHU_HITCH_EXPLAIN is on.
+    assert_eq!(resolve_hitch_subphase(true, None, None), (false, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("0"), Some("1")), (false, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("off"), None), (false, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("false"), Some("yes")), (false, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("no"), None), (false, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("bogus"), Some("1")), (false, Some("bogus")));
+    // Enabled via primary or VICTORY_HITCH_SUBPHASE alias when XIAOHU_HITCH_EXPLAIN is on.
+    assert_eq!(resolve_hitch_subphase(true, Some("1"), None), (true, None));
+    assert_eq!(resolve_hitch_subphase(true, Some(" ON "), None), (true, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("yes"), None), (true, None));
+    assert_eq!(resolve_hitch_subphase(true, None, Some("1")), (true, None));
+    assert_eq!(resolve_hitch_subphase(true, Some("  "), Some("true")), (true, None));
+}
+
+// XIAOHU_SHARED_BUF_POOL (default off)
+// ============================================================================
+
+static SHARED_BUF_POOL_INIT: OnceLock<bool> = OnceLock::new();
+static SHARED_BUF_POOL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn resolve_shared_buf_pool<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (bool, Option<&'a str>) {
+    parse_default_off_bool(primary, alias)
+}
+
+/// Initializes `XIAOHU_SHARED_BUF_POOL` (alias `VICTORY_SHARED_BUF_POOL`,
+/// default off) on the startup thread and logs the pool size once.
+pub fn init_shared_buf_pool() {
+    let on = *SHARED_BUF_POOL_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHARED_BUF_POOL").ok();
+        let alias = std::env::var("VICTORY_SHARED_BUF_POOL").ok();
+        let (on, bad) = resolve_shared_buf_pool(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_SHARED_BUF_POOL: unrecognized value (defaulting to off)"
+            );
+        }
+        tracing::info!(
+            on,
+            pool_mb = crate::heaps::SHARED_BUF_POOL_BLOCK >> 20,
+            max_request_mb = crate::heaps::MOST_BYTES >> 20,
+            vram_mb = 0u64,
+            "perf: shared buffer pool for Host::shared_buffer (XIAOHU_SHARED_BUF_POOL)"
+        );
+        on
+    });
+    SHARED_BUF_POOL.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn shared_buf_pool() -> bool {
+    SHARED_BUF_POOL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_buf_pool_defaults_off_and_parses_primary_and_alias() {
+    assert!(!shared_buf_pool());
+    assert_eq!(resolve_shared_buf_pool(None, None), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some(""), Some("")), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some("0"), Some("1")), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some("off"), None), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some("false"), None), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some("no"), None), (false, None));
+    assert_eq!(resolve_shared_buf_pool(Some("bogus"), Some("1")), (false, Some("bogus")));
+    assert_eq!(resolve_shared_buf_pool(Some("1"), None), (true, None));
+    assert_eq!(resolve_shared_buf_pool(Some(" ON "), None), (true, None));
+    assert_eq!(resolve_shared_buf_pool(Some("true"), None), (true, None));
+    assert_eq!(resolve_shared_buf_pool(Some("yes"), None), (true, None));
+    assert_eq!(resolve_shared_buf_pool(None, Some("1")), (true, None));
+    assert_eq!(resolve_shared_buf_pool(Some("  "), Some("true")), (true, None));
+    assert_eq!(resolve_shared_buf_pool(None, Some("invalid")), (false, Some("invalid")));
+}
+
+// ============================================================================
+// XIAOHU_HITCH_WAITS (default off, gated on XIAOHU_HITCH_EXPLAIN)
+// ============================================================================
+
+static HITCH_WAITS_INIT: OnceLock<bool> = OnceLock::new();
+static HITCH_WAITS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn resolve_hitch_waits<'a>(
+    explain_on: bool,
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (bool, Option<&'a str>) {
+    if !explain_on {
+        return (false, None);
+    }
+    parse_default_off_bool(primary, alias)
+}
+
+/// Initializes `XIAOHU_HITCH_WAITS` (alias `VICTORY_HITCH_WAITS`, default
+/// off) on the startup thread. Only activates when `XIAOHU_HITCH_EXPLAIN` is
+/// also enabled.
+pub fn init_hitch_waits() {
+    let on = *HITCH_WAITS_INIT.get_or_init(|| {
+        let explain_on = flag_on_default_off(std::env::var_os("XIAOHU_HITCH_EXPLAIN").as_deref());
+        let primary = std::env::var("XIAOHU_HITCH_WAITS").ok();
+        let alias = std::env::var("VICTORY_HITCH_WAITS").ok();
+        let (on, bad) = resolve_hitch_waits(explain_on, primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_HITCH_WAITS: unrecognized value (defaulting to off)"
+            );
+        }
+        if !explain_on && parse_default_off_bool(primary.as_deref(), alias.as_deref()).0 {
+            tracing::info!(
+                on = false,
+                explain_on = false,
+                "perf: hitch wait attribution requested without XIAOHU_HITCH_EXPLAIN; staying off (XIAOHU_HITCH_WAITS)"
+            );
+        } else {
+            tracing::info!(
+                on,
+                "perf: hitch wait attribution (blocked guest wait time by thread and object kind) (XIAOHU_HITCH_WAITS)"
+            );
+        }
+        on
+    });
+    HITCH_WAITS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn hitch_waits() -> bool {
+    HITCH_WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn hitch_waits_gating_and_parsing() {
+    // Gated off whenever XIAOHU_HITCH_EXPLAIN is off, even if WAITS=1.
+    assert_eq!(resolve_hitch_waits(false, Some("1"), Some("1")), (false, None));
+    assert_eq!(resolve_hitch_waits(false, None, Some("on")), (false, None));
+    assert_eq!(resolve_hitch_waits(false, Some("yes"), None), (false, None));
+    // Default off when XIAOHU_HITCH_EXPLAIN is on.
+    assert_eq!(resolve_hitch_waits(true, None, None), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some(""), Some("")), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some("0"), Some("1")), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some("off"), None), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some("false"), Some("yes")), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some("no"), None), (false, None));
+    assert_eq!(resolve_hitch_waits(true, Some("bogus"), Some("1")), (false, Some("bogus")));
+    // Enabled via primary or VICTORY_HITCH_WAITS alias when XIAOHU_HITCH_EXPLAIN is on.
+    assert_eq!(resolve_hitch_waits(true, Some("1"), None), (true, None));
+    assert_eq!(resolve_hitch_waits(true, Some(" ON "), None), (true, None));
+    assert_eq!(resolve_hitch_waits(true, Some("yes"), None), (true, None));
+    assert_eq!(resolve_hitch_waits(true, None, Some("1")), (true, None));
+    assert_eq!(resolve_hitch_waits(true, Some("  "), Some("true")), (true, None));
+    assert_eq!(resolve_hitch_waits(true, None, Some("invalid")), (false, Some("invalid")));
+}
+
+// ============================================================================
+// XIAOHU_SUBMIT_SWEEP_BUDGET (default off = 0 us)
+// ============================================================================
+
+static SUBMIT_SWEEP_BUDGET_INIT: OnceLock<u64> = OnceLock::new();
+static SUBMIT_SWEEP_BUDGET_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Maximum accepted value for `XIAOHU_SUBMIT_SWEEP_BUDGET` (1 second = 1_000_000 us).
+pub(crate) const SUBMIT_SWEEP_BUDGET_MAX_US: u64 = 1_000_000;
+
+fn resolve_submit_sweep_budget<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (u64, Option<&'a str>) {
+    let pick = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = pick else {
+        return (0, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return (0, None);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => (0, None),
+        Ok(us) => (us.min(SUBMIT_SWEEP_BUDGET_MAX_US), None),
+        Err(_) => (0, Some(raw)),
+    }
+}
+
+/// Initializes `XIAOHU_SUBMIT_SWEEP_BUDGET` (alias `VICTORY_SUBMIT_SWEEP_BUDGET`,
+/// value in microseconds, `0` or unset = off / legacy behaviour) on the startup
+/// thread and logs its state once.
+pub fn init_submit_sweep_budget() {
+    let us = *SUBMIT_SWEEP_BUDGET_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SUBMIT_SWEEP_BUDGET").ok();
+        let alias = std::env::var("VICTORY_SUBMIT_SWEEP_BUDGET").ok();
+        let (us, bad) = resolve_submit_sweep_budget(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_SUBMIT_SWEEP_BUDGET: unrecognized value (defaulting to off = 0 us; use integer microseconds)"
+            );
+        }
+        tracing::info!(
+            on = us > 0,
+            budget_us = us,
+            "perf: budgeted resumable Host::submit sweep (XIAOHU_SUBMIT_SWEEP_BUDGET)"
+        );
+        us
+    });
+    SUBMIT_SWEEP_BUDGET_US.store(us, std::sync::atomic::Ordering::Release);
+}
+
+/// Configured `Host::submit` sweep budget in microseconds (`0` = off / legacy).
+#[inline(always)]
+pub fn submit_sweep_budget_us() -> u64 {
+    SUBMIT_SWEEP_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn submit_sweep_budget_defaults_off_and_parses_microseconds() {
+    assert_eq!(submit_sweep_budget_us(), 0);
+    assert_eq!(resolve_submit_sweep_budget(None, None), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some(""), Some("")), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("0"), Some("500")), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("off"), None), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("false"), None), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("no"), None), (0, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("bogus"), Some("500")), (0, Some("bogus")));
+    assert_eq!(resolve_submit_sweep_budget(Some("500"), None), (500, None));
+    assert_eq!(resolve_submit_sweep_budget(Some(" 1500 "), None), (1500, None));
+    assert_eq!(resolve_submit_sweep_budget(None, Some("750")), (750, None));
+    assert_eq!(resolve_submit_sweep_budget(Some("  "), Some("250")), (250, None));
+    assert_eq!(
+        resolve_submit_sweep_budget(Some("99999999"), None),
+        (SUBMIT_SWEEP_BUDGET_MAX_US, None)
+    );
+}
+
+// ============================================================================
+// XIAOHU_CMD_ALLOC_SPARE (default off = 0)
+// ============================================================================
+
+static CMD_ALLOC_SPARE_INIT: OnceLock<usize> = OnceLock::new();
+static CMD_ALLOC_SPARE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Default `DIRECT` command-allocator spare target when `XIAOHU_CMD_ALLOC_SPARE=1`
+/// (or `on`/`true`/`yes`). `COPY` and `COMPUTE` default to half (`2` each).
+pub(crate) const CMD_ALLOC_SPARE_DEFAULT: usize = 4;
+/// Hard upper cap on `DIRECT` command-allocator spares (`COPY`/`COMPUTE` cap at half = `4`).
+pub(crate) const CMD_ALLOC_SPARE_MAX: usize = 8;
+
+fn resolve_cmd_alloc_spare<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (usize, Option<&'a str>) {
+    let pick = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = pick else {
+        return (0, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return (0, None);
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        return (CMD_ALLOC_SPARE_DEFAULT, None);
+    }
+    match raw.parse::<usize>() {
+        Ok(0) => (0, None),
+        Ok(n) => (n.min(CMD_ALLOC_SPARE_MAX), None),
+        Err(_) => (0, Some(raw)),
+    }
+}
+
+/// Initializes `XIAOHU_CMD_ALLOC_SPARE` (alias `VICTORY_CMD_ALLOC_SPARE`,
+/// default off = `0`) on the startup thread and logs its state once.
+pub fn init_cmd_alloc_spare() {
+    let target = *CMD_ALLOC_SPARE_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_CMD_ALLOC_SPARE").ok();
+        let alias = std::env::var("VICTORY_CMD_ALLOC_SPARE").ok();
+        let (target, bad) = resolve_cmd_alloc_spare(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_CMD_ALLOC_SPARE: unrecognized value (defaulting to off)"
+            );
+        }
+        tracing::info!(
+            on = target > 0,
+            direct_target = target,
+            aux_target = if target > 0 { (target / 2).max(1) } else { 0 },
+            "perf: background command-allocator spare pool (XIAOHU_CMD_ALLOC_SPARE)"
+        );
+        target
+    });
+    CMD_ALLOC_SPARE.store(target, std::sync::atomic::Ordering::Release);
+}
+
+/// Configured `DIRECT` command-allocator spare target (`0` = off / legacy).
+#[inline(always)]
+pub fn cmd_alloc_spare() -> usize {
+    CMD_ALLOC_SPARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn cmd_alloc_spare_defaults_off_and_parses_bool_or_count() {
+    assert_eq!(cmd_alloc_spare(), 0);
+    assert_eq!(resolve_cmd_alloc_spare(None, None), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some(""), Some("")), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("0"), Some("1")), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("off"), None), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("false"), None), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("no"), None), (0, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("bogus"), Some("1")), (0, Some("bogus")));
+    assert_eq!(resolve_cmd_alloc_spare(Some("1"), None), (CMD_ALLOC_SPARE_DEFAULT, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some(" ON "), None), (CMD_ALLOC_SPARE_DEFAULT, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("true"), None), (CMD_ALLOC_SPARE_DEFAULT, None));
+    assert_eq!(resolve_cmd_alloc_spare(None, Some("yes")), (CMD_ALLOC_SPARE_DEFAULT, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("6"), None), (6, None));
+    assert_eq!(resolve_cmd_alloc_spare(None, Some("3")), (3, None));
+    assert_eq!(resolve_cmd_alloc_spare(Some("99"), None), (CMD_ALLOC_SPARE_MAX, None));
 }

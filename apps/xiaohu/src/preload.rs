@@ -55,7 +55,7 @@ fn resolve_cache_dir() -> Result<PathBuf> {
                 return Ok(PathBuf::from(v));
             }
         }
-        Ok(xiaohu_core::Config::load()?.cache_dir)
+        Ok(xiaohu_core::Config::load()?.effective_cache_dir().to_path_buf())
     }
 }
 
@@ -421,6 +421,63 @@ fn fingerprint(inputs: KeyInputs) -> String {
         hasher.update(b"\n");
     }
 
+    let early_depth_recover = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::early_depth_recover(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_early_depth_recover(
+            get("XIAOHU_EARLY_DEPTH_RECOVER").as_deref(),
+            get("VICTORY_EARLY_DEPTH_RECOVER").as_deref(),
+        ),
+    };
+    if early_depth_recover {
+        hasher.update(b"early_depth_recover=1\n");
+    }
+
+    let sun_tile_pack = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::sun_tile_pack(),
+        KeyInputs::Requested(_) => {
+            let raw = get("XIAOHU_SUN_TILE_PACK")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| get("VICTORY_SUN_TILE_PACK").filter(|v| !v.trim().is_empty()));
+            xiaohu_shader::emit::parse_sun_tile_pack(raw.as_deref())
+        }
+    };
+    if sun_tile_pack {
+        hasher.update(b"sun_tile_pack=1\n");
+    }
+
+    let direct_bindings = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::startup_direct_bindings(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_direct_bindings(
+            get("XIAOHU_DIRECT_BINDINGS").as_deref(),
+            get("VICTORY_DIRECT_BINDINGS").as_deref(),
+        ),
+    };
+    if let Some(mode) = direct_bindings.cache_key() {
+        hasher.update(b"direct_bindings=");
+        hasher.update(mode.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    let dxil_opt = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::dxil_opt_key(),
+        KeyInputs::Requested(_) => {
+            let requested = xiaohu_shader::emit::parse_dxil_opt(
+                get("XIAOHU_DXIL_OPT").as_deref(),
+                get("VICTORY_DXIL_OPT").as_deref(),
+            );
+            let is_nvidia = xiaohu_gpu::dxgi::selected_adapter()
+                .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
+            xiaohu_shader::emit::dxil_opt_canonical(
+                xiaohu_shader::emit::dxil_opt_effective_for(requested, is_nvidia),
+            )
+        }
+    };
+    if let Some(passes) = dxil_opt {
+        hasher.update(b"dxil_opt=");
+        hasher.update(passes.as_bytes());
+        hasher.update(b"\n");
+    }
+
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",
         "VICTORY_LEAVE_OUT",
@@ -439,6 +496,14 @@ fn fingerprint(inputs: KeyInputs) -> String {
         "XIAOHU_BVH_MISS",
         "XIAOHU_NVIDIA_USER_ZERO",
         "VICTORY_NVIDIA_USER_ZERO",
+        "XIAOHU_EARLY_DEPTH_RECOVER",
+        "VICTORY_EARLY_DEPTH_RECOVER",
+        "XIAOHU_SUN_TILE_PACK",
+        "VICTORY_SUN_TILE_PACK",
+        "XIAOHU_DIRECT_BINDINGS",
+        "VICTORY_DIRECT_BINDINGS",
+        "XIAOHU_DXIL_OPT",
+        "VICTORY_DXIL_OPT",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -583,6 +648,30 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
         });
 }
 
+/// Returns the first value that is non-empty after trimming UTF-8 whitespace.
+/// Non-UTF-8 values are kept verbatim when non-empty.
+fn first_non_blank_os<'a>(
+    primary: Option<&'a std::ffi::OsStr>,
+    alias: Option<&'a std::ffi::OsStr>,
+) -> Option<&'a std::ffi::OsStr> {
+    let non_blank = |v: &&std::ffi::OsStr| v.to_str().map_or(!v.is_empty(), |s| !s.trim().is_empty());
+    primary.filter(non_blank).or_else(|| alias.filter(non_blank))
+}
+
+fn env_os_non_blank(primary: &str, alias: &str) -> Option<std::ffi::OsString> {
+    let p = std::env::var_os(primary);
+    let a = std::env::var_os(alias);
+    first_non_blank_os(p.as_deref(), a.as_deref()).map(std::ffi::OsStr::to_os_string)
+}
+
+fn preload_used_from_env(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
+    let chosen = xiaohu
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| victory.map(str::trim).filter(|v| !v.is_empty()));
+    chosen == Some("1")
+}
+
 /// Runs `xiaohu preload`: compiles any missing cached D3D12 pipeline blobs from
 /// `created-pipelines.bin` + `created-shaders.bin` using stock `HostPipeline`.
 pub fn run(
@@ -597,9 +686,7 @@ pub fn run(
     let _ = xiaohu_hle::hwrt_policy::init(None);
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
-    let env_pipes = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    let env_pipes = env_os_non_blank("XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR");
     let pipelines_dir = if let Some((dir, _)) =
         xiaohu_core::config::pipelines_override(env_pipes.as_deref(), None)
     {
@@ -620,10 +707,9 @@ pub fn run(
     } else if used {
         true
     } else {
-        std::env::var("VICTORY_PRELOAD_USED")
-            .or_else(|_| std::env::var("XIAOHU_PRELOAD_USED"))
-            .ok()
-            .is_some_and(|v| v.trim() == "1")
+        let xiaohu = std::env::var("XIAOHU_PRELOAD_USED").ok();
+        let victory = std::env::var("VICTORY_PRELOAD_USED").ok();
+        preload_used_from_env(xiaohu.as_deref(), victory.as_deref())
     };
 
     let cache_free = free_disk_mb(&pipelines_dir);
@@ -943,6 +1029,114 @@ mod tests {
     }
 
     #[test]
+    fn readiness_key_tracks_early_depth_recover() {
+        let dir = test_dir("early-depth-recover");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let on = key("XIAOHU_EARLY_DEPTH_RECOVER=1");
+        assert_ne!(off, on);
+        assert_eq!(off, key("XIAOHU_EARLY_DEPTH_RECOVER=0"));
+        assert_eq!(off, key("VICTORY_EARLY_DEPTH_RECOVER=off"));
+        assert_eq!(
+            off,
+            key("XIAOHU_EARLY_DEPTH_RECOVER=0\nVICTORY_EARLY_DEPTH_RECOVER=1")
+        );
+        assert_eq!(on, key("VICTORY_EARLY_DEPTH_RECOVER=yes"));
+        assert_eq!(
+            on,
+            key("XIAOHU_EARLY_DEPTH_RECOVER= \nVICTORY_EARLY_DEPTH_RECOVER=true")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_tracks_sun_tile_pack() {
+        crate::agility::choose();
+        let dir = test_dir("sun-tile-pack");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let on = key("XIAOHU_SUN_TILE_PACK=1");
+        assert_ne!(off, on);
+        assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=0"));
+        assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=off"));
+        assert_eq!(off, key("VICTORY_SUN_TILE_PACK=0"));
+        assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=0\nVICTORY_SUN_TILE_PACK=1"));
+        assert_eq!(on, key("VICTORY_SUN_TILE_PACK=1"));
+        assert_eq!(on, key("XIAOHU_SUN_TILE_PACK= on "));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_tracks_direct_bindings() {
+        crate::agility::choose();
+        let dir = test_dir("direct-bindings");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let a = key("XIAOHU_DIRECT_BINDINGS=a");
+        let b = key("XIAOHU_DIRECT_BINDINGS=b");
+        assert_ne!(off, a);
+        assert_ne!(off, b);
+        assert_ne!(a, b);
+        assert_eq!(off, key("XIAOHU_DIRECT_BINDINGS=0"));
+        assert_eq!(off, key("XIAOHU_DIRECT_BINDINGS=off"));
+        assert_eq!(off, key("VICTORY_DIRECT_BINDINGS=0"));
+        assert_eq!(off, key("XIAOHU_DIRECT_BINDINGS=0\nVICTORY_DIRECT_BINDINGS=b"));
+        assert_eq!(a, key("VICTORY_DIRECT_BINDINGS= A "));
+        assert_eq!(b, key("VICTORY_DIRECT_BINDINGS= B "));
+        assert_eq!(b, key("XIAOHU_DIRECT_BINDINGS=1"));
+        assert_eq!(b, key("XIAOHU_DIRECT_BINDINGS=on"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_tracks_dxil_opt() {
+        crate::agility::choose();
+        let dir = test_dir("dxil-opt");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let on = key("XIAOHU_DXIL_OPT=barriers");
+        assert_ne!(off, on);
+        assert_eq!(off, key("XIAOHU_DXIL_OPT=0"));
+        assert_eq!(off, key("XIAOHU_DXIL_OPT=off"));
+        assert_eq!(off, key("VICTORY_DXIL_OPT=none"));
+        assert_eq!(off, key("XIAOHU_DXIL_OPT=0\nVICTORY_DXIL_OPT=barriers"));
+        assert_eq!(on, key("VICTORY_DXIL_OPT=barriers"));
+        assert_eq!(on, key("XIAOHU_DXIL_OPT= \nVICTORY_DXIL_OPT=BARRIERS"));
+        let both = key("XIAOHU_DXIL_OPT=barriers,mul");
+        assert_ne!(on, both);
+        assert_eq!(both, key("XIAOHU_DXIL_OPT=mul,barriers"));
+        let three = key("XIAOHU_DXIL_OPT=quad,barriers,mul");
+        assert_ne!(both, three);
+        let four = key("XIAOHU_DXIL_OPT=wave,quad,barriers,mul");
+        let five = key("XIAOHU_DXIL_OPT=regs,wave,quad,barriers,mul");
+        assert_ne!(four, five);
+        assert_eq!(five, key("XIAOHU_DXIL_OPT=all"));
+        // Independent from XIAOHU_DIRECT_BINDINGS: combining both differs from either alone.
+        let direct_only = key("XIAOHU_DIRECT_BINDINGS=a");
+        let direct_and_dxil = key("XIAOHU_DIRECT_BINDINGS=a\nXIAOHU_DXIL_OPT=all");
+        assert_ne!(direct_and_dxil, direct_only);
+        assert_ne!(direct_and_dxil, five);
+        assert_eq!(direct_only, key("XIAOHU_DIRECT_BINDINGS=a\nXIAOHU_DXIL_OPT=off"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn runtime_stamp_uses_process_shader_overrides() {
         const OUTPUT: &str = "XIAOHU_TEST_RUNTIME_STAMP_OUTPUT";
         if let Some(output) = std::env::var_os(OUTPUT) {
@@ -1051,5 +1245,33 @@ mod tests {
             assess_disk_space(Some(300), Some(2_000), true),
             DiskSpaceAdvice::TooLow(_)
         ));
+    }
+
+    #[test]
+    fn blank_preload_env_overrides_fall_through_to_alias() {
+        use std::ffi::OsStr;
+        use xiaohu_core::config::{PipelinesFrom, pipelines_override};
+
+        // Whitespace XIAOHU_PIPELINE_CACHE_DIR falls through to VICTORY_PIPELINE_CACHE_DIR.
+        let picked = first_non_blank_os(Some(OsStr::new("   ")), Some(OsStr::new(r"D:\pipes")));
+        assert_eq!(
+            pipelines_override(picked, None),
+            Some((PathBuf::from(r"D:\pipes"), PipelinesFrom::Env))
+        );
+        // Blank primary and alias both fall through to None.
+        assert_eq!(first_non_blank_os(Some(OsStr::new(" \t")), Some(OsStr::new(""))), None);
+        // Correctly-set primary still wins over alias.
+        assert_eq!(
+            first_non_blank_os(Some(OsStr::new(r"D:\primary")), Some(OsStr::new(r"D:\alias"))),
+            Some(OsStr::new(r"D:\primary"))
+        );
+
+        // Blank XIAOHU_PRELOAD_USED falls through to VICTORY_PRELOAD_USED; explicit XIAOHU_ wins.
+        assert!(preload_used_from_env(Some("  "), Some("1")));
+        assert!(preload_used_from_env(Some(""), Some(" 1 ")));
+        assert!(!preload_used_from_env(Some("0"), Some("1")));
+        assert!(preload_used_from_env(Some(" 1 "), Some("0")));
+        assert!(!preload_used_from_env(None, None));
+        assert!(!preload_used_from_env(Some("  "), Some("  ")));
     }
 }

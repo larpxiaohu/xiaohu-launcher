@@ -101,6 +101,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+#[path = "texevents_versions.rs"]
+mod versions;
+
+pub(crate) use versions::summary_line as refill_dedup_summary_line;
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead. Scaled down to 128 MiB on
@@ -450,12 +455,18 @@ const MIP_HANDLE: usize = 3;
 /// by the first that needs it ([`Hosted::texture`]): the texture thread,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
-/// makes a slot showing it. Nothing of the title's call needs it: the call
+/// makes a slot showing it. With `XIAOHU_MIP_HANDLES_AHEAD`, a mip
+/// handle's texture is made ahead too, once a copy into it is queued
+/// ([`Hosted::make_ahead`]). Nothing of the title's call needs it: the call
 /// writes a record, and the levels' footprints follow from the
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    /// Monotonic unique identity for `XIAOHU_TEX_REFILL_DEDUP` snapshots.
+    id: u64,
+    /// Monotonic upload sequence assigned in queue order (`Late::new`).
+    upload_seq: AtomicU64,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -463,6 +474,11 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
+    /// which [`Hosted::texture_making`] takes from here when
+    /// `XIAOHU_MIP_HANDLES_AHEAD` is on; `None` inside: the host had no
+    /// memory for it then, or the texture was needed first.
+    ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -505,6 +521,7 @@ unsafe impl Sync for Hosted {}
 
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
+static NEXT_HOSTED_ID: AtomicU64 = AtomicU64::new(1);
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The same by what a texture takes of its heap: up to each of
 /// [`SIZES`], then more; the count and the bytes.
@@ -523,9 +540,28 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(feature = "diagnostics")]
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+#[cfg(not(feature = "diagnostics"))]
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
+/// to the maker that needs the texture). Written by the one thread that
+/// makes ahead.
+static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Host textures made ahead by the mip-handles worker (`Maker::Ahead`)
+/// since the start.
+pub(crate) fn made_ahead_count() -> u64 {
+    MADE_BY[Maker::Ahead as usize].load(Relaxed)
+}
+
+/// Makes ahead (`Hosted::make_ahead`) the host had no memory for since the
+/// start (left to the drain to retry after frame trim).
+pub(crate) fn ahead_failed() -> u64 {
+    AHEAD_FAILED.load(Relaxed)
+}
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -537,6 +573,38 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The mip handles' copies ahead of a submission (`Host::mips_send`).
+    #[cfg(feature = "diagnostics")]
+    Handles = 3,
+    /// The mip handles' thread that makes the textures of queued copies
+    /// before the drain that sends them (`crate::mips`,
+    /// `XIAOHU_MIP_HANDLES_AHEAD`).
+    Ahead,
+}
+
+/// One try at making a value ahead of the first that needs it: `make` runs
+/// unless a try was made before, or a maker that needs the value has asked
+/// already ([`ahead_or_now`]). What the cell holds then, and whether
+/// `make` ran.
+fn try_ahead<T>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (&Option<T>, bool) {
+    let mut ran = false;
+    let held = ahead.get_or_init(|| {
+        ran = true;
+        make()
+    });
+    (held, ran)
+}
+
+/// The value for a maker that needs it now: the one a try ahead left in
+/// `ahead`, else `make`'s. A try in the air is waited for, and none starts
+/// after this, so one value is never made twice; a try that gave nothing
+/// is no verdict, `make` runs all the same. With the value, whether it
+/// came from ahead.
+fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    match ahead.get_or_init(|| None) {
+        Some(value) => (Some(value.clone()), true),
+        None => (make(), false),
+    }
 }
 
 /// Initializes `cell` at most once (caching `None` failures permanently) and
@@ -558,9 +626,12 @@ impl Hosted {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
+            id: NEXT_HOSTED_ID.fetch_add(1, Relaxed),
+            upload_seq: AtomicU64::new(0),
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -630,44 +701,120 @@ impl Hosted {
         self.texture_making(by).0
     }
 
-    /// Like [`Self::texture`], also returning whether this call won the
-    /// one-time `OnceLock` initialization and created the host texture.
+    /// Like [`Self::texture`], also returning whether this call created the
+    /// host texture itself (false when already made, when a concurrent
+    /// [`Self::make_ahead`] supplied it, or on failure).
     pub(crate) fn texture_making(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
-        let (slot, created) = make_once(&self.made, || {
-            let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
-            let host = crate::host::host()?;
-            let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+        self.texture_making_impl::<true>(by)
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn texture_making_uncounted(&self) -> (Option<&ID3D12Resource>, bool) {
+        self.texture_making_impl::<false>(Maker::Drain)
+    }
+
+    fn texture_making_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
+        if !crate::perf_flags::mip_handles_ahead() {
+            let (slot, created) = make_once(&self.made, || {
+                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+                let host = crate::host::host()?;
+                let Some((texture, bytes)) = self.make_texture(host) else {
+                    NOT_MADE.fetch_add(1, Relaxed);
+                    return None;
+                };
+                self.count_made(bytes, COUNT_MAKER.then_some(by));
+                Some((texture, bytes))
+            });
+            return (slot.map(|(texture, _)| texture), created);
+        }
+        let mut ran_init = false;
+        let mut from_ahead = false;
+        let slot = self.made.get_or_init(|| {
+            ran_init = true;
+            let (made, ahead) = ahead_or_now(&self.ahead, || {
+                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+                self.make_texture(crate::host::host()?)
+            });
+            from_ahead = ahead;
+            let Some((texture, bytes)) = made else {
                 NOT_MADE.fetch_add(1, Relaxed);
                 return None;
             };
-            // SAFETY: plain queries on a live resource and device.
-            let (made, bytes) = unsafe {
-                let made = texture.GetDesc();
-                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            // Counted before the cell has it, so a reader that finds it
+            // finds it counted.
+            let maker = if ahead {
+                Some(Maker::Ahead)
+            } else if COUNT_MAKER {
+                Some(by)
+            } else {
+                None
             };
-            // What the footprints go by ([`footprints`]).
-            let d = &self.desc;
-            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                tracing::error!(
-                    ?made,
-                    described = ?d,
-                    "texture events: a host texture was made with another description than the one its levels' \
-                     footprints were worked out from (said once; counted)"
-                );
-            }
-            ALIVE[0].fetch_add(1, Relaxed);
-            ALIVE[1].fetch_add(bytes, Relaxed);
-            let sized = &ALIVE_BY[size_class(bytes)];
-            sized[0].fetch_add(1, Relaxed);
-            sized[1].fetch_add(bytes, Relaxed);
-            MADE[self.kind].fetch_add(1, Relaxed);
-            MADE_BY[by as usize].fetch_add(1, Relaxed);
+            self.count_made(bytes, maker);
             Some((texture, bytes))
         });
-        (slot.map(|(texture, _)| texture), created)
+        (slot.as_ref().map(|(texture, _)| texture), ran_init && !from_ahead && slot.is_some())
+    }
+
+    /// Makes its texture ahead of the first that needs it, on the mip
+    /// handles' thread (`crate::mips`, `XIAOHU_MIP_HANDLES_AHEAD`), which
+    /// holds no lock of theirs. One that needs it meanwhile waits for this
+    /// make instead of placing a second texture ([`ahead_or_now`]); a make
+    /// the host has no memory for is left to that one, which asks again
+    /// after the frame's trim has freed card memory.
+    pub(crate) fn make_ahead(&self) {
+        if self.settled() {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        let (made, ran) = try_ahead(&self.ahead, || {
+            let _zone = xiaohu_tracy::zone!("texture events: a host texture made ahead");
+            self.make_texture(host)
+        });
+        if made.is_some() {
+            // Published at once, so it is counted and retired as any other.
+            self.texture(Maker::Ahead);
+        } else if ran {
+            AHEAD_FAILED.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Places its host texture and gives its bytes on the card, counting
+    /// nothing but a texture made with another description than its own.
+    /// `None`: the host had no memory for it.
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    /// Counts a texture of `bytes` made by `by` as alive and made.
+    fn count_made(&self, bytes: u64, by: Option<Maker>) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        if let Some(by) = by {
+            MADE_BY[by as usize].fetch_add(1, Relaxed);
+        }
     }
 
     /// The texture if it was made.
@@ -678,6 +825,12 @@ impl Hosted {
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// Whether a maker settled it: its texture was made, or the host had
+    /// no memory for it.
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// The host had no memory for it (it never will).
@@ -696,7 +849,14 @@ impl Hosted {
         if self.entries.fetch_sub(1, Relaxed) <= 1 {
             self.entries.store(0, Relaxed);
             self.left.store(true, Relaxed);
+            if crate::perf_flags::tex_refill_dedup() {
+                versions::remove(self.id);
+            }
         }
+    }
+
+    fn next_upload_seq(&self) -> u64 {
+        self.upload_seq.fetch_add(1, Relaxed).saturating_add(1)
     }
 
     /// Whether it has had a drain (it is in the shader-read state).
@@ -880,6 +1040,9 @@ pub(crate) fn view_age_line() {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        if crate::perf_flags::tex_refill_dedup() {
+            versions::remove(self.id);
+        }
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
@@ -1153,6 +1316,8 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    /// Strictly increasing upload sequence number on `hosted` in queue order.
+    seq: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -1168,9 +1333,13 @@ enum Bytes {
     Waiting,
     /// One thread is reading them.
     Reading,
-    /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// In upload memory (the buffer, offset in it, and leading subresource
+    /// part count to copy; none: they could not be detiled, no copy), with
+    /// the bytes counted against [`BOUND`].
+    Read(Option<(ID3D12Resource, u64, usize)>, u64),
+    /// Exact byte-identical refill skipped by `XIAOHU_TEX_REFILL_DEDUP`: no
+    /// upload memory and no GPU copy.
+    Skipped,
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1178,7 +1347,15 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        let seq = hosted.next_upload_seq();
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            seq,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1243,6 +1420,230 @@ fn read_late(late: &Late, by_drain: bool) {
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let bound = upload_bound();
+    let reader = if by_drain { Reader::Drain } else { Reader::Thread };
+    let dedup_eligible = crate::perf_flags::tex_refill_dedup()
+        && late.hosted.kind != MIP_HANDLE
+        && late.shape.runs.as_slice() == [(0, late.shape.size as u64)]
+        && versions::is_size_eligible(late.shape.size);
+    if dedup_eligible {
+        let Some(f) = footprints else {
+            settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+            if by_drain {
+                versions::remove(late.hosted.id);
+            }
+            return;
+        };
+        enum DedupRead {
+            Done,
+            Skipped,
+            Uploaded(u64),
+        }
+        let mut hash = None;
+        let (outcome, _missing) = with_runs_checked(
+            late.address,
+            late.shape.size,
+            &late.shape.runs,
+            reader,
+            |tiled, all_readable| {
+                if check_on() {
+                    hash = Some(hash_runs(tiled, &late.shape.runs));
+                }
+                let sig = versions::ShapeSig {
+                    base: late.shape.base,
+                    held: late.shape.held,
+                    size: late.shape.size,
+                };
+                let single_slice_multi_mip = f.parts.len() > 1
+                    && late.shape.layout.slices == 1
+                    && !late.shape.layout.thick
+                    && late.shape.layout.desc.dimension != xiaohu_formats::texture::Dimension::Tex3d
+                    && late.shape.layout.desc.samples == 1;
+                let (part_mip_ends, part_upload_ends) = if single_slice_multi_mip && late.seq > 1 {
+                    let mip_ends: Vec<u64> = f
+                        .parts
+                        .iter()
+                        .map(|p| late.shape.layout.bytes_from(p.mip))
+                        .collect();
+                    let upload_ends: Vec<u64> = f
+                        .parts
+                        .iter()
+                        .map(|p| {
+                            let fp = p.footprint.Footprint;
+                            p.footprint.Offset
+                                + u64::from(fp.RowPitch)
+                                    * u64::from(p.rows)
+                                    * u64::from(fp.Depth)
+                        })
+                        .collect();
+                    (mip_ends, upload_ends)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let decision = versions::plan(
+                    late.hosted.id,
+                    late.seq,
+                    sig,
+                    tiled,
+                    all_readable,
+                    single_slice_multi_mip,
+                    &part_mip_ends,
+                    &part_upload_ends,
+                    f.total,
+                );
+                match decision {
+                    versions::RefillDecision::SkipAll => {
+                        if settle(Bytes::Skipped) {
+                            versions::commit_skip(late.hosted.id, late.seq, f.total, f.parts.len());
+                            DedupRead::Skipped
+                        } else {
+                            add(READ_RELEASED, 1);
+                            DedupRead::Done
+                        }
+                    }
+                    versions::RefillDecision::PartialPrefix {
+                        dirty_parts,
+                        dirty_upload_bytes,
+                        first_diff,
+                    } => {
+                        let memory = upload_then(
+                            dirty_upload_bytes,
+                            |q| by_drain || q.bytes == 0 || q.bytes + dirty_upload_bytes <= bound,
+                            |q, cut| {
+                                if !by_drain {
+                                    q.bytes += dirty_upload_bytes;
+                                }
+                                cut
+                            },
+                        );
+                        let Some((buffer, offset, at)) = memory else {
+                            settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+                            if by_drain {
+                                versions::remove(late.hosted.id);
+                            }
+                            return DedupRead::Done;
+                        };
+                        let detiled = crate::texture::detile_into(
+                            &late.shape.layout,
+                            tiled,
+                            at,
+                            &f.parts[..dirty_parts],
+                        );
+                        let counted = if by_drain { 0 } else { dirty_upload_bytes };
+                        if !settle(Bytes::Read(
+                            detiled.then_some((buffer, offset, dirty_parts)),
+                            counted,
+                        )) {
+                            add(READ_RELEASED, 1);
+                            return DedupRead::Done;
+                        }
+                        if !detiled {
+                            versions::remove(late.hosted.id);
+                            add(NOT_DETILED, 1);
+                            return DedupRead::Done;
+                        }
+                        versions::commit_partial(
+                            late.hosted.id,
+                            late.seq,
+                            sig,
+                            tiled,
+                            first_diff,
+                            f.total.saturating_sub(dirty_upload_bytes),
+                            f.parts.len().saturating_sub(dirty_parts),
+                        );
+                        DedupRead::Uploaded(dirty_upload_bytes)
+                    }
+                    versions::RefillDecision::FullUpload { record_snapshot, .. } => {
+                        let memory = upload_then(
+                            f.total,
+                            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
+                            |q, cut| {
+                                if !by_drain {
+                                    q.bytes += f.total;
+                                }
+                                cut
+                            },
+                        );
+                        let Some((buffer, offset, at)) = memory else {
+                            settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+                            if by_drain {
+                                versions::remove(late.hosted.id);
+                            }
+                            return DedupRead::Done;
+                        };
+                        let detiled =
+                            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts);
+                        let counted = if by_drain { 0 } else { f.total };
+                        if !settle(Bytes::Read(
+                            detiled.then_some((buffer, offset, f.parts.len())),
+                            counted,
+                        )) {
+                            add(READ_RELEASED, 1);
+                            return DedupRead::Done;
+                        }
+                        if !detiled {
+                            versions::remove(late.hosted.id);
+                            add(NOT_DETILED, 1);
+                            return DedupRead::Done;
+                        }
+                        if record_snapshot {
+                            versions::commit_full(late.hosted.id, late.seq, sig, tiled);
+                        }
+                        DedupRead::Uploaded(f.total)
+                    }
+                }
+            },
+        );
+        let upload_bytes = match outcome {
+            DedupRead::Done => return,
+            DedupRead::Skipped => {
+                if hash.is_some() {
+                    with_registry(|r| {
+                        if let Some(e) = r.entries.get_mut(&late.address)
+                            && Arc::ptr_eq(&e.hosted, &late.hosted)
+                        {
+                            e.hash = hash;
+                        }
+                    });
+                }
+                return;
+            }
+            DedupRead::Uploaded(bytes) => bytes,
+        };
+        #[cfg(feature = "diagnostics")]
+        add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
+        add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, upload_bytes);
+        if by_drain {
+            add(DEFERRED, 1);
+        }
+        let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+        if filled_on() {
+            filled_read(late, before);
+        }
+        if hash.is_some() || _missing > 0 {
+            with_registry(|r| {
+                if let Some(e) = r.entries.get_mut(&late.address)
+                    && Arc::ptr_eq(&e.hosted, &late.hosted)
+                {
+                    if hash.is_some() {
+                        e.hash = hash;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let serial = e.serial;
+                        not_there(
+                            r,
+                            (late.address, serial),
+                            &late.shape,
+                            _missing,
+                            by_drain,
+                            crate::frame::current(),
+                        );
+                    }
+                }
+            });
+        }
+        return;
+    }
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
@@ -1261,7 +1662,6 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     };
     let mut hash = None;
-    let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
@@ -1269,7 +1669,7 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset, f.parts.len())), counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1715,6 +2115,16 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
     with_runs_opt(address, size, runs, reader, false, f)
 }
 
+fn with_runs_checked<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    f: impl FnOnce(&[u8], bool) -> R,
+) -> (R, u64) {
+    with_runs_opt_checked(address, size, runs, reader, false, f)
+}
+
 fn with_runs_opt<R>(
     address: u64,
     size: usize,
@@ -1722,6 +2132,17 @@ fn with_runs_opt<R>(
     reader: Reader,
     try_copy_known: bool,
     f: impl FnOnce(&[u8]) -> R,
+) -> (R, u64) {
+    with_runs_opt_checked(address, size, runs, reader, try_copy_known, |bytes, _| f(bytes))
+}
+
+fn with_runs_opt_checked<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    try_copy_known: bool,
+    f: impl FnOnce(&[u8], bool) -> R,
 ) -> (R, u64) {
     const READ_CAP_KEEP: usize = 16 << 20;
     READ.with(|read| {
@@ -1731,6 +2152,7 @@ fn with_runs_opt<R>(
         }
         let bytes = &mut read[..size];
         let mut missing = 0;
+        let mut all_readable = true;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
@@ -1741,6 +2163,7 @@ fn with_runs_opt<R>(
                 crate::host::read_title(from as *const u8, piece)
             };
             if !ok {
+                all_readable = false;
                 add(UNREADABLE + reader as usize, 1);
                 if cfg!(feature = "diagnostics") || filled_on() {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
@@ -1751,7 +2174,7 @@ fn with_runs_opt<R>(
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        let out = f(bytes);
+        let out = f(bytes, all_readable && missing == 0);
         if read.capacity() > READ_CAP_KEEP {
             read.truncate(READ_CAP_KEEP);
             read.shrink_to(READ_CAP_KEEP);
@@ -3846,7 +4269,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
                     Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
+                    Bytes::Waiting | Bytes::Reading | Bytes::Skipped => {}
                 }
                 drop(state);
                 p.late.settled.notify_all();
@@ -4954,9 +5377,10 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
-    /// The upload memory and the offset of its bytes, with the shape that
-    /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    /// The upload memory, offset of its bytes, the shape that lays them out,
+    /// and the leading subresource part count to copy (`<= parts.len()`);
+    /// none: no copy.
+    from: Option<(ID3D12Resource, u64, Arc<Shape>, usize)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -4965,17 +5389,18 @@ impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+        self.from.as_ref().map(|(buffer, _, _, _)| buffer.clone())
     }
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
-        let (buffer, offset, shape) = self.from.as_ref()?;
+        let (buffer, offset, shape, part_count) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
             .iter()
+            .take(*part_count)
             .zip(&f.subresources)
             .map(|(p, &sub)| {
                 let mut footprint = p.footprint;
@@ -5069,19 +5494,118 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Skipped => continue,
+            Bytes::Read(Some((buffer, offset, part_count)), _) => {
+                add(COPIES, part_count as u64);
+                Some((buffer, offset, late.shape.clone(), part_count))
+            }
             _ => None,
         };
-        if let Some((_, _, shape)) = &from
-            && let Some(Some(f)) = shape.footprints.get()
-        {
-            add(COPIES, f.parts.len() as u64);
-        }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    {
+        let drain_ns = elapsed_ns(began);
+        add(DRAIN_US, drain_ns / 1_000);
+        record_drain_ns(drain_ns);
+    }
+    if uploads.is_empty() && unbind.is_empty() && mirrors.is_empty() {
+        return None;
+    }
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
+/// whole microseconds would count a sub-microsecond drain as nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds `ns` nanoseconds of drain work ahead of a submission
+/// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_ns(ns: u64) {
+    DRAIN.drain_ns.fetch_add(ns, Relaxed);
+}
+
+/// Counts one submission that had drain work ahead of its lists
+/// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_submission() {
+    DRAIN.drains.fetch_add(1, Relaxed);
+}
+
+/// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
+/// ahead of submissions since the start: the thread that submits waits for
+/// all of it. A reader keeps the totals it last printed and prints
+/// [`DrainStats::since`] them. Drain totals are collected only in diagnostics
+/// builds; non-diagnostics builds compile these counters and reports out.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainStats {
+    /// Submissions that had drain work ahead of them (diagnostics builds).
+    pub(crate) drains: u64,
+    /// Nanoseconds in `mips_send`, [`take`] (with the uploads it read and
+    /// detiled itself) and `texture_drain` (diagnostics builds).
+    pub(crate) drain_ns: u64,
+    /// Host textures a texture-event drain ([`take`], `texture_drain`) was
+    /// the first to need, and so made ([`Maker::Drain`]).
+    pub(crate) made: u64,
+    /// Host textures the mip handles' copies were the first to need
+    /// ([`Maker::Handles`]): those not made ahead.
+    pub(crate) made_handles: u64,
+    /// Host textures the mip handles' thread made ahead of the drain that
+    /// sends their copies ([`Maker::Ahead`]).
+    pub(crate) made_ahead: u64,
+    /// Textures left to the drain because the thread's queue had no place
+    /// for them (`crate::mips::ahead_no_place`), and because the host had
+    /// no memory for the make ahead.
+    pub(crate) ahead_no_place: u64,
+    pub(crate) ahead_no_memory: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl DrainStats {
+    /// What was done after `earlier`, a snapshot of the same totals: a
+    /// total read lower than the snapshot (none goes down) counts as 0.
+    pub(crate) fn since(self, earlier: DrainStats) -> DrainStats {
+        DrainStats {
+            drains: self.drains.saturating_sub(earlier.drains),
+            drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
+            made: self.made.saturating_sub(earlier.made),
+            made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+            made_ahead: self.made_ahead.saturating_sub(earlier.made_ahead),
+            ahead_no_place: self.ahead_no_place.saturating_sub(earlier.ahead_no_place),
+            ahead_no_memory: self.ahead_no_memory.saturating_sub(earlier.ahead_no_memory),
+        }
+    }
+}
+
+/// [`DrainStats`]' counts, on a cache line of their own: written by the
+/// thread that submits, once a drain, in diagnostics builds.
+#[repr(align(64))]
+#[cfg(feature = "diagnostics")]
+struct DrainCounts {
+    drains: AtomicU64,
+    drain_ns: AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+static DRAIN: DrainCounts = DrainCounts { drains: AtomicU64::new(0), drain_ns: AtomicU64::new(0) };
+
+/// The drains' totals since the start ([`DrainStats`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn drain_totals() -> DrainStats {
+    DrainStats {
+        drains: DRAIN.drains.load(Relaxed),
+        drain_ns: DRAIN.drain_ns.load(Relaxed),
+        made: MADE_BY[Maker::Drain as usize].load(Relaxed),
+        made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+        made_ahead: made_ahead_count(),
+        ahead_no_place: crate::mips::ahead_no_place(),
+        ahead_no_memory: ahead_failed(),
+    }
 }
 
 /// The host state of the registry's textures after a drain.
@@ -5693,8 +6217,7 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
-    let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
+    let kinds = |a: &[AtomicU64]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
         .map(|by| format!("{} ({:.0} MB)", by[0].load(Relaxed), by[1].load(Relaxed) as f64 / 1e6))
@@ -5708,8 +6231,9 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
+         first, the texture thread/a drain/a bind or copy making a slot/a mip handle's copies/the mip handles' thread \
+         ahead {}, the host had no memory for {}, made with another description than their footprints' {} \
+         (expected 0), makes ahead the host had no memory for (left to the one that needs the texture) {}",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -5721,9 +6245,10 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
+        AHEAD_FAILED.load(Relaxed),
     );
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
@@ -6310,6 +6835,55 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "diagnostics")]
+mod drain_stats_tests {
+    use super::DrainStats;
+
+    #[test]
+    fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
+        let earlier = DrainStats {
+            drains: 10,
+            drain_ns: 4_000_000,
+            made: 2,
+            made_handles: 7,
+            made_ahead: 100,
+            ahead_no_place: 4,
+            ahead_no_memory: 1,
+        };
+        let later = DrainStats {
+            drains: 12,
+            drain_ns: 9_500_000,
+            made: 5,
+            made_handles: 8,
+            made_ahead: 160,
+            ahead_no_place: 9,
+            ahead_no_memory: 3,
+        };
+        // Each field is its own difference, worked out by hand.
+        assert_eq!(
+            later.since(earlier),
+            DrainStats {
+                drains: 2,
+                drain_ns: 5_500_000,
+                made: 3,
+                made_handles: 1,
+                made_ahead: 60,
+                ahead_no_place: 5,
+                ahead_no_memory: 2,
+            }
+        );
+        // Two readers with their own snapshots each see their own interval.
+        let first = DrainStats { drains: 11, ..earlier };
+        assert_eq!(later.since(first).drains, 1);
+        assert_eq!(later.since(earlier).drains, 2);
+        // Nothing since: all zero; a snapshot taken "after" (out of order)
+        // reads as nothing rather than wrapping to a huge count.
+        assert_eq!(later.since(later), DrainStats::default());
+        assert_eq!(earlier.since(later), DrainStats::default());
     }
 }
 
@@ -6998,5 +7572,71 @@ mod tests {
             dt_new.as_nanos() as f64 / iters as f64,
             dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
         );
+    }
+}
+
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+
+    use super::{ahead_or_now, try_ahead};
+
+    /// How long a test waits for another thread before it fails: far past
+    /// any scheduling delay, so a broken wait fails instead of hanging.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_need_during_a_try_ahead_takes_its_value_and_makes_none() {
+        let cell = OnceLock::<Option<u32>>::new();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (asking_tx, asking) = mpsc::channel();
+        let cell = &cell;
+        std::thread::scope(|s| {
+            let trying = s.spawn(move || {
+                let made = || {
+                    started_tx.send(()).expect("the test waits");
+                    release_rx.recv_timeout(BOUND).expect("the test releases the try");
+                    Some(7)
+                };
+                try_ahead(cell, made).1
+            });
+            started.recv_timeout(BOUND).expect("the try ahead starts");
+            let needing = s.spawn(move || {
+                asking_tx.send(()).expect("the test waits");
+                ahead_or_now(cell, || panic!("a second make while the first is in the air"))
+            });
+            asking.recv_timeout(BOUND).expect("the need asks");
+            release.send(()).expect("the try waits");
+            assert!(trying.join().expect("the try ends"), "the try ahead ran its make");
+            assert_eq!(needing.join().expect("the need made nothing itself"), (Some(7), true));
+        });
+    }
+
+    #[test]
+    fn a_try_ahead_that_gave_nothing_leaves_the_make_to_the_need() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || None), (&None, true));
+        // Not tried again ahead: the next make is the need's.
+        assert_eq!(try_ahead(&cell, || panic!("tried ahead twice")), (&None, false));
+        assert_eq!(ahead_or_now(&cell, || Some(3)), (Some(3), false));
+    }
+
+    #[test]
+    fn a_need_that_comes_first_makes_it_and_no_try_ahead_follows() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&cell, || Some(1)), (Some(1), false));
+        assert_eq!(try_ahead(&cell, || panic!("made ahead after the need")), (&None, false));
+        // The host had no memory at the need: that is the need's to say.
+        let none = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&none, || None), (None, false));
+    }
+
+    #[test]
+    fn a_value_made_ahead_is_the_one_a_later_need_gets() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || Some(9)), (&Some(9), true));
+        assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
     }
 }

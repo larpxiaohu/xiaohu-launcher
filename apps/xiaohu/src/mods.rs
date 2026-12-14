@@ -150,9 +150,9 @@ fn mfg_candidates() -> Vec<PathBuf> {
             bin_winmm = Some(bin_dir.join("winmm.dll"));
         }
     }
-    if let Some(home) = std::env::var_os("VICTORY_HOME")
+    if let Some(home) = std::env::var_os("XIAOHU_HOME")
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("XIAOHU_HOME").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
     {
         dirs.push(home.join("mfg-unlocker"));

@@ -152,8 +152,8 @@ struct IdleConfig {
 fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
     static CONFIG: OnceLock<IdleConfig> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let env = std::env::var("VICTORY_SPARSE_IDLE_MS")
-            .or_else(|_| std::env::var("XIAOHU_SPARSE_IDLE_MS"))
+        let env = std::env::var("XIAOHU_SPARSE_IDLE_MS")
+            .or_else(|_| std::env::var("VICTORY_SPARSE_IDLE_MS"))
             .ok();
         let env_override_us = env
             .as_deref()
@@ -192,14 +192,48 @@ fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
     })
 }
 
+/// Sparse idle timeout under `XIAOHU_VRAM_WATERMARKS` `trim_pressure` (250 ms).
+const WATERMARK_TRIM_IDLE_US: u64 = 250_000;
+/// Sparse idle timeout under `XIAOHU_VRAM_WATERMARKS` `low_reserve` (1 s).
+const WATERMARK_LOW_IDLE_US: u64 = 1_000_000;
+
+/// Pure decision applying lock-free VRAM watermarks to the sparse idle timeout:
+/// explicit `XIAOHU_SPARSE_IDLE_MS` always wins; otherwise `trim_pressure`
+/// tightens to `250 ms` and `low_reserve` tightens to `1 s`.
+#[inline]
+fn resolve_watermark_idle_us(
+    env_override_us: Option<u64>,
+    base_us: u64,
+    trim_pressure: bool,
+    low_reserve: bool,
+) -> u64 {
+    if let Some(us) = env_override_us {
+        return us;
+    }
+    if trim_pressure {
+        base_us.min(WATERMARK_TRIM_IDLE_US)
+    } else if low_reserve {
+        base_us.min(WATERMARK_LOW_IDLE_US)
+    } else {
+        base_us
+    }
+}
+
 /// How long a mapped chunk stands with no user before it is unmapped, in
 /// microseconds. Overridable via `VICTORY_SPARSE_IDLE_MS` /
 /// `XIAOHU_SPARSE_IDLE_MS`; adapts to live DXGI VRAM headroom on `<= 10 GiB`
-/// GPUs and under the 12 GB Series X profile.
+/// GPUs and under the 12 GB Series X profile, and tightens lock-free under
+/// `XIAOHU_VRAM_WATERMARKS`.
 fn idle_us(host: &crate::host::Host) -> u64 {
     let cfg = idle_config(host);
     if let Some(us) = cfg.env_override_us {
         return us;
+    }
+    let trim_pressure = crate::cardmem::trim_pressure();
+    let low_reserve = crate::cardmem::low_reserve();
+    if trim_pressure || low_reserve {
+        // Lock-free fast path under XIAOHU_VRAM_WATERMARKS: skip cardmem::figures() lock.
+        return resolve_watermark_idle_us(None, u64::MAX, trim_pressure, low_reserve);
     }
     let gib = cfg.vram_mb.map_or(0, |mb| (mb + 512) / 1024);
     let usage_and_budget = if gib <= 10 || cfg.card12 {
@@ -687,11 +721,14 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let wm_trim = crate::cardmem::trim_pressure();
+        let wm_low = crate::cardmem::low_reserve();
         let mut idle_unmapped = 0usize;
+        let mut idle_unmapped_bytes = 0u64;
         let defer_idle = should_defer_idle_unmaps(
             crate::perf_flags::async_paging(),
             !maps.is_empty(),
-            crate::cardmem::is_over_target_cached(),
+            crate::cardmem::is_over_target_cached() || wm_trim,
         );
         while !defer_idle && idle_unmapped < max_unmaps {
             let Some(&(at, id, c)) = idle.front() else {
@@ -715,6 +752,13 @@ pub(crate) fn send(host: &crate::host::Host) {
             crate::texevents::note_sparse_unmap();
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             idle_unmapped += 1;
+            idle_unmapped_bytes = idle_unmapped_bytes.saturating_add(e.chunk);
+        }
+        if (wm_trim || wm_low) && idle_unmapped_bytes > 0 {
+            crate::cardmem::note_watermark_saved(
+                crate::cardmem::WatermarkConsumer::Sparse,
+                idle_unmapped_bytes,
+            );
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -920,5 +964,16 @@ mod span_tests {
         assert!(!should_defer_idle_unmaps(true, false, false));
         assert!(!should_defer_idle_unmaps(true, true, true));
         assert!(should_defer_idle_unmaps(true, true, false));
+    }
+
+    #[test]
+    fn watermarks_tighten_sparse_idle_timeout_while_honoring_env_override() {
+        use super::{WATERMARK_LOW_IDLE_US, WATERMARK_TRIM_IDLE_US, resolve_watermark_idle_us};
+        assert_eq!(resolve_watermark_idle_us(None, 6_000_000, false, false), 6_000_000);
+        assert_eq!(resolve_watermark_idle_us(None, 6_000_000, false, true), WATERMARK_LOW_IDLE_US);
+        assert_eq!(resolve_watermark_idle_us(None, 6_000_000, true, true), WATERMARK_TRIM_IDLE_US);
+        assert_eq!(resolve_watermark_idle_us(None, 100_000, true, true), 100_000);
+        // Explicit env override always wins even under trim_pressure.
+        assert_eq!(resolve_watermark_idle_us(Some(5_000_000), 6_000_000, true, true), 5_000_000);
     }
 }

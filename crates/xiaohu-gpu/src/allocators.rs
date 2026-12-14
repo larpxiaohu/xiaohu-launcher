@@ -42,6 +42,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
 /// `XIAOHU_LIST_CUT`, one allocator per list keeps every allocator within its
 /// first piece and `FREE` keeps all allocators alive for reuse.
+fn per_list_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => intel && !xe_hpg,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_shares_allocators_battlemage_does_not_and_the_switch_wins() {
+    assert!(!per_list_for(None, true, true), "Alchemist: shared");
+    assert!(per_list_for(None, true, false), "other Intel (Battlemage): one a list");
+    assert!(!per_list_for(None, false, false), "not Intel: shared");
+    assert!(per_list_for(Some("1"), true, true));
+    assert!(!per_list_for(Some(" 0 "), true, false));
+}
+
 fn per_list() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -49,11 +67,11 @@ fn per_list() -> bool {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| std::env::var("VICTORY_ALLOCATOR_PER_LIST").ok());
-        let on = match raw.as_deref().map(str::trim) {
-            Some("0" | "off" | "false") => false,
-            Some("1" | "on" | "true") => true,
-            _ => crate::host::is_intel(),
-        };
+        let on = per_list_for(
+            raw.as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if on {
             tracing::info!(
                 "command allocators: one allocator per host list (XIAOHU_ALLOCATOR_PER_LIST=0: share per thread/frame)"
@@ -515,6 +533,93 @@ mod tests {
         assert!(!parse_affine(None, Some(OsStr::new("0"))));
         assert!(parse_affine(Some(OsStr::new("1")), Some(OsStr::new("0"))));
     }
+
+    #[test]
+    fn spare_pool_take_refill_fallback_and_cap() {
+        use super::{COMPUTE, COPY, DIRECT, SparePool, spare_target_for_kind};
+
+        // Target calculation: direct_target=4 -> DIRECT=4, COPY=2, COMPUTE=2; capped at 8/4/4.
+        assert_eq!(spare_target_for_kind(0, DIRECT), 0);
+        assert_eq!(spare_target_for_kind(4, DIRECT), 4);
+        assert_eq!(spare_target_for_kind(4, COPY), 2);
+        assert_eq!(spare_target_for_kind(4, COMPUTE), 2);
+        assert_eq!(spare_target_for_kind(99, DIRECT), 8);
+        assert_eq!(spare_target_for_kind(99, COPY), 4);
+
+        let mut pool = SparePool::<u32>::new();
+
+        // Fallback when empty: take returns None and requests one background refill.
+        assert_eq!(pool.take(DIRECT, 4, 1_000), (None, true));
+        // Second miss while refill is already in flight does not double-enqueue.
+        assert_eq!(pool.take(DIRECT, 4, 1_001), (None, false));
+        assert_eq!(pool.deficit(DIRECT, 4), 4);
+
+        // Background refill installs up to cap (4); 5th item is rejected cleanly.
+        for id in 1..=4 {
+            assert_eq!(pool.install(DIRECT, 4, id), Ok(()));
+        }
+        assert_eq!(pool.install(DIRECT, 4, 5), Err(5));
+        pool.clear_in_flight(DIRECT);
+        assert_eq!(pool.ready_counts(), [4, 0, 0]);
+        assert!(!pool.request_refill(DIRECT, 4), "already full");
+
+        // Take hits LIFO and triggers refill once below target; subsequent takes do not double-enqueue.
+        assert_eq!(pool.take(DIRECT, 4, 2_000), (Some(4), true));
+        assert_eq!(pool.take(DIRECT, 4, 2_001), (Some(3), false));
+        assert_eq!(pool.ready_counts(), [2, 0, 0]);
+        assert_eq!(pool.deficit(DIRECT, 4), 2);
+
+        // Refill completes the deficit and stops at target.
+        assert_eq!(pool.install(DIRECT, 4, 10), Ok(()));
+        assert_eq!(pool.install(DIRECT, 4, 11), Ok(()));
+        assert_eq!(pool.install(DIRECT, 4, 12), Err(12));
+        pool.clear_in_flight(DIRECT);
+        assert_eq!(pool.ready_counts(), [4, 0, 0]);
+    }
+
+    #[test]
+    fn spare_pool_trims_on_idle_and_pressure() {
+        use super::{COMPUTE, COPY, DIRECT, SPARE_IDLE_MS, SparePool};
+
+        let mut pool = SparePool::<u32>::new();
+        for id in 1..=4 {
+            assert_eq!(pool.install(DIRECT, 4, id), Ok(()));
+        }
+        for id in 10..=11 {
+            assert_eq!(pool.install(COPY, 4, id), Ok(()));
+        }
+        assert_eq!(pool.install(COMPUTE, 4, 20), Ok(()));
+        // Touch DIRECT at t=10_000; COPY/COMPUTE untouched (last_take_ms = 0).
+        let _ = pool.take(DIRECT, 4, 10_000);
+        assert_eq!(pool.install(DIRECT, 4, 99), Ok(()));
+        pool.clear_in_flight(DIRECT);
+
+        // At t=65_000: DIRECT idle 55s (<60s -> kept), COPY/COMPUTE idle 65s (>=60s -> trimmed to 0).
+        let removed_idle_aux = pool.trim(65_000, false);
+        assert_eq!(removed_idle_aux.len(), 3);
+        assert_eq!(pool.ready_counts(), [4, 0, 0]);
+
+        // At t=10_000 + SPARE_IDLE_MS: DIRECT trims down to 1 warm spare.
+        let removed_idle_direct = pool.trim(10_000 + SPARE_IDLE_MS, false);
+        assert_eq!(removed_idle_direct.len(), 3);
+        assert_eq!(pool.ready_counts(), [1, 0, 0]);
+
+        // Under memory pressure: even the last warm spare is released immediately.
+        let removed_pressure = pool.trim(10_000 + SPARE_IDLE_MS + 100, true);
+        assert_eq!(removed_pressure.len(), 1);
+        assert_eq!(pool.ready_counts(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn spare_status_line_formats_counters() {
+        use super::format_spare_status_line;
+
+        let line = format_spare_status_line(4, 3, 1, 15, 2, 18, 4, [4, 2, 1]);
+        assert!(line.contains("XIAOHU_CMD_ALLOC_SPARE=4"));
+        assert!(line.contains("+3 hits (+1 fallbacks)"));
+        assert!(line.contains("total 15 hits, 2 fallbacks, 18 refilled, 4 trimmed"));
+        assert!(line.contains("ready [direct=4, copy=2, compute=1]"));
+    }
 }
 
 impl Taken {
@@ -690,15 +795,23 @@ fn take(
                 reset_one(&p);
                 p
             } else {
-                let _z = xiaohu_tracy::zone!("alloc: CreateCommandAllocator");
-                let _hitch = crate::hitch::Kind::CmdAlloc.enter();
                 let Some(host) = crate::host::host() else {
                     return Err(windows::core::Error::empty());
                 };
-                crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-                // SAFETY: plain object creation.
-                let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-                drop(_hitch);
+                let spare_target = crate::perf_flags::cmd_alloc_spare();
+                let allocator = if spare_target > 0
+                    && let Some(ready) = take_spare(kind, &host.device, spare_target)
+                {
+                    ready
+                } else {
+                    let _z = xiaohu_tracy::zone!("alloc: CreateCommandAllocator");
+                    let _hitch = crate::hitch::Kind::CmdAlloc.enter();
+                    crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+                    // SAFETY: plain object creation.
+                    let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+                    drop(_hitch);
+                    allocator
+                };
                 COUNTS[ALIVE].fetch_add(1, Relaxed);
                 let target = if let Some(h) = home {
                     PoolTarget::Home(Arc::downgrade(h))
@@ -801,6 +914,313 @@ pub(crate) fn log(frames: f64) {
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
+    );
+}
+
+// ============================================================================
+// Background command-allocator spare pool (`XIAOHU_CMD_ALLOC_SPARE`)
+// ============================================================================
+
+/// How long a kind may go without taking a spare before idle trimming reduces
+/// its held spares (60 seconds).
+const SPARE_IDLE_MS: u64 = 60_000;
+/// Approximate initial backing memory of one fresh never-recorded-into D3D12
+/// command allocator (~64 KiB, 0 VRAM), used for RAM headroom checks.
+const SPARE_APPROX_BYTES: u64 = 64 << 10;
+
+/// Per-kind spare target given the configured `DIRECT` target (`0` = off).
+#[inline]
+const fn spare_target_for_kind(direct_target: usize, kind: usize) -> usize {
+    if direct_target == 0 || kind >= 3 {
+        return 0;
+    }
+    let clamped = if direct_target > crate::perf_flags::CMD_ALLOC_SPARE_MAX {
+        crate::perf_flags::CMD_ALLOC_SPARE_MAX
+    } else {
+        direct_target
+    };
+    if kind == DIRECT {
+        clamped
+    } else {
+        let half = clamped / 2;
+        if half == 0 { 1 } else { half }
+    }
+}
+
+/// Bounded spare pool of fresh, never-recorded-into command allocators, generic
+/// over the allocator type `T` so unit tests verify take/refill/fallback/trim
+/// without a live D3D12 device.
+struct SparePool<T> {
+    ready: [Vec<T>; 3],
+    refill_in_flight: [bool; 3],
+    last_take_ms: [u64; 3],
+}
+
+impl<T> SparePool<T> {
+    const fn new() -> Self {
+        Self {
+            ready: [Vec::new(), Vec::new(), Vec::new()],
+            refill_in_flight: [false; 3],
+            last_take_ms: [0; 3],
+        }
+    }
+
+    /// Takes one ready spare of `kind` if available and returns
+    /// `(taken, should_enqueue_refill)`.
+    fn take(&mut self, kind: usize, direct_target: usize, now_ms: u64) -> (Option<T>, bool) {
+        let target = spare_target_for_kind(direct_target, kind);
+        if target == 0 {
+            return (None, false);
+        }
+        let taken = self.ready[kind].pop();
+        self.last_take_ms[kind] = now_ms;
+        let enqueue = if self.ready[kind].len() < target && !self.refill_in_flight[kind] {
+            self.refill_in_flight[kind] = true;
+            true
+        } else {
+            false
+        };
+        (taken, enqueue)
+    }
+
+    /// Requests a background refill for `kind` if currently below `target` and
+    /// no refill is already in flight.
+    fn request_refill(&mut self, kind: usize, direct_target: usize) -> bool {
+        let target = spare_target_for_kind(direct_target, kind);
+        if target == 0 || self.ready[kind].len() >= target || self.refill_in_flight[kind] {
+            return false;
+        }
+        self.refill_in_flight[kind] = true;
+        true
+    }
+
+    /// Clears `refill_in_flight` if enqueueing failed or a refill finished.
+    fn clear_in_flight(&mut self, kind: usize) {
+        if kind < 3 {
+            self.refill_in_flight[kind] = false;
+        }
+    }
+
+    /// How many spares of `kind` are still needed to reach `target`.
+    fn deficit(&self, kind: usize, direct_target: usize) -> usize {
+        let target = spare_target_for_kind(direct_target, kind);
+        target.saturating_sub(self.ready[kind].len())
+    }
+
+    /// Installs one freshly created spare of `kind`, capping strictly at
+    /// `target`. Returns `Err(item)` if the pool is already full so the caller
+    /// drops `item` outside the lock.
+    fn install(&mut self, kind: usize, direct_target: usize, item: T) -> Result<(), T> {
+        let target = spare_target_for_kind(direct_target, kind);
+        if target == 0 || self.ready[kind].len() >= target {
+            return Err(item);
+        }
+        self.ready[kind].push(item);
+        Ok(())
+    }
+
+    /// Trims unused spares on pressure (drains everything) or after
+    /// `SPARE_IDLE_MS` without a take (`DIRECT` trimmed to at most 1; `COPY`
+    /// and `COMPUTE` trimmed to 0). Returns removed spares for the caller to
+    /// drop outside the lock.
+    fn trim(&mut self, now_ms: u64, under_pressure: bool) -> Vec<T> {
+        let mut removed = Vec::new();
+        for kind in 0..3 {
+            if self.ready[kind].is_empty() {
+                continue;
+            }
+            let keep = if under_pressure {
+                0
+            } else if now_ms.saturating_sub(self.last_take_ms[kind]) >= SPARE_IDLE_MS {
+                if kind == DIRECT { 1 } else { 0 }
+            } else {
+                continue;
+            };
+            while self.ready[kind].len() > keep {
+                if let Some(item) = self.ready[kind].pop() {
+                    removed.push(item);
+                }
+            }
+        }
+        removed
+    }
+
+    fn ready_counts(&self) -> [usize; 3] {
+        [self.ready[DIRECT].len(), self.ready[COPY].len(), self.ready[COMPUTE].len()]
+    }
+}
+
+// SAFETY: `ID3D12CommandAllocator` is free-threaded; each spare is owned
+// exclusively by `LiveSparePool` until popped exclusively by one thread.
+struct LiveSparePool(Mutex<SparePool<ID3D12CommandAllocator>>);
+unsafe impl Send for LiveSparePool {}
+unsafe impl Sync for LiveSparePool {}
+
+static SPARE_POOL: LiveSparePool = LiveSparePool(Mutex::new(SparePool::new()));
+static SPARE_PREWARMED: Once = Once::new();
+
+/// Counters for `XIAOHU_CMD_ALLOC_SPARE`:
+/// `[0]` hits, `[1]` fallbacks (missed spare, fell back to inline create),
+/// `[2]` refilled on bg workers, `[3]` trimmed (idle or pressure).
+static SPARE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const SC_HITS: usize = 0;
+const SC_FALLBACKS: usize = 1;
+const SC_REFILLED: usize = 2;
+const SC_TRIMMED: usize = 3;
+
+/// Takes a ready background-created command allocator of `kind` if available,
+/// and kicks the background allocation workers to refill when below target.
+fn take_spare(kind: usize, device: &ID3D12Device, direct_target: usize) -> Option<ID3D12CommandAllocator> {
+    let now = crate::host::now_ms();
+    let (taken, should_refill) = {
+        let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.take(kind, direct_target, now)
+    };
+    if should_refill && !crate::alloc_bg::enqueue_cmd_alloc_refill(device.clone(), kind) {
+        SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner()).clear_in_flight(kind);
+    }
+    if taken.is_some() {
+        SPARE_COUNTS[SC_HITS].fetch_add(1, Relaxed);
+    } else {
+        SPARE_COUNTS[SC_FALLBACKS].fetch_add(1, Relaxed);
+    }
+    taken
+}
+
+/// Idempotent one-time prewarm at device creation when `XIAOHU_CMD_ALLOC_SPARE`
+/// is enabled: queues background creation of bounded fresh allocators on
+/// `xiaohu-alloc-0/1`.
+pub(crate) fn prewarm_spares_once(device: &ID3D12Device) {
+    let direct_target = crate::perf_flags::cmd_alloc_spare();
+    if direct_target == 0 {
+        return;
+    }
+    SPARE_PREWARMED.call_once(|| {
+        for kind in [DIRECT, COPY, COMPUTE] {
+            let requested = {
+                let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+                pool.request_refill(kind, direct_target)
+            };
+            if requested && !crate::alloc_bg::enqueue_cmd_alloc_refill(device.clone(), kind) {
+                SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner()).clear_in_flight(kind);
+            }
+        }
+    });
+}
+
+/// Creates fresh command allocators of `kind` on a background allocation worker
+/// (`alloc_bg.rs`) up to the configured per-kind cap, outside `SPARE_POOL`'s
+/// lock. Never enters `hitch::Kind::CmdAlloc`.
+pub(crate) fn refill_spare_from_bg(device: &ID3D12Device, kind: usize) -> usize {
+    let direct_target = crate::perf_flags::cmd_alloc_spare();
+    if direct_target == 0 || kind >= 3 {
+        SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner()).clear_in_flight(kind);
+        return 0;
+    }
+    let mut created = 0usize;
+    loop {
+        let deficit = {
+            let pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+            pool.deficit(kind, direct_target)
+        };
+        if deficit == 0 {
+            break;
+        }
+        if !crate::alloc_bg::ram_headroom_allows(SPARE_APPROX_BYTES) {
+            break;
+        }
+        // SAFETY: free-threaded D3D12 device object creation on background worker.
+        let alloc = match unsafe { device.CreateCommandAllocator(KINDS[kind]) } {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::debug!(kind, error = %e, "allocators: background spare CreateCommandAllocator failed");
+                break;
+            }
+        };
+        let overflow = {
+            let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+            pool.install(kind, direct_target, alloc).err()
+        };
+        if let Some(extra) = overflow {
+            drop(extra);
+            break;
+        }
+        created += 1;
+        SPARE_COUNTS[SC_REFILLED].fetch_add(1, Relaxed);
+    }
+    SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner()).clear_in_flight(kind);
+    created
+}
+
+/// Trims idle or pressure-evicted command-allocator spares, offloading COM
+/// teardown to `xiaohu-drop`. Called from `Host::sweep` at 1 Hz when
+/// `XIAOHU_CMD_ALLOC_SPARE` is enabled.
+pub(crate) fn trim_spares(now_ms: u64, under_pressure: bool) -> usize {
+    if crate::perf_flags::cmd_alloc_spare() == 0 {
+        return 0;
+    }
+    let pressure = under_pressure || !crate::alloc_bg::ram_headroom_allows(SPARE_APPROX_BYTES);
+    let removed = {
+        let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.trim(now_ms, pressure)
+    };
+    let n = removed.len();
+    if n > 0 {
+        SPARE_COUNTS[SC_TRIMMED].fetch_add(n as u64, Relaxed);
+        crate::host::drop_later(removed);
+    }
+    n
+}
+
+fn format_spare_status_line(
+    direct_target: usize,
+    d_hits: u64,
+    d_fallbacks: u64,
+    total_hits: u64,
+    total_fallbacks: u64,
+    total_refilled: u64,
+    total_trimmed: u64,
+    ready: [usize; 3],
+) -> String {
+    format!(
+        "  cmd allocator spare (XIAOHU_CMD_ALLOC_SPARE={direct_target}): +{d_hits} hits (+{d_fallbacks} fallbacks) \
+         since last line; total {total_hits} hits, {total_fallbacks} fallbacks, {total_refilled} refilled, \
+         {total_trimmed} trimmed; ready [direct={}, copy={}, compute={}]",
+        ready[DIRECT], ready[COPY], ready[COMPUTE],
+    )
+}
+
+/// Emits one 5-second status line when `XIAOHU_CMD_ALLOC_SPARE` is active.
+pub(crate) fn spare_status_line() {
+    let direct_target = crate::perf_flags::cmd_alloc_spare();
+    if direct_target == 0 {
+        return;
+    }
+    static PREV: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+    let hits = SPARE_COUNTS[SC_HITS].load(Relaxed);
+    let fallbacks = SPARE_COUNTS[SC_FALLBACKS].load(Relaxed);
+    let refilled = SPARE_COUNTS[SC_REFILLED].load(Relaxed);
+    let trimmed = SPARE_COUNTS[SC_TRIMMED].load(Relaxed);
+    let ready = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner()).ready_counts();
+    let (d_hits, d_fallbacks) = {
+        let mut p = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let dh = hits.saturating_sub(p[0]);
+        let df = fallbacks.saturating_sub(p[1]);
+        *p = [hits, fallbacks];
+        (dh, df)
+    };
+    tracing::info!(
+        "{}",
+        format_spare_status_line(
+            direct_target,
+            d_hits,
+            d_fallbacks,
+            hits,
+            fallbacks,
+            refilled,
+            trimmed,
+            ready,
+        )
     );
 }
 

@@ -1474,6 +1474,8 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -3085,5 +3087,84 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    /// The bytes the queued copies `sent` carry up to the fed heap's
+    /// offsets `[from, to)`, read back from their upload memory; `None`
+    /// when no one copy covers the range.
+    fn uploaded(sent: &crate::heapfeed::TakenFeed, from: u64, to: u64) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+        let q = sent.queued.iter().find(|q| q.at <= from && q.at + q.len >= to)?;
+        let buffer = sent.source(q);
+        let begin = (q.offset + (from - q.at)) as usize;
+        let read = D3D12_RANGE { Begin: begin, End: begin + (to - from) as usize };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer the queued copy keeps alive, mapped for
+        // this read and unmapped before it returns, writing nothing.
+        unsafe {
+            buffer.Map(0, Some(&read as *const D3D12_RANGE), Some(&mut data)).expect("the upload memory mapped");
+            let bytes = std::slice::from_raw_parts((data as *const u8).add(begin), (to - from) as usize).to_vec();
+            let none = D3D12_RANGE { Begin: 0, End: 0 };
+            buffer.Unmap(0, Some(&none as *const D3D12_RANGE));
+            Some(bytes)
+        }
+    }
+
+    /// The runtime's writes into title memory (a file or storage read:
+    /// [`kernel_wrote`]) and a title copy carried out in memory
+    /// ([`writing`]) reach the fed graphics heap's card buffer, as
+    /// [`our_write`]'s do: what lies in the heap is queued to go up with the
+    /// bytes written, and a write outside it queues nothing.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn title_writes_of_ours_go_up_to_the_fed_heap() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "title_writes_of_ours_go_up_to_the_fed_heap",
+            &[],
+            title_writes_of_ours_go_up_to_the_fed_heap_body,
+        );
+    }
+
+    fn title_writes_of_ours_go_up_to_the_fed_heap_body() {
+        use crate::heapfeed;
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        // The global fed heap keeps its address for the rest of the process.
+        let heap = vec![0u8; 64 << 10].leak();
+        let decoy = vec![0u8; 4 << 10].leak();
+        let start = heap.as_ptr() as usize;
+        heapfeed::hooked();
+        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(heap)));
+        // The first fill is not what is tested.
+        drop(heapfeed::take_for_send(1).expect("the first fill queued"));
+
+        // Outside the heap: nothing goes up.
+        let at = decoy.as_ptr() as usize;
+        kernel_write_begins(at, decoy.len());
+        // SAFETY: the leaked decoy, written by this thread alone.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xEE, 4 << 10) };
+        kernel_wrote(at, 4 << 10);
+        assert!(heapfeed::take_for_send(2).is_none(), "a write outside the fed heap queued a copy");
+
+        // A runtime write into the heap (`kernel_wrote`).
+        kernel_write_begins(start + 0x100, 0x80);
+        // SAFETY: inside the leaked heap, written by this thread alone.
+        unsafe { std::ptr::write_bytes((start + 0x100) as *mut u8, 0xA5, 0x80) };
+        kernel_wrote(start + 0x100, 0x80);
+        let sent = heapfeed::take_for_send(3).expect("a runtime write into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x100, 0x180), Some(vec![0xA5; 0x80]), "the runtime's write went up as written");
+        drop(sent);
+
+        // A title copy carried out in memory (`writing`'s guard dropped).
+        {
+            let _w = writing(start + 0x400, 0x40);
+            // SAFETY: inside the leaked heap, written by this thread alone.
+            unsafe { std::ptr::write_bytes((start + 0x400) as *mut u8, 0x5C, 0x40) };
+        }
+        let sent = heapfeed::take_for_send(4).expect("a title copy into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x400, 0x440), Some(vec![0x5C; 0x40]), "the title copy went up as written");
     }
 }

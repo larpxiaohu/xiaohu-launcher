@@ -208,6 +208,12 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
     }
     let _hitch = xiaohu_hle::hitch_fence_wait();
+    let _wait_hitch = xiaohu_gpu::hitch_wait_scope(
+        xiaohu_gpu::WaitKind::FenceEvent,
+        xiaohu_gpu::WaitSignaller::Fence,
+        addr as usize,
+        0,
+    );
     let timeout_ms = FENCE_WAIT_TIMEOUT_MS.load(Ordering::Relaxed);
     if FENCE_WAKE_DIRECT.load(Ordering::Relaxed) {
         let _waiter = xiaohu_hle::register_fence_address_waiter(addr as usize);

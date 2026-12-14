@@ -464,6 +464,197 @@ impl IdlePool {
     }
 }
 
+struct SendHostList(Box<crate::host::HostList>);
+
+// SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
+// nobody until it is taken out again.
+unsafe impl Send for SendHostList {}
+
+#[repr(align(64))]
+struct SplitIdleBucket<T>(std::sync::Mutex<Vec<(T, u64)>>);
+
+/// Idle host lists split into two independent cache-line-aligned per-queue-type
+/// mutexes (`XIAOHU_THIN_POOL_SPLIT`) so direct and compute queues never
+/// contend on one shared lock, while enforcing the exact same global count and
+/// scratch-byte bounds (`IDLE_MOST`) via lock-free atomic reservation.
+struct SplitIdlePool<T> {
+    direct: SplitIdleBucket<T>,
+    compute: SplitIdleBucket<T>,
+    count: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl<T> SplitIdlePool<T> {
+    const fn new() -> Self {
+        Self {
+            direct: SplitIdleBucket(std::sync::Mutex::new(Vec::new())),
+            compute: SplitIdleBucket(std::sync::Mutex::new(Vec::new())),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn lock_bucket(&self, compute: bool) -> crate::lockzone::Held<'_, Vec<(T, u64)>> {
+        if compute {
+            crate::lockzone::lock_zone!(&self.compute.0, "wait: IDLE_COMPUTE", "hold: IDLE_COMPUTE")
+        } else {
+            crate::lockzone::lock_zone!(&self.direct.0, "wait: IDLE_DIRECT", "hold: IDLE_DIRECT")
+        }
+    }
+
+    #[inline]
+    fn try_reserve(&self, item_bytes: u64, keep_all: bool, max_count: usize, max_bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if keep_all {
+            self.count.fetch_add(1, Relaxed);
+            self.bytes.fetch_add(item_bytes, Relaxed);
+            return true;
+        }
+        let mut c = self.count.load(Relaxed);
+        loop {
+            if c >= max_count {
+                return false;
+            }
+            match self.count.compare_exchange_weak(c, c + 1, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => c = actual,
+            }
+        }
+        let mut b = self.bytes.load(Relaxed);
+        loop {
+            let Some(next) = b.checked_add(item_bytes) else {
+                self.count.fetch_sub(1, Relaxed);
+                return false;
+            };
+            if next > max_bytes {
+                self.count.fetch_sub(1, Relaxed);
+                return false;
+            }
+            match self.bytes.compare_exchange_weak(b, next, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => b = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn pop(&self, compute: bool) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (item, item_bytes) = self.lock_bucket(compute).pop()?;
+        self.count.fetch_sub(1, Relaxed);
+        self.bytes.fetch_sub(item_bytes, Relaxed);
+        Some(item)
+    }
+
+    #[inline]
+    fn pop_batch_into<U>(&self, compute: bool, need: usize, out: &mut Vec<U>, mut unwrap: impl FnMut(T) -> U) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if need == 0 {
+            return;
+        }
+        let mut popped = 0usize;
+        let mut popped_bytes = 0u64;
+        {
+            let mut bucket = self.lock_bucket(compute);
+            for _ in 0..need {
+                let Some((item, item_bytes)) = bucket.pop() else { break };
+                out.push(unwrap(item));
+                popped += 1;
+                popped_bytes += item_bytes;
+            }
+        }
+        if popped > 0 {
+            self.count.fetch_sub(popped, Relaxed);
+            self.bytes.fetch_sub(popped_bytes, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn push_capped(
+        &self,
+        compute: bool,
+        item: T,
+        item_bytes: u64,
+        keep_all: bool,
+        max_count: usize,
+        max_bytes: u64,
+    ) -> Option<T> {
+        if !self.try_reserve(item_bytes, keep_all, max_count, max_bytes) {
+            return Some(item);
+        }
+        self.lock_bucket(compute).push((item, item_bytes));
+        None
+    }
+
+    /// Pushes a batch of `(item, bytes)` whose queue type is given by
+    /// `is_compute(&item)`, never holding both queue mutexes at once. When all
+    /// items belong to one queue type (the common case for a landed flight),
+    /// takes one bucket lock with zero temporary allocations.
+    fn push_batch_capped<U>(
+        &self,
+        items: &mut Vec<(U, u64)>,
+        is_compute: impl Fn(&U) -> bool,
+        wrap: impl Fn(U) -> T,
+        keep_all: bool,
+        max_count: usize,
+        max_bytes: u64,
+        overflow: &mut Vec<U>,
+    ) {
+        let Some((first, _)) = items.first() else {
+            return;
+        };
+        let first_compute = is_compute(first);
+        let homogeneous = items[1..].iter().all(|(u, _)| is_compute(u) == first_compute);
+        if homogeneous {
+            let mut bucket = self.lock_bucket(first_compute);
+            for (u, bytes) in items.drain(..) {
+                if self.try_reserve(bytes, keep_all, max_count, max_bytes) {
+                    bucket.push((wrap(u), bytes));
+                } else {
+                    overflow.push(u);
+                }
+            }
+            return;
+        }
+        let mut compute_items = Vec::new();
+        {
+            let mut direct_bucket = self.lock_bucket(false);
+            for (u, bytes) in items.drain(..) {
+                if is_compute(&u) {
+                    compute_items.push((u, bytes));
+                } else if self.try_reserve(bytes, keep_all, max_count, max_bytes) {
+                    direct_bucket.push((wrap(u), bytes));
+                } else {
+                    overflow.push(u);
+                }
+            }
+        }
+        if !compute_items.is_empty() {
+            let mut compute_bucket = self.lock_bucket(true);
+            for (u, bytes) in compute_items {
+                if self.try_reserve(bytes, keep_all, max_count, max_bytes) {
+                    compute_bucket.push((wrap(u), bytes));
+                } else {
+                    overflow.push(u);
+                }
+            }
+        }
+    }
+}
+
+static IDLE_SPLIT: SplitIdlePool<SendHostList> = SplitIdlePool::new();
+
 /// Host lists that have run, given back (`crate::host::HostList::release`:
 /// closed, holding no allocator): the host side of a list a queue held, or
 /// of a part of a list cut at a wait, is taken from the title's list at its
@@ -530,7 +721,7 @@ fn list_cut() -> u32 {
             .or_else(|| std::env::var("VICTORY_LIST_CUT").ok());
         let units = match raw.as_deref().map(str::trim) {
             Some(v) => v.parse::<u32>().unwrap_or(0),
-            None if crate::host::is_intel() => 256,
+            None if crate::host::is_intel() && !crate::host::is_intel_xe_hpg() => 256,
             None => 0,
         };
         if units > 0 {
@@ -684,6 +875,9 @@ fn compute_of(this: This) -> bool {
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
+    if crate::perf_flags::thin_pool_split() {
+        return IDLE_SPLIT.pop(compute).map(|s| s.0);
+    }
     let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
     idle.pop(compute)
 }
@@ -767,7 +961,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             scratch.to_idle.clear();
             scratch.overflow.clear();
             let ran_mask = ran_bitmask(ran);
-            let mut projected = IDLE_LEN.load(std::sync::atomic::Ordering::Relaxed);
+            let split_pool = crate::perf_flags::thin_pool_split();
+            let mut projected = if split_pool {
+                IDLE_SPLIT.len()
+            } else {
+                IDLE_LEN.load(std::sync::atomic::Ordering::Relaxed)
+            };
             for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
                 if let Some(mut state) = _state {
                     state.clear();
@@ -814,7 +1013,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 scratch.states.clear();
             }
             if !scratch.to_idle.is_empty() {
-                {
+                if split_pool {
+                    #[cfg(feature = "diagnostics")]
+                    let before_over = scratch.overflow.len();
+                    IDLE_SPLIT.push_batch_capped(
+                        &mut scratch.to_idle,
+                        |host| host.is_compute(),
+                        SendHostList,
+                        keep_all,
+                        IDLE_MOST.0,
+                        IDLE_MOST.1,
+                        &mut scratch.overflow,
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let added = scratch.overflow.len() - before_over;
+                        if added > 0 {
+                            crate::copystat::add(crate::copystat::C::HostListsOver, added as u64);
+                        }
+                    }
+                } else {
                     let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
                     for (host, bytes) in scratch.to_idle.drain(..) {
                         if keep_all || (idle.len() < IDLE_MOST.0 && idle.bytes + bytes <= IDLE_MOST.1) {
@@ -843,7 +1061,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE").len();
+        let split_pool = crate::perf_flags::thin_pool_split();
+        let idle_len = if split_pool {
+            IDLE_SPLIT.len()
+        } else {
+            crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE").len()
+        };
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
@@ -892,7 +1115,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         if !to_idle.is_empty() {
             let mut overflow = Vec::new();
-            {
+            if split_pool {
+                IDLE_SPLIT.push_batch_capped(
+                    &mut to_idle,
+                    |host| host.is_compute(),
+                    SendHostList,
+                    keep_all,
+                    IDLE_MOST.0,
+                    IDLE_MOST.1,
+                    &mut overflow,
+                );
+                #[cfg(feature = "diagnostics")]
+                if !overflow.is_empty() {
+                    crate::copystat::add(crate::copystat::C::HostListsOver, overflow.len() as u64);
+                }
+            } else {
                 let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
                 for (host, bytes) in to_idle {
                     if keep_all || (idle.len() < IDLE_MOST.0 && idle.bytes + bytes <= IDLE_MOST.1) {
@@ -930,7 +1167,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::host::drop_later(host);
             continue;
         }
-        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).len() >= IDLE_MOST.0 {
+        let split_pool = crate::perf_flags::thin_pool_split();
+        let over_cap = if split_pool {
+            IDLE_SPLIT.len() >= IDLE_MOST.0
+        } else {
+            IDLE.lock().unwrap_or_else(|e| e.into_inner()).len() >= IDLE_MOST.0
+        };
+        if !keep_all && over_cap {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             crate::host::drop_later(host);
@@ -940,7 +1183,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let overflow = {
+        let overflow = if split_pool {
+            let compute = host.is_compute();
+            let rejected = IDLE_SPLIT
+                .push_capped(compute, SendHostList(host), bytes, keep_all, IDLE_MOST.0, IDLE_MOST.1)
+                .map(|s| s.0);
+            #[cfg(feature = "diagnostics")]
+            if rejected.is_some() {
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
+            rejected
+        } else {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             if keep_all || (idle.len() < IDLE_MOST.0 && idle.bytes + bytes <= IDLE_MOST.1) {
                 idle.push(host, bytes);
@@ -1310,7 +1563,10 @@ fn take_spare_lists_batch(
     direct_out: &mut Vec<Box<crate::host::HostList>>,
     compute_out: &mut Vec<Box<crate::host::HostList>>,
 ) {
-    {
+    if crate::perf_flags::thin_pool_split() {
+        IDLE_SPLIT.pop_batch_into(false, need_direct, direct_out, |s| s.0);
+        IDLE_SPLIT.pop_batch_into(true, need_compute, compute_out, |s| s.0);
+    } else {
         let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
         for _ in 0..need_direct {
             let Some(list) = idle.pop(false) else { break };
@@ -2380,6 +2636,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     from.refresh(list, src, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len));
     to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
     to.gpu_writes(list, dst, len);
+    if crate::indirect_batch::light_on() {
+        list.mark_fed_dirty();
+    }
     let (at, into) = (from.offset(src), to.offset(dst));
     #[cfg(feature = "diagnostics")]
     if owned_side {
@@ -2388,11 +2647,16 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let same_buf = std::sync::Arc::ptr_eq(&from, &to);
+    if same_buf {
+        crate::barriers::copy_buffers_before(list, &[&from.buffer], &[]);
+    } else {
+        crate::barriers::copy_buffers_before(list, &[&from.buffer], &[&to.buffer]);
+    }
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
+        if same_buf {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let bounce = if crate::perf_flags::reuse_copy_bounce() {
@@ -2417,14 +2681,18 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::copy_buffer_between(list, &from.buffer);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    if same_buf {
+        crate::barriers::copy_buffers_after(list, &[], &[&to.buffer]);
+    } else {
+        crate::barriers::copy_buffers_after(list, &[&from.buffer], &[&to.buffer]);
+    }
     true
 }
 
@@ -2604,7 +2872,7 @@ fn subresource_transition(
 #[allow(clippy::too_many_arguments)]
 fn stage_same_subresource_copy(
     list: &crate::host::HostList,
-    dst_copy: &crate::resource::HostTexture,
+    dst_copy: &std::sync::Arc<crate::resource::HostTexture>,
     resource: This,
     sub: u32,
     x: u32,
@@ -2713,7 +2981,10 @@ fn stage_same_subresource_copy(
         )]);
     }
     if dst_copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+        let layout = crate::perf_flags::scoped_barriers()
+            .then(|| list.layout_of_now(dst_copy, sub))
+            .flatten();
+        crate::barriers::copy_texture_between(list, tex, [sub, 0, 0, 0, 0, 0], layout);
     }
     uses(list, resource, COPY_DEST);
     crate::texture::host_written(resource);
@@ -3106,7 +3377,16 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     list.leave_mesh();
     if let Some(src_sub) = same_host_legacy_src {
         let to_src = subresource_transition(to, src_sub, COPY_DEST, COPY_SOURCE);
@@ -3163,7 +3443,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &[&shadow.buffer], &[]);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -3250,7 +3530,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::copy_buffers_before(list, &[], &[&buffer]);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3259,7 +3539,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_buffers_after(list, &[], &[&buffer]);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -3343,10 +3623,15 @@ pub(crate) fn copy_into_block(
     // otherwise so prior GPU writes (and DCC on AMD) are visible to
     // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
     // transitioned by `uses` via `own_use`.
+    let mut held_layout = None;
     let bracket = if copy.rest().is_none() {
-        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+        let layout = list.layout_of_now(&copy, subresource);
+        match copy_bracket(layout) {
             CopyBracket::Invalid => return false,
-            CopyBracket::Unbracketed => None,
+            CopyBracket::Unbracketed => {
+                held_layout = layout;
+                None
+            }
             CopyBracket::Around(l) => {
                 Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
             }
@@ -3365,7 +3650,18 @@ pub(crate) fn copy_into_block(
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        if let Some(l) = held_layout {
+            crate::barriers::copy_texture_same_layout(
+                list,
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                l,
+                crate::barriers::ACCESS_COPY_SOURCE,
+                true,
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
@@ -3385,7 +3681,18 @@ pub(crate) fn copy_into_block(
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        if let Some(l) = held_layout {
+            crate::barriers::copy_texture_same_layout(
+                list,
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                l,
+                crate::barriers::ACCESS_COPY_SOURCE,
+                false,
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
     }
     list.keep(buffer);
     true
@@ -3474,6 +3781,30 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// Normalizes a single full-surface clear rectangle `[0, 0, Width, Height]` on
+/// a 1-mip `TEXTURE2D` to `None` so D3D12 drivers can take hardware fast clears
+/// (`XIAOHU_FULL_VIEW_CLEAR=1`). Multi-mip, non-2D, partial, or multi-rect
+/// clears are left verbatim.
+fn normalize_full_view_clear<'a>(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    rects: Option<&'a [windows::Win32::Foundation::RECT]>,
+) -> Option<&'a [windows::Win32::Foundation::RECT]> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let Some([rect]) = rects else {
+        return rects;
+    };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.MipLevels == 1
+        && rect.left == 0
+        && rect.top == 0
+        && u64::try_from(rect.right).ok() == Some(desc.Width)
+        && u32::try_from(rect.bottom).ok() == Some(desc.Height)
+    {
+        return None;
+    }
+    rects
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -3512,6 +3843,13 @@ fn clear_rtv_with(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let rects = if crate::perf_flags::full_view_clear() && rects.is_some_and(|r| r.len() == 1) {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        normalize_full_view_clear(&d, rects)
+    } else {
+        rects
+    };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -3531,6 +3869,13 @@ fn clear_rtv_with(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+}
+
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -3558,6 +3903,9 @@ fn clear_dsv_with(
     rects: *const Rect,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("list: clear");
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), record)
@@ -3574,6 +3922,13 @@ fn clear_dsv_with(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let rects = if crate::perf_flags::full_view_clear() && rects.is_some_and(|r| r.len() == 1) {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        normalize_full_view_clear(&d, rects)
+    } else {
+        rects
+    };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -3597,7 +3952,7 @@ fn clear_dsv_with(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -3716,6 +4071,19 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -3731,7 +4099,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -3751,7 +4119,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -4261,6 +4629,39 @@ fn log_dropped_indirect(signature: This, stride: u32, kind: u32, max: u32, addre
 /// 105 (stride 12: the three group counts; its flags live in the
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
+/// The byte range read by a single-argument indirect signature of `kind`.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes_kind(kind: u32, stride: u32, max: u32) -> Option<u64> {
+    let minimum = match kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// The byte range read by the supported single-argument host signatures.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    indirect_record_bytes_kind(*kind, stride, max)
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
 extern "system" fn execute_indirect(
@@ -4284,6 +4685,9 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
     count_offset: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let mode = crate::perf_flags::fast_indirect();
     if mode != crate::perf_flags::SwitchMode::Off
@@ -4291,11 +4695,15 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
     {
         let (address, counter) = {
             let _z = xiaohu_tracy::zone_fine!("exec_ind: layout_addrs");
-            let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+            let address = indirect_record_bytes_kind(kind, stride, max).and_then(|bytes| {
+                crate::resource::buffer_bytes(arguments)
+                    .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+            });
             let counter = if count.is_null() {
                 None
             } else {
-                crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+                crate::resource::buffer_bytes(count)
+                    .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4))
             };
             (address, counter)
         };
@@ -4326,8 +4734,12 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
         let Some((stride, args)) = crate::signature::layout(signature) else {
             return;
         };
-        let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-        let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+        let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+            crate::resource::buffer_bytes(arguments)
+                .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+        });
+        let counter = crate::resource::buffer_bytes(count)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
         (stride, args, address, counter)
     };
     let mut ran = false;
@@ -4556,14 +4968,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        let order = crate::barriers::title_groups(list, count, groups);
         // The batch clamp's open stretch ends at a barrier that orders
         // execute-indirect (`crate::indirect_batch`).
-        if _orders {
+        if crate::indirect_batch::light_on() {
+            if order.from_write {
+                crate::indirect_batch::ordered_write(list);
+            }
+        } else if order.any {
             crate::indirect_batch::ordered(list);
         }
         #[cfg(feature = "diagnostics")]
-        if _orders {
+        if order.any {
             crate::barriers::title_ordered_indirect(list);
         }
     }
@@ -5914,5 +6330,223 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+
+    #[test]
+    fn full_view_clear_normalizes_exact_single_mip_2d_rect_only() {
+        use super::normalize_full_view_clear;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        };
+
+        let tex2d = |w: u64, h: u32, mips: u16| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            ..Default::default()
+        };
+
+        let full = [RECT { left: 0, top: 0, right: 1920, bottom: 1080 }];
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), Some(&full)).is_none());
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), None).is_none());
+
+        // Partial rect stays verbatim.
+        let partial = [RECT { left: 0, top: 0, right: 1919, bottom: 1080 }];
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), Some(&partial)).is_some());
+
+        // Non-zero origin stays verbatim.
+        let shifted = [RECT { left: 1, top: 0, right: 1920, bottom: 1080 }];
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), Some(&shifted)).is_some());
+
+        // Negative rect coordinates stay verbatim.
+        let neg = [RECT { left: 0, top: 0, right: -1, bottom: 1080 }];
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), Some(&neg)).is_some());
+
+        // Multi-mip texture stays verbatim (view could target mip > 0).
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 2), Some(&full)).is_some());
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 0), Some(&full)).is_some());
+
+        // Non-2D textures stay verbatim.
+        let tex1d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            ..tex2d(1920, 1080, 1)
+        };
+        let tex3d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..tex2d(1920, 1080, 1)
+        };
+        assert!(normalize_full_view_clear(&tex1d, Some(&full)).is_some());
+        assert!(normalize_full_view_clear(&tex3d, Some(&full)).is_some());
+
+        // Multiple rects stay verbatim.
+        let two = [full[0], full[0]];
+        assert!(normalize_full_view_clear(&tex2d(1920, 1080, 1), Some(&two)).is_some());
+    }
+
+    #[test]
+    fn split_idle_pool_hands_out_strictly_by_queue_type_lifo() {
+        use super::SplitIdlePool;
+        let pool: SplitIdlePool<(bool, u32)> = SplitIdlePool::new();
+        assert!(pool.push_capped(false, (false, 10), 1024, false, 16, 1 << 20).is_none());
+        assert!(pool.push_capped(false, (false, 11), 2048, false, 16, 1 << 20).is_none());
+        assert!(pool.push_capped(true, (true, 20), 4096, false, 16, 1 << 20).is_none());
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.bytes(), 1024 + 2048 + 4096);
+
+        // Compute pop gets only compute items; direct bucket stays untouched.
+        assert_eq!(pool.pop(true), Some((true, 20)));
+        assert_eq!(pool.pop(true), None);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.bytes(), 1024 + 2048);
+
+        // Direct pop gets direct items in LIFO order.
+        assert_eq!(pool.pop(false), Some((false, 11)));
+        assert_eq!(pool.pop(false), Some((false, 10)));
+        assert_eq!(pool.pop(false), None);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn split_idle_pool_enforces_global_count_and_byte_caps_and_keep_all() {
+        use super::SplitIdlePool;
+        let pool: SplitIdlePool<(bool, u32)> = SplitIdlePool::new();
+        // Count cap = 3 across both queues combined.
+        let mut batch = vec![
+            ((false, 1), 100),
+            ((true, 2), 100),
+            ((false, 3), 100),
+            ((true, 4), 100),
+        ];
+        let mut overflow = Vec::new();
+        pool.push_batch_capped(&mut batch, |x| x.0, |x| x, false, 3, 10_000, &mut overflow);
+        assert!(batch.is_empty());
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.bytes(), 300);
+        assert_eq!(overflow, vec![(true, 4)]);
+
+        // Byte cap = 350 rejects an item whose bytes would cross it, even if count allows.
+        let mut direct_out = Vec::new();
+        pool.pop_batch_into(false, 1, &mut direct_out, |x| x);
+        assert_eq!(direct_out, vec![(false, 3)]);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.bytes(), 200);
+        assert_eq!(pool.push_capped(true, (true, 5), 200, false, 3, 350), Some((true, 5)));
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.bytes(), 200);
+        // keep_all bypasses caps.
+        assert!(pool.push_capped(true, (true, 6), 500, true, 1, 100).is_none());
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.bytes(), 700);
+    }
+
+    #[test]
+    fn split_idle_pool_concurrent_direct_and_compute_never_mix_or_leak_counts() {
+        use super::SplitIdlePool;
+        use std::sync::Arc;
+        let pool = Arc::new(SplitIdlePool::<(bool, u32)>::new());
+        let direct_pool = Arc::clone(&pool);
+        let compute_pool = Arc::clone(&pool);
+
+        let t_direct = std::thread::spawn(move || {
+            for i in 0..4_000u32 {
+                let mut batch = vec![((false, i), 64), ((false, i + 10_000), 64)];
+                let mut overflow = Vec::new();
+                direct_pool.push_batch_capped(&mut batch, |x| x.0, |x| x, false, 64, 1 << 20, &mut overflow);
+                let mut got = Vec::new();
+                direct_pool.pop_batch_into(false, 2, &mut got, |x| x);
+                for (is_compute, _) in got {
+                    assert!(!is_compute, "direct recorder received a compute list");
+                }
+            }
+        });
+        let t_compute = std::thread::spawn(move || {
+            for i in 0..4_000u32 {
+                let mut batch = vec![((true, i), 128), ((true, i + 10_000), 128)];
+                let mut overflow = Vec::new();
+                compute_pool.push_batch_capped(&mut batch, |x| x.0, |x| x, false, 64, 1 << 20, &mut overflow);
+                let mut got = Vec::new();
+                compute_pool.pop_batch_into(true, 2, &mut got, |x| x);
+                for (is_compute, _) in got {
+                    assert!(is_compute, "compute recorder received a direct list");
+                }
+            }
+        });
+        t_direct.join().unwrap();
+        t_compute.join().unwrap();
+
+        while let Some((is_compute, _)) = pool.pop(false) {
+            assert!(!is_compute);
+        }
+        while let Some((is_compute, _)) = pool.pop(true) {
+            assert!(is_compute);
+        }
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{
+        dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
+    };
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_record_bytes_validates_stride_alignment_and_max() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 24, 2), Some(48));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        // Zero max, too-small stride, unaligned stride, empty/multi-arg, or unsupported kind.
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_record_bytes(&[], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
+    }
+
+    #[test]
+    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
     }
 }

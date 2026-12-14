@@ -69,6 +69,7 @@ pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+const BARY_GS_SOURCE: &str = include_str!("emit/bary_gs.rs");
 const RECT_SOURCE: &str = include_str!("emit/rect.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
@@ -90,9 +91,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/dxil_passes.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/direct.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/dot.rs"),
@@ -135,9 +138,11 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
+/// DXIL validator wrapper, and the synthetic geometry shaders `rect_list_gs`
+/// and `barycentric_gs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        BARY_GS_SOURCE,
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rayquery_tests.rs"),
@@ -176,7 +181,7 @@ pub fn manifest_sources() -> &'static [&'static str] {
             .iter()
             .chain(scoped_sources())
             .copied()
-            .chain([RECT_SOURCE])
+            .chain([BARY_GS_SOURCE, RECT_SOURCE])
             .chain(data)
             .collect()
     });
@@ -212,8 +217,16 @@ pub const SWITCHES: &[&str] = &[
     "XIAOHU_HWRT_MIN_T",
     "XIAOHU_DEFER_DISCARDS",
     "VICTORY_DEFER_DISCARDS",
+    "XIAOHU_DIRECT_BINDINGS",
+    "VICTORY_DIRECT_BINDINGS",
+    "XIAOHU_DXIL_OPT",
+    "VICTORY_DXIL_OPT",
+    "XIAOHU_EARLY_DEPTH_RECOVER",
+    "VICTORY_EARLY_DEPTH_RECOVER",
     "XIAOHU_EXTRA_SHADER_FIXES",
     "VICTORY_EXTRA_SHADER_FIXES",
+    "XIAOHU_SUN_TILE_PACK",
+    "VICTORY_SUN_TILE_PACK",
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_NAN_SCRUB",

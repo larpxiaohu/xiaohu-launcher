@@ -405,9 +405,9 @@ fn process_start() -> Instant {
 /// The host's input, with the script `VICTORY_INPUT_SCRIPT` / `XIAOHU_INPUT_SCRIPT`
 /// names played on slot 0; the host's alone when it is unset, unreadable or has a bad line.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
-    let Some(path) = std::env::var_os("VICTORY_INPUT_SCRIPT")
+    let Some(path) = std::env::var_os("XIAOHU_INPUT_SCRIPT")
         .filter(|p| !p.is_empty())
-        .or_else(|| std::env::var_os("XIAOHU_INPUT_SCRIPT").filter(|p| !p.is_empty()))
+        .or_else(|| std::env::var_os("VICTORY_INPUT_SCRIPT").filter(|p| !p.is_empty()))
     else {
         return host;
     };

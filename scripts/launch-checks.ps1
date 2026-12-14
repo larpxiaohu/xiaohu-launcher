@@ -121,6 +121,61 @@ function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
     return ''
 }
 
+# One fixed launch path for the game (opt-in: XIAOHU_STABLE_PATH=1). Windows keeps the GPU driver's shader cache per
+# program PATH (%LOCALAPPDATA%\D3DSCache\<one folder per exe path>). A release unpacked to a new folder therefore starts
+# that cache empty: the driver recompiles the game's shaders in the background for about a quarter of an hour of play
+# (lower frame rate, more processor use), and the old folder's cache (0.7-1 GB) stays behind on the system drive.
+# With the switch on, `<LOCALAPPDATA>\victory-run` is a junction to the folder being played and the game is started
+# through it, so every release shares one cache. Returns the junction's path, or $Repo unchanged when the link cannot
+# be used: no LOCALAPPDATA, something that is not a link already at that path, a game still running through the link
+# to another folder, or a file system without junctions. Never deletes anything but the link itself.
+function Get-StableRepo([string]$Repo, [string]$Link = '') {
+    try {
+        if (-not $Repo) { return $Repo }
+        if (-not $Link) {
+            if (-not $env:LOCALAPPDATA) { return $Repo }
+            $Link = Join-Path $env:LOCALAPPDATA 'victory-run'
+        }
+        $Link = $Link.TrimEnd('\')
+        $real = (Resolve-Path -LiteralPath $Repo -ErrorAction Stop).ProviderPath.TrimEnd('\')
+        if ($real -ieq $Link) { return $Link }   # already started through the link
+        $item = Get-Item -LiteralPath $Link -Force -ErrorAction SilentlyContinue
+        if ($item) {
+            # A real folder or file at that path is somebody's data: leave it, start from the folder itself.
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $Repo }
+            $target = "$(@($item.Target)[0])" -replace '^\\\?\?\\', ''
+            if ($target -and ($target.TrimEnd('\') -ieq $real)) { return $Link }
+            # Re-pointing the link under a running game would hand that game another release's files.
+            $busy = @(Get-Process -Name victory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -and $_.Path.StartsWith($Link + '\', [StringComparison]::OrdinalIgnoreCase) })
+            if ($busy.Count) { return $Repo }
+            [IO.Directory]::Delete($Link, $false)   # the link only: never recursive
+        }
+        $null = New-Item -ItemType Junction -Path $Link -Target $real -ErrorAction Stop
+        if (Test-Path -LiteralPath (Join-Path $Link 'scripts') -PathType Container) { return $Link }
+        # The link does not show a release folder (no scripts\ through it): take it away again.
+        try { [IO.Directory]::Delete($Link, $false) } catch { }
+    } catch { }
+    return $Repo
+}
+
+# The same program file, named through the fixed launch path (Get-StableRepo): for anything that starts victory.exe
+# before the game itself (the launcher window's shader prebuild), so that it and the game use one program path and
+# with it one GPU driver shader cache. Returns $Exe unchanged when it does not lie in $Repo or the link cannot be used.
+function Get-StableExe([string]$Exe, [string]$Repo, [string]$Link = '') {
+    try {
+        if (-not $Exe -or -not $Repo) { return $Exe }
+        $real = (Resolve-Path -LiteralPath $Repo -ErrorAction Stop).ProviderPath.TrimEnd('\')
+        $full = (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath
+        if (-not $full.StartsWith($real + '\', [StringComparison]::OrdinalIgnoreCase)) { return $Exe }
+        $stable = "$(Get-StableRepo $real $Link)".TrimEnd('\')
+        if (-not $stable -or ($stable -ieq $real)) { return $Exe }
+        $via = Join-Path $stable $full.Substring($real.Length + 1)
+        if (Test-Path -LiteralPath $via -PathType Leaf) { return $via }
+    } catch { }
+    return $Exe
+}
+
 function Test-DlssFiles([string]$Dir) {
     if (-not $Dir) { return $false }
     return (Test-Path -LiteralPath (Join-Path $Dir 'nvngx_dlss.dll') -PathType Leaf) -or

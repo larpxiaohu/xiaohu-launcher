@@ -74,7 +74,7 @@ pub use after::call_after;
 #[cfg(windows)]
 pub use clwb_patch::contains_console_insn;
 pub use detour::{DetourError, call_site, jump_site, call_stub, detour, near_data, patch, replace};
-pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data, search as search_moved};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};

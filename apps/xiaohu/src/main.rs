@@ -391,6 +391,28 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Replay a captured frame of compute dispatches offline on D3D12,
+    /// verifying every UAV output bit-for-bit and timing each program.
+    #[cfg(windows)]
+    ReplayCompute {
+        /// Capture folder created by `XIAOHU_REPLAY_CAPTURE=<folder>`.
+        folder: PathBuf,
+        /// Timed runs per dispatch for median GPU card time (default: 11).
+        #[arg(long, default_value_t = 11, value_name = "N")]
+        runs: u32,
+        /// Set an environment switch before translating shaders (repeatable): `--set NAME=VALUE`.
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+        /// Force the WARP software D3D12 adapter (or set `XIAOHU_WARP=1`).
+        #[arg(long)]
+        warp: bool,
+        /// Replay only compute programs whose 16-hex hash starts with this prefix.
+        #[arg(long, value_name = "HASH")]
+        filter: Option<String>,
+        /// Skip `shader_replace` replacements and test pure translator output.
+        #[arg(long = "no-replace")]
+        no_replace: bool,
+    },
 }
 
 impl Command {
@@ -1075,6 +1097,14 @@ fn run_cli() -> Result<()> {
             });
             active_log_path = unsafe { prepare_run_log_env() };
         }
+        #[cfg(windows)]
+        Command::ReplayCompute { set, .. } => {
+            // Apply `--set NAME=VALUE` before logging and any OnceLock shader/GPU switch reads.
+            // SAFETY: single-threaded startup before worker threads exist.
+            unsafe {
+                apply_play_cli_overrides(None, None, None, None, set)?;
+            }
+        }
         _ => {}
     }
 
@@ -1088,14 +1118,42 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_reuse_copy_bounce();
     xiaohu_gpu::init_defer_sampler_padding();
     xiaohu_gpu::init_block_layout_compare();
+    xiaohu_gpu::init_mips_wave_barriers();
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
     xiaohu_gpu::init_alias_share_strict();
+    xiaohu_gpu::init_alias_share_narrow();
     xiaohu_gpu::init_alias_share_by_need();
     xiaohu_gpu::init_alias_init();
+    xiaohu_gpu::init_pool_pack();
     xiaohu_gpu::init_lazy_depth_twins();
+    xiaohu_gpu::init_full_view_clear();
+    xiaohu_gpu::init_scoped_barriers();
+    xiaohu_gpu::init_thin_pool_split();
+    xiaohu_gpu::init_table_word_intern();
     xiaohu_gpu::init_vram_governor();
     xiaohu_gpu::init_ram_trim();
+    xiaohu_gpu::init_cache_disk_reserve();
+    xiaohu_gpu::init_bg_commit();
+    xiaohu_gpu::init_rt_fast_trace();
+    xiaohu_gpu::init_warm_siblings();
+    xiaohu_gpu::init_tex_refill_dedup();
+    xiaohu_gpu::init_replay_capture();
+    xiaohu_gpu::init_vram_watermarks();
+    xiaohu_gpu::init_fg_compact();
+    xiaohu_gpu::init_twin_scratch();
+    xiaohu_gpu::init_sampler_sanitize();
+    xiaohu_gpu::init_small_card_stream_guard();
+    xiaohu_gpu::init_compute_spec();
+    xiaohu_gpu::init_keep_empty_tex_heaps();
+    xiaohu_gpu::init_capture_full();
+    xiaohu_gpu::init_direct_bindings_fast();
+    xiaohu_gpu::init_hitch_subphase();
+    xiaohu_gpu::init_shared_buf_pool();
+    xiaohu_gpu::init_hitch_waits();
+    xiaohu_gpu::init_submit_sweep_budget();
+    xiaohu_gpu::init_cmd_alloc_spare();
+    xiaohu_hle::modules::dstorage::init_staging_warm();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();
@@ -1294,6 +1352,21 @@ fn run_cli() -> Result<()> {
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
+        Command::ReplayCompute {
+            folder,
+            runs,
+            warp,
+            filter,
+            no_replace,
+            ..
+        } => xiaohu_gpu::replay::run_cli(xiaohu_gpu::replay::ReplayOptions {
+            folder,
+            runs: runs.max(1),
+            warp,
+            filter,
+            no_replace,
+        }),
+        #[cfg(windows)]
         Command::NvProfile {
             mb,
             isolate_dxcache,
@@ -1442,8 +1515,25 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
     println!("home_dir    : {home}");
     println!("settings    : {settings_file}");
     println!("game_dir    : {game}");
+    let effective_cache = cfg.effective_cache_dir().to_path_buf();
     println!("data_dir    : {}  (saves — Xiaohu v2.3 compatible)", cfg.data_dir.display());
-    println!("cache_dir   : {}  (v3 cache — isolated from v2.3)", cfg.cache_dir.display());
+    if let Some(ref fallback) = cfg.cache_fallback {
+        if effective_cache == *fallback {
+            println!(
+                "cache_dir   : {}  (fallback — game-volume cache {} unavailable)",
+                effective_cache.display(),
+                cfg.cache_dir.display()
+            );
+        } else {
+            println!(
+                "cache_dir   : {}  (game-volume opt-in; fallback: {})",
+                effective_cache.display(),
+                fallback.display()
+            );
+        }
+    } else {
+        println!("cache_dir   : {}  (v3 cache — isolated from v2.3)", effective_cache.display());
+    }
     println!("logs_dir    : {}", cfg.logs_dir.display());
     let title_paths = cfg
         .game_dir
@@ -1494,12 +1584,12 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
     let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    let (pipelines, from) = pipelines_shown(&effective_cache, env.as_deref(), setting.as_deref(), settings.as_deref());
     println!("pipelines   : {}  ({from})", pipelines.display());
     for p in cfg
         .game_dir
         .iter()
-        .chain([&cfg.cache_dir, &cfg.data_dir, &cfg.logs_dir, &pipelines])
+        .chain([&effective_cache, &cfg.data_dir, &cfg.logs_dir, &pipelines])
     {
         if let Err(e) = xiaohu_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");

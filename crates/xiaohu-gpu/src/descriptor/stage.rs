@@ -1098,6 +1098,14 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             Self::Fast(r) => r.len(),
         }
     }
+
+    #[cfg(test)]
+    fn contains_key(&self, id: &K) -> bool {
+        match self {
+            Self::Legacy(r) => r.by_id.contains_key(id),
+            Self::Fast(r) => r.by_id.contains_key(id),
+        }
+    }
 }
 
 struct RangedLegacy<K, T> {
@@ -2928,17 +2936,69 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s published key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; returns whether entry `i`'s page
+/// exists so the caller can retire any kept view after dropping `VIEWS`.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
+/// been dropped. Rechecks `held`'s generation under `e.kept` so a reused
+/// slot of a newer generation is preserved, and clears any key published
+/// between `VIEWS` unlock and `e.kept` acquisition before clearing `e.view`.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires any kept views for `(entry, generation)` pairs collected while
+/// `VIEWS` was held, batching them through [`retire_all`] once `VIEWS` has
+/// been dropped.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
@@ -3207,6 +3267,382 @@ pub(crate) fn sweep() {
             mine.next_set(frame);
         }
     }
+}
+
+/// Hard cap on consecutive submits a budgeted sweep pass may carry across
+/// before finishing the remainder regardless of `XIAOHU_SUBMIT_SWEEP_BUDGET`.
+pub(crate) const SWEEP_HARD_CAP_SUBMITS: u32 = 8;
+/// Hard cap on frame lag between the start of a budgeted sweep pass and the
+/// current frame before finishing regardless of `XIAOHU_SUBMIT_SWEEP_BUDGET`.
+pub(crate) const SWEEP_HARD_CAP_FRAMES: u64 = 8;
+/// Hard cap on carried work units: when more than this many units remain in
+/// the active pass as the budget expires, the slice keeps sweeping down to the
+/// cap (counted as a hard-cap finish/clamp).
+pub(crate) const SWEEP_HARD_CAP_BACKLOG: usize = 512;
+
+/// Outcome of one budgeted sweep slice.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BudgetSliceResult {
+    /// Units processed during this slice.
+    processed: usize,
+    /// Remaining units carried to the next submit (`0` = pass finished).
+    remaining: usize,
+    /// Whether this slice stopped early due to the microsecond budget.
+    cut_short: bool,
+    /// Whether the hard cap forced extra work past the microsecond budget.
+    hard_cap_hit: bool,
+}
+
+/// Stateful resumable sweep queue for `XIAOHU_SUBMIT_SWEEP_BUDGET`.
+/// Generic over the work unit `W` so unit tests exercise the exact carry-over,
+/// hard-cap, and no-loss logic without a live D3D12 device.
+struct BudgetedSweepQueue<W> {
+    units: Vec<W>,
+    cursor: usize,
+    pass_frame: u64,
+    pass_now: u64,
+    carried_submits: u32,
+}
+
+impl<W> BudgetedSweepQueue<W> {
+    const fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            cursor: 0,
+            pass_frame: 0,
+            pass_now: 0,
+            carried_submits: 0,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.units.len().saturating_sub(self.cursor)
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.cursor < self.units.len()
+    }
+
+    fn start_pass(&mut self, frame: u64, units: Vec<W>) {
+        debug_assert!(!self.is_active(), "cannot start a new pass while items remain");
+        self.units = units;
+        self.cursor = 0;
+        self.pass_frame = frame;
+        self.pass_now = frame + 1;
+        self.carried_submits = 0;
+    }
+
+    /// Runs units from the current pass while `elapsed_us() < budget_us`,
+    /// always executing at least one unit for forward progress. When the budget
+    /// expires, enforces the hard caps (`max_carries`, `max_frames`,
+    /// `max_backlog`) so the carried backlog can never grow without bound.
+    fn step(
+        &mut self,
+        current_frame: u64,
+        budget_us: u64,
+        max_carries: u32,
+        max_frames: u64,
+        max_backlog: usize,
+        mut elapsed_us: impl FnMut() -> u64,
+        mut run_unit: impl FnMut(&W, u64, u64),
+    ) -> BudgetSliceResult {
+        let mut res = BudgetSliceResult::default();
+        if !self.is_active() {
+            return res;
+        }
+        let pass_frame = self.pass_frame;
+        let pass_now = self.pass_now;
+        let mut force_finish = false;
+
+        while self.cursor < self.units.len() {
+            let unit = &self.units[self.cursor];
+            run_unit(unit, pass_frame, pass_now);
+            self.cursor += 1;
+            res.processed += 1;
+
+            let rem = self.remaining();
+            if rem == 0 {
+                break;
+            }
+            if force_finish {
+                continue;
+            }
+            if elapsed_us() >= budget_us {
+                let next_carries = self.carried_submits.saturating_add(1);
+                let age_frames = current_frame.saturating_sub(pass_frame);
+                if next_carries >= max_carries || age_frames >= max_frames {
+                    // Hard cap on carry duration/submits: finish the pass now.
+                    force_finish = true;
+                    res.hard_cap_hit = true;
+                    continue;
+                }
+                if rem > max_backlog {
+                    // Hard cap on backlog size: keep sweeping down to max_backlog.
+                    res.hard_cap_hit = true;
+                    continue;
+                }
+                self.carried_submits = next_carries;
+                res.remaining = rem;
+                res.cut_short = true;
+                return res;
+            }
+        }
+
+        // Pass finished cleanly (or force-finished by hard cap).
+        self.units.clear();
+        self.cursor = 0;
+        self.carried_submits = 0;
+        res.remaining = 0;
+        res
+    }
+}
+
+enum SweepUnit {
+    TablePage(usize),
+    PlacedTablePage(usize),
+    SharedShard(usize),
+    Mine(Arc<Mutex<Mine>>),
+}
+
+static BUDGET_SWEEP_STATE: Mutex<BudgetedSweepQueue<SweepUnit>> =
+    Mutex::new(BudgetedSweepQueue::new());
+static BUDGET_SWEEP_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+static BUDGET_SWEEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Counters for `XIAOHU_SUBMIT_SWEEP_BUDGET` reported in the 5-second status block:
+/// `[0]` sweeps cut short, `[1]` items carried, `[2]` largest backlog (all-time),
+/// `[3]` hard-cap finishes/clamps, `[4]` largest backlog in current 5s window.
+static SWEEP_BUDGET_COUNTERS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SBC_CUT_SHORT: usize = 0;
+const SBC_ITEMS_CARRIED: usize = 1;
+const SBC_LARGEST_BACKLOG: usize = 2;
+const SBC_HARD_CAP: usize = 3;
+const SBC_WINDOW_MAX_BACKLOG: usize = 4;
+
+/// Records carry-over / hard-cap counters for budgeted submit sweep slices
+/// (called by both `stage::sweep_budgeted` and `Host::sweep`'s 1 Hz steps).
+pub(crate) fn record_sweep_budget_slice(cut_short: bool, remaining: usize, hard_cap_hit: bool) {
+    if cut_short {
+        SWEEP_BUDGET_COUNTERS[SBC_CUT_SHORT].fetch_add(1, Relaxed);
+        let rem = remaining as u64;
+        SWEEP_BUDGET_COUNTERS[SBC_ITEMS_CARRIED].fetch_add(rem, Relaxed);
+        SWEEP_BUDGET_COUNTERS[SBC_LARGEST_BACKLOG].fetch_max(rem, Relaxed);
+        SWEEP_BUDGET_COUNTERS[SBC_WINDOW_MAX_BACKLOG].fetch_max(rem, Relaxed);
+    }
+    if hard_cap_hit {
+        SWEEP_BUDGET_COUNTERS[SBC_HARD_CAP].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether `stage::sweep_budgeted` still has carried items waiting for the
+/// next submit.
+#[inline]
+pub(crate) fn has_sweep_backlog() -> bool {
+    BUDGET_SWEEP_ACTIVE.load(Relaxed)
+}
+
+/// Sweeps one allocated page of `table`, pushing expired views into `retired`
+/// and removing ranged entries only when `kept.range.is_some()`.
+fn sweep_one_table_page(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    p: usize,
+    now: u64,
+    retired: &mut Vec<Ended>,
+) {
+    let Some(page) = table.0[p].get() else { return };
+    for (n, e) in page.iter().enumerate() {
+        let used = e.used.load(Relaxed);
+        if used == 0 {
+            continue;
+        }
+        let key = e.key.load(Acquire);
+        if key != 0
+            && (used + IDLE_FRAMES >= now
+                || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err())
+        {
+            continue;
+        }
+        if key != 0 {
+            moved_now();
+        }
+        // (Busy: a making; looked at again next time.)
+        let Ok(mut held) = e.kept.try_lock() else { continue };
+        if e.key.load(Acquire) != 0 {
+            continue;
+        }
+        e.used.store(0, Relaxed);
+        e.view.store(std::ptr::null_mut(), Release);
+        if let Some(kept) = held.take() {
+            count(let_go);
+            if kept.range.is_some()
+                && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            {
+                ranged.remove((p * PAGE + n) as u32);
+            }
+            retired.push(Ended::Kept(kept));
+        }
+    }
+}
+
+/// Sweeps one shard of `SHARED`, moving expired views into `retired` while
+/// preserving drop order relative to `RANGED_PLACED` removals.
+fn sweep_one_shared_shard(shard_idx: usize, now: u64, retired: &mut Vec<Ended>) {
+    let Some(shared) = SHARED.get(shard_idx) else { return };
+    let mut gone: Vec<Arc<Kept>> = Vec::new();
+    let mut unindexed: Vec<Arc<Kept>> = Vec::new();
+    {
+        let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        bucket.drain_idle(now, &mut gone);
+        if gone.iter().any(|view| view.range.is_some())
+            && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            unindexed.extend(
+                gone.iter()
+                    .filter(|view| view.range.is_some())
+                    .filter_map(|view| ranged.remove(view.key)),
+            );
+        }
+        count_n(N::LetGoPlaced, gone.len() as u64);
+    }
+    retired.extend(gone.into_iter().map(Ended::Kept));
+    drop(unindexed);
+}
+
+/// Budgeted resumable staged-view sweep (`XIAOHU_SUBMIT_SWEEP_BUDGET > 0`).
+/// Returns `true` if the sweep stopped early due to the microsecond budget and
+/// carried remaining work to the next submit.
+pub(crate) fn sweep_budgeted(start: std::time::Instant, budget_us: u64) -> bool {
+    let frame = crate::frame::current();
+    let mut retired: Vec<Ended> = Vec::new();
+    let res = {
+        let mut state = BUDGET_SWEEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.is_active() {
+            let last = BUDGET_SWEEP_LAST_FRAME.load(Relaxed);
+            if frame < last + SWEEP_FRAMES {
+                return false;
+            }
+            BUDGET_SWEEP_LAST_FRAME.store(frame, Relaxed);
+            let mut units = Vec::with_capacity(SHARDS + 64);
+            for p in 0..PAGES {
+                if TABLE.0[p].get().is_some() {
+                    units.push(SweepUnit::TablePage(p));
+                }
+            }
+            for p in 0..PAGES {
+                if PLACED_TABLE.0[p].get().is_some() {
+                    units.push(SweepUnit::PlacedTablePage(p));
+                }
+            }
+            for s in 0..SHARDS {
+                units.push(SweepUnit::SharedShard(s));
+            }
+            let mines = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for m in mines {
+                units.push(SweepUnit::Mine(m));
+            }
+            state.start_pass(frame, units);
+        }
+
+        let res = state.step(
+            frame,
+            budget_us,
+            SWEEP_HARD_CAP_SUBMITS,
+            SWEEP_HARD_CAP_FRAMES,
+            SWEEP_HARD_CAP_BACKLOG,
+            || start.elapsed().as_micros() as u64,
+            |unit, pass_frame, pass_now| match unit {
+                SweepUnit::TablePage(p) => {
+                    sweep_one_table_page(&TABLE, &RANGED, N::LetGo, *p, pass_now, &mut retired);
+                }
+                SweepUnit::PlacedTablePage(p) => {
+                    sweep_one_table_page(
+                        &PLACED_TABLE,
+                        &RANGED_ENTRIES,
+                        N::LetGoPlaced,
+                        *p,
+                        pass_now,
+                        &mut retired,
+                    );
+                }
+                SweepUnit::SharedShard(s) => {
+                    sweep_one_shared_shard(*s, pass_now, &mut retired);
+                }
+                SweepUnit::Mine(mine) => {
+                    if let Ok(mut mine) = mine.try_lock()
+                        && pass_frame >= mine.framed_in + 4 * SWEEP_FRAMES
+                    {
+                        mine.next_set(pass_frame);
+                    }
+                }
+            },
+        );
+        BUDGET_SWEEP_ACTIVE.store(state.is_active(), Relaxed);
+        res
+    };
+
+    if !retired.is_empty() {
+        retire_all(retired);
+    }
+    record_sweep_budget_slice(res.cut_short, res.remaining, res.hard_cap_hit);
+    res.cut_short
+}
+
+fn format_submit_sweep_budget_line(
+    budget_us: u64,
+    d_cut: u64,
+    d_carried: u64,
+    window_max_backlog: u64,
+    all_max_backlog: u64,
+    d_hard_cap: u64,
+    total_cut: u64,
+    total_carried: u64,
+    total_hard_cap: u64,
+) -> String {
+    format!(
+        "  submit sweep budget (XIAOHU_SUBMIT_SWEEP_BUDGET={budget_us} us): +{d_cut} sweeps cut short, \
+         +{d_carried} items carried, largest backlog {window_max_backlog} (peak {all_max_backlog}), \
+         +{d_hard_cap} hard-cap finishes (total {total_cut} cut short, {total_carried} carried, {total_hard_cap} hard-cap)"
+    )
+}
+
+/// Emits one 5-second status line when `XIAOHU_SUBMIT_SWEEP_BUDGET` is active.
+pub(crate) fn submit_sweep_budget_status_line() {
+    let budget_us = crate::perf_flags::submit_sweep_budget_us();
+    if budget_us == 0 {
+        return;
+    }
+    static PREV: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let total_cut = SWEEP_BUDGET_COUNTERS[SBC_CUT_SHORT].load(Relaxed);
+    let total_carried = SWEEP_BUDGET_COUNTERS[SBC_ITEMS_CARRIED].load(Relaxed);
+    let all_max = SWEEP_BUDGET_COUNTERS[SBC_LARGEST_BACKLOG].load(Relaxed);
+    let total_hard_cap = SWEEP_BUDGET_COUNTERS[SBC_HARD_CAP].load(Relaxed);
+    let window_max = SWEEP_BUDGET_COUNTERS[SBC_WINDOW_MAX_BACKLOG].swap(0, Relaxed);
+    let (d_cut, d_carried, d_hard_cap) = {
+        let mut p = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let dc = total_cut.saturating_sub(p[0]);
+        let di = total_carried.saturating_sub(p[1]);
+        let dh = total_hard_cap.saturating_sub(p[2]);
+        *p = [total_cut, total_carried, total_hard_cap];
+        (dc, di, dh)
+    };
+    tracing::info!(
+        "{}",
+        format_submit_sweep_budget_line(
+            budget_us,
+            d_cut,
+            d_carried,
+            window_max,
+            all_max,
+            d_hard_cap,
+            total_cut,
+            total_carried,
+            total_hard_cap,
+        )
+    );
 }
 
 /// What [`carry`] made of a placed buffer view named whole in its record,
@@ -3603,7 +4039,6 @@ mod tests {
     ) {
         let e = table.entry(idx).expect("valid page index");
         e.used.store(used, Relaxed);
-        e.key.store(key_val, Release);
         if let Some((a, b)) = range {
             ranged
                 .lock()
@@ -3611,7 +4046,12 @@ mod tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        let kept = fake_kept(key_val, range);
+        // Write order matches `put_kept`: held entry, then `view`, then `key`.
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        *e.kept.lock().unwrap() = Some(kept);
+        e.view.store(view_ptr, Release);
+        e.key.store(key_val, Release);
     }
 
     #[test]
@@ -3710,6 +4150,201 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[test]
+    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
+        // Production table, range index, and list order are process globals.
+        const CHILD: &str = "TEST_XIAOHU_FORGET_CHANGED_VIEW";
+        if std::env::var_os(CHILD).is_none() {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+
+            fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    out
+                })
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("isolated GPU test subprocess started");
+            let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+            let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+            let timeout = Duration::from_secs(20);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(Some(status)),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Ok(None);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+            let stdout_bytes = read_stdout.join().unwrap_or_default();
+            let stderr_bytes = read_stderr.join().unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            match status {
+                Ok(Some(status)) => assert!(
+                    status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                    "isolated GPU test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+                Ok(None) => panic!(
+                    "isolated GPU test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    timeout.as_secs()
+                ),
+                Err(err) => panic!(
+                    "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+            }
+            return;
+        }
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
+        let e = entry_made(idx).unwrap();
+        let held = Arc::downgrade(e.kept.lock().unwrap().as_ref().unwrap());
+
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        let old_count = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let maker = e.kept.lock().unwrap();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // A concurrent maker holding `e.kept` must still be able to lock `VIEWS`
+            // while release retires the staged entry.
+            let table_unlocked = loop {
+                if super::super::ended_count() != old_count
+                    && let Ok(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[idx as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(maker);
+            release.join().unwrap();
+            assert!(table_unlocked, "release held VIEWS while waiting for staged entry lock");
+        });
+
+        assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(e.view.load(Acquire).is_null(), "released view pointer must be cleared");
+        assert!(e.kept.lock().unwrap().is_none(), "released kept view must retire immediately, not wait for sweep");
+        assert!(!RANGED.lock().unwrap().as_ref().is_some_and(|r| r.contains_key(&idx)));
+        assert!(held.upgrade().is_some(), "kept view must remain alive while a list is live");
+        live.end();
+        assert!(held.upgrade().is_none(), "kept view must drop once the last live list ends");
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        let key_val = u64::from(generation) << 32;
+        init_page(&table, idx as usize / PAGE);
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let e = table.made(idx).expect("page just initialized");
+        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
+
+        // Wrong generation leaves the entry and its range index intact.
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert_eq!(e.key.load(Acquire), key_val);
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.len()), 1);
+
+        // Matching release retires the kept view immediately instead of waiting for sweep.
+        let ended = forgot_in(&table, &ranged, idx, generation)
+            .expect("matching generation should retire its kept view immediately");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.len()), 0);
+
+        // Idempotent once already retired.
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+
+        // An entry whose published key was already cleared still retires its kept view.
+        let idx2 = 8u32;
+        put_entry(&table, &ranged, idx2, 12, key_val, Some((0x3000, 0x3100)));
+        let e2 = table.made(idx2).expect("page already initialized");
+        e2.key.store(0, Release);
+        let ended2 = forgot_in(&table, &ranged, idx2, generation)
+            .expect("cleared key must still retire held kept view");
+        assert!(matches!(ended2, Ended::Kept(_)));
+        assert_eq!(e2.used.load(Relaxed), 0);
+        assert!(e2.view.load(Acquire).is_null());
+        assert!(e2.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.len()), 0);
+    }
+
+    #[test]
+    fn forgot_preserves_reused_entry_of_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 9u32;
+        let old_gen = 3u32;
+        let new_gen = 4u32;
+        let new_key = u64::from(new_gen) << 32;
+        init_page(&table, idx as usize / PAGE);
+        // Simulate slot `idx` already reused at `new_gen` before the stale `old_gen` retirement runs.
+        put_entry(&table, &ranged, idx, 25, new_key, Some((0x4000, 0x4100)));
+        let e = table.made(idx).expect("page just initialized");
+
+        assert!(forgot_in(&table, &ranged, idx, old_gen).is_none());
+        assert_eq!(e.key.load(Acquire), new_key, "newer generation key must stay published");
+        assert_eq!(e.used.load(Relaxed), 25, "newer generation used stamp must stay intact");
+        assert!(!e.view.load(Acquire).is_null(), "newer generation view pointer must stay intact");
+        assert!(
+            e.kept.lock().unwrap().as_ref().is_some_and(|k| (k.key >> 32) as u32 == new_gen),
+            "newer generation kept view must remain installed"
+        );
+        assert!(
+            ranged.lock().unwrap().as_ref().is_some_and(|r| r.contains_key(&idx)),
+            "newer generation range entry must stay indexed"
+        );
+
+        // Positive control: retiring the newer generation itself clears and returns it.
+        let ended = forgot_in(&table, &ranged, idx, new_gen)
+            .expect("matching newer generation must retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(!ranged.lock().unwrap().as_ref().is_some_and(|r| r.contains_key(&idx)));
     }
 
     #[test]
@@ -4232,5 +4867,145 @@ mod tests {
         eprintln!(
             "CPUJ_BENCH stage_reap_weighted (256 Framed set): inline_drop={inline_ns:.1} ns/set -> weight_check={check_ns:.1} ns/set"
         );
+    }
+
+    #[test]
+    fn budgeted_sweep_carries_over_across_submits_and_loses_nothing() {
+        let mut q = BudgetedSweepQueue::new();
+        let total_items: Vec<usize> = (0..10).collect();
+        q.start_pass(100, total_items.clone());
+        assert!(q.is_active());
+        assert_eq!(q.remaining(), 10);
+
+        let mut visited = Vec::new();
+        let mut cut_count = 0usize;
+        let mut carried_sum = 0usize;
+        let mut largest_backlog = 0usize;
+
+        // Each unit "costs" 100 us; budget is 250 us -> 3 units per slice (3, 3, 3, 1).
+        for slice in 0..8 {
+            if !q.is_active() {
+                break;
+            }
+            let fake_elapsed = std::cell::Cell::new(0u64);
+            let res = q.step(
+                100 + slice as u64,
+                250,
+                SWEEP_HARD_CAP_SUBMITS,
+                SWEEP_HARD_CAP_FRAMES,
+                SWEEP_HARD_CAP_BACKLOG,
+                || fake_elapsed.get(),
+                |&item, pass_frame, pass_now| {
+                    assert_eq!(pass_frame, 100);
+                    assert_eq!(pass_now, 101);
+                    visited.push(item);
+                    fake_elapsed.set(fake_elapsed.get() + 100);
+                },
+            );
+            assert!(!res.hard_cap_hit);
+            if res.cut_short {
+                cut_count += 1;
+                carried_sum += res.remaining;
+                largest_backlog = largest_backlog.max(res.remaining);
+            }
+        }
+
+        assert!(!q.is_active());
+        assert_eq!(q.remaining(), 0);
+        assert_eq!(visited, total_items, "every unit must be visited exactly once in order");
+        assert_eq!(cut_count, 3);
+        assert_eq!(carried_sum, 7 + 4 + 1);
+        assert_eq!(largest_backlog, 7);
+    }
+
+    #[test]
+    fn budgeted_sweep_enforces_hard_cap_on_submits_frames_and_backlog() {
+        // 1. Submit-count hard cap: budget=1 us forces 1 item/slice until max_carries=3 hits on slice 3.
+        let mut q = BudgetedSweepQueue::new();
+        q.start_pass(50, (0..10).collect());
+        let mut visited = Vec::new();
+        let mut slices = 0usize;
+        let mut hard_caps = 0usize;
+        while q.is_active() {
+            slices += 1;
+            let res = q.step(
+                50,
+                1,
+                3, // max_carries
+                100,
+                100,
+                || 10, // always over budget after first unit
+                |&item, _, _| visited.push(item),
+            );
+            if res.hard_cap_hit {
+                hard_caps += 1;
+            }
+        }
+        assert_eq!(slices, 3, "must force-finish on the 3rd slice when max_carries=3");
+        assert_eq!(hard_caps, 1);
+        assert_eq!(visited, (0..10).collect::<Vec<_>>());
+
+        // 2. Frame-age hard cap: jumping current_frame past max_frames forces immediate finish.
+        let mut q2 = BudgetedSweepQueue::new();
+        q2.start_pass(10, (0..6).collect());
+        let mut visited2 = Vec::new();
+        let res = q2.step(
+            18, // age = 8 == max_frames
+            1,
+            100,
+            8,
+            100,
+            || 10,
+            |&item, _, _| visited2.push(item),
+        );
+        assert!(!res.cut_short);
+        assert!(res.hard_cap_hit);
+        assert_eq!(res.remaining, 0);
+        assert!(!q2.is_active());
+        assert_eq!(visited2, (0..6).collect::<Vec<_>>());
+
+        // 3. Backlog-size hard cap: 12 items with max_backlog=4 must sweep down to 4 before stopping.
+        let mut q3 = BudgetedSweepQueue::new();
+        q3.start_pass(20, (0..12).collect());
+        let mut visited3 = Vec::new();
+        let res3 = q3.step(
+            20,
+            1,
+            8,
+            8,
+            4,
+            || 10,
+            |&item, _, _| visited3.push(item),
+        );
+        assert!(res3.hard_cap_hit);
+        assert!(res3.cut_short);
+        assert_eq!(res3.processed, 8);
+        assert_eq!(res3.remaining, 4);
+        assert_eq!(visited3, (0..8).collect::<Vec<_>>());
+
+        // Next submit finishes the carried 4 cleanly when budget permits.
+        let res4 = q3.step(
+            21,
+            1000,
+            8,
+            8,
+            4,
+            || 0,
+            |&item, _, _| visited3.push(item),
+        );
+        assert!(!res4.cut_short);
+        assert!(!res4.hard_cap_hit);
+        assert_eq!(res4.remaining, 0);
+        assert_eq!(visited3, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn budgeted_sweep_status_line_formats_counters() {
+        let line = format_submit_sweep_budget_line(500, 3, 140, 64, 96, 1, 12, 420, 2);
+        assert!(line.contains("XIAOHU_SUBMIT_SWEEP_BUDGET=500 us"));
+        assert!(line.contains("+3 sweeps cut short"));
+        assert!(line.contains("+140 items carried"));
+        assert!(line.contains("largest backlog 64 (peak 96)"));
+        assert!(line.contains("+1 hard-cap finishes"));
     }
 }

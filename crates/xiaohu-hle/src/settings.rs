@@ -234,7 +234,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
     ExtraDef {
         key: "fps_pill",
         victory_var: "VICTORY_FPS_LINE",
-        xiaohu_var: None,
+        xiaohu_var: Some("XIAOHU_FPS_LINE"),
         label_key: "setting.fps_pill.label",
         label_fallback: "Corner FPS pill (1 Hz)",
         about_key: "setting.fps_pill.about",
@@ -666,6 +666,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "antilag2" => "VICTORY_ANTILAG2".to_owned(),
         "exposure" => "XIAOHU_EXPOSURE".to_owned(),
         "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
+        "draw_scale" => "XIAOHU_DRAW_SCALE".to_owned(),
         "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
         "weather" => "XIAOHU_WEATHER".to_owned(),
         "language" => "XIAOHU_LANGUAGE".to_owned(),
@@ -823,21 +824,47 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let aliases: &[&str] = match key {
-        "frame_generation" => &["XIAOHU_FRAME_GENERATION", "VICTORY_FRAME_GENERATION"],
+        "frame_generation" => &[
+            "XIAOHU_FRAME_GENERATION",
+            "VICTORY_FRAME_GENERATION",
+            "XIAOHU_FRAMEGEN",
+            "XIAOHU_FRAMEGEN_X",
+        ],
         "mfg_unlocker" => &["VICTORY_MFG_UNLOCKER"],
         "frame_generator" => &["XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
         "upscaler" => &["XIAOHU_UPSCALER"],
         "upscaler_mode" => &["XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
         "resolution" => &["XIAOHU_RESOLUTION"],
-        "frame_rate" => &["XIAOHU_FRAME_RATE", "VICTORY_FRAME_RATE", "VICTORY_FPS_CAP"],
+        "frame_rate" => &[
+            "XIAOHU_FRAME_RATE",
+            "VICTORY_FRAME_RATE",
+            "VICTORY_FPS_CAP",
+            "XIAOHU_FRAME_INTERVAL_MS",
+        ],
         "reflex" => &["XIAOHU_REFLEX"],
         "antilag2" => &["XIAOHU_ANTILAG2"],
         "vsync" => &["VICTORY_VSYNC"],
+        "draw_scale" => &["VICTORY_DRAW_SCALE"],
         _ => &[],
     };
     if let Err(e) = file::victory_txt::update_many_clearing_aliases(&refs, aliases) {
         tracing::debug!("settings: victory-settings.txt not updated for {key} ({e})");
     }
+}
+
+/// Syncs an `EXTRAS` choice to `victory-settings.txt`, clearing its `XIAOHU_*`
+/// alias when already present so the newly saved choice is not shadowed.
+pub(super) fn sync_victory_for_extra(
+    def: &ExtraDef,
+    victory_val: &str,
+) -> std::io::Result<PathBuf> {
+    let mut aliases: Vec<&str> = Vec::new();
+    if let Some(xvar) = def.xiaohu_var
+        && !xvar.eq_ignore_ascii_case(def.victory_var)
+    {
+        aliases.push(xvar);
+    }
+    file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases)
 }
 
 /// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
@@ -857,6 +884,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
+        "XIAOHU_DRAW_SCALE" => Some("VICTORY_DRAW_SCALE"),
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
         "XIAOHU_VSYNC" => Some("VICTORY_VSYNC"),
         "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
@@ -1435,6 +1463,14 @@ fn env_with(
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::DrawScale => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.20..=1.50).contains(v)))
+        }
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
@@ -1523,6 +1559,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex | Target::Weather | Target::Fov(_) => names(),
+        Target::DrawScale => format!("{}, or a number from 0.2 to 1.5", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -1627,7 +1664,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             xiaohu_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -1686,7 +1723,8 @@ fn ours_status(target: Target) -> String {
         | Target::Weather
         | Target::Fov(_)
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::DrawScale => String::new(),
     }
 }
 
@@ -2203,6 +2241,7 @@ fn alt_enter_switched(borderless: bool) {
 
 fn display_mode_fixed_by_env() -> bool {
     std::env::var("XIAOHU_DISPLAY_MODE")
+        .or_else(|_| std::env::var("VICTORY_DISPLAY_MODE"))
         .ok()
         .is_some_and(|v| !v.trim().is_empty())
 }
@@ -2287,6 +2326,65 @@ pub fn lod_scale_at(at: usize) {
 /// nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+const LOD_KEY: &str = "object_detail_distance";
+
+fn is_draw_scale_controlled(key: &str) -> bool {
+    key == LOD_KEY || key == "lod_scale" || key == "grass_lod" || key == "small_cull_threshold"
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// Applies the title's draw-distance relationship without changing its 100% baseline.
+fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+        return base;
+    }
+
+    match key {
+        LOD_KEY | "lod_scale" if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// The world LOD value to hold: a raw override wins, otherwise a non-unit draw
+/// scale is applied to the title's captured object-detail distance. Neutral
+/// `1.0` (100%) and unset leave the title's world LOD untouched (`None`).
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| matches!(o.def.key, LOD_KEY | "lod_scale"))?;
+    if let Some(value) = lod.written() {
+        return Some(value);
+    }
+    let scale = draw_scale_value(opts).filter(|&s| s != 1.0)?;
+    lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale))
+}
+
+/// Applies draw scale to the title's captured values, leaving explicit raw
+/// settings overrides untouched.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else { continue };
+        let value = scale.map_or(base, |s| scaled_draw_value(o.def.key, base, s));
+        // SAFETY: every controlled key is a field in the settings table, within BLOCK_SIZE.
+        unsafe { put(block, o.def.target, value) };
+    }
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -2461,7 +2559,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Weather
             | Target::Vignette | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
-            | Target::Language => None,
+            | Target::Language
+            | Target::DrawScale => None,
         }
     }
 }
@@ -2498,7 +2597,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Weather
             | Target::Vignette | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
-            | Target::Language => {}
+            | Target::Language
+            | Target::DrawScale => {}
         }
     }
 }
@@ -2532,13 +2632,11 @@ pub unsafe fn applying(block: *mut u8) {
         tracing::info!("Performance preset enabled: low sun/local shadows, grass LOD up to 0.5, low water simulation; explicit settings take priority");
     }
     let first = !s.applied;
+    let draw_scale = draw_scale_value(&s.opts).filter(|&v| v != 1.0);
     s.applied = true;
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
-        if matches!(o.def.key, "object_detail_distance" | "lod_scale") {
-            lod_want(o.written());
-        }
         if o.def.key == "scaling_mode" {
             // The title's own upscaler renders at two thirds whatever its
             // render scale says; one set here is made to count there.
@@ -2553,7 +2651,14 @@ pub unsafe fn applying(block: *mut u8) {
         }
         let cap = if performance { performance_cap(o.def.key, was) } else { None };
         match o.written().or(cap) {
-            None => o.title = Some(was),
+            None => {
+                if first
+                    || o.title.is_none()
+                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -2583,6 +2688,14 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    lod_want(lod_want_value(&s.opts));
     if first {
         let mut title_fps = String::new();
         let mut title_sync = String::new();
@@ -2671,7 +2784,21 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    // A live setting can be handed over before the title's first apply hook
+    // has captured its baseline. Preserve the current block's title values
+    // before changing the copy, so draw scale and a raw override reset both
+    // have the right values to restore even when the manager reports no
+    // further apply for this hand-over.
+    if !s.applied {
+        for o in &mut s.opts {
+            if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
+                // SAFETY: block is the writable copy of the manager's current block.
+                o.title = unsafe { get(block, o.def.target) };
+            }
+        }
+    }
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -2684,7 +2811,13 @@ pub unsafe fn asking(manager: usize) {
             // reset follows (`xiaohu_gpu::dlss` `render_frame_begins`).
             xiaohu_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             let title_v = if o.def.key == "frame_rate" && v >= 1000.0 {
@@ -2695,8 +2828,17 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, title_v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
         }
     }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+    }
+    lod_want(lod_want_value(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -2831,6 +2973,16 @@ pub mod save_share {
             || p.ends_with([' ', '.'])
     }
 
+    pub(super) fn save_env_path(
+        primary: Option<&std::ffi::OsStr>,
+        alias: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
+        primary
+            .filter(|v| !v.is_empty())
+            .or_else(|| alias.filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+
     fn data_dir() -> Option<PathBuf> {
         #[cfg(test)]
         {
@@ -2838,8 +2990,11 @@ pub mod save_share {
         }
         #[cfg(not(test))]
         {
-            if let Some(v) = std::env::var_os("VICTORY_SAVE_DATA").filter(|v| !v.is_empty()) {
-                return Some(PathBuf::from(v));
+            if let Some(p) = save_env_path(
+                std::env::var_os("XIAOHU_SAVE_DATA").as_deref(),
+                std::env::var_os("VICTORY_SAVE_DATA").as_deref(),
+            ) {
+                return Some(p);
             }
             let saves = crate::runtime::title().saves();
             saves.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
@@ -2853,8 +3008,11 @@ pub mod save_share {
         }
         #[cfg(not(test))]
         {
-            if let Some(v) = std::env::var_os("VICTORY_SAVE_SHARE").filter(|v| !v.is_empty()) {
-                return Some(PathBuf::from(v));
+            if let Some(p) = save_env_path(
+                std::env::var_os("XIAOHU_SAVE_SHARE").as_deref(),
+                std::env::var_os("VICTORY_SAVE_SHARE").as_deref(),
+            ) {
+                return Some(p);
             }
             if let Some(base) = crate::runtime::main_image()
                 && let Some(exe) = crate::runtime::image_path(base)
@@ -3807,10 +3965,13 @@ mod tests {
     use xiaohu_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        EXTRAS, ExtraOpt, Opt, Pick, State, alt_enter_switched_state, applying,
-        display_mode_fixed_by_env, env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say,
-        menu, parse, put, render_scale, state,
+        EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, alt_enter_switched_state,
+        apply_draw_scale, applying, asking, display_mode_fixed_by_env, env, env_values, env_with,
+        file, get, legacy_ui_size, lod_hold, lod_say, lod_want_value, menu, parse, put,
+        render_scale, scaled_draw_value, state,
     };
+
+    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
@@ -3915,6 +4076,7 @@ mod tests {
     /// sets [`super::STATE`].
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -4628,6 +4790,275 @@ mod tests {
         ]);
         assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
     }
+
+    fn setting_by_key(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("the setting exists")
+    }
+
+    fn field_opt(key: &str, pick: Pick, title: Option<f64>) -> Opt {
+        Opt {
+            def: setting_by_key(key),
+            wanted: pick,
+            running: pick,
+            running_env: None,
+            queued: None,
+            title,
+            env: None,
+            source: super::Source::Default,
+        }
+    }
+
+    fn draw_scale_setting() -> &'static Setting {
+        setting_by_key("draw_scale")
+    }
+
+    fn draw_scale_choice(text: &str) -> usize {
+        draw_scale_setting()
+            .choices
+            .iter()
+            .position(|c| c.text == text)
+            .expect("a draw scale choice")
+    }
+
+    fn draw_scale_opt(pick: Pick) -> Opt {
+        Opt {
+            def: draw_scale_setting(),
+            wanted: pick,
+            running: pick,
+            running_env: None,
+            queued: None,
+            title: None,
+            env: None,
+            source: super::Source::Default,
+        }
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        setting_by_key(LOD_KEY)
+            .choices
+            .iter()
+            .position(|c| c.text == text)
+            .expect("an object_detail_distance choice")
+    }
+
+    #[test]
+    fn draw_scale_is_neutral_by_default_and_live() {
+        let def = draw_scale_setting();
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert!(def.target.in_block());
+        assert_eq!(def.env, Some("XIAOHU_DRAW_SCALE"));
+        assert_eq!(
+            super::victory_env_alias("XIAOHU_DRAW_SCALE"),
+            Some("VICTORY_DRAW_SCALE")
+        );
+        assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
+        // Scale 1.0 leaves every controlled field untouched, even outside clamp bounds.
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.05, 1.0), 0.05);
+        assert_eq!(scaled_draw_value("grass_lod", 0.05, 1.0), 0.05);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 0.0, 1.0), 0.0);
+        // Env accepts percentage labels and numeric scales in [0.2, 1.5].
+        assert_eq!(own_env(def, "100%"), Some(("100%".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "1.0"), Some(("1.0".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "0.5"), Some(("0.5".to_owned(), 0.5)));
+        assert_eq!(own_env(def, "1.25"), Some(("1.25".to_owned(), 1.25)));
+        assert_eq!(own_env(def, "0.1"), None);
+        assert_eq!(own_env(def, "2.0"), None);
+    }
+
+    #[test]
+    fn draw_scale_relationship_preserves_baseline_and_scales_each_target() {
+        assert_eq!(scaled_draw_value(LOD_KEY, 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("grass_lod", 2.0, 0.5), 1.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 0.5), 4.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 0.0, 0.5), 1.25);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 2.0, 1.5), 2.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.01, 0.5), 0.15);
+        assert_eq!(scaled_draw_value("grass_lod", 0.01, 0.5), 0.10);
+        assert_eq!(scaled_draw_value(LOD_KEY, 3.0, 1.5), 4.0);
+        assert!(scaled_draw_value(LOD_KEY, f64::NAN, 0.5).is_nan());
+    }
+
+    #[test]
+    fn draw_scale_updates_the_world_lod_hold_but_raw_lod_wins_and_unit_is_noop() {
+        let title_lod = field_opt(LOD_KEY, None, Some(2.0));
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        assert_eq!(lod_want_value(&[title_lod, half]), Some(1.0));
+
+        // 100% / 1.0 and unset leave LOD_WANT inactive (None).
+        let title_lod = field_opt(LOD_KEY, None, Some(2.0));
+        let unit = draw_scale_opt(Some(draw_scale_choice("100%")));
+        assert_eq!(lod_want_value(&[title_lod, unit]), None);
+        assert_eq!(lod_want_value(&[field_opt(LOD_KEY, None, Some(2.0)), draw_scale_opt(None)]), None);
+
+        // Explicit raw object_detail_distance always wins over draw_scale.
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        let raw_lod = field_opt(LOD_KEY, Some(lod_choice("0.75")), Some(2.0));
+        assert_eq!(lod_want_value(&[raw_lod, half]), Some(0.75));
+    }
+
+    #[test]
+    fn draw_scale_applies_to_the_block_and_respects_raw_overrides() {
+        let lod = field_opt(LOD_KEY, None, Some(2.0));
+        let grass_pick = 0;
+        let grass = field_opt("grass_lod", Some(grass_pick), Some(2.0));
+        let cull = field_opt("small_cull_threshold", None, Some(0.0));
+        let opts = [lod, grass, cull, draw_scale_opt(Some(draw_scale_choice("50%")))];
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a BLOCK_SIZE-aligned, writable block.
+        unsafe {
+            put(block, opts[0].def.target, 2.0);
+            put(block, opts[1].def.target, opts[1].def.choices[grass_pick].value);
+            put(block, opts[2].def.target, 0.0);
+            apply_draw_scale(block, &opts, Some(0.5));
+            assert_eq!(get(block, opts[0].def.target), Some(1.0));
+            assert_eq!(
+                get(block, opts[1].def.target),
+                Some(opts[1].def.choices[grass_pick].value)
+            );
+            assert_eq!(get(block, opts[2].def.target), Some(1.25));
+        }
+    }
+
+    /// Proves that default (unset) and explicit 100% (1.0) leave the title's
+    /// settings block and world LOD hold bit-identical during `applying`.
+    #[test]
+    fn draw_scale_default_and_unit_leave_applying_block_bit_identical() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        for pick in [None, Some(draw_scale_choice("100%"))] {
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![
+                    field_opt(LOD_KEY, None, None),
+                    field_opt("grass_lod", None, None),
+                    field_opt("small_cull_threshold", None, None),
+                    draw_scale_opt(pick),
+                ],
+                extras: Vec::new(),
+                unknown_keys: Vec::new(),
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let ptr = block.as_mut_ptr().cast::<u8>();
+            // SAFETY: owned BLOCK_SIZE buffer on this thread.
+            unsafe {
+                put(ptr, setting_by_key(LOD_KEY).target, 1.25);
+                put(ptr, setting_by_key("grass_lod").target, 0.75);
+                put(ptr, setting_by_key("small_cull_threshold").target, 0.5);
+                let before = block.clone();
+                applying(ptr);
+                assert_eq!(block, before, "block mutated for pick={pick:?}");
+                assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0, "LOD_WANT set for pick={pick:?}");
+            }
+            let _ = state().take();
+        }
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+    }
+
+    extern "system" fn draw_scale_fake_set(manager: usize, block: usize) -> u8 {
+        // SAFETY: test manager places its current block at +16.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                block as *const u8,
+                (manager + 16) as *mut u8,
+                BLOCK_SIZE,
+            );
+        }
+        0
+    }
+
+    /// A live draw-scale change can arrive before the first apply hook.
+    /// Capture the title's baseline from the manager's current block before
+    /// scaling the copy, so the title values are preserved even if the
+    /// manager never runs `applying` afterwards.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        use xiaohu_game::hooks::{Function, SettingsManager};
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let saved_queued = QUEUED.swap(false, Ordering::Relaxed);
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] =
+            Box::leak(Box::new([draw_scale_fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let opts = vec![
+            field_opt(LOD_KEY, None, None),
+            field_opt("grass_lod", None, None),
+            field_opt("small_cull_threshold", None, None),
+            draw_scale_opt(None),
+        ];
+        let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let initial = initial.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a writable settings block and the fake
+        // manager's current block at +16.
+        unsafe {
+            put(initial, opts[0].def.target, 2.0);
+            put(initial, opts[1].def.target, 2.0);
+            put(initial, opts[2].def.target, 0.0);
+            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
+        }
+
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            extras: Vec::new(),
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: Some(m),
+            live: true,
+            applied: false,
+        });
+        {
+            let mut guard = state();
+            let scale = &mut guard.as_mut().unwrap().opts[3];
+            scale.queued = Some(Some(draw_scale_choice("50%")));
+        }
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: fake manager has the layout above and is not busy.
+        unsafe { asking(at) };
+
+        let current = (at + 16) as *mut u8;
+        // SAFETY: the fake manager's current settings block is readable.
+        unsafe {
+            let guard = state();
+            let opts = &guard.as_ref().unwrap().opts;
+            assert_eq!(get(current, opts[0].def.target), Some(1.0));
+            assert_eq!(get(current, opts[1].def.target), Some(1.0));
+            assert_eq!(get(current, opts[2].def.target), Some(1.25));
+            assert_eq!(opts[0].title, Some(2.0));
+            assert_eq!(opts[1].title, Some(2.0));
+            assert_eq!(opts[2].title, Some(0.0));
+            assert!(!guard.as_ref().unwrap().applied);
+            assert_eq!(f32::from_bits(LOD_WANT.load(Ordering::Relaxed)), 1.0);
+        }
+        let _ = state().take();
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+        QUEUED.store(saved_queued, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -4745,5 +5176,87 @@ mod hdr_settings_tests {
             super::victory_writes_for_opt("upscaler_mode", Some("ultra performance")),
             vec![("VICTORY_MENU_DLSS".to_owned(), "ultraperformance".to_owned())]
         );
+    }
+
+    #[test]
+    fn save_data_and_share_prefer_xiaohu_over_victory() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(super::save_share::save_env_path(None, None), None);
+        assert_eq!(
+            super::save_share::save_env_path(None, Some(OsStr::new(r"D:\legacy-saves"))),
+            Some(PathBuf::from(r"D:\legacy-saves"))
+        );
+        assert_eq!(
+            super::save_share::save_env_path(
+                Some(OsStr::new(r"D:\xiaohu-saves")),
+                Some(OsStr::new(r"D:\legacy-saves")),
+            ),
+            Some(PathBuf::from(r"D:\xiaohu-saves"))
+        );
+        assert_eq!(
+            super::save_share::save_env_path(
+                Some(OsStr::new("")),
+                Some(OsStr::new(r"D:\legacy-saves")),
+            ),
+            Some(PathBuf::from(r"D:\legacy-saves"))
+        );
+    }
+
+    #[test]
+    fn fps_pill_save_clears_stale_xiaohu_fps_line() {
+        let home = xiaohu_core::test_home::TestHome::new("fps-pill-alias");
+        let path = home.victory_settings();
+        std::fs::write(&path, "XIAOHU_FPS_LINE=1\r\nXIAOHU_RT_COUNTERS=1\r\n").unwrap();
+
+        let d = def("fps_pill");
+        assert_eq!(d.xiaohu_var, Some("XIAOHU_FPS_LINE"));
+        super::sync_victory_for_extra(d, "0").expect("save fps_pill");
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("VICTORY_FPS_LINE=0\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FPS_LINE=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved:?}");
+    }
+
+    #[test]
+    fn frame_generation_save_clears_stale_xiaohu_framegen_aliases() {
+        let home = xiaohu_core::test_home::TestHome::new("framegen-alias");
+        let path = home.victory_settings();
+        std::fs::write(
+            &path,
+            "XIAOHU_FRAMEGEN=1\r\nXIAOHU_FRAMEGEN_X=4\r\nXIAOHU_FRAME_GENERATION=4x\r\nXIAOHU_RT_COUNTERS=1\r\n",
+        )
+        .unwrap();
+
+        super::sync_victory_for_opt("frame_generation", Some("off"));
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FRAMEGEN=0\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FRAMEGEN=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FRAMEGEN_X=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FRAME_GENERATION=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved:?}");
+    }
+
+    #[test]
+    fn frame_rate_save_clears_stale_xiaohu_frame_interval_ms() {
+        let home = xiaohu_core::test_home::TestHome::new("frame-rate-alias");
+        let path = home.victory_settings();
+        std::fs::write(
+            &path,
+            "XIAOHU_FRAME_INTERVAL_MS=33\r\nXIAOHU_FRAME_RATE=30\r\nXIAOHU_RT_COUNTERS=1\r\n",
+        )
+        .unwrap();
+
+        super::sync_victory_for_opt("frame_rate", Some("uncapped"));
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FPS=1000\r\n"), "{saved:?}");
+        assert!(saved.contains("VICTORY_FRAME_INTERVAL_MS=0\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FRAME_INTERVAL_MS=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_FRAME_RATE=\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved:?}");
     }
 }

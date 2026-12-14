@@ -44,8 +44,8 @@ const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 fn convolve_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = std::env::var("VICTORY_DSP_CONVOLVE")
-            .or_else(|_| std::env::var("XIAOHU_DSP_CONVOLVE"))
+        let v = std::env::var("XIAOHU_DSP_CONVOLVE")
+            .or_else(|_| std::env::var("VICTORY_DSP_CONVOLVE"))
             .ok();
         !matches!(v.as_deref().map(str::trim), Some("0"))
     })
@@ -73,8 +73,8 @@ fn dsp_conv_fast() -> bool {
 fn extra_gain() -> f32 {
     static GAIN: OnceLock<f32> = OnceLock::new();
     *GAIN.get_or_init(|| {
-        std::env::var("VICTORY_DSP_GAIN")
-            .or_else(|_| std::env::var("XIAOHU_DSP_GAIN"))
+        std::env::var("XIAOHU_DSP_GAIN")
+            .or_else(|_| std::env::var("VICTORY_DSP_GAIN"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -885,22 +885,27 @@ impl ConvolutionState {
 
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
-fn reverb_enabled_value(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+/// On unless an off word turns it off ([`xiaohu_core::switch::asked`]).
+fn reverb_enabled_values(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_DSP_REVERB",
+        primary,
+        "VICTORY_DSP_REVERB",
+        alias,
+    )
+    .unwrap_or(true)
 }
 
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let val = std::env::var("XIAOHU_DSP_REVERB")
-            .or_else(|_| std::env::var("VICTORY_DSP_REVERB"))
-            .ok();
-        let enabled = reverb_enabled_value(val.as_deref());
+        let enabled = reverb_enabled_values(
+            std::env::var_os("XIAOHU_DSP_REVERB").as_deref(),
+            std::env::var_os("VICTORY_DSP_REVERB").as_deref(),
+        );
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }
@@ -1440,12 +1445,31 @@ mod tests {
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
-        assert!(reverb_enabled_value(None));
-        assert!(reverb_enabled_value(Some("1")));
-        assert!(reverb_enabled_value(Some("true")));
-        assert!(!reverb_enabled_value(Some("0")));
-        assert!(!reverb_enabled_value(Some("off")));
-        assert!(!reverb_enabled_value(Some(" false ")));
+        let enabled = |value: Option<&str>| {
+            reverb_enabled_values(value.map(std::ffi::OsStr::new), None)
+        };
+        assert!(enabled(None));
+        assert!(enabled(Some("1")));
+        assert!(enabled(Some("true")));
+        assert!(!enabled(Some("0")));
+        assert!(!enabled(Some("off")));
+        assert!(!enabled(Some(" false ")));
+        assert!(!enabled(Some("NO")));
+        // `set XIAOHU_DSP_REVERB="0"` in cmd stores the quotes.
+        assert!(!enabled(Some("\"0\"")));
+        // A default-on switch keeps its default for an empty value or a
+        // value that is no switch word.
+        assert!(enabled(Some("")));
+        assert!(enabled(Some("disabled")));
+        // XIAOHU_DSP_REVERB wins over VICTORY_DSP_REVERB.
+        assert!(reverb_enabled_values(
+            Some(std::ffi::OsStr::new("1")),
+            Some(std::ffi::OsStr::new("0")),
+        ));
+        assert!(!reverb_enabled_values(
+            None,
+            Some(std::ffi::OsStr::new("\"off\"")),
+        ));
     }
 
     #[test]

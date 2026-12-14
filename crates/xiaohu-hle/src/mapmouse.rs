@@ -138,7 +138,7 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 }
 
 static MODE: LazyLock<MapMouse> = LazyLock::new(|| {
-    map_mouse(first_var(&["VICTORY_MAP_MOUSE", "XIAOHU_MAP_MOUSE"]).as_deref())
+    map_mouse(first_var(&["XIAOHU_MAP_MOUSE", "VICTORY_MAP_MOUSE"]).as_deref())
 });
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
@@ -149,11 +149,11 @@ pub(crate) fn wheel_only() -> bool {
     *ON && *MODE == MapMouse::Wheel
 }
 static WHEEL_INVERT: LazyLock<bool> =
-    LazyLock::new(|| var_is(&["VICTORY_MAP_WHEEL_INVERT", "XIAOHU_MAP_WHEEL_INVERT"], "1"));
+    LazyLock::new(|| var_is(&["XIAOHU_MAP_WHEEL_INVERT", "VICTORY_MAP_WHEEL_INVERT"], "1"));
 static DRAG_INVERT: LazyLock<bool> =
-    LazyLock::new(|| var_is(&["VICTORY_MAP_DRAG_INVERT", "XIAOHU_MAP_DRAG_INVERT"], "1"));
+    LazyLock::new(|| var_is(&["XIAOHU_MAP_DRAG_INVERT", "VICTORY_MAP_DRAG_INVERT"], "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
-    first_var(&["VICTORY_MAP_DRAG_SENS", "XIAOHU_MAP_DRAG_SENS"])
+    first_var(&["XIAOHU_MAP_DRAG_SENS", "VICTORY_MAP_DRAG_SENS"])
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_MAP_DRAG_SENS)
@@ -324,9 +324,26 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
     }
 }
 
+#[cfg(test)]
+static FORCE_ACTIVE_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_map_active_for_test(active: bool) {
+    FORCE_ACTIVE_FOR_TEST.store(active, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn map_active_for_test() -> bool {
+    FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed)
+}
+
 /// Whether the title's interactive world map is open and updating (and the
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
+    #[cfg(test)]
+    if FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed) {
+        return !crate::settings::is_open();
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || crate::settings::is_open() {
         return false;
@@ -843,12 +860,16 @@ impl Ui {
     }
 
     /// Follows the map opening and closing; true while it is open.
+    /// A newly opened map starts without a mouse cursor: only fresh mouse
+    /// movement on it shows one, so a pad-opened map never inherits a stale
+    /// position from the last mouse session.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
             EDGE_POSITION.store(NO_EDGE, Ordering::Release);
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                CURSOR_ACTIVE.store(false, Ordering::Relaxed);
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
@@ -1529,5 +1550,32 @@ mod tests {
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
         assert!(PAD_RESET_PENDING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn opening_the_map_starts_without_a_stale_mouse_cursor() {
+        let _guard = crate::modules::gameinput::mouse::test_lock();
+        struct RestoreCursorActive(bool);
+        impl Drop for RestoreCursorActive {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreCursorActive(CURSOR_ACTIVE.swap(true, Ordering::Relaxed));
+
+        let mut ui = Ui::new();
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Fresh mouse activity while the map stays open is preserved across polls.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Closing and reopening clears any stale cursor again.
+        assert!(!ui.sync(false));
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
     }
 }

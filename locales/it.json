@@ -291,6 +291,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
     "setting.directional_shadow_quality.about": "Qualità delle ombre del sole.",
     "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
+    "setting.draw_scale.about": "Regola insieme la distanza dei dettagli di oggetti ed erba. Sotto il 100%, gli oggetti piccoli vengono esclusi più aggressivamente; sopra il 100%, i dettagli di oggetti ed erba restano visibili da più lontano. Le impostazioni esplicite dei singoli parametri hanno la precedenza. Al 100%, i valori originali del gioco restano invariati.",
+    "setting.draw_scale.label": "Scala della distanza di rendering",
     "setting.dlss_preset.about": "DLSS Super Resolution model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt.",
     "setting.dlss_preset.label": "DLSS Preset",
     "setting.ds5_icons.about": "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto).",

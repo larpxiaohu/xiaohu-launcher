@@ -47,7 +47,7 @@ pub(crate) fn bg_alloc_scope() -> BgAllocScope {
 }
 
 #[inline]
-fn in_bg_alloc() -> bool {
+pub(crate) fn in_bg_alloc() -> bool {
     BG_ALLOC_DEPTH.with(|d| d.get() > 0)
 }
 
@@ -78,6 +78,14 @@ pub(crate) fn init() {
         THRESHOLD_MS.store(ms, Ordering::Relaxed);
         tracing::info!(threshold_ms = ms, "hitch explainer: cutoff threshold (XIAOHU_HITCH_EXPLAIN_MS)");
         crate::hitch_more::init();
+        crate::perf_flags::init_hitch_subphase();
+        if crate::perf_flags::hitch_subphase() {
+            crate::hitch_subphase::init();
+        }
+        crate::perf_flags::init_hitch_waits();
+        if crate::perf_flags::hitch_waits() {
+            crate::hitch_waits::init();
+        }
     }
 }
 
@@ -454,21 +462,98 @@ pub(crate) fn present(frame: u64) {
             "hitch explainer: title present interval, overlapping host thread-microseconds"
         );
         if allocation_us > 0 {
-            tracing::info!(
-                frame,
-                fg_us,
-                bg_us,
-                tex_us,
-                heap_grow_us,
-                buf_place_us,
-                tex_obj_us,
-                buf_commit_us,
-                buf_shared_us,
-                buf_cardmap_us,
-                buf_uav_us,
-                buf_owned_us,
-                "hitch explainer alloc: allocation_us breakdown by lane and site"
-            );
+            let shared_on = crate::heaps::shared_buf_pool_active();
+            let off_frame_on = crate::perf_flags::alloc_off_frame();
+            match (shared_on, off_frame_on) {
+                (true, true) => {
+                    let stats = crate::heaps::shared_pool_stats();
+                    let bg = crate::alloc_bg::heap_grow_stats();
+                    tracing::info!(
+                        frame,
+                        fg_us,
+                        bg_us,
+                        tex_us,
+                        heap_grow_us,
+                        buf_place_us,
+                        tex_obj_us,
+                        buf_commit_us,
+                        buf_shared_us,
+                        buf_cardmap_us,
+                        buf_uav_us,
+                        buf_owned_us,
+                        shared_pool_hits = stats.hits,
+                        shared_pool_fallbacks = stats.fallbacks,
+                        shared_pool_largest_kb = stats.largest_request.div_ceil(1024),
+                        bg_refills = bg.bg_refills,
+                        maker_spare_hits = bg.maker_spare_hits,
+                        fg_heap_grows = bg.fg_grows,
+                        fg_last_kind = bg.fg_last_kind,
+                        fg_last_kb = bg.fg_last_bytes.div_ceil(1024),
+                        "hitch explainer alloc: allocation_us breakdown by lane and site"
+                    );
+                }
+                (true, false) => {
+                    let stats = crate::heaps::shared_pool_stats();
+                    tracing::info!(
+                        frame,
+                        fg_us,
+                        bg_us,
+                        tex_us,
+                        heap_grow_us,
+                        buf_place_us,
+                        tex_obj_us,
+                        buf_commit_us,
+                        buf_shared_us,
+                        buf_cardmap_us,
+                        buf_uav_us,
+                        buf_owned_us,
+                        shared_pool_hits = stats.hits,
+                        shared_pool_fallbacks = stats.fallbacks,
+                        shared_pool_largest_kb = stats.largest_request.div_ceil(1024),
+                        "hitch explainer alloc: allocation_us breakdown by lane and site"
+                    );
+                }
+                (false, true) => {
+                    let bg = crate::alloc_bg::heap_grow_stats();
+                    tracing::info!(
+                        frame,
+                        fg_us,
+                        bg_us,
+                        tex_us,
+                        heap_grow_us,
+                        buf_place_us,
+                        tex_obj_us,
+                        buf_commit_us,
+                        buf_shared_us,
+                        buf_cardmap_us,
+                        buf_uav_us,
+                        buf_owned_us,
+                        bg_refills = bg.bg_refills,
+                        maker_spare_hits = bg.maker_spare_hits,
+                        fg_heap_grows = bg.fg_grows,
+                        fg_last_kind = bg.fg_last_kind,
+                        fg_last_kb = bg.fg_last_bytes.div_ceil(1024),
+                        "hitch explainer alloc: allocation_us breakdown by lane and site"
+                    );
+                }
+                (false, false) => {
+                    tracing::info!(
+                        frame,
+                        fg_us,
+                        bg_us,
+                        tex_us,
+                        heap_grow_us,
+                        buf_place_us,
+                        tex_obj_us,
+                        buf_commit_us,
+                        buf_shared_us,
+                        buf_cardmap_us,
+                        buf_uav_us,
+                        buf_owned_us,
+                        "hitch explainer alloc: allocation_us breakdown by lane and site"
+                    );
+                }
+            }
         }
         if file_read_us > 0 {
             tracing::info!(
@@ -522,6 +607,8 @@ pub(crate) fn present(frame: u64) {
         }
     }
     crate::hitch_more::present(frame, now, hitch_len);
+    crate::hitch_subphase::present(frame, now, hitch_len);
+    crate::hitch_waits::present(frame, now, hitch_len);
 }
 
 #[cfg(test)]

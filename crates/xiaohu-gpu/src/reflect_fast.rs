@@ -497,10 +497,16 @@ impl FastPass {
         tex: &ID3D12Resource,
         format: DXGI_FORMAT,
         mip_slice: u32,
+        tex_layout: Option<u32>,
         in_heap_gpu: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     ) -> ClearEffect {
         list.leave_mesh();
         let clear = [0.0f32; 4];
+        let sub = [mip_slice, 0, 0, 0, 0, 0];
+        let clear_sync = [
+            crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+        ];
         if let Some(gpu) = in_heap_gpu {
             let cpu = self.bind_cpu_uav(device, tex, format, mip_slice);
             // SAFETY: open list, tex in UNORDERED_ACCESS layout, `gpu` resides
@@ -508,7 +514,7 @@ impl FastPass {
             unsafe {
                 list.list.ClearUnorderedAccessViewFloat(gpu, cpu, tex, &clear, &[]);
             }
-            crate::barriers::uav_wait(list);
+            crate::barriers::uav_wait_texture_and_buffers(list, tex, sub, tex_layout, clear_sync, &[]);
             ClearEffect::Preserved
         } else {
             let (cpu, gpu) = self.bind_uav(device, tex, format, mip_slice);
@@ -517,7 +523,7 @@ impl FastPass {
                 list.list.SetDescriptorHeaps(&[Some(self.gpu_heap.clone())]);
                 list.list.ClearUnorderedAccessViewFloat(gpu, cpu, tex, &clear, &[]);
             }
-            crate::barriers::uav_wait(list);
+            crate::barriers::uav_wait_texture_and_buffers(list, tex, sub, tex_layout, clear_sync, &[]);
             static KEEP_PSO: OnceLock<bool> = OnceLock::new();
             if crate::perf_flags::env_bool_default_off(
                 &KEEP_PSO,
@@ -550,6 +556,7 @@ impl FastPass {
         tex: &ID3D12Resource,
         format: DXGI_FORMAT,
         mip_slice: u32,
+        tex_layout: Option<u32>,
         size: [u32; 2],
         cells: &ID3D12Resource,
         scale: f32,
@@ -557,7 +564,7 @@ impl FastPass {
         in_heap_gpu: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     ) -> ClearEffect {
         let Some(cp) = self.compute(device) else {
-            return self.record_zero_clear(device, list, tex, format, mip_slice, in_heap_gpu);
+            return self.record_zero_clear(device, list, tex, format, mip_slice, tex_layout, in_heap_gpu);
         };
         list.leave_mesh();
         let (gpu, effect) = if let Some(gpu) = in_heap_gpu {
@@ -579,7 +586,17 @@ impl FastPass {
             list.list.SetPipelineState(pso);
             list.list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        crate::barriers::uav_wait(list);
+        crate::barriers::uav_wait_texture_and_buffers(
+            list,
+            tex,
+            [mip_slice, 0, 0, 0, 0, 0],
+            tex_layout,
+            [
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            ],
+            &[cells],
+        );
         effect
     }
 
@@ -591,6 +608,7 @@ impl FastPass {
         tex: &ID3D12Resource,
         format: DXGI_FORMAT,
         mip_slice: u32,
+        tex_layout: Option<u32>,
         size: [u32; 2],
         cells: &ID3D12Resource,
         cap: f32,
@@ -609,7 +627,18 @@ impl FastPass {
             (gpu, ClearEffect::HeapChanged)
         };
         let words = [cap.to_bits(), size[0], size[1], 0u32];
-        crate::barriers::uav_wait(list);
+        let sub = [mip_slice, 0, 0, 0, 0, 0];
+        crate::barriers::uav_wait_texture_and_buffers(
+            list,
+            tex,
+            sub,
+            tex_layout,
+            [
+                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+            ],
+            &[cells],
+        );
         // SAFETY: an open list, tex in UNORDERED_ACCESS layout, cells UAV buffer.
         unsafe {
             list.list.SetComputeRootSignature(&cp.root);
@@ -619,7 +648,17 @@ impl FastPass {
             list.list.SetPipelineState(&cp.room_clamp);
             list.list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        crate::barriers::uav_wait(list);
+        crate::barriers::uav_wait_texture_and_buffers(
+            list,
+            tex,
+            sub,
+            tex_layout,
+            [
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            ],
+            &[cells],
+        );
         effect
     }
 }
@@ -646,9 +685,10 @@ pub(crate) fn clear_u31(
     let (Some(host), Some(pass)) = (host(), pass()) else {
         return ClearEffect::None;
     };
-    let Some(tex) = crate::resource::host_resource(resource) else {
+    let Some(copy) = crate::resource::host_copy(resource) else {
         return ClearEffect::None;
     };
+    let tex = &copy.texture;
     // SAFETY: live resource.
     let desc = unsafe { tex.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -663,13 +703,16 @@ pub(crate) fn clear_u31(
     }
     let w = ((desc.Width as u32) >> mip_slice).max(1);
     let h = (desc.Height >> mip_slice).max(1);
+    let tex_layout = (crate::perf_flags::scoped_barriers() && copy.rest().is_none())
+        .then(|| list.layout_of_now(&copy, mip_slice))
+        .flatten();
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     list.keep(tex);
     let (stat_idx, effect) = match mode {
         FastClearMode::Off => return ClearEffect::None,
         FastClearMode::Zero => (
             0,
-            pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, in_heap_gpu),
+            pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, tex_layout, in_heap_gpu),
         ),
         FastClearMode::Room(scale) => {
             if let Some(cells) = crate::ambient::cells_buffer() {
@@ -682,6 +725,7 @@ pub(crate) fn clear_u31(
                         tex,
                         desc.Format,
                         mip_slice,
+                        tex_layout,
                         [w, h],
                         cells,
                         scale,
@@ -692,7 +736,7 @@ pub(crate) fn clear_u31(
             } else {
                 (
                     0,
-                    pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, in_heap_gpu),
+                    pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, tex_layout, in_heap_gpu),
                 )
             }
         }
@@ -707,6 +751,7 @@ pub(crate) fn clear_u31(
                         tex,
                         desc.Format,
                         mip_slice,
+                        tex_layout,
                         [w, h],
                         cells,
                         scale,
@@ -717,7 +762,7 @@ pub(crate) fn clear_u31(
             } else {
                 (
                     0,
-                    pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, in_heap_gpu),
+                    pass.record_zero_clear(&host.device, list, tex, desc.Format, mip_slice, tex_layout, in_heap_gpu),
                 )
             }
         }
@@ -741,9 +786,10 @@ pub(crate) fn clamp_u31(
     let (Some(host), Some(pass), Some(cells)) = (host(), pass(), crate::ambient::cells_buffer()) else {
         return ClearEffect::None;
     };
-    let Some(tex) = crate::resource::host_resource(resource) else {
+    let Some(copy) = crate::resource::host_copy(resource) else {
         return ClearEffect::None;
     };
+    let tex = &copy.texture;
     // SAFETY: live resource.
     let desc = unsafe { tex.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -758,6 +804,9 @@ pub(crate) fn clamp_u31(
     }
     let w = ((desc.Width as u32) >> mip_slice).max(1);
     let h = (desc.Height >> mip_slice).max(1);
+    let tex_layout = (crate::perf_flags::scoped_barriers() && copy.rest().is_none())
+        .then(|| list.layout_of_now(&copy, mip_slice))
+        .flatten();
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     list.keep(tex);
     list.keep(cells);
@@ -767,6 +816,7 @@ pub(crate) fn clamp_u31(
         tex,
         desc.Format,
         mip_slice,
+        tex_layout,
         [w, h],
         cells,
         cap,

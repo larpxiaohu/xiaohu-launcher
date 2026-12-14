@@ -467,11 +467,11 @@ fn parse_priority_max(value: Option<&str>) -> Option<i32> {
 fn priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let raw = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+        let raw = std::env::var("XIAOHU_TITLE_PRIORITY_MAX")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                std::env::var("XIAOHU_TITLE_PRIORITY_MAX")
+                std::env::var("VICTORY_TITLE_PRIORITY_MAX")
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
@@ -502,8 +502,9 @@ fn held_at(given: i32, max: Option<i32>) -> i32 {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| {
-        std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0")
-            || std::env::var_os("XIAOHU_TITLE_PRIORITIES").is_some_and(|v| v == "0")
+        std::env::var_os("XIAOHU_TITLE_PRIORITIES")
+            .or_else(|| std::env::var_os("VICTORY_TITLE_PRIORITIES"))
+            .is_some_and(|v| v == "0")
     });
     let base = if as_set { priority } else { title_priority(priority) };
     let max = priority_max();

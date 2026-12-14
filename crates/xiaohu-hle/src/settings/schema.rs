@@ -110,6 +110,7 @@ fn opt_read_keys(def: &Setting, primary: &str) -> Vec<String> {
             push_unique_str(&mut keys, "XIAOHU_FRAME_RATE");
             push_unique_str(&mut keys, "VICTORY_FRAME_RATE");
             push_unique_str(&mut keys, "VICTORY_FPS_CAP");
+            push_unique_str(&mut keys, "XIAOHU_FRAME_INTERVAL_MS");
         }
         "upscaler_mode" => {
             push_unique_str(&mut keys, "XIAOHU_UPSCALER_SCALE");
@@ -121,6 +122,8 @@ fn opt_read_keys(def: &Setting, primary: &str) -> Vec<String> {
         "frame_generation" => {
             push_unique_str(&mut keys, "XIAOHU_FRAME_GENERATION");
             push_unique_str(&mut keys, "VICTORY_FRAME_GENERATION");
+            push_unique_str(&mut keys, "XIAOHU_FRAMEGEN");
+            push_unique_str(&mut keys, "XIAOHU_FRAMEGEN_X");
         }
         "frame_generator" => {
             push_unique_str(&mut keys, "XIAOHU_FRAME_GENERATOR");
@@ -1220,5 +1223,26 @@ mod tests {
                 uq.aliases
             );
         }
+    }
+
+    #[test]
+    fn schema_read_keys_cover_xiaohu_aliases_for_framegen_framerate_and_fps_pill() {
+        let schema = build_schema();
+        let read_keys = |id: &str| {
+            schema
+                .settings
+                .iter()
+                .find(|s| s.id == id && s.page == "xiaohu")
+                .unwrap_or_else(|| panic!("{id} in xiaohu page schema"))
+                .read_keys
+                .clone()
+        };
+        let fg = read_keys("frame_generation");
+        assert!(fg.iter().any(|k| k == "XIAOHU_FRAMEGEN"), "{fg:?}");
+        assert!(fg.iter().any(|k| k == "XIAOHU_FRAMEGEN_X"), "{fg:?}");
+        let fps = read_keys("frame_rate");
+        assert!(fps.iter().any(|k| k == "XIAOHU_FRAME_INTERVAL_MS"), "{fps:?}");
+        let pill = read_keys("fps_pill");
+        assert!(pill.iter().any(|k| k == "XIAOHU_FPS_LINE"), "{pill:?}");
     }
 }
