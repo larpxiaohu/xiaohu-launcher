@@ -1659,6 +1659,11 @@ if ($settings.ContainsKey('VICTORY_FRAME_INTERVAL_US') -and -not $settings.Conta
 if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Trim() -and -not $settings.ContainsKey('XIAOHU_UPSCALER_SCALE')) {
     Remove-Item 'Env:XIAOHU_UPSCALER_SCALE' -ErrorAction SilentlyContinue
 }
+# 3.3.3 hotfix (15 Dec 2026): with frame generation on, Intel 12th-14th gen hybrid processors keep the 3.1.1 core
+# placement (VICTORY_HYBRID_PCORE=1): with every frame thread pinned to the fast cores ('fast', since 3.1.7) the frame
+# generation pacer woke late at 4x on an i9-14900K and dropped generated frames (take_due), felt as lag; the 3.1.1
+# placement fixed it on that PC. Without frame generation 'fast' stays. XIAOHU_CORES set by the player wins.
+if ($settings.VICTORY_HYBRID_PCORE -eq 'fast' -and $fgOn -and -not $env:XIAOHU_CORES) { $settings.VICTORY_HYBRID_PCORE = '1' }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
 $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
