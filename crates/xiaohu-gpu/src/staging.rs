@@ -25,7 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -227,13 +227,38 @@ impl InFlightTable {
     }
 }
 
-/// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
-/// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Legacy bytes of an upload arena (when `XIAOHU_CARD_STAGING_32MB` is off).
+const ARENA_LEGACY: u64 = 16 << 20;
+/// Legacy piece threshold above which an upload gets a buffer of its own.
+const ARENA_PIECE_MOST_LEGACY: u64 = 4 << 20;
+/// Bytes of an upload arena when `XIAOHU_CARD_STAGING_32MB` is enabled.
+const ARENA_CARD_32MB: u64 = 32 << 20;
+/// Piece threshold when `XIAOHU_CARD_STAGING_32MB` is enabled.
+const ARENA_PIECE_MOST_CARD_32MB: u64 = 16 << 20;
 const IDLE_MS: u64 = 5_000;
 /// Spare-arena idle timeout under `XIAOHU_VRAM_WATERMARKS` `low_reserve` (1 s).
 const LOW_RESERVE_IDLE_MS: u64 = 1_000;
+
+#[inline]
+const fn arena_bytes_for(card_32mb: bool) -> u64 {
+    if card_32mb { ARENA_CARD_32MB } else { ARENA_LEGACY }
+}
+
+#[inline]
+const fn arena_piece_most_for(card_32mb: bool) -> u64 {
+    if card_32mb { ARENA_PIECE_MOST_CARD_32MB } else { ARENA_PIECE_MOST_LEGACY }
+}
+
+#[cfg(test)]
+#[inline]
+fn arena_bytes() -> u64 {
+    arena_bytes_for(crate::perf_flags::card_staging_32mb())
+}
+
+#[inline]
+fn arena_piece_most() -> u64 {
+    arena_piece_most_for(crate::perf_flags::card_staging_32mb())
+}
 
 /// Effective spare-arena idle timeout (ms) given the two lock-free VRAM
 /// watermarks: `0` under `trim_pressure` (release reusable spares immediately),
@@ -275,6 +300,8 @@ pub(crate) struct RawPiece {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
+    /// Total capacity of this arena in bytes (`ARENA_LEGACY` or `ARENA_CARD_32MB`).
+    len: u64,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
@@ -341,20 +368,26 @@ impl Staging {
     /// lock let go and cuts from with [`Staging::cut_with`].
     #[inline]
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        if len > ARENA_PIECE_MOST {
-            return Err(Want { len, own: true, name: self.name, made: self.made });
+        let card_32mb = crate::perf_flags::card_staging_32mb();
+        self.cut_with_mode(len, card_32mb)
+    }
+
+    #[inline]
+    fn cut_with_mode(&mut self, len: u64, card_32mb: bool) -> Result<Piece, Want> {
+        if len > arena_piece_most_for(card_32mb) {
+            return Err(Want { len, own: true, card_32mb, name: self.name, made: self.made });
         }
         if crate::perf_flags::heapfeed_trim_fast() {
             let piece = (len.max(1) + 15) & !15;
             if let Some(i) = self.current
                 && let Some(a) = self.arenas[i].as_mut()
-                && a.used + piece <= ARENA
+                && a.used + piece <= a.len
             {
                 let at = a.used;
                 a.used = at + piece;
                 a.usage.waiting += 1;
                 a.usage.idle_since = None;
-                // SAFETY: inside the arena's mapping (`ARENA` bytes).
+                // SAFETY: inside the arena's mapping (`a.len` bytes).
                 return Ok(Piece {
                     buffer: a.buffer.clone(),
                     offset: at,
@@ -362,17 +395,17 @@ impl Staging {
                     arena: Some(i),
                 });
             }
-            return self.cut_slow(len, piece);
+            return self.cut_slow(len, piece, card_32mb);
         }
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let want = |own| Want { len, own, card_32mb, name, made };
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -383,14 +416,14 @@ impl Staging {
     }
 
     #[cold]
-    fn cut_slow(&mut self, len: u64, piece: u64) -> Result<Piece, Want> {
+    fn cut_slow(&mut self, len: u64, piece: u64, card_32mb: bool) -> Result<Piece, Want> {
         let finished = crate::host::finished();
         let free = self
             .arenas
             .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
         let Some(i) = free else {
-            return Err(Want { len, own: false, name: self.name, made: self.made });
+            return Err(Want { len, own: false, card_32mb, name: self.name, made: self.made });
         };
         self.arenas[i].as_mut().unwrap().used = 0;
         self.current = Some(i);
@@ -402,7 +435,7 @@ impl Staging {
     /// to the arenas, becomes the current one if that has no room for the
     /// piece, and the piece is cut from the current one. `Err(made)`, with
     /// nothing changed, where `made` cannot hold the piece (an arena for a
-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
+    /// piece over the active piece threshold, a buffer of its own shorter than
     /// `len`): never for the `len` of the [`Want`] it was made for. The
     /// caller drops it with its lock let go.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
@@ -412,17 +445,17 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        let piece = len.max(1).next_multiple_of(16);
+        if len > arena_piece_most() || piece > made.len {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, len: made.len, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
         } else {
             self.arenas[i] = arena;
         }
-        let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
         }
@@ -462,33 +495,34 @@ impl Staging {
 
     #[inline]
     fn cut_raw(&mut self, len: u64) -> Result<RawPiece, Want> {
-        if len > ARENA_PIECE_MOST {
-            return Err(Want { len, own: true, name: self.name, made: self.made });
+        let card_32mb = crate::perf_flags::card_staging_32mb();
+        if len > arena_piece_most_for(card_32mb) {
+            return Err(Want { len, own: true, card_32mb, name: self.name, made: self.made });
         }
         if crate::perf_flags::heapfeed_trim_fast() {
             let piece = (len.max(1) + 15) & !15;
             if let Some(i) = self.current
                 && let Some(a) = self.arenas[i].as_mut()
-                && a.used + piece <= ARENA
+                && a.used + piece <= a.len
             {
                 let at = a.used;
                 a.used = at + piece;
                 a.usage.waiting += 1;
                 a.usage.idle_since = None;
-                // SAFETY: inside the arena's mapping (`ARENA` bytes).
+                // SAFETY: inside the arena's mapping (`a.len` bytes).
                 return Ok(RawPiece { own: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) });
             }
-            return self.cut_raw_slow(len, piece);
+            return self.cut_raw_slow(len, piece, card_32mb);
         }
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let want = |own| Want { len, own, card_32mb, name, made };
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -499,14 +533,14 @@ impl Staging {
     }
 
     #[cold]
-    fn cut_raw_slow(&mut self, len: u64, piece: u64) -> Result<RawPiece, Want> {
+    fn cut_raw_slow(&mut self, len: u64, piece: u64, card_32mb: bool) -> Result<RawPiece, Want> {
         let finished = crate::host::finished();
         let free = self
             .arenas
             .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
         let Some(i) = free else {
-            return Err(Want { len, own: false, name: self.name, made: self.made });
+            return Err(Want { len, own: false, card_32mb, name: self.name, made: self.made });
         };
         self.arenas[i].as_mut().unwrap().used = 0;
         self.current = Some(i);
@@ -520,17 +554,17 @@ impl Staging {
             }
             return Ok(RawPiece { own: Some(made.buffer), offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        let piece = len.max(1).next_multiple_of(16);
+        if len > arena_piece_most() || piece > made.len {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, len: made.len, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
         } else {
             self.arenas[i] = arena;
         }
-        let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
         }
@@ -538,7 +572,10 @@ impl Staging {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current.is_some_and(|i| {
+            let a = self.arenas[i].as_ref().unwrap();
+            a.used + piece <= a.len
+        })
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
@@ -600,16 +637,27 @@ impl Staging {
         let low_reserve = crate::cardmem::low_reserve();
         let idle_ms = effective_idle_ms(trim_pressure, low_reserve);
         let mut released = Vec::new();
+        let mut released_bytes = 0u64;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms)) {
-                released.push(slot.take().unwrap().buffer);
+                let arena = slot.take().unwrap();
+                released_bytes = released_bytes.saturating_add(arena.len);
+                released.push(arena.buffer);
             }
         }
-        if (trim_pressure || low_reserve) && !released.is_empty() {
-            crate::cardmem::note_watermark_saved(
-                crate::cardmem::WatermarkConsumer::Staging,
-                (released.len() as u64).saturating_mul(ARENA),
+        if !released.is_empty() {
+            tracing::debug!(
+                arenas = released.len(),
+                bytes_mb = released_bytes >> 20,
+                name = self.name,
+                "staging: trimmed idle upload arenas"
             );
+            if trim_pressure || low_reserve {
+                crate::cardmem::note_watermark_saved(
+                    crate::cardmem::WatermarkConsumer::Staging,
+                    released_bytes,
+                );
+            }
         }
         released
     }
@@ -620,8 +668,87 @@ impl Staging {
 pub(crate) struct Want {
     len: u64,
     own: bool,
+    card_32mb: bool,
     name: &'static str,
     made: fn(bool, u64),
+}
+
+impl Want {
+    /// Bytes of the allocation this request will make.
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { arena_bytes_for(self.card_32mb) }
+    }
+}
+
+/// Where a [`Want::make`] upload allocation was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Placement {
+    CardMapped = 0,
+    UploadFallback = 1,
+    UploadOverBudget = 2,
+}
+
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+static PLACEMENTS: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+/// Records `placement` in `counts`.
+fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
+    counts[placement as usize].0.fetch_add(1, Relaxed);
+}
+
+/// Returns `true` only the first time `placement` is observed in `flags`.
+fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
+    let flag = &flags[placement as usize];
+    !flag.load(Relaxed) && !flag.swap(true, Relaxed)
+}
+
+fn drain_placements(counts: &[PaddedCounter; 3]) -> [u64; 3] {
+    [
+        counts[Placement::CardMapped as usize].0.swap(0, Relaxed),
+        counts[Placement::UploadFallback as usize]
+            .0
+            .swap(0, Relaxed),
+        counts[Placement::UploadOverBudget as usize]
+            .0
+            .swap(0, Relaxed),
+    ]
+}
+
+/// Drains per-placement staging allocation counters since the last report:
+/// `[card_mapped, upload_fallback, upload_over_budget]`.
+pub(crate) fn take_placement_counts() -> [u64; 3] {
+    drain_placements(&PLACEMENTS)
+}
+
+/// Allocates CPU-written (write-combined), GPU-read staging memory when
+/// `XIAOHU_CARD_STAGING_32MB` is enabled.
+///
+/// While local card memory stays within the placeable budget
+/// (`reserve_budget()` returns `Some(token)`, i.e. `cardmem::reserve_place`),
+/// prefers a card-mapped buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR or NVAPI
+/// CVV, allocated unpooled to avoid double-holding with `XIAOHU_BUF_COMMIT_POOL`).
+/// If card-mapped allocation returns `None`, `release_budget(token)` refunds the
+/// unused reservation before falling back to a standard `UPLOAD` buffer.
+fn allocate_staging<T, R>(
+    reserve_budget: impl FnOnce() -> Option<R>,
+    release_budget: impl FnOnce(R),
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<(T, Placement)> {
+    if let Some(reservation) = reserve_budget() {
+        if let Some(buf) = try_card() {
+            Some((buf, Placement::CardMapped))
+        } else {
+            release_budget(reservation);
+            try_upload().map(|buf| (buf, Placement::UploadFallback))
+        }
+    } else {
+        try_upload().map(|buf| (buf, Placement::UploadOverBudget))
+    }
 }
 
 impl Want {
@@ -629,8 +756,41 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let bytes = self.bytes();
+        let (buffer, data) = if self.card_32mb {
+            let ((buffer, data), placement) = allocate_staging(
+                || crate::cardmem::reserve_place(bytes),
+                crate::cardmem::release_place,
+                || host.card_mapped_unpooled(crate::hostmem::Pool::Upload, bytes),
+                || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+            )?;
+            record_placement(&PLACEMENTS, placement);
+            if should_log_once(&PLACEMENT_LOGGED, placement) {
+                match placement {
+                    Placement::CardMapped => {
+                        tracing::info!(
+                            bytes,
+                            "staging: upload arenas placed in card-mapped memory (XIAOHU_CARD_STAGING_32MB, said once)"
+                        );
+                    }
+                    Placement::UploadFallback => {
+                        tracing::info!(
+                            bytes,
+                            "staging: card-mapped upload allocation unavailable; fell back to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
+                        );
+                    }
+                    Placement::UploadOverBudget => {
+                        tracing::info!(
+                            bytes,
+                            "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
+                        );
+                    }
+                }
+            }
+            (buffer, data)
+        } else {
+            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?
+        };
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -670,13 +830,15 @@ mod tests {
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
-        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        for _ in 1..ARENA / ARENA_PIECE_MOST {
-            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
+        let arena = arena_bytes();
+        let piece_most = arena_piece_most();
+        let make = || Want { len: piece_most, own: false, card_32mb: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(piece_most, make()).ok().unwrap();
+        for _ in 1..arena / piece_most {
+            let piece = staging.cut(piece_most).ok().unwrap();
             staging.taken(piece.arena, 7);
         }
-        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        let active = staging.cut_with(piece_most, make()).ok().unwrap();
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
@@ -688,9 +850,158 @@ mod tests {
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
-        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        let _ = staging.cut_with(piece_most, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn allocate_staging_prefers_card_mapped_within_budget_and_falls_back_to_upload() {
+        let mut fallback_called = false;
+        let mut released = None;
+        let got = allocate_staging(
+            || Some(42u32),
+            |token| released = Some(token),
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some(("card_mapped", Placement::CardMapped)));
+        assert!(
+            !fallback_called,
+            "fallback must not run when card-mapped allocation succeeds"
+        );
+        assert_eq!(
+            released, None,
+            "successful card-mapped allocation must keep its budget reservation"
+        );
+
+        let mut released = None;
+        let got = allocate_staging(
+            || Some(7u32),
+            |token| released = Some(token),
+            || None,
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadFallback)));
+        assert_eq!(
+            released,
+            Some(7),
+            "card-mapped fallback must release its budget reservation"
+        );
+
+        let mut released = None;
+        let got: Option<(&str, Placement)> = allocate_staging(
+            || Some(9u32),
+            |token| released = Some(token),
+            || None,
+            || None,
+        );
+        assert_eq!(got, None);
+        assert_eq!(
+            released,
+            Some(9),
+            "oom after card-mapped failure must still release its reservation"
+        );
+
+        // Over local VRAM budget: must skip card-mapped and stay on host UPLOAD.
+        let mut card_called = false;
+        let mut released_over = false;
+        let got = allocate_staging(
+            || None::<u32>,
+            |_| released_over = true,
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some(("upload", Placement::UploadOverBudget)));
+        assert!(
+            !card_called,
+            "over-budget path must not try card-mapped allocation"
+        );
+        assert!(
+            !released_over,
+            "skipped card-mapped path holds no reservation to release"
+        );
+    }
+
+    #[test]
+    fn staging_cut_respects_legacy_16mib_default_and_opt_in_32mib_mode() {
+        assert_eq!(arena_bytes_for(false), 16 << 20);
+        assert_eq!(arena_piece_most_for(false), 4 << 20);
+        assert_eq!(arena_bytes_for(true), 32 << 20);
+        assert_eq!(arena_piece_most_for(true), 16 << 20);
+
+        let mut staging = Staging::new("test upload", |_, _| {});
+
+        // Default off: 16 MiB arenas, 4 MiB piece threshold.
+        let Err(legacy_arena) = staging.cut_with_mode(ARENA_PIECE_MOST_LEGACY, false) else {
+            panic!("empty staging must request an arena at 4 MiB when off");
+        };
+        assert!(!legacy_arena.own);
+        assert_eq!(legacy_arena.bytes(), ARENA_LEGACY);
+
+        let Err(legacy_own) = staging.cut_with_mode(ARENA_PIECE_MOST_LEGACY + 1, false) else {
+            panic!("staging must request its own buffer above 4 MiB when off");
+        };
+        assert!(legacy_own.own);
+        assert_eq!(legacy_own.bytes(), ARENA_PIECE_MOST_LEGACY + 1);
+
+        // Opt-in on: 32 MiB arenas, 16 MiB piece threshold.
+        let Err(arena_edge) = staging.cut_with_mode(ARENA_PIECE_MOST_CARD_32MB, true) else {
+            panic!("empty staging must request an arena at 16 MiB when on");
+        };
+        assert!(!arena_edge.own, "16 MiB must fit inside a 32 MiB arena");
+        assert_eq!(arena_edge.bytes(), ARENA_CARD_32MB);
+
+        let Err(own_edge) = staging.cut_with_mode(ARENA_PIECE_MOST_CARD_32MB + 1, true) else {
+            panic!("staging must request its own buffer above 16 MiB when on");
+        };
+        assert!(own_edge.own, "16 MiB + 1 must allocate its own buffer");
+        assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST_CARD_32MB + 1);
+    }
+
+    #[test]
+    fn record_placement_counts_and_drains_each_variant() {
+        assert!(std::mem::align_of::<PaddedCounter>() >= 64);
+        assert!(std::mem::size_of::<PaddedCounter>() >= 64);
+        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+        record_placement(&counts, Placement::CardMapped);
+        record_placement(&counts, Placement::CardMapped);
+        record_placement(&counts, Placement::UploadFallback);
+        record_placement(&counts, Placement::UploadOverBudget);
+        assert_eq!(counts[Placement::CardMapped as usize].0.load(Relaxed), 2);
+        assert_eq!(
+            counts[Placement::UploadFallback as usize].0.load(Relaxed),
+            1
+        );
+        assert_eq!(
+            counts[Placement::UploadOverBudget as usize].0.load(Relaxed),
+            1
+        );
+        assert_eq!(drain_placements(&counts), [2, 1, 1]);
+        assert_eq!(drain_placements(&counts), [0, 0, 0]);
+    }
+
+    #[test]
+    fn should_log_once_stays_latched_after_drain() {
+        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+        let logged: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+        record_placement(&counts, Placement::CardMapped);
+        assert!(should_log_once(&logged, Placement::CardMapped));
+        assert!(!should_log_once(&logged, Placement::CardMapped));
+        assert_eq!(drain_placements(&counts), [1, 0, 0]);
+
+        record_placement(&counts, Placement::CardMapped);
+        assert!(!should_log_once(&logged, Placement::CardMapped));
+        assert!(should_log_once(&logged, Placement::UploadFallback));
+        assert!(!should_log_once(&logged, Placement::UploadFallback));
+        assert!(should_log_once(&logged, Placement::UploadOverBudget));
     }
 
     #[test]

@@ -12,6 +12,8 @@ use std::ffi::c_void;
 
 use anyhow::{Context, Result, bail};
 
+use crate::advisor::{HeapRead, HeapTarget};
+
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 /// The driver setting: per-profile NVIDIA shader disk-cache directory (`WSTRING`).
@@ -286,11 +288,11 @@ pub fn own_name() -> String {
         .unwrap_or_else(|| "victory.exe".to_owned())
 }
 
-/// The exe names a profile is made for: `xiaohu.exe`, `victory.exe`, `victory.exe`,
+/// The exe names a profile is made for: `xiaohu.exe`, `victory.exe`,
 /// this program's own name, and any extras given, each once (case-insensitive), file names only.
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = ["xiaohu.exe", "victory.exe", "victory.exe"]
+    let candidates = ["xiaohu.exe", "victory.exe"]
         .into_iter()
         .chain(own)
         .chain(extra.iter().map(String::as_str));
@@ -811,7 +813,14 @@ enum HeapReport {
     Status,
 }
 
-fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(Option<u32>, bool)> {
+/// Whether a profile, by its name, is ours: [`PROFILE`] or a legacy profile
+/// name that `--remove` cleans up alongside it, which `nv-profile` changes
+/// without `--allow-existing-profile`.
+fn is_ours(profile: &str) -> bool {
+    profile == PROFILE || LEGACY_PROFILES.contains(&profile)
+}
+
+fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<HeapRead> {
     let (app, same_profile) = effective_application(exe, |key| drs.application(key))?;
     // A basename status row may be used to verify --mb, but never for a different profile.
     let label = match report {
@@ -819,7 +828,7 @@ fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(
         HeapReport::Status if same_profile => exe.rsplit('\\').next().unwrap_or(exe),
         HeapReport::Status => exe,
     };
-    let bytes = if let Some(app) = app {
+    let (bytes, existing_profile) = if let Some(app) = app {
         let name = drs.profile_name(app.profile)?;
         let bytes = drs.heap(app.profile)?;
         let dxcache = drs
@@ -842,17 +851,25 @@ fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(
             app.name,
             describe(bytes),
         );
-        bytes
+        (bytes, (!is_ours(&name)).then_some(name))
     } else {
         crate::outln!(
             "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
         );
-        None
+        (None, None)
     };
     if !same_profile {
         eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
     }
-    Ok((bytes.map(heap_mib), same_profile))
+    let target = match existing_profile {
+        _ if !same_profile => HeapTarget::ByPath,
+        Some(name) => HeapTarget::Existing(name),
+        None => HeapTarget::Ours,
+    };
+    Ok(HeapRead {
+        mb: bytes.map(heap_mib),
+        target,
+    })
 }
 
 pub fn status(extra: &[String]) -> Result<()> {
@@ -910,14 +927,14 @@ fn report_each(
     Ok(())
 }
 
-/// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
+/// The heap of the profile that applies to `exe`, said in the log.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
-pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
+pub fn startup_heap(exe: Result<String>) -> Option<HeapRead> {
     let drs = Drs::open().ok()?;
     startup_heap_with(&drs, exe)
 }
 
-fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<(Option<u32>, bool)> {
+fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<HeapRead> {
     match exe.and_then(|key| report_heap(drs, &key, HeapReport::Startup)) {
         Ok(read) => Some(read),
         Err(error) => {
@@ -935,6 +952,28 @@ pub struct InstallOptions {
     pub dxcache_mb: Option<u32>,
     pub allow_existing_profile: bool,
 }
+
+/// `nv-profile` refused to write: an executable is in a profile other than
+/// ours and `--allow-existing-profile` was not given. The command then ends
+/// with [`crate::advisor::NV_PROFILE_EXISTING_PROFILE_EXIT`], so launchers
+/// and scripts can tell that refusal from other failures.
+#[derive(Debug)]
+pub struct ExistingProfileRefused {
+    exe: String,
+    profile: String,
+}
+
+impl std::fmt::Display for ExistingProfileRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { exe, profile } = self;
+        write!(
+            f,
+            "{exe} already belongs to existing NVIDIA profile \"{profile}\"; refusing to modify a non-Xiaohu profile because changes can affect other applications sharing it and `victory nv-profile --remove` will not undo them. Pass `--allow-existing-profile` to opt in, or reassign the executable in NVIDIA Profile Inspector."
+        )
+    }
+}
+
+impl std::error::Error for ExistingProfileRefused {}
 
 fn validate_install_options(opts: &InstallOptions) -> Result<()> {
     if opts.heap_mb.is_none() && opts.dxcache_dir.is_none() && opts.dxcache_mb.is_none() {
@@ -971,6 +1010,7 @@ fn install_with<B: DrsBackend>(
 
     enum TargetAction<H> {
         AlreadyInOurs,
+        LegacyOurs { handle: H, name: String },
         Foreign { handle: H, name: String },
         Unassigned,
     }
@@ -980,11 +1020,14 @@ fn install_with<B: DrsBackend>(
     for exe in exes {
         let action = match drs.profile_of(exe)? {
             Some((_, name)) if name == PROFILE => TargetAction::AlreadyInOurs,
+            Some((handle, name)) if is_ours(&name) => TargetAction::LegacyOurs { handle, name },
             Some((handle, name)) => {
                 if !opts.allow_existing_profile {
-                    bail!(
-                        "{exe} already belongs to existing NVIDIA profile \"{name}\"; refusing to modify a non-Xiaohu profile because changes can affect other applications sharing it and `xiaohu nv-profile --remove` will not undo them. Pass `--allow-existing-profile` to opt in, or reassign the executable in NVIDIA Profile Inspector."
-                    );
+                    return Err(ExistingProfileRefused {
+                        exe: exe.clone(),
+                        profile: name,
+                    }
+                    .into());
                 }
                 TargetAction::Foreign { handle, name }
             }
@@ -1001,10 +1044,14 @@ fn install_with<B: DrsBackend>(
     for (exe, action) in targets {
         match action {
             TargetAction::AlreadyInOurs => println!("{exe}: already in \"{PROFILE}\""),
+            TargetAction::LegacyOurs { handle, name } => {
+                apply_options(drs, handle, opts)?;
+                println!("{exe}: updated legacy profile \"{name}\"");
+            }
             TargetAction::Foreign { handle, name } => {
                 apply_options(drs, handle, opts)?;
                 println!(
-                    "warning: {exe}: applied settings to existing non-Xiaohu profile \"{name}\" because `--allow-existing-profile` was set (`xiaohu nv-profile --remove` will not undo changes to \"{name}\")"
+                    "warning: {exe}: applied settings to existing non-Xiaohu profile \"{name}\" because `--allow-existing-profile` was set (`victory nv-profile --remove` will not undo changes to \"{name}\")"
                 );
             }
             TargetAction::Unassigned => {
@@ -1567,10 +1614,122 @@ mod tests {
             assert!(report_heap(&drs, path, HeapReport::Status).is_err(), "{fail_read:?}");
             assert_eq!(
                 startup_heap_with(&drs, Ok(path.to_owned())),
-                Some((Some(2), false)),
+                Some(HeapRead {
+                    mb: Some(2),
+                    target: HeapTarget::ByPath,
+                }),
                 "{fail_read:?}"
             );
         }
+    }
+
+    /// An executable that the driver already lists in another program's profile
+    /// (including `victory.exe` launched directly or through a junction / fixed
+    /// launch path): the start names that profile, so the advisor can offer
+    /// `--allow-existing-profile` instead of only a command `install` refuses.
+    #[test]
+    fn startup_heap_names_an_existing_profile_that_install_refuses() {
+        for path in [
+            r"E:\Games\Xiaohu\target\release\victory.exe",
+            r"E:\vt\bench-junc\target\release\victory.exe",
+            r"C:\Users\Player\AppData\Local\victory-run\target\release\victory.exe",
+        ] {
+            // The fake matches keys exactly; the driver also matches a full
+            // path to its basename's entry, so both are listed.
+            let mut drs = FakeDrs::new(vec![
+                FakeProfile {
+                    name: "The Culling".to_owned(),
+                    apps: names(&["victory.exe", path]),
+                    ..FakeProfile::default()
+                },
+                // Decoy: our own profile holds xiaohu.exe with a heap set; it
+                // is not the profile that applies to victory.exe.
+                FakeProfile {
+                    name: PROFILE.to_owned(),
+                    apps: names(&["xiaohu.exe"]),
+                    heap_bytes: Some(bytes_of(2048)),
+                    ..FakeProfile::default()
+                },
+            ]);
+
+            let read = startup_heap_with(&drs, Ok(path.to_owned())).expect("the fake driver answers");
+            assert_eq!(
+                read,
+                HeapRead {
+                    mb: None,
+                    target: HeapTarget::Existing("The Culling".to_owned()),
+                },
+                "{path}"
+            );
+
+            // The plain command is refused with a typed error for that profile.
+            let exes = exe_names(Some("victory.exe"), &[]);
+            let err = install_with(
+                &mut drs,
+                &InstallOptions {
+                    heap_mb: Some(2048),
+                    dxcache_dir: None,
+                    dxcache_mb: None,
+                    allow_existing_profile: false,
+                },
+                &exes,
+            )
+            .unwrap_err();
+            assert!(err.downcast_ref::<ExistingProfileRefused>().is_some(), "{err:#}");
+            assert!(err.to_string().contains("The Culling"), "{err:#}");
+        }
+    }
+
+    /// Our own profile (current or legacy), or none, is not a foreign profile to warn about.
+    #[test]
+    fn startup_heap_names_no_existing_profile_for_ours_legacy_or_none() {
+        let path = r"E:\Games\Xiaohu\target\release\xiaohu.exe";
+        let legacy_path = r"E:\vt\bench-junc\target\release\victory.exe";
+        let mut drs = FakeDrs::new(vec![
+            FakeProfile {
+                name: "Victory (shader heap)".to_owned(),
+                apps: names(&["victory.exe", legacy_path]),
+                heap_bytes: Some(bytes_of(1024)),
+                ..FakeProfile::default()
+            },
+            FakeProfile {
+                name: PROFILE.to_owned(),
+                apps: names(&["xiaohu.exe", path]),
+                heap_bytes: Some(bytes_of(2048)),
+                ..FakeProfile::default()
+            },
+        ]);
+        assert_eq!(
+            startup_heap_with(&drs, Ok(path.to_owned())),
+            Some(HeapRead {
+                mb: Some(2048),
+                target: HeapTarget::Ours,
+            })
+        );
+        assert_eq!(
+            startup_heap_with(&drs, Ok(legacy_path.to_owned())),
+            Some(HeapRead {
+                mb: Some(1024),
+                target: HeapTarget::Ours,
+            })
+        );
+        assert_eq!(
+            startup_heap_with(&drs, Ok(r"E:\Games\Xiaohu\bin\unlisted.exe".to_owned())),
+            Some(HeapRead {
+                mb: None,
+                target: HeapTarget::Ours,
+            })
+        );
+
+        // Updating without `--allow-existing-profile` also updates our legacy profile cleanly.
+        let exes = exe_names(Some("victory.exe"), &[]);
+        install_with(&mut drs, &full_opts(false), &exes).unwrap();
+        assert!(drs.saved);
+        assert_eq!(
+            drs.persisted_profile("Victory (shader heap)")
+                .and_then(|p| p.heap_bytes),
+            Some(bytes_of(2048))
+        );
     }
 
     fn full_opts(allow_existing_profile: bool) -> InstallOptions {
@@ -1596,6 +1755,10 @@ mod tests {
         let exes = vec!["unassigned.exe".to_owned(), "xiaohu.exe".to_owned()];
 
         let err = install_with(&mut drs, &full_opts(false), &exes).unwrap_err();
+        assert!(
+            err.downcast_ref::<ExistingProfileRefused>().is_some(),
+            "the refusal must stay typed for its own exit code: {err:#}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("xiaohu.exe"), "{msg}");
         assert!(msg.contains("Shared Engine Profile"), "{msg}");

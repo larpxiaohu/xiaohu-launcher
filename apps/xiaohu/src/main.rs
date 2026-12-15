@@ -41,6 +41,7 @@ mod mips;
 #[cfg(windows)]
 mod mod_api;
 mod mods;
+mod native_scene;
 #[cfg(windows)]
 mod nvprofile;
 mod own_log;
@@ -1131,6 +1132,7 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
     xiaohu_gpu::init_alias_share_strict();
+    xiaohu_gpu::init_alloc_off_frame();
     xiaohu_gpu::init_alias_share_narrow();
     xiaohu_gpu::init_alias_share_by_need();
     xiaohu_gpu::init_alias_init();
@@ -1163,6 +1165,10 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_hitch_waits();
     xiaohu_gpu::init_submit_sweep_budget();
     xiaohu_gpu::init_cmd_alloc_spare();
+    xiaohu_gpu::init_rt_post_scoped_barriers();
+    xiaohu_gpu::init_card_staging_32mb();
+    xiaohu_gpu::init_scratch_on_card();
+    xiaohu_gpu::init_tex_worker_pools();
     xiaohu_hle::modules::dstorage::init_staging_warm();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
@@ -1274,9 +1280,9 @@ fn run_cli() -> Result<()> {
                 #[cfg(windows)]
                 let read = nvprofile::startup_heap(own);
                 #[cfg(not(windows))]
-                let read: Option<(Option<u32>, bool)> = None;
+                let read: Option<advisor::HeapRead> = None;
                 advisor::check(
-                    read,
+                    read.as_ref(),
                     own_exe.as_deref(),
                     hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
                 );
@@ -1326,13 +1332,13 @@ fn run_cli() -> Result<()> {
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
+            let read: Option<advisor::HeapRead> = None;
             let exe = resolve_play_exe(exe)?;
             let console = resolve_play_console(console, series_s);
             // The log's first lines: which xiaohu this is and what it runs on.
             header::print(&run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()));
             advisor::check(
-                read,
+                read.as_ref(),
                 own_exe.as_deref(),
                 hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
             );
@@ -1418,7 +1424,18 @@ fn run_cli() -> Result<()> {
                     }
                 }
                 let names = nvprofile::exe_names(Some(&own), &extra);
-                nvprofile::install(&opts, &names)
+                let installed = nvprofile::install(&opts, &names);
+                if let Err(error) = &installed
+                    && error
+                        .downcast_ref::<nvprofile::ExistingProfileRefused>()
+                        .is_some()
+                {
+                    // Its own exit code so launchers and Fix-NVIDIA-ShaderHeap.cmd
+                    // can tell an existing-profile refusal from other failures.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(advisor::NV_PROFILE_EXISTING_PROFILE_EXIT as i32);
+                }
+                installed
             } else {
                 nvprofile::status(&exes)
             }

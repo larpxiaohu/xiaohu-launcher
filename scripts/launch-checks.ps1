@@ -102,23 +102,29 @@ function Find-HardcodedScriptVersions([string]$Repo) {
     return @($hits)
 }
 
-# Locates the built Xiaohu engine binary, preferring victory.exe if renamed and falling back to victory.exe.
+# Locates the built Xiaohu engine binary, preferring victory.exe and falling back to xiaohu.exe.
 function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
     if (-not $Repo) { return '' }
     $candidates = @(
         (Join-Path $Repo "target\$Build\victory.exe"),
-        (Join-Path $Repo "target\$Build\victory.exe")
+        (Join-Path $Repo "target\$Build\xiaohu.exe")
     )
     if ($Build -eq 'release') {
         $candidates += @(
             (Join-Path $Repo 'bin\victory.exe'),
-            (Join-Path $Repo 'bin\victory.exe')
+            (Join-Path $Repo 'bin\xiaohu.exe')
         )
     }
     foreach ($p in $candidates) {
         if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
     }
     return ''
+}
+
+# True when XIAOHU_STABLE_PATH (or VICTORY_STABLE_PATH when XIAOHU_STABLE_PATH is unset/blank) asks for the fixed launch path.
+function Test-StablePathEnabled([string]$Primary = $env:XIAOHU_STABLE_PATH, [string]$Alias = $env:VICTORY_STABLE_PATH) {
+    $raw = if ("$Primary".Trim().Length -gt 0) { "$Primary".Trim() } else { "$Alias".Trim() }
+    return [bool]($raw -match '^(?i)(1|on|true|yes)$')
 }
 
 # One fixed launch path for the game (opt-in: XIAOHU_STABLE_PATH=1). Windows keeps the GPU driver's shader cache per
@@ -1293,45 +1299,98 @@ function Get-NvDxcacheProfileArgs($Map) {
     return $out
 }
 
+# Formats `<exe> nv-profile --mb <MB> [--allow-existing-profile] [extra]` for an Administrator PowerShell.
+# Uses the bare path when no quoting is needed; otherwise `& '<single-quoted>'` with single quotes doubled. Pure.
+function Format-PowerShellNvHeapCommand([string]$Exe, [int]$MB = 2048, [switch]$AllowExistingProfile, [string[]]$ExtraArgs = @()) {
+    $path = if ("$Exe".Trim()) { "$Exe".Trim() } else { 'victory.exe' }
+    $inv = if ($path -match '^[A-Za-z0-9\\:._-]+$') {
+        $path
+    } else {
+        "& '$($path.Replace("'", "''"))'"
+    }
+    $parts = @($inv, 'nv-profile', '--mb', "$MB")
+    if ($AllowExistingProfile) { $parts += '--allow-existing-profile' }
+    foreach ($a in @($ExtraArgs)) {
+        $v = "$a".Trim()
+        if ($v) {
+            if ($v -match '^[A-Za-z0-9\\:._-]+$') { $parts += $v }
+            else { $parts += "'$($v.Replace("'", "''"))'" }
+        }
+    }
+    return ($parts -join ' ')
+}
+
+# True when an NVIDIA profile name is ours (current or legacy, removed by `nv-profile --remove`) or empty (no profile). Pure.
+function Test-IsOwnNvidiaProfile([string]$ProfileName) {
+    $n = "$ProfileName".Trim()
+    if (-not $n) { return $true }
+    return ($n -ieq 'Xiaohu (shader heap)' -or $n -ieq 'Victory (shader heap)')
+}
+
 # Pure parser for `victory.exe nv-profile` stdout/stderr. Never throws.
-function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true, [int64]$CardMB = 0) {
+# Recognizes victory.exe, xiaohu.exe, renamed exes, and full launch paths (junctions / XIAOHU_STABLE_PATH).
+function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true, [int64]$CardMB = 0, [string]$ExeName = '') {
     $targetMB = Get-RecommendedNvidiaShaderHeapMB $CardMB
     $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
-    $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
+    $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; HeapTarget = 'Ours'; ProfileName = ''; CanAutoFix = $false; Detail = '' }
     try {
         if (-not $Text) { return $notChecked }
         if ($Text -match '(?i)nvapi64\.dll is not on this PC|no NVIDIA driver|no NVIDIA card in use') {
-            return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
+            return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; HeapTarget = 'Ours'; ProfileName = ''; CanAutoFix = $false; Detail = '' }
         }
-        $victoryVals = New-Object System.Collections.Generic.List[int]
-        $xiaohuVals = New-Object System.Collections.Generic.List[int]
-        $victoryNotSet = $false
-        $xiaohuNotSet = $false
+        $byPathMismatch = [bool]($Text -match '(?i)the basename lookup did not identify the same profile')
+        $wantBase = if ("$ExeName".Trim()) { [IO.Path]::GetFileName("$ExeName".Trim()) } else { '' }
+        $ownRows = New-Object System.Collections.Generic.List[object]
+        $victoryRows = New-Object System.Collections.Generic.List[object]
+        $xiaohuRows = New-Object System.Collections.Generic.List[object]
+        $otherRows = New-Object System.Collections.Generic.List[object]
         foreach ($raw in ($Text -split '\r?\n')) {
             $line = "$raw".Trim()
             if (-not $line) { continue }
-            $isVictory = $line -match '(?i)^victory\.exe:'
-            $isXiaohu = $line -match '(?i)^xiaohu\.exe:'
-            if (-not $isVictory -and -not $isXiaohu) { continue }
+            if ($line -match '(?i)^global NVIDIA shader disk cache:') { continue }
+            if ($line -match '(?i)the basename lookup did not identify the same profile') { continue }
+            $rowMatch = [regex]::Match($line, '(?i)^(.+?):\s*(?:profile\s+"([^"]*)"|in\s+no\s+profile\b)')
+            if (-not $rowMatch.Success) { continue }
+            $label = $rowMatch.Groups[1].Value.Trim()
+            $profName = if ($rowMatch.Groups[2].Success) { $rowMatch.Groups[2].Value } else { '' }
+            $base = ($label -split '[\\/]')[($label -split '[\\/]').Length - 1]
+            if ($base -notmatch '(?i)\.exe$') { continue }
             $mb = $null
+            $notSet = $false
             # Only the shader-heap part counts: the line may go on with the DXCache folder and cap
             # (", dxcache dir not set (driver default), dxcache cap 4096 MiB").
             $heapPart = Get-NvidiaHeapPart $line
             if ($heapPart -match '(?i)not\s+set') {
                 $mb = 512
-                if ($isVictory) { $victoryNotSet = $true } else { $xiaohuNotSet = $true }
-            } elseif ($heapPart -match '(?i)(\d+)\s*MiB') {
-                $mb = [int]$Matches[1]
+                $notSet = $true
+            } elseif ($heapPart -match '(?i)(\d+(?:\.\d+)?)\s*MiB') {
+                $mb = [int][Math]::Round([double]$Matches[1])
             }
-            if ($null -ne $mb) {
-                if ($isVictory) { $victoryVals.Add($mb) }
-                else { $xiaohuVals.Add($mb) }
-            }
+            if ($null -eq $mb) { continue }
+            $row = @{ MB = $mb; NotSet = $notSet; ProfileName = $profName; Label = $label; Base = $base }
+            if ($wantBase -and ($base -ieq $wantBase)) { $ownRows.Add($row) }
+            if ($base -ieq 'victory.exe') { $victoryRows.Add($row) }
+            elseif ($base -ieq 'xiaohu.exe') { $xiaohuRows.Add($row) }
+            else { $otherRows.Add($row) }
         }
-        $useVictory = $victoryVals.Count -gt 0
-        $vals = if ($useVictory) { $victoryVals } elseif ($xiaohuVals.Count -gt 0) { $xiaohuVals } else { $null }
-        if ($null -eq $vals -or $vals.Count -eq 0) { return $notChecked }
-        $minMB = [int](($vals | Measure-Object -Minimum).Minimum)
+        $rows = @(if ($ownRows.Count -gt 0) { $ownRows }
+            elseif ($victoryRows.Count -gt 0) { $victoryRows }
+            elseif ($xiaohuRows.Count -gt 0) { $xiaohuRows }
+            elseif ($otherRows.Count -gt 0) { $otherRows })
+        if ($rows.Count -eq 0) { return $notChecked }
+        $minRow = $rows[0]
+        foreach ($r in $rows) {
+            if ($r.MB -lt $minRow.MB) { $minRow = $r }
+        }
+        $minMB = [int]$minRow.MB
+        $profileName = [string]$minRow.ProfileName
+        $heapTarget = if ($byPathMismatch) {
+            'ByPath'
+        } elseif ($profileName -and -not (Test-IsOwnNvidiaProfile $profileName)) {
+            'Existing'
+        } else {
+            'Ours'
+        }
         if ($minMB -ge 1024) {
             return @{
                 Checked = $true
@@ -1339,12 +1398,21 @@ function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint =
                 NeedsFix = $false
                 HeapMB = $minMB
                 TargetMB = $targetMB
+                HeapTarget = $heapTarget
+                ProfileName = $profileName
+                CanAutoFix = $false
                 Detail = "NVIDIA shader heap is set to $minMB MiB."
             }
         }
-        $wasNotSet = if ($useVictory) { $victoryNotSet } else { $xiaohuNotSet }
+        $wasNotSet = [bool]$minRow.NotSet
         $reportedMB = if ($minMB -gt 0) { $minMB } else { 512 }
-        $detail = if ($wasNotSet -or $reportedMB -eq 512) {
+        $canAutoFix = ($heapTarget -eq 'Ours')
+        $detail = if ($heapTarget -eq 'ByPath') {
+            "NVIDIA shader heap is $reportedMB MiB in a full-path profile that nv-profile --mb does not write - set shader heap to $targetMB MiB for this executable path in NVIDIA Profile Inspector."
+        } elseif ($heapTarget -eq 'Existing') {
+            $optInCmd = if ($targetMB -eq 1024) { 'Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile' } else { 'Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile' }
+            "NVIDIA shader heap is $reportedMB MiB in another program's NVIDIA profile `"$profileName`" - remove this exe from `"$profileName`" in NVIDIA Profile Inspector then run Fix-NVIDIA-ShaderHeap.cmd, or opt in for every program in `"$profileName`" with: $optInCmd."
+        } elseif ($wasNotSet -or $reportedMB -eq 512) {
             "NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes) - click Fix Shader Heap ($targetLabel) once."
         } else {
             "NVIDIA shader heap is set to $reportedMB MiB (under 1024 MiB; can cause 0x887A0005 crashes) - click Fix Shader Heap ($targetLabel) once."
@@ -1355,6 +1423,9 @@ function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint =
             NeedsFix = $true
             HeapMB = $reportedMB
             TargetMB = $targetMB
+            HeapTarget = $heapTarget
+            ProfileName = $profileName
+            CanAutoFix = $canAutoFix
             Detail = $detail
         }
     }
@@ -1370,9 +1441,9 @@ function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '', 
     $nvRegex = 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN'
     $isNv = if ($GpuName) { [bool]($GpuName -match $nvRegex) } else { $true }
     if ($GpuName -and -not $isNv) {
-        return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
+        return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; HeapTarget = 'Ours'; ProfileName = ''; CanAutoFix = $false; Detail = '' }
     }
-    $fallback = @{ Checked = $false; IsNvidia = $isNv; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; Detail = '' }
+    $fallback = @{ Checked = $false; IsNvidia = $isNv; NeedsFix = $false; HeapMB = 0; TargetMB = $targetMB; HeapTarget = 'Ours'; ProfileName = ''; CanAutoFix = $false; Detail = '' }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
             return $fallback
@@ -1390,7 +1461,7 @@ function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '', 
             return $fallback
         }
         $combined = "$($stdoutTask.Result)`n$($stderrTask.Result)"
-        return (ConvertFrom-NvidiaShaderHeapOutput -Text $combined -IsNvidiaHint:$isNv -CardMB $CardMB)
+        return (ConvertFrom-NvidiaShaderHeapOutput -Text $combined -IsNvidiaHint:$isNv -CardMB $CardMB -ExeName ([IO.Path]::GetFileName($VictoryExe)))
     }
     catch {
         return $fallback

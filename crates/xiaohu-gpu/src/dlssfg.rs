@@ -1102,7 +1102,7 @@ fn count_note(
 /// `VS_FIXEDFILEINFO`, found by its signature with the structure version
 /// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
 /// a file that reads version resources itself.
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     // The signature, then the structure's version where the whole is sought.
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;
@@ -1670,13 +1670,19 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
+pub(crate) struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
     /// Combined host GPU allocation size of `depth` and `vectors` in bytes.
     bytes: u64,
+}
+
+impl InputCopies {
+    pub(crate) fn depth(&self) -> &ID3D12Resource {
+        &self.depth
+    }
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -2224,8 +2230,12 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked_count() != 0) {
+    // Streamline's frame generation (`crate::slfg`) and Frame Warp (`crate::framewarp`)
+    // read the same depth/camera copies.
+    if generated_each() == 0
+        && !(crate::slfg::live() && asked_count() != 0)
+        && !crate::framewarp::needs_inputs()
+    {
         return;
     }
     let _zone = xiaohu_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2482,6 +2492,9 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+    /// Depth + camera batch for opt-in Frame Warp (`crate::framewarp`), populated
+    /// only when Frame Warp is asked for.
+    warp: Mutex<Option<crate::framewarp::FgWarpBatch>>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -3312,8 +3325,18 @@ impl Presenting {
         );
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let mut warped_keep: Option<Box<dyn std::any::Any + Send>> = None;
         let chain = self.swap_chain.as_raw() as usize;
         let mut notification = None;
+        let warp_batch = if crate::framewarp::asked() {
+            held(&pictures.warp).clone()
+        } else {
+            None
+        };
+        let fg_shown = match shown {
+            Shown::Kept => crate::framewarp::FgShown::Kept,
+            Shown::Generated(i) => crate::framewarp::FgShown::Generated(i),
+        };
         // A mod's present hook may read the buffer from the graphics queue.
         let shows_only = !crate::presentq::list_waits_for_graphics(true, MODS && shown == Shown::Kept);
         let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
@@ -3326,20 +3349,40 @@ impl Presenting {
                     *state = next;
                 }
             };
+            let mut warped = warp_batch.as_ref().and_then(|batch| {
+                crate::framewarp::record_fg_show(
+                    list,
+                    source,
+                    [pictures.made_for.0, pictures.made_for.1],
+                    DXGI_FORMAT(pictures.made_for.2),
+                    PICTURE_REST,
+                    whole,
+                    batch,
+                    fg_shown,
+                )
+            });
+            let (show_res, show_fmt) = match &warped {
+                Some(w) => (&w.resource, w.format),
+                None => (source, DXGI_FORMAT(pictures.made_for.2)),
+            };
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list.CopyResource(&back, source);
+                    list.CopyResource(&back, show_res);
                 }
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     crate::planes::record(
                         host, list, &back, size, format,
-                        (!whole).then_some((source, DXGI_FORMAT(pictures.made_for.2))),
+                        (!whole).then_some((show_res, show_fmt)),
                         pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)),
                     );
+                }
+                if let Some(w) = warped.take() {
+                    crate::framewarp::finish_fg_show(list, &w);
+                    warped_keep = Some(w.keep);
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3354,6 +3397,9 @@ impl Presenting {
         }
         if ran {
             self.retire(Box::new(pictures.clone()));
+            if let Some(keep) = warped_keep {
+                self.retire(keep);
+            }
         }
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -3558,7 +3604,15 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { title_frame: AtomicU64::new(0), kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures {
+            title_frame: AtomicU64::new(0),
+            kept,
+            generated,
+            over,
+            made_for: key,
+            over_for,
+            warp: Mutex::new(None),
+        });
         let max_slots = if even_pace { 2 } else { 1 };
         while self.pictures_pool.len() >= max_slots {
             if let Some(old) = self.pictures_pool.pop() {
@@ -4414,6 +4468,27 @@ pub(crate) fn present<const MODS: bool>(
     }
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
+    {
+        let mut warp_slot = held(&pictures.warp);
+        *warp_slot = if crate::framewarp::asked() {
+            Some(crate::framewarp::FgWarpBatch {
+                serial: crate::framewarp::next_serial(),
+                copies: inputs.copies.clone(),
+                earlier_to_world: earlier.to_world,
+                current: crate::framewarp::DrawnCamera {
+                    render: inputs.render,
+                    depth_inverted: inputs.depth_inverted,
+                    reset,
+                    to_world: view.to_world,
+                    to_clip: view.to_clip,
+                },
+                each,
+                stamped_cum: crate::framewarp::current_present_stamp(),
+            })
+        } else {
+            None
+        };
+    }
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -6117,6 +6192,27 @@ fn streamline_rejections_are_named_in_check_order() {
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
+/// Takes the latest submitted upscaler dispatch inputs (depth + validated
+/// camera) for non-FG Frame Warp presents (`crate::host::present`).
+pub(crate) fn take_warp_inputs() -> Option<crate::framewarp::PresentInputs> {
+    if !crate::framewarp::asked() {
+        return None;
+    }
+    let inputs = held(&SUBMITTED).take()?;
+    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs))?;
+    Some(crate::framewarp::PresentInputs {
+        serial: crate::framewarp::next_serial(),
+        copies: inputs.copies,
+        camera: crate::framewarp::DrawnCamera {
+            render: inputs.render,
+            depth_inverted: inputs.depth_inverted,
+            reset: inputs.reset,
+            to_world: view.to_world,
+            to_clip: view.to_clip,
+        },
+    })
+}
+
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let frame = streamline_frame(enabled);
     if frame.is_none() {

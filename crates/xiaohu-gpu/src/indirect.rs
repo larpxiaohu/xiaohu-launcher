@@ -72,7 +72,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -157,7 +157,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // A dispatch in parts is not charged to the list's budget: it is
+        // bounded above (GROUPS, and SPLIT times 65,535 in x), and a list
+        // with several of them at native 4K must not drop later ones.
+        cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional. Reject empty or
@@ -353,11 +356,40 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_for_parts(device, split_parts())
 }
 
+#[cfg(test)]
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_for_parts(device, SPLIT_FOUR)
+}
+
+fn make_for_parts(device: &ID3D12Device, parts: u32) -> windows::core::Result<Clamp> {
+    let source = shader_source(parts);
+    make_from(device, &source)
+}
+
+/// Returns the clamp HLSL source matching `parts` (`SPLIT_FOUR` default, or
+/// `SPLIT_TWO` when `XIAOHU_INDIRECT_SPLIT4=0` restores the previous two-part
+/// split and budget-charging behaviour).
+fn shader_source(parts: u32) -> std::borrow::Cow<'static, str> {
+    if parts == SPLIT_FOUR {
+        std::borrow::Cow::Borrowed(SOURCE)
+    } else {
+        std::borrow::Cow::Owned(
+            SOURCE
+                .replacen(
+                    "static const uint SPLIT = 4;",
+                    "static const uint SPLIT = 2;",
+                    1,
+                )
+                .replacen(
+                    "cost = split ? 0u : g.x * g.y * g.z * 64u;",
+                    "cost = g.x * g.y * g.z * 64u;",
+                    1,
+                ),
+        )
+    }
 }
 
 /// The clamp compiled from `source` (also `crate::indirect_batch`'s
@@ -455,27 +487,77 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four by default (`XIAOHU_INDIRECT_SPLIT4`,
+/// `=0` restores two): the title's indirect-light final gather dispatches up
+/// to eight groups per 16x16 tile (259,200 at native 3840x2160; 261,120 padded
+/// to 2176 lines). With two parts (131,070) a full-rate gather at native 4K
+/// fell back to one 65,535-group part and ~75% of the screen kept stale
+/// indirect light. At <= 131,070 groups (1440p and below, or checkerboard)
+/// parts 2 and 3 have `x == 0` and run empty.
+pub(crate) const SPLIT_TWO: u32 = 2;
+pub(crate) const SPLIT_FOUR: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+/// Parses `XIAOHU_INDIRECT_SPLIT4` (alias `VICTORY_INDIRECT_SPLIT4`;
+/// `XIAOHU_` takes precedence), default ON (`SPLIT_FOUR`). Returns `(parts, invalid)`.
+fn parse_split_parts(primary: Option<&str>, alias: Option<&str>) -> (u32, Option<String>) {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(val) = raw else {
+        return (SPLIT_FOUR, None);
+    };
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" | "no" => (SPLIT_TWO, None),
+        "1" | "on" | "true" | "yes" => (SPLIT_FOUR, None),
+        _ => (SPLIT_FOUR, Some(val.to_owned())),
+    }
+}
+
+/// Active part count for split indirect dispatches (`4` by default; `2` when
+/// `XIAOHU_INDIRECT_SPLIT4=0`). Read once and logged once.
+pub(crate) fn split_parts() -> u32 {
+    static PARTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_INDIRECT_SPLIT4").ok();
+        let alias = std::env::var("VICTORY_INDIRECT_SPLIT4").ok();
+        let (parts, invalid) = parse_split_parts(primary.as_deref(), alias.as_deref());
+        if let Some(bad) = invalid {
+            tracing::warn!(
+                value = %bad,
+                "XIAOHU_INDIRECT_SPLIT4: unrecognized value (expected 0/off or 1/on), keeping default 4 parts"
+            );
+        } else {
+            tracing::info!(
+                parts,
+                max_groups = parts * PART,
+                "indirect: split compute dispatches (XIAOHU_INDIRECT_SPLIT4): {} parts",
+                parts
+            );
+        }
+        parts
+    })
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`xiaohu_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
+/// device-local scratch buffer ([`record_clamp_at`]): [`split_parts`]
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
+/// console runs 115,200 groups in one dispatch at 1440p and up to 259,200 at
+/// native 4K (the title's final gather of indirect light: 8 for each 16x16
+/// tile); clamped to what the host runs, the tiles past the limit kept what
 /// they showed before. The scratch buffer, and where in it the records are.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = u64::from(split_parts()) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
@@ -809,7 +891,69 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{
+        IN_PARTS, PART, SOURCE, SPLIT_FOUR, SPLIT_TWO, make_for, parse_split_parts,
+        record_clamp_at, shader_source,
+    };
+
+    #[test]
+    fn split_parts_switch_defaults_to_four_and_respects_override() {
+        assert_eq!(parse_split_parts(None, None), (SPLIT_FOUR, None));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert_eq!(parse_split_parts(Some(off), None), (SPLIT_TWO, None), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert_eq!(parse_split_parts(Some(on), None), (SPLIT_FOUR, None), "{on:?}");
+        }
+        // XIAOHU_ wins over VICTORY_; blank primary falls back to VICTORY_.
+        assert_eq!(parse_split_parts(Some("0"), Some("1")), (SPLIT_TWO, None));
+        assert_eq!(parse_split_parts(Some("1"), Some("0")), (SPLIT_FOUR, None));
+        assert_eq!(parse_split_parts(Some("  "), Some("0")), (SPLIT_TWO, None));
+        // Invalid value keeps default 4 parts and reports the invalid token.
+        assert_eq!(
+            parse_split_parts(Some("eight"), None),
+            (SPLIT_FOUR, Some("eight".to_owned()))
+        );
+    }
+
+    #[test]
+    fn four_parts_cover_full_rate_final_gather_at_native_4k() {
+        let src4 = shader_source(SPLIT_FOUR);
+        let src2 = shader_source(SPLIT_TWO);
+        assert!(src4.contains("static const uint SPLIT = 4;"));
+        assert!(src4.contains("cost = split ? 0u : g.x * g.y * g.z * 64u;"));
+        assert!(src2.contains("static const uint SPLIT = 2;"));
+        assert!(src2.contains("cost = g.x * g.y * g.z * 64u;"));
+        // Eight groups per 16x16 tile: 259,200 at 3840x2160, 261,120 padded to 2176 lines.
+        assert!((3840 / 16) * (2176 / 16) * 8 <= SPLIT_FOUR * PART);
+        assert!((3840 / 16) * (2160 / 16) * 8 > SPLIT_TWO * PART);
+
+        // Both the default 4-part and fallback 2-part shaders must compile with FXC.
+        for (label, src) in [("split4", src4.as_ref()), ("split2", src2.as_ref())] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: valid HLSL source slice and static entry/target literals.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{label} clamp shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -932,7 +1076,7 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Test compute split (IN_PARTS) for 115,200 groups in x (1440p).
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
@@ -941,6 +1085,17 @@ mod clamp_shader_tests {
             *split_src_p.add(0) = 115_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
+        }
+
+        // 2b. Test native 4K compute split (IN_PARTS) for 259,200 groups in x.
+        let (split4k_src, split4k_src_p) = make_shared(256);
+        let (split4k_dst, split4k_dst_p) = make_shared(256);
+        let (split4k_budget, split4k_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into 256-byte buffer.
+        unsafe {
+            *split4k_src_p.add(0) = 259_200;
+            *split4k_src_p.add(1) = 1;
+            *split4k_src_p.add(2) = 1;
         }
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
@@ -1026,6 +1181,16 @@ mod clamp_shader_tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                (&split4k_dst, 0),
+                split4k_budget.GetGPUVirtualAddress(),
+                (&split4k_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
                 (&mesh_dst, 0),
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
@@ -1072,12 +1237,22 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            // Verify Case 2 (compute split: 65535 + 49665 = 115200, unused parts empty, uncharged).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!((*split_dst_p.add(6), *split_dst_p.add(9)), (0, 0), "parts past the groups run empty");
+            assert_eq!(*split_budget_p.add(0), 0, "split dispatches are not charged to the list budget");
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+
+            // Verify Case 2b (native 4K final gather: 3 * 65535 + 62595 = 259200).
+            assert_eq!((*split4k_dst_p.add(0), *split4k_dst_p.add(1), *split4k_dst_p.add(2)), (65_535, 1, 1));
+            assert_eq!((*split4k_dst_p.add(3), *split4k_dst_p.add(4), *split4k_dst_p.add(5)), (65_535, 1, 1));
+            assert_eq!((*split4k_dst_p.add(6), *split4k_dst_p.add(7), *split4k_dst_p.add(8)), (65_535, 1, 1));
+            assert_eq!((*split4k_dst_p.add(9), *split4k_dst_p.add(10), *split4k_dst_p.add(11)), (62_595, 1, 1));
+            assert_eq!(*split4k_budget_p.add(0), 0);
+            assert_eq!(*split4k_budget_p.add(5), 0);
+            assert_eq!(*split4k_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

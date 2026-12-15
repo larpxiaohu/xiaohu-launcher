@@ -768,10 +768,47 @@ fn wait_for_saves_before_exit(phase: &'static str) {
     }
 }
 
+/// Hooks that run once when an orderly shutdown begins. [`end`] runs them
+/// before `TerminateProcess`, which skips any cleanup that would otherwise
+/// run after `run` returns.
+static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Registers `hook` to run once when an orderly shutdown begins, before the
+/// process terminates. A hook runs on the thread that ends the title, or on
+/// the thread Windows makes for Ctrl+C or a console close while other
+/// threads still run; keep it quick, lock-free toward the title's threads
+/// and non-panicking. Register before the title can end: a hook
+/// registered after the shutdown began never runs.
+pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
+    ORDERLY_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs the registered orderly-shutdown hooks, each exactly once, in
+/// registration order. [`end`] calls this before `TerminateProcess`; it is
+/// separate so tests and console-control events can exercise the cleanup
+/// without ending the process.
+pub fn run_orderly_shutdown_hooks() {
+    if ORDERLY_SHUTDOWN_RAN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hooks = std::mem::take(&mut *ORDERLY_SHUTDOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    for hook in hooks {
+        hook();
+    }
+}
+
 fn end() {
     // Always wait for any in-flight XGameSave commit before starting exit cleanup.
     wait_for_saves_before_exit("before cleanup");
     let steps: Vec<(&'static str, Box<dyn FnOnce() + Send>)> = vec![
+        (
+            "running orderly shutdown hooks",
+            Box::new(run_orderly_shutdown_hooks),
+        ),
         ("saving achievements", Box::new(crate::achievements::finish)),
         ("saving playtime", Box::new(crate::playtime::checkpoint)),
         (

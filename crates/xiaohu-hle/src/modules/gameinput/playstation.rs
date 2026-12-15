@@ -1754,6 +1754,65 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// Extra non-title button bits extracted from the report when controller bindings
+/// (`XIAOHU_PAD_BINDINGS=1`) are active: Create, Touchpad click, PS/Guide, and on
+/// full DualSense reports (USB `0x01`, Bluetooth `0x31`) Mute and DualSense Edge
+/// Fn/back buttons. On DualShock 4 and short DualSense Bluetooth reports, upper
+/// bits of byte 2 hold a frame counter and are ignored.
+#[cfg(any(windows, test))]
+fn extra_buttons_from_report(pad: Sony, report: &[u8], bluetooth: bool) -> u32 {
+    use super::bindings::{
+        CREATE_BIT, GUIDE_BIT, MISC_BIT, PADDLE_L1_BIT, PADDLE_L2_BIT, PADDLE_R1_BIT,
+        PADDLE_R2_BIT, TOUCHPAD_BIT,
+    };
+    let Some(&report_id) = report.first() else {
+        return 0;
+    };
+    let buttons_off = match (pad, report_id, bluetooth) {
+        (Sony::DualSense, 0x01, false) => 8,
+        (Sony::DualSense, 0x31, true) => 9,
+        (Sony::DualSense, 0x01, true) => 5,
+        (Sony::DualShock4, 0x01, _) => 5,
+        (Sony::DualShock4, 0x11, _) => 7,
+        _ => return 0,
+    };
+    let Some(bytes) = report.get(buttons_off..buttons_off + 3) else {
+        return 0;
+    };
+    let mut bits = 0u32;
+    if bytes[1] & 0x10 != 0 {
+        bits |= CREATE_BIT;
+    }
+    if bytes[2] & 0x02 != 0 {
+        bits |= TOUCHPAD_BIT;
+    }
+    if bytes[2] & 0x01 != 0 {
+        bits |= GUIDE_BIT;
+    }
+    let full_dualsense = matches!(
+        (pad, report_id, bluetooth),
+        (Sony::DualSense, 0x01, false) | (Sony::DualSense, 0x31, true)
+    );
+    if full_dualsense {
+        if bytes[2] & 0x04 != 0 {
+            bits |= MISC_BIT;
+        }
+        if bytes[2] & 0x10 != 0 {
+            bits |= PADDLE_L2_BIT;
+        }
+        if bytes[2] & 0x20 != 0 {
+            bits |= PADDLE_R2_BIT;
+        }
+        if bytes[2] & 0x40 != 0 {
+            bits |= PADDLE_L1_BIT;
+        }
+        if bytes[2] & 0x80 != 0 {
+            bits |= PADDLE_R1_BIT;
+        }
+    }
+    bits
+}
+
 /// How far a DualSense trigger has to travel to read as fully pressed: 95%.
 ///
 /// The Xbox build's input checks ask for a press of very nearly 1.0 in places,
@@ -2616,6 +2675,9 @@ mod host {
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
                     }
+                    if super::super::bindings::enabled() {
+                        state.buttons |= super::extra_buttons_from_report(kind, report, bluetooth);
+                    }
                     Some(state)
                 })
             };
@@ -3071,6 +3133,39 @@ mod tests {
         // A DualShock 4 report is not a DualSense's, nor the other way.
         assert_eq!(parse(Sony::DualSense, &bt, true), None);
         assert_eq!(parse(Sony::DualShock4, &[0x31; 78], true), None);
+    }
+
+    #[test]
+    fn extra_buttons_decode_dualsense_edge_and_ignore_short_bt_counter() {
+        use super::super::bindings::{
+            CREATE_BIT, GUIDE_BIT, MISC_BIT, PADDLE_L1_BIT, PADDLE_L2_BIT, PADDLE_R1_BIT,
+            PADDLE_R2_BIT, TOUCHPAD_BIT,
+        };
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[9] = 0x10; // Create
+        usb[10] = 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40 | 0x80; // PS, touch, mute, Edge Fn & back
+        assert_eq!(
+            extra_buttons_from_report(Sony::DualSense, &usb, false),
+            CREATE_BIT
+                | GUIDE_BIT
+                | TOUCHPAD_BIT
+                | MISC_BIT
+                | PADDLE_L2_BIT
+                | PADDLE_R2_BIT
+                | PADDLE_L1_BIT
+                | PADDLE_R1_BIT
+        );
+
+        // Short Bluetooth report: upper 6 bits of byte 2 are a frame counter, not Edge/mute buttons.
+        let mut short_bt = [0u8; 10];
+        short_bt[0] = 0x01;
+        short_bt[6] = 0x10; // Create
+        short_bt[7] = 0x01 | 0x02 | 0xFC; // PS + touchpad + counter bits
+        assert_eq!(
+            extra_buttons_from_report(Sony::DualSense, &short_bt, true),
+            CREATE_BIT | GUIDE_BIT | TOUCHPAD_BIT
+        );
     }
 
     #[test]

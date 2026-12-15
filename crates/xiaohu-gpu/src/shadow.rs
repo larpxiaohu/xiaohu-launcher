@@ -1078,6 +1078,43 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// The pieces a shadow copy may read, if taken ranges must be excluded.
+#[inline]
+fn copy_parts(
+    from: usize,
+    to: usize,
+    window: bool,
+    owned: bool,
+    skip_taken: bool,
+    taken: impl FnOnce() -> Vec<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    if !window || owned || !skip_taken {
+        return None;
+    }
+    let taken = taken();
+    (!taken.is_empty()).then(|| outside(from, to, taken))
+}
+
+/// Copies only the unowned parts while each ownership guard is held.
+#[inline]
+fn copy_guarded_parts<G>(
+    parts: impl IntoIterator<Item = (usize, usize)>,
+    mut guard: impl FnMut(usize, usize) -> Option<G>,
+    mut copy: impl FnMut(usize, usize) -> usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let mut copied = 0;
+    for (lo, hi) in parts {
+        let Some(ownership) = guard(lo, hi - lo) else {
+            continue;
+        };
+        copied += copy(lo, hi);
+        drop(ownership);
+        changed(lo, hi);
+    }
+    copied
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3887,46 +3924,76 @@ impl Shadow {
         bytes
     }
 
-    /// Copies a contiguous taken-free slice `[from, to)` of title memory
-    /// into the copy (`start == self.start as usize`).
-    fn copy_piece(&self, start: usize, from: usize, to: usize) -> usize {
-        if from >= to {
-            return 0;
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::regions::read(from, to);
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.card_changed(from - start, to - start);
-        to - from
-    }
-
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    /// For loose windows with `skip_taken`, splits around any `Owner::Taken`
-    /// ranges so taken GPU-owned memory is never read or overwritten.
+    /// For loose windows with `skip_taken`, guards against concurrent takes
+    /// and skips any `Owner::Taken` sub-ranges so GPU-owned memory is never
+    /// read or overwritten.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
             return 0;
         }
-        if !self.owned && self.skip_taken && crate::regions::touches_taken(from, to - from) {
+        // Guard the common no-overlap path without allocating. If it
+        // intersects a taken buffer, a snapshot selects gaps and each gap
+        // is guarded again for the actual copy.
+        if self.window && !self.owned && self.skip_taken {
+            // Guard the common no-overlap case directly. If it fails, split
+            // around the snapshot's taken ranges and guard each gap again:
+            // a racing take either wins before a gap guard or waits for its copy.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
             let taken = crate::regions::taken_in(from, to);
-            let mut copied = 0;
-            let mut cursor = from;
-            for (ts, te) in taken {
-                if cursor < ts {
-                    copied += self.copy_piece(start, cursor, ts);
-                }
-                cursor = cursor.max(te);
+            if let Some(parts) =
+                copy_parts(from, to, self.window, self.owned, self.skip_taken, || taken)
+            {
+                return copy_guarded_parts(
+                    parts,
+                    crate::regions::guard_not_taken,
+                    |lo, hi| self.copy_range_unowned(lo, hi),
+                    |lo, hi| self.card_changed(lo - start, hi - start),
+                );
             }
-            if cursor < to {
-                copied += self.copy_piece(start, cursor, to);
+            // Ownership may have been released between the failed full-range
+            // guard and the snapshot. Retry the full range under a fresh guard.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
             }
-            return copied;
+            return 0;
         }
-        self.copy_piece(start, from, to)
+        self.copy_range(from, to)
+    }
+
+    /// Copies a range already clipped to this shadow's title-memory mapping.
+    #[inline]
+    fn copy_range(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: callers pass ranges clipped to this shadow's mapping.
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Copies a range while the ownership read guard is held by the caller.
+    #[inline]
+    fn copy_range_unowned(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: callers pass ranges clipped to this shadow's mapping.
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped_unowned(at, from as *const u8, to - from);
+        to - from
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -7275,6 +7342,16 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut start, mut len) = window_of(address, end, WINDOW);
+    let (clamped, over_taken) = crate::regions::clamp_outside_taken(
+        address as usize,
+        end as usize,
+        start as usize,
+        len as usize,
+    );
+    if let Some((cs, cl)) = clamped {
+        start = cs as u64;
+        len = cl as u64;
+    }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -7302,20 +7379,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        if !shadow.owned && crate::regions::touches_taken(start as usize, len as usize) {
-            // A buffer was taken inside this loose window before `insert`
-            // evicted it: drop it now and re-clamp outside taken memory.
-            let evicted = map.remove(&(start, len));
-            crate::descriptor::stage::changed(start, start.saturating_add(len));
-            if let Some(evicted) = evicted {
-                drop(map);
-                crate::host::retire(evicted);
-                map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-            }
-        } else {
-            note(shadow);
-            return Some(shadow.clone());
+        // Every ask is checked here as when a window is made: a buffer
+        // taken since the window was made may lie in its reach (an ask
+        // without a length reads on to the window's end; a sized ask may
+        // start below the buffer and run into it).
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
         }
+        note(shadow);
+        return Some(shadow.clone());
     }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
@@ -7329,38 +7408,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): clamp the loose window to
-    // the maximal taken-free subrange covering `[address, end)` so it neither
-    // overlaps taken memory nor logs `window_over_taken`. When `[address, end)`
-    // itself hits a taken buffer (cannot clamp) and no registered buffer in
-    // `BUFFERS` holds it (e.g. a stale pre-reset descriptor whose memory was
-    // recycled into smaller taken buffers), refuse to create a loose window
-    // over taken memory so `LOOSE` is never poisoned and no stale title bytes
-    // are read.
-    if crate::regions::touches_taken(start as usize, len as usize) {
-        if let Some((clamped_start, clamped_end)) = crate::regions::clamp_outside_taken(
+    // If the ask reaches a taken buffer, lookup should supply those bytes.
+    // Reuse an existing guarded window if present, but never create a new
+    // fallback window that could read memory still owned by the GPU.
+    // Because no loose window is created or returned, do not call
+    // `ask_reaches_taken` / increment `WINDOW_READS_TAKEN` (no stale bytes
+    // are read through a window).
+    if over_taken {
+        drop(map);
+        crate::regions::window_over_taken(
             address as usize,
-            end as usize,
+            (end - address) as usize,
             start as usize,
-            (start + len) as usize,
-        ) {
-            start = clamped_start as u64;
-            len = (clamped_end - clamped_start) as u64;
-            if let Some(shadow) = map.get(&(start, len)) {
-                note(shadow);
-                return Some(shadow.clone());
-            }
-        } else {
-            drop(map);
-            crate::regions::window_over_taken(
-                address as usize,
-                (end - address) as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
-            return None;
-        }
+            len as usize,
+            std::panic::Location::caller(),
+        );
+        return None;
     }
     // Mapped in the card's memory, with room (`window_mapped_most`).
     let mapped = window_mapped_for(len);
@@ -7438,6 +7501,83 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn taken_ranges_are_skipped_only_for_non_owned_windows() {
+        let called = std::cell::Cell::new(false);
+        let parts = copy_parts(0x1000, 0x5000, true, false, true, || {
+            called.set(true);
+            vec![(0x3000, 0x4000), (0x2000, 0x2800)]
+        });
+        assert!(called.get());
+        assert_eq!(
+            parts,
+            Some(vec![(0x1000, 0x2000), (0x2800, 0x3000), (0x4000, 0x5000)])
+        );
+
+        for (window, owned, skip_taken) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                copy_parts(0x1000, 0x5000, window, owned, skip_taken, || {
+                    called.set(true);
+                    vec![(0x2000, 0x3000)]
+                }),
+                None
+            );
+            assert!(!called.get());
+        }
+    }
+
+    #[test]
+    fn padded_fallback_window_copies_only_unowned_parts() {
+        const START: usize = 0x7010_0000_0000;
+        const TAKEN_LEN: usize = 0x48;
+        let taken_start = START + 0x548;
+        assert!(crate::regions::take(taken_start, TAKEN_LEN));
+        struct Untake(usize);
+        impl Drop for Untake {
+            fn drop(&mut self) {
+                let _ = crate::regions::untake(self.0);
+            }
+        }
+        let _untake = Untake(taken_start);
+
+        let (window, over_taken) = crate::regions::clamp_outside_taken(
+            START + 0x800,
+            START + 0x900,
+            START,
+            0x4000,
+        );
+        assert!(!over_taken);
+        let (start, len) = window.expect("ask is inside an unowned gap");
+        assert_eq!((start, len), (START, 0x10000));
+
+        let parts = copy_parts(start, start + len, true, false, true, || {
+            crate::regions::taken_in(start, start + len)
+        })
+        .expect("window has a taken range to exclude");
+        let mut copied_ranges = Vec::new();
+        let copied = copy_guarded_parts(
+            parts,
+            crate::regions::guard_not_taken,
+            |lo, hi| {
+                copied_ranges.push((lo, hi));
+                hi - lo
+            },
+            |_, _| {},
+        );
+
+        assert_eq!(
+            copied_ranges,
+            vec![(START, taken_start), (taken_start + TAKEN_LEN, START + 0x10000)]
+        );
+        assert_eq!(copied, 0x10000 - TAKEN_LEN);
+        assert!(crate::regions::guard_not_taken(taken_start, TAKEN_LEN).is_none());
+    }
 
     /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
     /// is kept, and no later ask makes again.

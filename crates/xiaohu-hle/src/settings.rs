@@ -664,6 +664,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "frame_rate" => "VICTORY_MENU_FPS".to_owned(),
         "reflex" => "VICTORY_REFLEX".to_owned(),
         "antilag2" => "VICTORY_ANTILAG2".to_owned(),
+        "frame_warp" => "XIAOHU_FRAME_WARP".to_owned(),
         "exposure" => "XIAOHU_EXPOSURE".to_owned(),
         "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
         "draw_scale" => "XIAOHU_DRAW_SCALE".to_owned(),
@@ -790,6 +791,17 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
             };
             vec![("VICTORY_ANTILAG2".to_owned(), v.to_owned())]
         }
+        "frame_warp" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![
+                ("XIAOHU_FRAME_WARP".to_owned(), v.to_owned()),
+                ("VICTORY_FRAME_WARP".to_owned(), v.to_owned()),
+            ]
+        }
         "vsync" => {
             let v = match pick_text {
                 Some("on") => "1",
@@ -883,6 +895,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_FRAME_GENERATOR" => Some("VICTORY_FRAME_GENERATOR"),
         "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
+        "XIAOHU_FRAME_WARP" => Some("VICTORY_FRAME_WARP"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
         "XIAOHU_DRAW_SCALE" => Some("VICTORY_DRAW_SCALE"),
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
@@ -1493,7 +1506,7 @@ fn env_with(
             xiaohu_game::weather::WeatherMode::Story => 1.0,
             xiaohu_game::weather::WeatherMode::Varied => 2.0,
         }),
-        Target::NvapiCvv | Target::AntiLag2 | Target::MfgUnlocker => {
+        Target::NvapiCvv | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -1566,7 +1579,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv | Target::AntiLag2 | Target::MfgUnlocker | Target::Vsync => {
+        Target::NvapiCvv | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker | Target::Vsync => {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
         Target::Language => format!("auto, system, {}", names()),
@@ -1627,6 +1640,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => reflex::set(Mode::On),
         },
         Target::AntiLag2 => xiaohu_gpu::antilag2::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::FrameWarp => xiaohu_gpu::framewarp::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FrameGeneration => {
             xiaohu_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -1708,6 +1722,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => xiaohu_gpu::reflex::status(),
         Target::AntiLag2 => xiaohu_gpu::antilag2::status(),
+        Target::FrameWarp => xiaohu_gpu::framewarp::status(),
         Target::FrameGeneration => xiaohu_gpu::dlssfg::status(),
         Target::MfgUnlocker => xiaohu_gpu::mfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
@@ -1762,6 +1777,34 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
         return None;
     }
     Some(value)
+}
+
+/// Reads `settings.ini` once on the first lookup in a startup pass and keeps
+/// that parsed snapshot local to this reader. When every choice is supplied by
+/// the environment, the file is not opened; live F1 / F10 menu writes remain
+/// unaffected because nothing is cached past this startup pass.
+pub fn layer_reader(settings: &Path) -> impl Fn(&str) -> Option<String> {
+    let values = std::cell::LazyCell::new(move || {
+        let mut map = std::collections::HashMap::new();
+        if let Ok(text) = read_text(settings) {
+            let parsed = file::File::parse(&text);
+            for e in parsed.entries() {
+                map.insert(e.key.to_owned(), e.value.to_owned());
+            }
+        }
+        map
+    });
+    move |key| {
+        let value = values.get(key)?;
+        if value.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} `{key}` has a byte that is not text in UTF-8 or UTF-16, so it is not used",
+                settings.display()
+            );
+            return None;
+        }
+        Some(value.clone())
+    }
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -1837,6 +1880,25 @@ mod layer_tests {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
+    }
+
+    #[test]
+    fn startup_reads_layer_settings_on_first_use_and_keeps_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-layer-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "keep_graphics_pipelines = 0\n").unwrap();
+        let value = super::layer_reader(&settings);
+        std::fs::write(&settings, "keep_graphics_pipelines = 1\npreload_threads = 4\n").unwrap();
+        let keep = value("keep_graphics_pipelines");
+        std::fs::write(&settings, "preload_threads = 8\n").unwrap();
+        let threads = value("preload_threads");
+        let next = super::layer_reader(&settings)("preload_threads");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(keep.as_deref(), Some("1"));
+        assert_eq!(threads.as_deref(), Some("4"));
+        assert_eq!(next.as_deref(), Some("8"));
     }
 }
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
@@ -1946,6 +2008,7 @@ pub fn load(path: PathBuf) {
         })
         .collect();
     let mut unknown_keys: Vec<String> = Vec::new();
+    let mut controller_entries: Vec<(&str, &str)> = Vec::new();
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -1989,6 +2052,10 @@ pub fn load(path: PathBuf) {
         if e.key == "performance_preset_backup" || e.key.starts_with("performance_preset_backup_") {
             continue;
         }
+        if crate::modules::gameinput::bindings::is_controller_key(e.key) {
+            controller_entries.push((e.key, e.value));
+            continue;
+        }
         if let Some(clean) = sanitize_unknown_key(e.key)
             && !unknown_keys.iter().any(|k| k.eq_ignore_ascii_case(&clean))
         {
@@ -2000,6 +2067,9 @@ pub fn load(path: PathBuf) {
             e.line,
             e.key
         );
+    }
+    for warn in crate::modules::gameinput::bindings::load_from_entries(controller_entries) {
+        tracing::warn!("settings: {} [controller] {warn}", path.display());
     }
 
     for ex in &mut extras {
@@ -2295,6 +2365,30 @@ fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool)
     );
 }
 
+/// Persists one `[controller]` binding key in `settings.ini` (`None` removes it back to default).
+fn save_controller_binding(s: &mut State, key: &str, value: Option<&str>) {
+    match value {
+        Some(v) => s.file.set_in_section(key, v, "controller"),
+        None => s.file.remove(key),
+    }
+    if !s.path.as_os_str().is_empty()
+        && let Err(e) = save(&s.path, &s.file.text())
+    {
+        tracing::warn!("settings: {} not saved ({e})", s.path.display());
+    }
+}
+
+/// Removes every `[controller]` binding entry from `settings.ini` and saves.
+fn clear_controller_bindings(s: &mut State) {
+    s.file
+        .remove_where(crate::modules::gameinput::bindings::is_controller_key);
+    if !s.path.as_os_str().is_empty()
+        && let Err(e) = save(&s.path, &s.file.text())
+    {
+        tracing::warn!("settings: {} not saved ({e})", s.path.display());
+    }
+}
+
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
     LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
@@ -2546,6 +2640,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -2584,6 +2679,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -5258,5 +5354,37 @@ mod hdr_settings_tests {
         assert!(saved.contains("XIAOHU_FRAME_INTERVAL_MS=\r\n"), "{saved:?}");
         assert!(saved.contains("XIAOHU_FRAME_RATE=\r\n"), "{saved:?}");
         assert!(saved.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved:?}");
+    }
+
+    /// Settings-menu start options are written to the settings file and read at
+    /// startup, so any option variable that entered the warm manifest's identity
+    /// would discard `warm-map.bin` on the next start. Every start option keeps
+    /// the warm manifest except hardware ray tracing, which changes translated
+    /// shaders and pipelines; an option added later must be classified here.
+    #[test]
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 2] = ["XIAOHU_HW_RT", "VICTORY_HW_RT"];
+        let mut vars = Vec::new();
+        for def in super::EXTRAS {
+            vars.push(def.victory_var);
+            if let Some(x) = def.xiaohu_var
+                && x != def.victory_var
+            {
+                vars.push(x);
+            }
+        }
+        for named in ["XIAOHU_DISPLAY_MODE", "XIAOHU_PERF_OVERLAY"]
+            .iter()
+            .chain(&IN_THE_IDENTITY)
+        {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                xiaohu_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest treats otherwise than listed here"
+            );
+        }
     }
 }

@@ -932,6 +932,52 @@ function Get-WindowsGameEnv {
     return $res
 }
 
+function Test-ReportVramPoolsEnabled {
+    $primary = $env:XIAOHU_REPORT_VRAM_POOLS
+    $alias = $env:VICTORY_REPORT_VRAM_POOLS
+    $raw = if ($null -ne $primary -and $primary.Trim() -ne '') {
+        $primary
+    } elseif ($null -ne $alias -and $alias.Trim() -ne '') {
+        $alias
+    } else {
+        $null
+    }
+    if ($null -eq $raw) { return $true }
+    $v = $raw.Trim().Trim('"').ToLowerInvariant()
+    return -not ($v -in @('0', 'off', 'false', 'no'))
+}
+
+function Update-HostMemSnapshot($Run, [string]$Text, [regex]$HostMemRe) {
+    $usedMB = 0; $budMB = 0
+    $hm = $HostMemRe.Match($Text)
+    if ($hm.Success) {
+        $usedMB = [int]$hm.Groups[1].Value
+        $budMB = [int]$hm.Groups[2].Value
+        $Run.VramPeakMB = [math]::Max($Run.VramPeakMB, $usedMB)
+        if ($budMB -gt 0) { $Run.VramBudgetMB = $budMB }
+    }
+    if ($Text -match 'on the card (\d+):\s*([^;]+)') {
+        $cardMB = [int]$Matches[1]
+        $poolList = $Matches[2].Trim()
+        $poolItems = @([regex]::Split($poolList, ',\s*(?![^()]*\))') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $topPools = ($poolItems | Select-Object -First 4) -join ', '
+        $freeMB = $null
+        if ($Text -match "free in the layer's heaps there (\d+)") { $freeMB = [int]$Matches[1] }
+        $unnamedMB = $null
+        if ($Text -match 'on the card and in no pool [^:]*:\s*(-?\d+)') { $unnamedMB = [int]$Matches[1] }
+        $rank = if ($usedMB -gt 0) { $usedMB } else { $cardMB }
+        if ($topPools -and $rank -gt 0 -and $rank -ge $Run.VramPoolsPeakRank) {
+            $Run.VramPoolsPeakRank = $rank
+            $Run.VramPoolsCardMB = $cardMB
+            $Run.VramPoolsTop = $topPools
+            $Run.VramPoolsFreeMB = $freeMB
+            $Run.VramPoolsUnnamedMB = $unnamedMB
+            $Run.VramPoolsSysUsedMB = $usedMB
+            $Run.VramPoolsSysBudgetMB = $budMB
+        }
+    }
+}
+
 # The numbers of one run log (supports both Xiaohu v2.3 victory_gpu and Xiaohu/Xiaohu v3 xiaohu_gpu lines).
 function Read-RunLog([string]$Path) {
     $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); HostFps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false; HasFrameTimeCounts = $false
@@ -974,6 +1020,7 @@ function Read-RunLog([string]$Path) {
         CommitLow = $false
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
         VramPeakMB = 0; VramBudgetMB = 0; Bar1Note = ''; Bar1CvvRefused = $false
+        VramPoolsPeakRank = 0; VramPoolsCardMB = 0; VramPoolsTop = ''; VramPoolsFreeMB = $null; VramPoolsUnnamedMB = $null; VramPoolsSysUsedMB = 0; VramPoolsSysBudgetMB = 0
         UnsizedWinPeak = 0; UnsizedWinPeakMB = 0; UnsizedWinLast = 0; UnsizedWinLastMB = 0; HasUnsized = $false
         MakeResidentCount = 0; MakeResidentMs = 0.0; MakeResidentMaxMs = 0.0
         ShadersWarm = 0; ShadersCold = 0; HasShaderCounts = $false; ShaderCacheNote = ''
@@ -1040,7 +1087,7 @@ function Read-RunLog([string]$Path) {
         '(?:p_sets|e_sets|lpe_sets|group0_ccd_masks)=\[[0-9, ]*\]'
         'group0_l3_bytes_mask=\[(?:\([0-9]+, [0-9]+\)(?:, )?)*\]'
     ) -join '|') + ')(?=\s|$)'
-    $inBlock = $false; $lastFt = $null; $lastFg = $null; $past = $false
+    $inBlock = $false; $lastFt = $null; $lastFg = $null; $past = $false; $hostMemBuf = $null
     $budgetSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
     $keptSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
     $errorKinds = [ordered]@{}
@@ -1055,6 +1102,14 @@ function Read-RunLog([string]$Path) {
         # Fast-skip ultra-high-volume per-frame profiler dumps (can be >60k lines / 70 MB in bench logs).
         if ($raw.IndexOf('victory_gpu::cpu_counts::wall:') -ge 0 -or $raw.IndexOf('victory_gpu::frame_trace:') -ge 0 -or $raw.IndexOf('TRACE xiaohu_gpu::frame:') -ge 0) { continue }
         $l = if ($raw.IndexOf([char]27) -ge 0) { $ansi.Replace($raw, '') } else { $raw }
+        if ($null -ne $hostMemBuf) {
+            if ($l.StartsWith('  ') -and -not $stampRe.IsMatch($l)) {
+                $hostMemBuf += ' ' + $l.Trim()
+                continue
+            }
+            Update-HostMemSnapshot $r $hostMemBuf $xiaohuHostMemRe
+            $hostMemBuf = $null
+        }
         if ($details) {
             if ($l -match '^# (?:victory|xiaohu|xiaohu) exit code: (-?\d+)$') { $r.ExitCode = $Matches[1]; continue }
             if ($l -match '^(?:(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)|host abort \(the process exits with code 3\))') {
@@ -1101,7 +1156,7 @@ function Read-RunLog([string]$Path) {
         # (their union would count the edges twice). Counted below, once the line's time is read.
         $past = 0
         if ($l.IndexOf('Exceeded VRAM budget') -ge 0 -or $l.IndexOf('past its budget') -ge 0) { $past = 1 }
-        elseif ($l.IndexOf("past the card's memory budget") -ge 0 -or $l.IndexOf('passes its budget') -ge 0) { $past = 2 }
+        elseif ($l.IndexOf("past the card's memory budget") -ge 0 -or $l.IndexOf('passes its budget') -ge 0 -or $l.IndexOf('while the card is over its budget') -ge 0) { $past = 2 }
         if ($l -match '^ray tracing\s+(on|off)\s+\(([^)]+)\)') {
             $rtState = $Matches[1]; $rtWhy = $Matches[2].Trim()
             if ($rtState -eq 'on') { $r.RtSeen = $true }
@@ -1579,10 +1634,10 @@ function Read-RunLog([string]$Path) {
             }
         }
         if ($nt -eq 'victory_gpu::hostmem') {
-            $hm = $xiaohuHostMemRe.Match($msg)
-            if ($hm.Success) {
-                $r.VramPeakMB = [math]::Max($r.VramPeakMB, [int]$hm.Groups[1].Value)
-                if ([int]$hm.Groups[2].Value -gt 0) { $r.VramBudgetMB = [int]$hm.Groups[2].Value }
+            if ($msg.StartsWith("the layer's memory on the host device, MB")) {
+                $hostMemBuf = $msg
+            } else {
+                Update-HostMemSnapshot $r $msg $xiaohuHostMemRe
             }
             continue
         }
@@ -2005,6 +2060,10 @@ function Read-RunLog([string]$Path) {
                 continue
             }
         }
+    }
+    if ($null -ne $hostMemBuf) {
+        Update-HostMemSnapshot $r $hostMemBuf $xiaohuHostMemRe
+        $hostMemBuf = $null
     }
     }
     finally { $reader.Dispose() }
@@ -3707,6 +3766,13 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         $vramTail = if ($run.VramPeakMB -gt 0 -and $run.VramBudgetMB -gt 0) { "; peak VRAM $($run.VramPeakMB)/$($run.VramBudgetMB) MB" } else { '' }
         $barTail = Format-Bar1Tail $run.Bar1Note $run.Bar1CvvRefused $winDesc
         & $say "Memory:    the card's memory past its budget in $($run.Budget) s of the run; $($run.Oom) pipelines refused for want of memory (0x8007000E)$vramTail$barTail"
+        if ((Test-ReportVramPoolsEnabled) -and $run.VramPoolsTop) {
+            $vpParts = @("card $($run.VramPoolsCardMB) MB ($($run.VramPoolsTop))")
+            if ($null -ne $run.VramPoolsFreeMB) { $vpParts += "free heaps $($run.VramPoolsFreeMB) MB" }
+            if ($null -ne $run.VramPoolsUnnamedMB) { $vpParts += "unnamed/driver $($run.VramPoolsUnnamedMB) MB" }
+            $vpAt = if ($run.VramPoolsSysUsedMB -gt 0 -and $run.VramPoolsSysBudgetMB -gt 0) { " (at $($run.VramPoolsSysUsedMB)/$($run.VramPoolsSysBudgetMB) MB)" } else { '' }
+            & $say "VRAM pools: $($vpParts -join '; ')$vpAt"
+        }
     } catch { }
     try {
         $rmParts = @()
@@ -4537,11 +4603,46 @@ function Invoke-SelfTest {
             'preload=1480 in 420 ms',
             'past its budget in 1 s',
             'peak VRAM 11400/11200 MB; BAR1=GPU_UPLOAD',
+            'VRAM pools: card 9000 MB (a 9000); free heaps 100 MB (at 11400/11200 MB)',
             'Stall:     card stall evidence written (1 lines)',
             'GPU fault: reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006); page fault: 0xcafebabe (inside ["stream_tex"]); stopped: 5 of 20 (op 12)',
             'Verdict:   GPU device hung / TDR (DXGI_ERROR_DEVICE_HUNG 0x887A0006)'
         )
         foreach ($n in $v3Need) { if ($v3All.IndexOf($n) -lt 0) { $bad++; Write-Host "MISSING in v3 report: $n" } }
+        # Multiline hostmem continuation parsing + XIAOHU_REPORT_VRAM_POOLS switch precedence.
+        $hmLog = Join-Path $dir 'xiaohu-hostmem-multi.log'
+        [IO.File]::WriteAllLines($hmLog, @(
+            "# console=series-x build=release",
+            "$(& $st 1)  INFO xiaohu_gpu::host: host device: D3D12 device made",
+            "$(& $st 20)  INFO xiaohu_gpu::hostmem: the layer's memory on the host device, MB, while the card is over its budget: on the card 8820: streamed textures 4200 (kept mip textures 3100), alias pool 1800, render targets 1100, geometry 900, copies 400;",
+            "  free in the layer's heaps there 140 (of it in the streamed textures' heaps 60);",
+            "  in the PC's memory 900: upload 900;",
+            "  the system's count: the card's own memory in use 11800 of a budget of 11200, the PC's shared with the card in use 700 of 16000;",
+            "  on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, pipelines, descriptor heaps): 2980"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $savedVpPrimary = $env:XIAOHU_REPORT_VRAM_POOLS; $savedVpAlias = $env:VICTORY_REPORT_VRAM_POOLS
+        try {
+            Remove-Item Env:XIAOHU_REPORT_VRAM_POOLS -ErrorAction SilentlyContinue
+            Remove-Item Env:VICTORY_REPORT_VRAM_POOLS -ErrorAction SilentlyContinue
+            $script:Log = $hmLog
+            $hmAll = (@(Invoke-Report)) -join "`n"
+            foreach ($n in @(
+                'past its budget in 1 s',
+                'peak VRAM 11800/11200 MB',
+                'VRAM pools: card 8820 MB (streamed textures 4200 (kept mip textures 3100), alias pool 1800, render targets 1100, geometry 900); free heaps 140 MB; unnamed/driver 2980 MB (at 11800/11200 MB)'
+            )) {
+                if ($hmAll.IndexOf($n) -lt 0) { $bad++; Write-Host "MISSING in multiline hostmem report: $n" }
+            }
+            $env:XIAOHU_REPORT_VRAM_POOLS = '0'
+            $hmOff = (@(Invoke-Report)) -join "`n"
+            if ($hmOff.IndexOf('VRAM pools:') -ge 0) { $bad++; Write-Host 'VRAM pools line still emitted when XIAOHU_REPORT_VRAM_POOLS=0' }
+            $env:XIAOHU_REPORT_VRAM_POOLS = '1'; $env:VICTORY_REPORT_VRAM_POOLS = '0'
+            $hmWin = (@(Invoke-Report)) -join "`n"
+            if ($hmWin.IndexOf('VRAM pools:') -lt 0) { $bad++; Write-Host 'XIAOHU_REPORT_VRAM_POOLS=1 failed to beat VICTORY_REPORT_VRAM_POOLS=0' }
+        } finally {
+            if ($null -eq $savedVpPrimary) { Remove-Item Env:XIAOHU_REPORT_VRAM_POOLS -ErrorAction SilentlyContinue } else { $env:XIAOHU_REPORT_VRAM_POOLS = $savedVpPrimary }
+            if ($null -eq $savedVpAlias) { Remove-Item Env:VICTORY_REPORT_VRAM_POOLS -ErrorAction SilentlyContinue } else { $env:VICTORY_REPORT_VRAM_POOLS = $savedVpAlias }
+        }
         # Anti-Lag 2 start/runtime log variants: on (+ periodic stats line), off (not asked for), nested-paren not available, runtime disabled.
         $al2Cases = @(
             @{ Lines = @(

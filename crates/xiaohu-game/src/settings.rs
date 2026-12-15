@@ -36,6 +36,9 @@ pub enum Target {
     /// AMD Radeon Anti-Lag 2 DX12 low latency mode (`xiaohu_gpu::antilag2`):
     /// 0 off (default), 1 on.
     AntiLag2,
+    /// Opt-in NVIDIA Reflex 2 Frame Warp (`xiaohu_gpu::framewarp`):
+    /// 0 off (default), 1 on.
+    FrameWarp,
     /// What answers the title's upscaler (`xiaohu_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR, 3 Intel XeSS.
     Upscaler,
@@ -100,6 +103,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
+            Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::MfgUnlocker => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -123,6 +127,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -440,7 +445,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or XeSS upscales, each side as a part of the output's: native 1.0 (DLAA; Series X only), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or XeSS upscales, each side as a part of the output's: native 1.0 (DLAA, the output size; Series X only), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -548,6 +553,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("XIAOHU_ANTILAG2"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "NVIDIA Frame Warp",
+        about: "Experimental: reprojects each finished frame to your latest mouse or right-stick turn just before display to cut turn lag. Needs a player-supplied nvngx_latewarp.dll (v310) in the DLSS model folder and a supported NVIDIA RTX driver; off by default. Stands aside with Streamline frame generation and menus; fast third-person turns or baked HUD elements may shimmer.",
+        target: Target::FrameWarp,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("XIAOHU_FRAME_WARP"),
     },
     Setting {
         key: "texture_detail",

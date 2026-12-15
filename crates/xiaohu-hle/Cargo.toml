@@ -19,9 +19,11 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 xiaohu-tracy.workspace = true
-# Spatial audio endpoint diagnostics and fallback (`spatial_fallback.rs`).
+# Spatial audio endpoint diagnostics/fallback (`spatial_fallback.rs`) and Xbox trigger motors (`xbox_triggers.rs`).
 windows-core.workspace = true
 windows = { workspace = true, features = [
+    "Foundation_Collections",
+    "Gaming_Input",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_System_Com",

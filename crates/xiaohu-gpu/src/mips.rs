@@ -529,7 +529,7 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     // that makes textures ahead is started by the run's first call here, not
     // under the locks at its first texture.
     if crate::perf_flags::mip_handles_ahead() {
-        ahead_thread();
+        ensure_ahead_started();
     }
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
@@ -585,26 +585,34 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// Places held for the thread that makes textures ahead.
+/// Maximum workers in the [`ahead`] mip texture pre-creation pool when
+/// `XIAOHU_TEX_WORKER_POOLS` is enabled.
+const AHEAD_MAX_WORKERS: usize = 4;
+/// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
 
-/// Has the thread `xiaohu-mips-ahead` make `hosted`'s texture before the
+/// Has the `xiaohu-mips-ahead` worker(s) make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Does not wait for a place in the thread's
-/// queue, nor for the thread to make anything: with no place left
-/// ([`ahead_no_place`] counts it), or no thread, the drain makes it as
-/// before. The hand-over itself is the channel's (`try_send`): it shares
-/// the channel's synchronization with the thread's receive and wakes the
-/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
-/// so a texture let go before the thread reaches it is not made and lives
-/// no longer.
+/// made (`Host::mips_send`). Does not wait for a place in the queue, nor for
+/// a worker to make anything: with no place left ([`ahead_no_place`] counts
+/// it), or no pool/thread, the drain makes it as before. It is sent as a
+/// `Weak`, so a texture let go before a worker reaches it is not made and
+/// lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel is used last and only for the hand-over. The thread takes
-/// neither the handles' lock nor the queue's: it holds no lock of this
-/// module while it makes a texture.
+/// the queue mutex / channel is leaf-only and used only for the hand-over.
+/// Workers take neither the handles' lock nor `OPS`: they hold no lock of
+/// this module while making a texture.
 fn ahead(hosted: &Arc<Hosted>) {
     if hosted.settled() {
+        return;
+    }
+    if crate::perf_flags::tex_worker_pools() {
+        if let Some(queue) = ahead_pool()
+            && !queue.push(Arc::downgrade(hosted))
+        {
+            AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+        }
         return;
     }
     if let Some(send) = ahead_thread()
@@ -614,11 +622,48 @@ fn ahead(hosted: &Arc<Hosted>) {
     }
 }
 
-/// The hand-over to the thread `xiaohu-mips-ahead` ([`ahead`]), which the
-/// first call starts: `None` when it could not be started. [`with_mips`]
-/// calls it ahead of the handles' lock (only when `XIAOHU_MIP_HANDLES_AHEAD`
-/// is on), so the start (once a run) is paid by the run's first call into
-/// this module, with no lock of it held, and [`ahead`] finds the thread there.
+type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
+
+/// The hand-over to the `xiaohu-mips-ahead` worker pool when
+/// `XIAOHU_TEX_WORKER_POOLS=1` (and `XIAOHU_MIP_HANDLES_AHEAD=1`).
+/// Workers run at `THREAD_PRIORITY_BELOW_NORMAL` so pre-creation never
+/// starves frame threads on small processors.
+fn ahead_pool() -> Option<&'static AheadQueue> {
+    static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            AHEAD_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "xiaohu-mips-ahead",
+            workers,
+            Some(AHEAD_PLACES),
+            |name| {
+                xiaohu_tracy::thread_name(name);
+                crate::host::frame_thread();
+                crate::work_queue::set_below_normal_priority();
+            },
+            |hosted: Weak<Hosted>| {
+                let _bg = crate::hitch::bg_alloc_scope();
+                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+            },
+        )
+    })
+    .as_ref()
+}
+
+/// Ensures the active mip pre-creation worker(s) are started outside `MIPS`.
+fn ensure_ahead_started() {
+    if crate::perf_flags::tex_worker_pools() {
+        let _ = ahead_pool();
+    } else {
+        let _ = ahead_thread();
+    }
+}
+
+/// The hand-over to the legacy single thread `xiaohu-mips-ahead` ([`ahead`]),
+/// used when `XIAOHU_TEX_WORKER_POOLS` is off.
 fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
     static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
@@ -1492,6 +1537,21 @@ unsafe fn copy_linear_2d_to_upload(dst: *mut u8, pitch: usize, image: &[u8], row
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
+/// Places `footprint` at `total` aligned to [`PLACEMENT`] and returns the new
+/// upload end covering both `min_bytes` and `part_slice_bytes`.
+fn place_detile_part(
+    total: u64,
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    min_bytes: u64,
+) -> Option<u64> {
+    let aligned = total.checked_next_multiple_of(PLACEMENT)?;
+    let part_bytes = crate::texture::part_slice_bytes(footprint, rows)?.max(min_bytes);
+    let end = aligned.checked_add(part_bytes)?;
+    footprint.Offset = aligned;
+    Some(end)
+}
+
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
@@ -1556,9 +1616,11 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(next_total) = place_detile_part(total, &mut f, rows, n) else {
+            d.misplaced = true;
+            continue;
+        };
+        total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
@@ -3299,6 +3361,33 @@ mod upload_image_tests {
         let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+
+    #[test]
+    fn detile_part_placement_covers_padded_last_row_and_rejects_overflow() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        };
+        let mut one_by_one = footprint(99, 256, 1);
+        assert_eq!(place_detile_part(0, &mut one_by_one, 1, 4), Some(256));
+        assert_eq!(one_by_one.Offset, 0);
+
+        let mut tex_32 = footprint(0, 256, 1);
+        assert_eq!(place_detile_part(256, &mut tex_32, 32, 8_064), Some(512 + 8_192));
+        assert_eq!(tex_32.Offset, 512);
+
+        let mut overflow = footprint(7, u32::MAX, 2);
+        assert_eq!(place_detile_part(0, &mut overflow, u32::MAX, 4), None);
+        assert_eq!(overflow.Offset, 7);
+
+        let mut align_overflow = tex_32;
+        assert_eq!(place_detile_part(u64::MAX - 1, &mut align_overflow, 1, 4), None);
+        assert_eq!(place_detile_part(u64::MAX - 10, &mut align_overflow, 32, 8_064), None);
     }
 }
 

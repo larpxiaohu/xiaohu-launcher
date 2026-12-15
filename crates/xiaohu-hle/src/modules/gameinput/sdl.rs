@@ -75,6 +75,16 @@ const BUTTONS: [(c_int, u32); 14] = [
     (13, LEFT),
     (14, RIGHT),
 ];
+/// Extra SDL3 buttons read ONLY when `XIAOHU_PAD_BINDINGS=1` is enabled (never exposed to the title).
+const EXTRA_BUTTONS: [(c_int, u32); 7] = [
+    (5, super::bindings::GUIDE_BIT),
+    (15, super::bindings::MISC_BIT),
+    (16, super::bindings::PADDLE_R1_BIT),
+    (17, super::bindings::PADDLE_L1_BIT),
+    (18, super::bindings::PADDLE_R2_BIT),
+    (19, super::bindings::PADDLE_L2_BIT),
+    (20, super::bindings::TOUCHPAD_BIT),
+];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -346,14 +356,25 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    fn read(api: &Api, gamepad: Gamepad, playstation: bool) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
+            let mut buttons = BUTTONS
+                .iter()
+                .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
+                .fold(0, |all, (_, bit)| all | bit);
+            if super::bindings::enabled() {
+                for &(button, bit) in &EXTRA_BUTTONS {
+                    if (api.get_gamepad_button)(gamepad, button) {
+                        buttons |= bit;
+                    }
+                }
+                if playstation && (buttons & VIEW) != 0 {
+                    buttons |= super::bindings::CREATE_BIT;
+                }
+            }
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons,
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -488,7 +509,7 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
             let playstation = is_playstation_pad_name(&name);
-            let raw = Raw::read(&self.api, gamepad);
+            let raw = Raw::read(&self.api, gamepad, playstation);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
@@ -514,7 +535,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.playstation);
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);

@@ -381,8 +381,9 @@ fn is_on_with(wanted: bool, not_used: bool, upscaler: u32) -> bool {
 }
 
 /// DLSS, FSR, or XeSS answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu and frame-generation stand-down).
-pub(crate) fn on() -> bool {
+/// was told anything (for the settings menu, frame-generation stand-down, and
+/// startup native-scene checks).
+pub fn on() -> bool {
     is_on_with(wanted(), NOT_USED.get().is_some(), upscaler())
 }
 

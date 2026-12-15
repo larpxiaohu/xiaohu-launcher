@@ -443,14 +443,33 @@ fn cached_adapter_memory(host: &crate::host::Host) -> u64 {
     b
 }
 
-/// Opt-in (`XIAOHU_HOSTMEM_LOG=1`): write the periodic per-pool VRAM/RAM
-/// breakdown line at `INFO` level even in release builds.
+/// Opt-in (`XIAOHU_HOSTMEM_LOG=1`, alias `VICTORY_HOSTMEM_LOG`, `XIAOHU_` wins):
+/// write the periodic per-pool VRAM/RAM breakdown line at `INFO` level every 30 s
+/// even while VRAM is under budget in release builds.
+fn log_at_info_in(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::on_either_in(
+        "XIAOHU_HOSTMEM_LOG",
+        primary,
+        "VICTORY_HOSTMEM_LOG",
+        alias,
+    )
+}
+
 fn log_at_info() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("XIAOHU_HOSTMEM_LOG")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        let enabled = log_at_info_in(
+            std::env::var_os("XIAOHU_HOSTMEM_LOG").as_deref(),
+            std::env::var_os("VICTORY_HOSTMEM_LOG").as_deref(),
+        );
+        tracing::info!(
+            enabled,
+            "hostmem periodic INFO breakdown (XIAOHU_HOSTMEM_LOG)"
+        );
+        enabled
     })
 }
 
@@ -779,5 +798,25 @@ mod tests {
     fn a_short_report_stays_on_one_line_per_part() {
         assert_eq!(continued("memory: a 1, b 2"), "memory: a 1, b 2");
         assert_eq!(continued("memory: a 1; b 2"), "memory: a 1;\n  b 2");
+    }
+
+    #[test]
+    fn hostmem_log_switch_defaults_off_and_primary_beats_alias() {
+        use std::ffi::OsStr;
+        assert!(!log_at_info_in(None, None));
+        assert!(log_at_info_in(Some(OsStr::new("1")), None));
+        assert!(log_at_info_in(None, Some(OsStr::new("1"))));
+        assert!(!log_at_info_in(
+            Some(OsStr::new("0")),
+            Some(OsStr::new("1"))
+        ));
+        assert!(log_at_info_in(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0"))
+        ));
+        assert!(log_at_info_in(
+            Some(OsStr::new("")),
+            Some(OsStr::new("on"))
+        ));
     }
 }

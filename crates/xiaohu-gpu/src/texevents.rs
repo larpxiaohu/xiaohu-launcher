@@ -248,7 +248,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -266,13 +266,13 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
             );
         }
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        total = crate::texture::detile_upload_bytes(total.checked_add(bytes)?, &parts)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -471,13 +471,16 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
+    /// The texture and its bytes on the card, once settled; `None` inside:
+    /// the host had no memory after the allocator was ready. An unset cell retries.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// A nonblocking per-object make reservation; never held across host calls.
+    making: Mutex<bool>,
     /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
     /// which [`Hosted::texture_making`] takes from here when
     /// `XIAOHU_MIP_HANDLES_AHEAD` is on; `None` inside: the host had no
-    /// memory for it then, or the texture was needed first.
+    /// memory for it then, the allocator was unavailable, or the texture was
+    /// needed first. A later need retries an unsettled make.
     ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
@@ -607,9 +610,40 @@ fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Op
     }
 }
 
+/// Releases a hosted texture's making reservation even if creation unwinds.
+struct HostedMakingGuard<'a>(&'a Mutex<bool>);
+
+impl Drop for HostedMakingGuard<'_> {
+    fn drop(&mut self) {
+        let mut making = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *making = false;
+    }
+}
+
+/// Reserves one hosted-texture make without holding the mutex across host calls.
+fn reserve_hosted_make(reservation: &Mutex<bool>) -> Option<HostedMakingGuard<'_>> {
+    let mut state = match reservation.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    if *state {
+        return None;
+    }
+    *state = true;
+    drop(state);
+    Some(HostedMakingGuard(reservation))
+}
+
+/// Whether a failed make can be settled as a permanent per-texture failure.
+fn allocator_failure_is_permanent(ready_before: bool, ready_after: bool) -> bool {
+    ready_before && ready_after
+}
+
 /// Initializes `cell` at most once (caching `None` failures permanently) and
 /// returns `(value, created_now)` where `created_now` is true only for the
 /// single caller that initialized `Some(value)`.
+#[cfg(test)]
 fn make_once<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> (Option<&T>, bool) {
     let mut ran_init = false;
     let slot = cell.get_or_init(|| {
@@ -631,6 +665,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            making: Mutex::new(false),
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -694,9 +729,11 @@ impl Hosted {
         self.present.swap(present, Relaxed)
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// The texture, made now if none needed it before (`by`: who asks). A
+    /// concurrent need returns without waiting; a make-ahead already in the air
+    /// is waited for. A miss while the allocator is unavailable leaves this
+    /// Hosted unsettled for a later retry; `unmade()` means the host had no
+    /// memory after the allocator was ready.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.texture_making(by).0
     }
@@ -714,53 +751,65 @@ impl Hosted {
     }
 
     fn texture_making_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
-        if !crate::perf_flags::mip_handles_ahead() {
-            let (slot, created) = make_once(&self.made, || {
-                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some((texture, bytes)) = self.make_texture(host) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                self.count_made(bytes, COUNT_MAKER.then_some(by));
-                Some((texture, bytes))
-            });
-            return (slot.map(|(texture, _)| texture), created);
+        if let Some(made) = self.made.get() {
+            return (made.as_ref().map(|(texture, _)| texture), false);
         }
-        let mut ran_init = false;
-        let mut from_ahead = false;
-        let slot = self.made.get_or_init(|| {
-            ran_init = true;
-            let (made, ahead) = ahead_or_now(&self.ahead, || {
+        let Some(_making) = reserve_hosted_make(&self.making) else {
+            return (None, false);
+        };
+        if let Some(made) = self.made.get() {
+            return (made.as_ref().map(|(texture, _)| texture), false);
+        }
+        // Check on both sides: another worker may publish the allocator while
+        // this make is in flight, and that miss must not be cached as permanent.
+        let allocator_was_ready = crate::texheap::allocator_ready();
+        let (made, ahead) = if crate::perf_flags::mip_handles_ahead() {
+            ahead_or_now(&self.ahead, || {
                 let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
                 self.make_texture(crate::host::host()?)
-            });
-            from_ahead = ahead;
-            let Some((texture, bytes)) = made else {
+            })
+        } else {
+            let made = {
+                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+                crate::host::host().and_then(|host| self.make_texture(host))
+            };
+            (made, false)
+        };
+        let Some((texture, bytes)) = made else {
+            if allocator_failure_is_permanent(
+                allocator_was_ready,
+                crate::texheap::allocator_ready(),
+            ) {
                 NOT_MADE.fetch_add(1, Relaxed);
-                return None;
-            };
-            // Counted before the cell has it, so a reader that finds it
-            // finds it counted.
-            let maker = if ahead {
-                Some(Maker::Ahead)
-            } else if COUNT_MAKER {
-                Some(by)
-            } else {
-                None
-            };
-            self.count_made(bytes, maker);
-            Some((texture, bytes))
-        });
-        (slot.as_ref().map(|(texture, _)| texture), ran_init && !from_ahead && slot.is_some())
+                let _ = self.made.set(None);
+            }
+            return (None, false);
+        };
+        // Counted before the cell has it, so a reader that finds it
+        // finds it counted.
+        let maker = if ahead {
+            Some(Maker::Ahead)
+        } else if COUNT_MAKER {
+            Some(by)
+        } else {
+            None
+        };
+        self.count_made(bytes, maker);
+        let stored = self.made.set(Some((texture, bytes))).is_ok();
+        let texture = self
+            .made
+            .get()
+            .and_then(|made| made.as_ref())
+            .map(|(texture, _)| texture);
+        (texture, stored && !ahead)
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
     /// handles' thread (`crate::mips`, `XIAOHU_MIP_HANDLES_AHEAD`), which
     /// holds no lock of theirs. One that needs it meanwhile waits for this
-    /// make instead of placing a second texture ([`ahead_or_now`]); a make
-    /// the host has no memory for is left to that one, which asks again
-    /// after the frame's trim has freed card memory.
+    /// make instead of placing a second texture ([`ahead_or_now`]); a failed
+    /// ahead is left to the first need. If the allocator is unavailable, that
+    /// need leaves this Hosted unsettled so a later ask can retry.
     pub(crate) fn make_ahead(&self) {
         if self.settled() {
             return;
@@ -1707,10 +1756,51 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the background texture detile worker pool (`2..=3`
-/// `xiaohu-textures-*` threads, started at the first upload). Without any
-/// worker threads the drain reads it.
+/// Maximum workers in the [`late_pool`] texture detiling pool when
+/// `XIAOHU_TEX_WORKER_POOLS` is enabled (capped at 3 to keep per-worker TLS
+/// read buffers bounded to `<= 3 * 16 MiB = 48 MiB`).
+const LATE_MAX_WORKERS: usize = 3;
+
+/// Ensures the `xiaohu-textures` MPMC detiling pool is initialized outside
+/// `REGISTRY` when `XIAOHU_TEX_WORKER_POOLS=1`. Every worker runs at
+/// `THREAD_PRIORITY_BELOW_NORMAL` so detiling never starves frame threads on
+/// small processors.
+fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
+    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            LATE_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "xiaohu-textures",
+            workers,
+            None,
+            |name| {
+                xiaohu_tracy::thread_name(name);
+                crate::host::frame_thread();
+                crate::work_queue::set_below_normal_priority();
+            },
+            |late: Arc<Late>| {
+                read_late(&late, false);
+            },
+        )
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the background texture detile worker pool. When
+/// `XIAOHU_TEX_WORKER_POOLS=1`, uses the conservative CPU-scaled
+/// `THREAD_PRIORITY_BELOW_NORMAL` `WorkQueue` pool (`1..=3` workers,
+/// initialized ahead of `REGISTRY`); when off, keeps the legacy `2..=3`
+/// `xiaohu-textures-*` worker pool. Without any workers, the drain reads it.
 fn send_late(late: &Arc<Late>) {
+    if crate::perf_flags::tex_worker_pools() {
+        if let Some(pool) = late_pool() {
+            let _ = pool.push(late.clone());
+        }
+        return;
+    }
     struct LatePool {
         queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
         ready: std::sync::Condvar,
@@ -2496,6 +2586,11 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
+    // When `XIAOHU_TEX_WORKER_POOLS` is enabled, initialize the texture worker
+    // pool before taking `REGISTRY` so thread spawning never runs under the lock.
+    if crate::perf_flags::tex_worker_pools() {
+        let _ = late_pool();
+    }
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
@@ -7577,10 +7672,10 @@ mod tests {
 
 #[cfg(test)]
 mod make_ahead_tests {
-    use std::sync::{OnceLock, mpsc};
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
-    use super::{ahead_or_now, try_ahead};
+    use super::{ahead_or_now, allocator_failure_is_permanent, reserve_hosted_make, try_ahead};
 
     /// How long a test waits for another thread before it fails: far past
     /// any scheduling delay, so a broken wait fails instead of hanging.
@@ -7638,5 +7733,32 @@ mod make_ahead_tests {
         let cell = OnceLock::<Option<u32>>::new();
         assert_eq!(try_ahead(&cell, || Some(9)), (&Some(9), true));
         assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
+    }
+
+    #[test]
+    fn allocator_unavailability_does_not_settle_a_hosted_miss() {
+        assert!(!allocator_failure_is_permanent(false, false));
+        assert!(!allocator_failure_is_permanent(false, true));
+        assert!(allocator_failure_is_permanent(true, true));
+    }
+
+    #[test]
+    fn hosted_make_reservation_is_nonblocking_and_reusable() {
+        let making = Mutex::new(false);
+        let reservation = reserve_hosted_make(&making).expect("first maker reserves");
+        assert!(reserve_hosted_make(&making).is_none());
+        drop(reservation);
+        assert!(reserve_hosted_make(&making).is_some());
+    }
+
+    #[test]
+    fn hosted_make_reservation_releases_after_unwind() {
+        let making = Mutex::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reservation = reserve_hosted_make(&making).expect("maker reserves");
+            panic!("injected hosted texture make panic");
+        }));
+        assert!(panic.is_err());
+        assert!(reserve_hosted_make(&making).is_some());
     }
 }

@@ -453,11 +453,44 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// tile-mapped buffers.
 const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 
-/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
-/// commit streamed geometry buffers whole instead of tile-mapping them.
+/// Physical system RAM threshold for committing streamed geometry buffers
+/// whole: 20 GiB.
+///
+/// Under WDDM a committed `D3D12_HEAP_TYPE_DEFAULT` buffer is charged 1:1 to
+/// Windows commit (so it can be paged out on eviction), even while it is
+/// resident in VRAM: `Evict` does not lower the charge, only releasing the
+/// resource does. A whole buffer therefore charges every byte of its width,
+/// where a tile-mapped one charges only the chunks that hold live pieces.
+/// 20 GiB includes 24 GB and larger systems (firmware and integrated GPU
+/// reserve keep the reported size below 24 GiB, as `GEOMETRY_WHOLE_VRAM` sits
+/// below 16 GiB) and keeps 16 GB systems, and an unknown size (0), on
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
+
+/// Bytes of physical system memory Windows reports (a little under the
+/// installed size: firmware keeps some back), 0 where it cannot be read.
+#[cfg(windows)]
+fn ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call asks.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is initialized with `dwLength`.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+/// Bytes of physical system memory: not known off Windows (0).
+#[cfg(not(windows))]
+fn ram_bytes() -> u64 {
+    0
+}
+
+/// Whether a host with `dedicated_vram` bytes of dedicated VRAM and
+/// `physical_ram` bytes of physical system RAM commits streamed geometry
+/// buffers whole instead of tile-mapping them.
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
 /// Profile-aware wrapper around [`geometry_whole_fits`] that honors explicit
@@ -466,6 +499,7 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
 #[inline]
 fn geometry_whole_fits_for_profile(
     dedicated_vram: u64,
+    physical_ram: u64,
     asked_budget_mb: Option<u64>,
     card12_profile: bool,
 ) -> bool {
@@ -476,36 +510,45 @@ fn geometry_whole_fits_for_profile(
         Some(mb) => dedicated_vram.min(mb << 20),
         None => dedicated_vram,
     };
-    geometry_whole_fits(effective)
+    geometry_whole_fits(effective, physical_ram)
 }
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
-    /// where it cannot be made (said once): the caller makes the buffer whole.
+    /// ([`Class::tier`]), for streamed geometry on hosts with at least 14 GiB dedicated VRAM and
+    /// 20 GiB physical RAM, or where it cannot be made (said once): the caller makes the buffer
+    /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
-        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
-        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
-        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
-        // whole when `None` is returned (zero system RAM commit).
-        if class == Class::Geometry {
-            let vram = host.adapter_memory();
-            let asked = crate::cardmem::asked_budget_mb();
-            let card12 = crate::cardmem::card12_profile();
-            if geometry_whole_fits_for_profile(vram, asked, card12) {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::info!(
-                        vram_mb = vram >> 20,
-                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 14 GiB)"
-                    );
-                });
-                return None;
-            }
+        // Streamed geometry on a host with >= 14 GiB dedicated VRAM and >= 20 GiB
+        // physical RAM: commit whole instead of tile-mapping. Each
+        // `UpdateTileMappings` on the graphics queue stalls the copy queue
+        // (`Host::copies_behind_tiles`), causing streaming hitches; `pieces`
+        // commits a DEFAULT buffer whole when `None` is returned. WDDM still
+        // charges a committed DEFAULT buffer 1:1 to Windows commit, so systems
+        // with < 20 GiB physical RAM stay tile-mapped to avoid exhausting commit.
+        let (vram, ram, asked, card12) = if class == Class::Geometry {
+            (
+                host.adapter_memory(),
+                ram_bytes(),
+                crate::cardmem::asked_budget_mb(),
+                crate::cardmem::card12_profile(),
+            )
+        } else {
+            (0, 0, None, false)
+        };
+        if class == Class::Geometry && geometry_whole_fits_for_profile(vram, ram, asked, card12) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    "streamed geometry: buffers committed whole, not tile-mapped \
+                     (dedicated VRAM >= 14 GiB and physical RAM >= 20 GiB)"
+                );
+            });
+            return None;
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -535,6 +578,20 @@ impl Sparse {
             });
             return None;
         };
+        // Said only once a reserved buffer exists, so it never contradicts a
+        // whole buffer made for another reason (tier, `XIAOHU_RT_WHOLE`,
+        // `--card-budget`, 12 GB profile, or a failed creation).
+        if class == Class::Geometry && geometry_whole_fits_for_profile(vram, GEOMETRY_WHOLE_RAM, asked, card12) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    "streamed geometry: buffers tile-mapped, not committed whole \
+                     (dedicated VRAM >= 14 GiB but physical RAM < 20 GiB)"
+                );
+            });
+        }
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -914,25 +971,63 @@ mod span_tests {
         geometry_whole_fits, geometry_whole_fits_for_profile, round_up_to_chunk, should_defer_idle_unmaps, span_chunks,
     };
 
+    /// Ample system RAM, so only the VRAM side decides.
+    const RAM_32GB: u64 = 32 << 30;
+
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
         // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits((14 << 30) - 1));
+        assert!(!geometry_whole_fits(0, RAM_32GB));
+        assert!(!geometry_whole_fits(8 << 30, RAM_32GB));
+        assert!(!geometry_whole_fits(12 << 30, RAM_32GB));
+        assert!(!geometry_whole_fits((14 << 30) - 1, RAM_32GB));
         // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
-        assert!(geometry_whole_fits(14 << 30));
-        assert!(geometry_whole_fits(16_064 << 20));
-        assert!(geometry_whole_fits(16_338 << 20));
-        assert!(geometry_whole_fits(24 << 30));
+        assert!(geometry_whole_fits(14 << 30, RAM_32GB));
+        assert!(geometry_whole_fits(16_064 << 20, RAM_32GB));
+        assert!(geometry_whole_fits(16_338 << 20, RAM_32GB));
+        assert!(geometry_whole_fits(24 << 30, RAM_32GB));
 
         // Explicit --card-budget caps below 14 GiB and the 12 GB profile keep sparse tiling.
-        assert!(geometry_whole_fits_for_profile(16_064 << 20, None, false));
-        assert!(geometry_whole_fits_for_profile(24 << 30, Some(16_384), false));
-        assert!(!geometry_whole_fits_for_profile(16_064 << 20, Some(12_288), false));
-        assert!(!geometry_whole_fits_for_profile(16_064 << 20, None, true));
-        assert!(!geometry_whole_fits_for_profile(12 << 30, Some(24_576), false));
+        assert!(geometry_whole_fits_for_profile(16_064 << 20, RAM_32GB, None, false));
+        assert!(geometry_whole_fits_for_profile(24 << 30, RAM_32GB, Some(16_384), false));
+        assert!(!geometry_whole_fits_for_profile(16_064 << 20, RAM_32GB, Some(12_288), false));
+        assert!(!geometry_whole_fits_for_profile(16_064 << 20, RAM_32GB, None, true));
+        assert!(!geometry_whole_fits_for_profile(12 << 30, RAM_32GB, Some(24_576), false));
+    }
+
+    #[test]
+    fn geometry_whole_needs_20gib_ram_so_16gb_systems_stay_tiled() {
+        // A whole DEFAULT buffer is charged to Windows commit in full, so a
+        // 16 GB system keeps tile-mapped buffers whatever its card has.
+        for vram in [16_338u64 << 20, 24 << 30] {
+            // Unknown (0), 16 GB as installed, 16 GB as Windows reports it, and the boundary.
+            assert!(!geometry_whole_fits(vram, 0), "vram {vram}: unknown RAM");
+            assert!(
+                !geometry_whole_fits(vram, 15_900 << 20),
+                "vram {vram}: 16 GB reported"
+            );
+            assert!(!geometry_whole_fits(vram, 16 << 30), "vram {vram}: 16 GiB");
+            assert!(
+                !geometry_whole_fits(vram, (20 << 30) - 1),
+                "vram {vram}: 20 GiB - 1"
+            );
+            // The boundary, 24 GB as Windows reports it, and 32 GB.
+            assert!(geometry_whole_fits(vram, 20 << 30), "vram {vram}: 20 GiB");
+            assert!(
+                geometry_whole_fits(vram, 23_800 << 20),
+                "vram {vram}: 24 GB reported"
+            );
+            assert!(geometry_whole_fits(vram, 32 << 30), "vram {vram}: 32 GiB");
+        }
+        // The failing configuration: a 16 GB card in a 16 GB PC stays tiled;
+        // the same card with 24 or 32 GB of RAM commits whole.
+        assert!(!geometry_whole_fits(16_338 << 20, 15_900 << 20));
+        assert!(!geometry_whole_fits(16_338 << 20, 16 << 30));
+        assert!(geometry_whole_fits(16_338 << 20, 24 << 30));
+        assert!(geometry_whole_fits(16_338 << 20, 32 << 30));
+        assert!(!geometry_whole_fits_for_profile(16_338 << 20, 16 << 30, None, false));
+        // Ample RAM does not lift a 12 GB card (control for the VRAM side).
+        assert!(!geometry_whole_fits(12 << 30, 32 << 30));
     }
 
     #[test]

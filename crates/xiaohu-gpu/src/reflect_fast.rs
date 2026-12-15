@@ -318,9 +318,9 @@ fn make_compute(device: &ID3D12Device) -> windows::core::Result<ComputePass> {
     let clear_bc = crate::host::compile(SOURCE, s!("room_clear"), s!("cs_5_1"))?;
     let env_bc = crate::host::compile(SOURCE, s!("env_clear"), s!("cs_5_1"))?;
     let clamp_bc = crate::host::compile(SOURCE, s!("room_clamp"), s!("cs_5_1"))?;
-    // SAFETY: plain D3D12 creations.
+    let root = crate::root_sig_fallback::create_root_signature_or_text(device, &clear_bc, SOURCE)?;
+    // SAFETY: plain D3D12 creations with live `root` and shader bytecodes.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &clear_bc)?;
         let make_pso = |bc: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),

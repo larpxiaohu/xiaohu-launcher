@@ -253,11 +253,11 @@ fn compile_vs() -> windows::core::Result<ID3DBlob> {
 fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
     let vs = compile_vs()?;
     // SAFETY: `vs` owns the compiled DXBC bytecode and lives through both
-    // `CreateRootSignature` and `CreateGraphicsPipelineState`; `root` lives
+    // root-signature creation and `CreateGraphicsPipelineState`; `root` lives
     // through `CreateGraphicsPipelineState`.
     unsafe {
         let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let root = crate::root_sig_fallback::create_root_signature_or_text(device, bytes, SOURCE)?;
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             VS: D3D12_SHADER_BYTECODE {

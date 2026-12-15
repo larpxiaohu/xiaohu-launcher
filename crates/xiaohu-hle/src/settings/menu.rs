@@ -14,7 +14,8 @@ use xiaohu_game::settings::{Page, Target, When};
 use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab};
 
 use super::{
-    Pick, QUEUED, State, apply_extra, file, save, save_share, state, sync_victory_for_opt,
+    Pick, QUEUED, State, apply_extra, clear_controller_bindings, file, save,
+    save_controller_binding, save_share, state, sync_victory_for_opt,
 };
 
 /// The menu's actions, as bits of what is held.
@@ -130,6 +131,7 @@ const PAGE_COUNT: usize = 3;
 pub(super) enum Action {
     RestoreLegacyPreset,
     ControlsEditor,
+    PadBindingsEditor,
     SaveAndRestart,
     ExitGame,
     PreloadShaders,
@@ -168,6 +170,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("frame_generator"),
     Page0Item::Opt("reflex"),
     Page0Item::Opt("antilag2"),
+    Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
     Page0Item::Section("menu.section.display"),
     Page0Item::Extra("display_mode"),
@@ -184,6 +187,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("mnk_mode"),
     Page0Item::Extra("mnk_preset"),
     Page0Item::Action(Action::ControlsEditor),
+    Page0Item::Action(Action::PadBindingsEditor),
     Page0Item::Extra("ds5_icons"),
     Page0Item::Extra("ds5_triggers"),
     Page0Item::Section("menu.section.actions"),
@@ -233,6 +237,17 @@ struct ControlsEditor {
     capturing: Option<usize>,
     /// VKs held when capture began (ignored until released so Enter doesn't immediately rebind).
     capture_ignore: Vec<u8>,
+    confirm_reset: bool,
+}
+
+#[derive(Default)]
+struct PadBindingsEditor {
+    cursor: usize,
+    top: usize,
+    /// True while waiting for the player to press any controller button/trigger/paddle to jump to its row.
+    finding: bool,
+    /// Raw pad button bits held when Find mode began (ignored until released).
+    find_ignore: u32,
     confirm_reset: bool,
 }
 
@@ -334,6 +349,8 @@ pub(super) struct Menu {
     import_picker: Option<ImportPicker>,
     /// Active live M&K Controls editor sub-screen, if opened.
     controls_editor: Option<ControlsEditor>,
+    /// Active live Controller Bindings editor sub-screen, if opened.
+    pad_bindings_editor: Option<PadBindingsEditor>,
     /// Raw virtual keys held on the previous poll (for edge detection in ControlsEditor).
     prev_vks: Vec<u8>,
     held: u32,
@@ -478,6 +495,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let prev_input = s.menu.last_input;
     let main_page_open = s.menu.open
         && s.menu.controls_editor.is_none()
+        && s.menu.pad_bindings_editor.is_none()
         && s.menu.import_picker.is_none();
     let (jump_pad, jump_kb) = jump_restart_inputs(pad_buttons, raw_vks);
     let jump_held = jump_pad || jump_kb;
@@ -534,21 +552,22 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return block;
     }
 
-    let newly_pressed_vks: Vec<u8> = if s.menu.controls_editor.is_some() {
-        let newly = raw_vks
-            .iter()
-            .copied()
-            .filter(|vk| !s.menu.prev_vks.contains(vk))
-            .collect();
-        s.menu.prev_vks.clear();
-        s.menu.prev_vks.extend_from_slice(raw_vks);
-        newly
-    } else {
-        if !s.menu.prev_vks.is_empty() {
+    let newly_pressed_vks: Vec<u8> =
+        if s.menu.controls_editor.is_some() || s.menu.pad_bindings_editor.is_some() {
+            let newly = raw_vks
+                .iter()
+                .copied()
+                .filter(|vk| !s.menu.prev_vks.contains(vk))
+                .collect();
             s.menu.prev_vks.clear();
-        }
-        Vec::new()
-    };
+            s.menu.prev_vks.extend_from_slice(raw_vks);
+            newly
+        } else {
+            if !s.menu.prev_vks.is_empty() {
+                s.menu.prev_vks.clear();
+            }
+            Vec::new()
+        };
 
     // Handle live key/mouse rebind capture before normal navigation.
     if s.menu
@@ -562,10 +581,35 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
 
+    // Handle live controller-button Find mode before normal navigation.
+    if s.menu
+        .pad_bindings_editor
+        .as_ref()
+        .is_some_and(|e| e.finding)
+    {
+        if poll_pad_bindings_find(
+            s,
+            crate::modules::gameinput::bindings::raw_held_bits(),
+            &newly_pressed_vks,
+        ) {
+            show(s);
+        }
+        return true;
+    }
+
     // Backspace/Delete on a binding row inside ControlsEditor clears that binding.
     if s.menu.controls_editor.is_some()
         && newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */)
         && try_clear_selected_control(s)
+    {
+        show(s);
+        return true;
+    }
+
+    // Backspace/Delete on a binding row inside PadBindingsEditor resets that button to Default.
+    if s.menu.pad_bindings_editor.is_some()
+        && newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */)
+        && try_clear_selected_pad_binding(s)
     {
         show(s);
         return true;
@@ -593,10 +637,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let minute_passed = s.menu.playtime != minutes;
     s.menu.playtime = minutes;
     if act != 0 {
-        let list = |s: &State| (s.menu.page, s.menu.controls_editor.is_some(), s.menu.import_picker.is_some());
+        let list = |s: &State| {
+            (
+                s.menu.page,
+                s.menu.controls_editor.is_some(),
+                s.menu.pad_bindings_editor.is_some(),
+                s.menu.import_picker.is_some(),
+            )
+        };
         let before = list(s);
         act_on(s, act);
-        if before != list(s) || s.menu.controls_editor.as_ref().is_some_and(|ed| ed.capturing.is_some()) {
+        if before != list(s)
+            || s.menu.controls_editor.as_ref().is_some_and(|ed| ed.capturing.is_some())
+            || s.menu.pad_bindings_editor.as_ref().is_some_and(|ed| ed.finding)
+        {
             s.menu.wheel_remaining = 0;
         }
         if s.menu.open {
@@ -627,7 +681,8 @@ pub fn wheel(steps: i32) -> bool {
 }
 
 fn wheel_in(s: &mut State, steps: i32, keep: bool) -> bool {
-    let binding = s.menu.controls_editor.as_ref().is_some_and(|e| e.capturing.is_some());
+    let binding = s.menu.controls_editor.as_ref().is_some_and(|e| e.capturing.is_some())
+        || s.menu.pad_bindings_editor.as_ref().is_some_and(|e| e.finding);
     let steps = steps.saturating_add(std::mem::take(&mut s.menu.wheel_remaining));
     if steps == 0 || !s.menu.open || binding {
         return false;
@@ -657,6 +712,9 @@ fn at_list_end(s: &State, up: bool) -> bool {
     let end = |cursor: usize, total: usize| if up { cursor == 0 } else { cursor + 1 >= total };
     if let Some(ed) = &s.menu.controls_editor {
         return end(ed.cursor, controls_editor_rows());
+    }
+    if let Some(ed) = &s.menu.pad_bindings_editor {
+        return end(ed.cursor, pad_bindings_editor_rows());
     }
     if let Some(picker) = &s.menu.import_picker {
         return end(picker.cursor, picker.items.len() + 1);
@@ -693,6 +751,7 @@ fn close(s: &mut State) {
     s.menu.confirm_action = None;
     s.menu.import_picker = None;
     s.menu.controls_editor = None;
+    s.menu.pad_bindings_editor = None;
     s.menu.prev_vks.clear();
     s.menu.repeat = None;
     s.menu.note = None;
@@ -1149,6 +1208,208 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
     }
 }
 
+/// Rows of the Controller Bindings editor: Find a button, single buttons/paddles,
+/// PlayStation Create+button combinations, Reset, Back.
+fn pad_bindings_editor_rows() -> usize {
+    1 + crate::modules::gameinput::bindings::BUTTON_COUNT
+        + crate::modules::gameinput::bindings::create_chord_buttons().len()
+        + 2
+}
+
+fn pad_button_label(idx: usize) -> &'static str {
+    let def = &crate::modules::gameinput::bindings::BUTTONS[idx];
+    xiaohu_core::i18n::lookup(def.label_key).unwrap_or(def.fallback_label)
+}
+
+fn pad_chord_row_label(btn_idx: usize) -> String {
+    let base = pad_button_label(btn_idx);
+    xiaohu_core::i18n::format("pad_bind.menu.create_row", &[&base])
+}
+
+fn poll_pad_bindings_find(s: &mut State, raw_bits: u32, newly_pressed_vks: &[u8]) -> bool {
+    use crate::modules::gameinput::bindings;
+    let Some(ed) = s.menu.pad_bindings_editor.as_mut() else {
+        return false;
+    };
+    if !ed.finding {
+        return false;
+    }
+    if newly_pressed_vks.contains(&0x1B) {
+        ed.finding = false;
+        ed.find_ignore = 0;
+        s.menu.note = None;
+        return true;
+    }
+    // Stop ignoring bits once released.
+    ed.find_ignore &= raw_bits;
+    let fresh = raw_bits & !ed.find_ignore;
+    if fresh == 0 {
+        return false;
+    }
+    // Prefer specific extra/private bits (e.g. Touchpad/Create/Paddles) over generic VIEW when both are set.
+    let picked = (bindings::TITLE_BUTTON_COUNT..bindings::BUTTON_COUNT)
+        .chain(0..bindings::TITLE_BUTTON_COUNT)
+        .find(|&i| (fresh & bindings::BUTTONS[i].bit) != 0);
+    if let Some(btn_idx) = picked {
+        let slots = VISIBLE.saturating_sub(1);
+        ed.cursor = 1 + btn_idx;
+        if ed.cursor < ed.top {
+            ed.top = ed.cursor;
+        } else if ed.cursor >= ed.top + slots {
+            ed.top = ed.cursor + 1 - slots;
+        }
+        ed.finding = false;
+        ed.find_ignore = 0;
+        let label = pad_button_label(btn_idx);
+        s.menu.note = Some(xiaohu_core::i18n::format("pad_bind.menu.find_found", &[&label]));
+        return true;
+    }
+    false
+}
+
+fn try_clear_selected_pad_binding(s: &mut State) -> bool {
+    use crate::modules::gameinput::bindings::{self, TargetAction};
+    let Some(ed) = s.menu.pad_bindings_editor.as_ref() else {
+        return false;
+    };
+    let single_end = 1 + bindings::BUTTON_COUNT;
+    let chords = bindings::create_chord_buttons();
+    let chord_end = single_end + chords.len();
+    if ed.cursor >= 1 && ed.cursor < single_end {
+        let btn_idx = ed.cursor - 1;
+        bindings::set_action_for_button(btn_idx, TargetAction::Default);
+        let key = bindings::setting_key_for_button(btn_idx);
+        save_controller_binding(s, &key, None);
+        let label = pad_button_label(btn_idx);
+        s.menu.note = Some(xiaohu_core::i18n::format("pad_bind.menu.cleared", &[&label]));
+        return true;
+    }
+    if ed.cursor >= single_end && ed.cursor < chord_end {
+        let btn_idx = chords[ed.cursor - single_end];
+        bindings::set_action_for_create_chord(btn_idx, TargetAction::Default);
+        let key = bindings::setting_key_for_create_chord(btn_idx);
+        save_controller_binding(s, &key, None);
+        let label = pad_chord_row_label(btn_idx);
+        s.menu.note = Some(xiaohu_core::i18n::format("pad_bind.menu.cleared", &[&label]));
+        return true;
+    }
+    false
+}
+
+fn act_on_pad_bindings_editor(s: &mut State, act: u32) {
+    use crate::modules::gameinput::bindings::{self, TargetAction};
+    let Some(ed) = s.menu.pad_bindings_editor.as_mut() else {
+        return;
+    };
+    let single_end = 1 + bindings::BUTTON_COUNT;
+    let chords = bindings::create_chord_buttons();
+    let reset_row = single_end + chords.len();
+    let back_row = reset_row + 1;
+    let total = pad_bindings_editor_rows();
+    let slots = VISIBLE.saturating_sub(1);
+
+    if act & BACK != 0 {
+        if ed.confirm_reset {
+            ed.confirm_reset = false;
+            s.menu.note = None;
+            return;
+        }
+        s.menu.pad_bindings_editor = None;
+        s.menu.note = None;
+        return;
+    }
+    if act & UP != 0 {
+        ed.confirm_reset = false;
+        s.menu.note = None;
+        ed.cursor = (ed.cursor + total - 1) % total;
+    } else if act & DOWN != 0 {
+        ed.confirm_reset = false;
+        s.menu.note = None;
+        ed.cursor = (ed.cursor + 1) % total;
+    } else if act & (LEFT | RIGHT | CONFIRM) != 0 {
+        let dir: isize = if act & LEFT != 0 { -1 } else { 1 };
+        let row = ed.cursor;
+        if row != reset_row {
+            ed.confirm_reset = false;
+        }
+        let step_action = |cur: TargetAction| -> TargetAction {
+            let choices = bindings::menu_action_choices();
+            match choices.iter().position(|&c| c == cur) {
+                Some(idx) => {
+                    let next_idx = (idx as isize + dir).rem_euclid(choices.len() as isize) as usize;
+                    choices[next_idx]
+                }
+                None => {
+                    if dir < 0 {
+                        *choices.last().unwrap_or(&TargetAction::Default)
+                    } else {
+                        TargetAction::Default
+                    }
+                }
+            }
+        };
+        if row == 0 {
+            if act & CONFIRM != 0 {
+                ed.finding = true;
+                ed.find_ignore = bindings::raw_held_bits();
+                s.menu.note = Some(xiaohu_core::i18n::text("pad_bind.menu.find_prompt").to_owned());
+            }
+        } else if row < single_end {
+            let btn_idx = row - 1;
+            let next = step_action(bindings::action_for_button(btn_idx));
+            bindings::set_action_for_button(btn_idx, next);
+            let key = bindings::setting_key_for_button(btn_idx);
+            let val_opt = (next != TargetAction::Default).then(|| next.to_ini_value());
+            save_controller_binding(s, &key, val_opt.as_deref());
+            let btn_label = pad_button_label(btn_idx);
+            let act_label = next.display_label();
+            s.menu.note = Some(xiaohu_core::i18n::format(
+                "pad_bind.menu.saved",
+                &[&btn_label, &act_label],
+            ));
+        } else if row < reset_row {
+            let btn_idx = chords[row - single_end];
+            let next = step_action(bindings::action_for_create_chord(btn_idx));
+            bindings::set_action_for_create_chord(btn_idx, next);
+            let key = bindings::setting_key_for_create_chord(btn_idx);
+            let val_opt = (next != TargetAction::Default).then(|| next.to_ini_value());
+            save_controller_binding(s, &key, val_opt.as_deref());
+            let chord_label = pad_chord_row_label(btn_idx);
+            let act_label = next.display_label();
+            s.menu.note = Some(xiaohu_core::i18n::format(
+                "pad_bind.menu.saved",
+                &[&chord_label, &act_label],
+            ));
+        } else if row == reset_row {
+            if act & CONFIRM != 0 {
+                if ed.confirm_reset {
+                    ed.confirm_reset = false;
+                    bindings::reset_all();
+                    clear_controller_bindings(s);
+                    s.menu.note =
+                        Some(xiaohu_core::i18n::text("pad_bind.menu.reset_done").to_owned());
+                } else {
+                    ed.confirm_reset = true;
+                    s.menu.note =
+                        Some(xiaohu_core::i18n::text("pad_bind.menu.reset_confirm").to_owned());
+                }
+            }
+        } else if row == back_row && act & CONFIRM != 0 {
+            s.menu.pad_bindings_editor = None;
+            s.menu.note = None;
+            return;
+        }
+    }
+
+    if let Some(ed) = s.menu.pad_bindings_editor.as_mut() {
+        if ed.cursor < ed.top {
+            ed.top = ed.cursor;
+        } else if ed.cursor >= ed.top + slots {
+            ed.top = ed.cursor + 1 - slots;
+        }
+    }
+}
+
 fn act_on_import_picker(s: &mut State, act: u32) {
     let Some(picker) = s.menu.import_picker.as_mut() else { return };
     // Rows: `items` + 1 "Back to settings" row.
@@ -1278,19 +1539,66 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_MFG_UNLOCKER",
     "XIAOHU_PERFORMANCE_PRESET",
     "VICTORY_MFG_UNLOCKER",
+    "XIAOHU_FRAME_WARP",
+    "VICTORY_FRAME_WARP",
 ];
 
-fn restart_powershell_command(play: &str, args: &str, preload: bool) -> String {
+const RESTART_WAIT_OLD_PRIMARY: &str = "XIAOHU_RESTART_WAIT_OLD";
+const RESTART_WAIT_OLD_ALIAS: &str = "VICTORY_RESTART_WAIT_OLD";
+const RESTART_WAIT_TIMEOUT_SECS: u32 = 30;
+
+fn restart_wait_old_in(primary: Option<&std::ffi::OsStr>, alias: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        RESTART_WAIT_OLD_PRIMARY,
+        primary,
+        RESTART_WAIT_OLD_ALIAS,
+        alias,
+    )
+    .unwrap_or(true)
+}
+
+fn restart_wait_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = restart_wait_old_in(
+            std::env::var_os(RESTART_WAIT_OLD_PRIMARY).as_deref(),
+            std::env::var_os(RESTART_WAIT_OLD_ALIAS).as_deref(),
+        );
+        tracing::info!(
+            enabled,
+            "F1 menu restart wait for old process (XIAOHU_RESTART_WAIT_OLD)"
+        );
+        enabled
+    })
+}
+
+fn restart_powershell_command_with_wait(
+    play: &str,
+    args: &str,
+    preload: bool,
+    wait_pid: Option<u32>,
+) -> String {
     let esc = |s: &str| s.replace('\'', "''");
+    let wait_prefix = match wait_pid {
+        Some(pid) => format!(
+            "try {{ Wait-Process -Id {pid} -Timeout {RESTART_WAIT_TIMEOUT_SECS} -ErrorAction SilentlyContinue }} catch {{}}; "
+        ),
+        None => "Start-Sleep -Milliseconds 1500; ".to_owned(),
+    };
     let preload_env = if preload {
         "$env:VICTORY_PRELOAD='1'; "
     } else {
         "Remove-Item Env:VICTORY_PRELOAD -ErrorAction SilentlyContinue; "
     };
     format!(
-        "Start-Sleep -Milliseconds 1500; $env:VICTORY_MENU_RESTART='1'; $env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'; {preload_env}& '{}' {args}",
+        "{wait_prefix}$env:VICTORY_MENU_RESTART='1'; $env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'; {preload_env}& '{}' {args}",
         esc(play)
     )
+}
+
+#[cfg(test)]
+fn restart_powershell_command(play: &str, args: &str, preload: bool) -> String {
+    restart_powershell_command_with_wait(play, args, preload, None)
 }
 
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -1308,7 +1616,8 @@ fn spawn_launcher_restart(play: String, args: String, preload: bool) {
     use std::os::windows::process::CommandExt;
 
     let flags = restart_creation_flags(xiaohu_core::threads::process_priority_raised());
-    let ps_cmd = restart_powershell_command(&play, &args, preload);
+    let wait_pid = restart_wait_old().then(std::process::id);
+    let ps_cmd = restart_powershell_command_with_wait(&play, &args, preload, wait_pid);
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
         let mut cmd = std::process::Command::new(shell);
@@ -1377,6 +1686,10 @@ fn reset_all_settings(s: &mut State) {
 fn act_on(s: &mut State, act: u32) {
     if s.menu.controls_editor.is_some() {
         act_on_controls_editor(s, act);
+        return;
+    }
+    if s.menu.pad_bindings_editor.is_some() {
+        act_on_pad_bindings_editor(s, act);
         return;
     }
     if s.menu.import_picker.is_some() {
@@ -1518,6 +1831,16 @@ fn act_on(s: &mut State, act: u32) {
                     return;
                 }
                 s.menu.controls_editor = Some(ControlsEditor::default());
+                return;
+            }
+            Entry::Action(Action::PadBindingsEditor) => {
+                s.menu.confirm_action = None;
+                s.menu.note = if crate::modules::gameinput::bindings::enabled() {
+                    None
+                } else {
+                    Some(xiaohu_core::i18n::text("pad_bind.menu.inactive_note").to_owned())
+                };
+                s.menu.pad_bindings_editor = Some(PadBindingsEditor::default());
                 return;
             }
             Entry::Action(Action::SaveAndRestart) => {
@@ -2068,6 +2391,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "frame_generator" => MenuIcon::StarGear,
         "reflex" => MenuIcon::Wave,
         "antilag2" => MenuIcon::Wave,
+        "frame_warp" => MenuIcon::Wave,
         "frame_rate" => MenuIcon::Gauge,
         "first_person" => MenuIcon::Eye,
         "weather" => MenuIcon::Sun,
@@ -2079,7 +2403,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
             Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
             Target::FrameGeneration | Target::FrameGenerator => MenuIcon::Layers,
             Target::MfgUnlocker => MenuIcon::Bolt,
-            Target::Reflex | Target::AntiLag2 => MenuIcon::Wave,
+            Target::Reflex | Target::AntiLag2 | Target::FrameWarp => MenuIcon::Wave,
             Target::Language => MenuIcon::Globe,
             _ => MenuIcon::KeyList,
         },
@@ -2104,6 +2428,7 @@ fn action_icon(a: Action) -> MenuIcon {
     match a {
         Action::RestoreLegacyPreset => MenuIcon::Gauge,
         Action::ControlsEditor => MenuIcon::Keyboard,
+        Action::PadBindingsEditor => MenuIcon::Gamepad,
         Action::SaveAndRestart => MenuIcon::Restart,
         Action::ExitGame => MenuIcon::Power,
         Action::PreloadShaders => MenuIcon::Bolt,
@@ -2119,6 +2444,9 @@ fn action_label(a: Action) -> &'static str {
         Action::RestoreLegacyPreset => xiaohu_core::i18n::lookup("look.preset.performance.restore")
             .unwrap_or("Restore previous"),
         Action::ControlsEditor => "Keybinds & M&K Controls",
+        Action::PadBindingsEditor => {
+            xiaohu_core::i18n::lookup("pad_bind.menu.label").unwrap_or("Controller Bindings")
+        }
         Action::SaveAndRestart => xiaohu_core::i18n::lookup("menu.action.save_restart")
             .unwrap_or("Save & Restart"),
         Action::ExitGame => "Exit Game",
@@ -2139,6 +2467,13 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
     match a {
         Action::RestoreLegacyPreset => "Enter",
         Action::ControlsEditor => "Enter Opens",
+        Action::PadBindingsEditor => {
+            if crate::modules::gameinput::bindings::enabled() {
+                xiaohu_core::i18n::lookup("pad_bind.menu.badge_on").unwrap_or("Enter Opens")
+            } else {
+                xiaohu_core::i18n::lookup("pad_bind.menu.badge_off").unwrap_or("Off (Enter)")
+            }
+        }
         Action::SaveAndRestart => "Enter Restarts",
         Action::ExitGame => "Enter Exits",
         Action::PreloadShaders => "Enter Runs",
@@ -2154,6 +2489,7 @@ fn action_about(a: Action) -> String {
     match a {
         Action::RestoreLegacyPreset => "Restore the upscaling and texture detail choices saved by the older Performance preset.".to_owned(),
         Action::ControlsEditor => "Live M&K controls editor: profile (Modern/Classic/Custom), sensitivity, keyboard driving, vehicle auto-center, ADS sens, and press-a-key rebinding.".to_owned(),
+        Action::PadBindingsEditor => xiaohu_core::i18n::text("pad_bind.menu.about").to_owned(),
         Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.".to_owned(),
         Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.".to_owned(),
         Action::PreloadShaders => format!(
@@ -2664,6 +3000,162 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
     }
 }
 
+fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView {
+    use crate::modules::gameinput::bindings::{self, TargetAction};
+
+    let single_end = 1 + bindings::BUTTON_COUNT;
+    let chords = bindings::create_chord_buttons();
+    let reset_row = single_end + chords.len();
+    let total = pad_bindings_editor_rows();
+    let slots = VISIBLE.saturating_sub(1);
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    rows.push(MenuRow::Section {
+        icon: MenuIcon::Gamepad,
+        title: xiaohu_core::i18n::text("pad_bind.menu.header").to_owned(),
+    });
+
+    for slot in 0..slots {
+        let idx = ed.top + slot;
+        if idx >= total {
+            break;
+        }
+        let selected = idx == ed.cursor;
+        let (icon, label, control) = if idx == 0 {
+            (
+                MenuIcon::Gamepad,
+                xiaohu_core::i18n::text("pad_bind.menu.find_label").to_owned(),
+                RowControl::Action {
+                    badge: if ed.finding {
+                        xiaohu_core::i18n::text("pad_bind.menu.find_listening").to_owned()
+                    } else {
+                        xiaohu_core::i18n::text("pad_bind.menu.find_badge").to_owned()
+                    },
+                    confirming: ed.finding,
+                },
+            )
+        } else if idx < single_end {
+            let btn_idx = idx - 1;
+            let action = bindings::action_for_button(btn_idx);
+            (
+                MenuIcon::Gamepad,
+                pad_button_label(btn_idx).to_owned(),
+                RowControl::Choice {
+                    value: action.display_label(),
+                    live: bindings::enabled(),
+                    amber_dot: action != TargetAction::Default,
+                    pending_tag: None,
+                },
+            )
+        } else if idx < reset_row {
+            let btn_idx = chords[idx - single_end];
+            let action = bindings::action_for_create_chord(btn_idx);
+            (
+                MenuIcon::Gamepad,
+                pad_chord_row_label(btn_idx),
+                RowControl::Choice {
+                    value: action.display_label(),
+                    live: bindings::enabled(),
+                    amber_dot: action != TargetAction::Default,
+                    pending_tag: None,
+                },
+            )
+        } else if idx == reset_row {
+            (
+                MenuIcon::Reset,
+                xiaohu_core::i18n::text("pad_bind.menu.reset_label").to_owned(),
+                RowControl::Action {
+                    badge: if ed.confirm_reset {
+                        "Press Again".to_owned()
+                    } else {
+                        xiaohu_core::i18n::text("pad_bind.menu.reset_badge").to_owned()
+                    },
+                    confirming: ed.confirm_reset,
+                },
+            )
+        } else {
+            (
+                MenuIcon::Close,
+                xiaohu_core::i18n::text("pad_bind.menu.back").to_owned(),
+                RowControl::Action {
+                    badge: xiaohu_core::i18n::text("pad_bind.menu.back_badge").to_owned(),
+                    confirming: false,
+                },
+            )
+        };
+        rows.push(MenuRow::Item {
+            icon,
+            label,
+            restart_only: false,
+            selected,
+            control,
+        });
+    }
+
+    let info_text = s.menu.note.clone().unwrap_or_else(|| {
+        if ed.cursor == 0 {
+            xiaohu_core::i18n::text("pad_bind.menu.find_about").to_owned()
+        } else if ed.cursor < single_end {
+            let label = pad_button_label(ed.cursor - 1);
+            let mut text = xiaohu_core::i18n::format("pad_bind.menu.row_about", &[&label]);
+            if !bindings::enabled() {
+                text.push(' ');
+                text.push_str(xiaohu_core::i18n::text("pad_bind.menu.inactive_note"));
+            }
+            text
+        } else if ed.cursor < reset_row {
+            let label = pad_button_label(chords[ed.cursor - single_end]);
+            let mut text = xiaohu_core::i18n::format("pad_bind.menu.create_about", &[&label]);
+            if !bindings::enabled() {
+                text.push(' ');
+                text.push_str(xiaohu_core::i18n::text("pad_bind.menu.inactive_note"));
+            }
+            text
+        } else if ed.cursor == reset_row {
+            xiaohu_core::i18n::text("pad_bind.menu.reset_about").to_owned()
+        } else {
+            xiaohu_core::i18n::text("pad_bind.menu.back_about").to_owned()
+        }
+    });
+    let info_amber = ed.finding || ed.confirm_reset || s.menu.note.is_some();
+
+    MenuView {
+        brand: brand_header(),
+        title: xiaohu_core::i18n::text("pad_bind.menu.title").to_owned(),
+        close_keys: "ESC / B".to_owned(),
+        close_label: "BACK".to_owned(),
+        page_badge: Some(xiaohu_core::i18n::text("pad_bind.menu.page_badge").to_owned()),
+        playtime: playtime_line(),
+        page_tabs: Vec::new(),
+        prev_page_hint: None,
+        next_page_hint: None,
+        next_page_alt_hint: None,
+        current_index: ed.cursor + 1,
+        total_items: total,
+        tabs: Vec::new(),
+        rows,
+        scroll_top: ed.top,
+        visible_rows: slots.max(1),
+        total_rows: total,
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+        footer_change: (
+            "L/R / DEL".to_owned(),
+            xiaohu_core::i18n::text("pad_bind.menu.footer_change").to_owned(),
+        ),
+        footer_page: None,
+        footer_restart: None,
+        footer_apply: (
+            "Enter".to_owned(),
+            "ENTER".to_owned(),
+            xiaohu_core::i18n::text("pad_bind.menu.footer_find").to_owned(),
+        ),
+        footer_close: ("ESC".to_owned(), "BACK".to_owned()),
+        restart_legend: None,
+    }
+}
+
 fn build_menu_view(s: &State) -> MenuView {
     build_menu_view_for_console(
         s,
@@ -2674,6 +3166,9 @@ fn build_menu_view(s: &State) -> MenuView {
 fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
     if let Some(ed) = s.menu.controls_editor.as_ref() {
         return build_controls_editor_view(s, ed);
+    }
+    if let Some(ed) = s.menu.pad_bindings_editor.as_ref() {
+        return build_pad_bindings_editor_view(s, ed);
     }
     if let Some(picker) = s.menu.import_picker.as_ref() {
         return build_import_picker_view(s, picker);
@@ -4499,6 +4994,100 @@ mod tests {
             xiaohu_core::i18n::set_language(Some("en"));
         }
     }
+
+    #[test]
+    fn pad_bindings_editor_cycles_clears_finds_and_resets() {
+        use crate::modules::gameinput::bindings::{self, PADDLE_R1_BIT, TargetAction};
+
+        let _i18n_lock = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bind_lock = bindings::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        bindings::reset_all();
+
+        let mut s = sample_state();
+        s.menu.open = true;
+        s.menu.pad_bindings_editor = Some(PadBindingsEditor::default());
+
+        // Row 0 is "Find a button": CONFIRM enters listening mode, pressing Paddle R1 jumps to its row.
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.pad_bindings_editor.as_ref().unwrap().finding);
+        assert!(poll_pad_bindings_find(&mut s, PADDLE_R1_BIT, &[]));
+        let paddle_idx = bindings::button_index("paddle_r1").unwrap();
+        let ed = s.menu.pad_bindings_editor.as_ref().unwrap();
+        assert!(!ed.finding);
+        assert_eq!(ed.cursor, 1 + paddle_idx);
+
+        // RIGHT cycles Default -> Disabled (`none`), and writes `bind_paddle_r1 = none` to settings file.
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            bindings::action_for_button(paddle_idx),
+            TargetAction::Disabled
+        );
+        assert_eq!(s.file.get("bind_paddle_r1"), Some("none"));
+
+        // Second RIGHT moves Disabled -> Menu (`menu`).
+        act_on(&mut s, RIGHT);
+        assert_eq!(bindings::action_for_button(paddle_idx), TargetAction::Menu);
+        assert_eq!(s.file.get("bind_paddle_r1"), Some("menu"));
+
+        // Clear selected row returns it to Default and removes the key from settings file.
+        assert!(try_clear_selected_pad_binding(&mut s));
+        assert_eq!(
+            bindings::action_for_button(paddle_idx),
+            TargetAction::Default
+        );
+        assert_eq!(s.file.get("bind_paddle_r1"), None);
+
+        // Set a binding again, move to Reset row, verify two-press confirmation clears it.
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            bindings::action_for_button(paddle_idx),
+            TargetAction::Disabled
+        );
+        // Set a Create+button chord too, then verify Reset All clears both.
+        let chord_start = 1 + bindings::BUTTON_COUNT;
+        let first_chord_btn = bindings::create_chord_buttons()[0];
+        s.menu.pad_bindings_editor.as_mut().unwrap().cursor = chord_start;
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            bindings::action_for_create_chord(first_chord_btn),
+            TargetAction::Disabled
+        );
+        let chord_key = bindings::setting_key_for_create_chord(first_chord_btn);
+        assert_eq!(s.file.get(&chord_key), Some("none"));
+
+        let reset_row = chord_start + bindings::create_chord_buttons().len();
+        s.menu.pad_bindings_editor.as_mut().unwrap().cursor = reset_row;
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.pad_bindings_editor.as_ref().unwrap().confirm_reset);
+        assert_eq!(
+            bindings::action_for_button(paddle_idx),
+            TargetAction::Disabled
+        );
+        act_on(&mut s, CONFIRM);
+        assert!(!s.menu.pad_bindings_editor.as_ref().unwrap().confirm_reset);
+        assert_eq!(
+            bindings::action_for_button(paddle_idx),
+            TargetAction::Default
+        );
+        assert_eq!(
+            bindings::action_for_create_chord(first_chord_btn),
+            TargetAction::Default
+        );
+        assert_eq!(s.file.get("bind_paddle_r1"), None);
+        assert_eq!(s.file.get(&chord_key), None);
+
+        // View renders cleanly and BACK exits the sub-screen.
+        let view = build_menu_view(&s);
+        assert_eq!(view.page_badge.as_deref(), Some("PAD"));
+        assert!(!view.rows.is_empty());
+        act_on(&mut s, BACK);
+        assert!(s.menu.pad_bindings_editor.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -4897,5 +5486,39 @@ mod swallow_tests {
             restart_creation_flags(true),
             CREATE_NEW_CONSOLE | NORMAL_PRIORITY_CLASS
         );
+    }
+
+    #[test]
+    fn restart_wait_old_defaults_on_and_primary_beats_alias() {
+        use std::ffi::OsStr;
+        assert!(restart_wait_old_in(None, None));
+        assert!(!restart_wait_old_in(Some(OsStr::new("0")), None));
+        assert!(!restart_wait_old_in(None, Some(OsStr::new("0"))));
+        assert!(restart_wait_old_in(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        assert!(!restart_wait_old_in(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+        assert!(!restart_wait_old_in(Some(OsStr::new("")), Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn restart_powershell_command_waits_for_old_pid_when_enabled_and_sleeps_when_disabled() {
+        let waiting = restart_powershell_command_with_wait(
+            "scripts\\play-foxhound.ps1",
+            "-SeriesX",
+            false,
+            Some(4242),
+        );
+        assert!(waiting.contains("Wait-Process -Id 4242 -Timeout 30 -ErrorAction SilentlyContinue"));
+        assert!(!waiting.contains("Start-Sleep"));
+        assert!(waiting.contains("$env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'"));
+
+        let legacy = restart_powershell_command_with_wait(
+            "scripts\\play-foxhound.ps1",
+            "-SeriesX",
+            true,
+            None,
+        );
+        assert!(legacy.starts_with("Start-Sleep -Milliseconds 1500; "));
+        assert!(!legacy.contains("Wait-Process"));
+        assert!(legacy.contains("$env:VICTORY_PRELOAD='1'; "));
     }
 }

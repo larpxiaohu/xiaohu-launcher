@@ -9,7 +9,7 @@
 //! 3. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //! 4. Whether Windows has less than 2 GiB of available commit headroom (RAM + pagefile).
 //!
-//! Set `XIAOHU_NO_ADVISOR=1` (or `VICTORY_NO_ADVISOR=1`) to silence advisor warnings.
+//! Set `XIAOHU_NO_ADVISOR=1` (or `on` / `true` / `yes`; alias `VICTORY_NO_ADVISOR`) to silence advisor warnings.
 
 /// PCs with less than 20 GiB physical RAM automatically enable safe 16 GB RAM defaults.
 pub const RAM_16GB_BELOW_MB: u64 = 20_480;
@@ -343,6 +343,35 @@ fn query_primary_gpu() -> Option<(String, u64)> {
     result
 }
 
+/// The exit code of `victory nv-profile` when it refused to modify an NVIDIA
+/// profile that is not ours because `--allow-existing-profile` was not given.
+/// Other failures end with 1, and command-line errors with 2.
+pub const NV_PROFILE_EXISTING_PROFILE_EXIT: u32 = 3;
+
+/// Whether `victory nv-profile --mb`, which writes by executable name, can
+/// change the NVIDIA profile the driver applies to this executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeapTarget {
+    /// Our own profile applies (current or legacy), or none yet: the command can.
+    Ours,
+    /// Another program's NVIDIA profile applies, by its name. The command changes
+    /// it only with `--allow-existing-profile`, for every program in that profile,
+    /// and `victory nv-profile --remove` will not undo it.
+    Existing(String),
+    /// The driver matches this executable by its full launch path to a different
+    /// profile than its basename finds: the command's basename write does not reach it.
+    ByPath,
+}
+
+/// NVIDIA's shader heap for this executable, as read at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapRead {
+    /// The effective profile's size in MiB; `None` when unset (the driver's 512 MiB).
+    pub mb: Option<u32>,
+    /// Whether `victory nv-profile --mb` reaches the effective profile.
+    pub target: HeapTarget,
+}
+
 /// Startup log line for NVIDIA's driver shader heap (`None`: no NVIDIA driver,
 /// nothing to say).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -353,28 +382,51 @@ fn nvidia_shader_heap_line(read: Option<Option<u32>>) -> Option<String> {
     })
 }
 
+/// Whether `XIAOHU_NO_ADVISOR` (or its `VICTORY_NO_ADVISOR` alias when primary
+/// is unset or blank) silences [`check`], read through [`xiaohu_core::switch`].
+#[cfg(any(windows, test))]
+fn silenced() -> bool {
+    silenced_for(
+        std::env::var_os("XIAOHU_NO_ADVISOR").as_deref(),
+        std::env::var_os("VICTORY_NO_ADVISOR").as_deref(),
+    )
+}
+
+/// `XIAOHU_NO_ADVISOR` / `VICTORY_NO_ADVISOR` already read: the shared switch
+/// policy decides, with `XIAOHU_NO_ADVISOR` beating `VICTORY_NO_ADVISOR`.
+#[cfg(any(windows, test))]
+fn silenced_for(primary: Option<&std::ffi::OsStr>, alias: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_core::switch::on_either_in("XIAOHU_NO_ADVISOR", primary, "VICTORY_NO_ADVISOR", alias)
+}
+
 #[cfg(windows)]
 pub fn check(
-    read: Option<(Option<u32>, bool)>,
+    read: Option<&HeapRead>,
     own_exe: Option<&std::path::Path>,
     vram_mb: Option<u64>,
 ) {
     let card6_on = card6_profile_enabled();
-    let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
-    if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
+    if silenced() {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    if let Some(line) = nvidia_shader_heap_line(read.map(|(mb, _)| mb)) {
+    // 1. NVIDIA shader heap check. A profile matched by the full path that
+    // `nv-profile` does not write gets no command: the start's NVIDIA line
+    // already says so.
+    if let Some(line) = nvidia_shader_heap_line(read.map(|r| r.mb)) {
         crate::outln!("nvidia         {line}");
         tracing::info!("nvidia: {line}");
     }
-    if let Some((heap_mb, true)) = read
-        && heap_mb.is_none_or(|mb| mb < 1024)
+    if let Some(read) = read
+        && read.mb.is_none_or(|mb| mb < 1024)
     {
-        eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
-        eprintln!("[Xiaohu advisor] {}", heap_fix_for_vram(own_exe, vram_mb));
+        let fix = heap_fix_for_vram(own_exe, &read.target, vram_mb);
+        if !fix.is_empty() {
+            eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
+            for line in fix {
+                eprintln!("[Xiaohu advisor] {line}");
+            }
+        }
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -398,18 +450,23 @@ pub fn check(
     }
 }
 
-/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
-/// captured before `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
+/// The advisor's lines that raise the heap for `target`, with the executable
+/// resolved for [`nv_heap_fix_for_mb`], preferring `own_exe` captured before
+/// `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
 #[cfg(any(windows, test))]
-pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
-    heap_fix_for_vram(own_exe, None)
+pub(crate) fn heap_fix_for(
+    own_exe: Option<&std::path::Path>,
+    target: &HeapTarget,
+) -> Vec<String> {
+    heap_fix_for_vram(own_exe, target, None)
 }
 
 #[cfg(any(windows, test))]
 pub(crate) fn heap_fix_for_vram(
     own_exe: Option<&std::path::Path>,
+    target: &HeapTarget,
     vram_mb: Option<u64>,
-) -> String {
+) -> Vec<String> {
     let fallback;
     let exe = match own_exe {
         Some(path) => Some(path),
@@ -418,50 +475,94 @@ pub(crate) fn heap_fix_for_vram(
             fallback.as_deref()
         }
     };
-    nv_heap_fix_for_mb(exe, recommended_nv_heap_mb(vram_mb))
+    nv_heap_fix_for_mb(exe, target, recommended_nv_heap_mb(vram_mb))
 }
 
 /// The shader heap fix with this `victory.exe` named in full (plus the
 /// one-click `Fix-NVIDIA-ShaderHeap.cmd` helper). An administrator
 /// PowerShell starts in `System32`, where a bare `victory.exe` is not found.
+/// An executable in another program's profile gets both choices, since the
+/// plain command is refused there; one matched by its full path to a profile
+/// the command does not write gets none.
 #[cfg(any(windows, test))]
 #[allow(dead_code)]
-fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
-    nv_heap_fix_for_mb(exe, 2048)
+fn nv_heap_fix(exe: Option<&std::path::Path>, target: &HeapTarget) -> Vec<String> {
+    nv_heap_fix_for_mb(exe, target, 2048)
 }
 
 #[cfg(any(windows, test))]
-fn nv_heap_fix_for_mb(exe: Option<&std::path::Path>, mb: u32) -> String {
+fn nv_heap_fix_for_mb(
+    exe: Option<&std::path::Path>,
+    target: &HeapTarget,
+    mb: u32,
+) -> Vec<String> {
+    use xiaohu_core::i18n::format as i18n_format;
+
     let exe = exe.map_or_else(|| "victory.exe".to_owned(), |path| path.display().to_string());
     let helper = if mb == 1024 {
         "Fix-NVIDIA-ShaderHeap.cmd -MB 1024"
     } else {
         "Fix-NVIDIA-ShaderHeap.cmd"
     };
-    let cmd = format!(
-        "{} (or double-click {helper})",
-        nv_heap_command_for_mb(&exe, mb)
-    );
-    xiaohu_core::i18n::format("advisor.nv_heap_fix", &[&cmd])
+    let helper_opt_in = if mb == 1024 {
+        "Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile"
+    } else {
+        "Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile"
+    };
+    match target {
+        HeapTarget::Ours => {
+            let cmd = format!(
+                "{} (or double-click {helper})",
+                nv_heap_command_for_mb(&exe, mb, false)
+            );
+            vec![i18n_format("advisor.nv_heap_fix", &[&cmd])]
+        }
+        HeapTarget::Existing(name) => {
+            let reassign_cmd = format!(
+                "{} (or double-click {helper})",
+                nv_heap_command_for_mb(&exe, mb, false)
+            );
+            let opt_in_cmd = format!(
+                "{} (or {helper_opt_in})",
+                nv_heap_command_for_mb(&exe, mb, true)
+            );
+            vec![
+                i18n_format("advisor.nv_heap_existing_profile", &[name]),
+                i18n_format("advisor.nv_heap_fix_reassign", &[&reassign_cmd]),
+                i18n_format("advisor.nv_heap_fix_existing", &[name, &opt_in_cmd]),
+            ]
+        }
+        HeapTarget::ByPath => Vec::new(),
+    }
 }
 
-/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
-/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
-/// with the path as a literal single-quoted string (quotes doubled), so `$`
-/// and backticks in a folder name are not expanded.
+/// `nv-profile --mb <mb>` for `exe` (with `--allow-existing-profile` when
+/// `allow_existing_profile`): the bare path when it needs no quoting, which
+/// runs in cmd.exe and PowerShell alike; otherwise a PowerShell call with
+/// the path as a literal single-quoted string (quotes doubled), so `$` and
+/// backticks in a folder name are not expanded.
 #[cfg(any(windows, test))]
 #[allow(dead_code)]
 fn nv_heap_command(exe: &str) -> String {
-    nv_heap_command_for_mb(exe, 2048)
+    nv_heap_command_for_mb(exe, 2048, false)
 }
 
 #[cfg(any(windows, test))]
-fn nv_heap_command_for_mb(exe: &str, mb: u32) -> String {
+pub(crate) fn nv_heap_command_for_mb(
+    exe: &str,
+    mb: u32,
+    allow_existing_profile: bool,
+) -> String {
+    let opt_in = if allow_existing_profile {
+        " --allow-existing-profile"
+    } else {
+        ""
+    };
     let bare = exe
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
     if bare {
-        return format!("{exe} nv-profile --mb {mb}");
+        return format!("{exe} nv-profile --mb {mb}{opt_in}");
     }
     let mut quoted = String::with_capacity(exe.len() + 2);
     for c in exe.chars() {
@@ -471,12 +572,12 @@ fn nv_heap_command_for_mb(exe: &str, mb: u32) -> String {
         }
         quoted.push(c);
     }
-    format!("& '{quoted}' nv-profile --mb {mb}")
+    format!("& '{quoted}' nv-profile --mb {mb}{opt_in}")
 }
 
 #[cfg(not(windows))]
 pub fn check(
-    _read: Option<(Option<u32>, bool)>,
+    _read: Option<&HeapRead>,
     _own_exe: Option<&std::path::Path>,
     _vram_mb: Option<u64>,
 ) {
@@ -689,35 +790,96 @@ mod tests {
     }
 
     #[test]
+    fn heap_command_appends_the_existing_profile_opt_in_and_the_size() {
+        assert_eq!(
+            nv_heap_command_for_mb(r"E:\vt\bench-junc\target\release\victory.exe", 1024, true),
+            r"E:\vt\bench-junc\target\release\victory.exe nv-profile --mb 1024 --allow-existing-profile"
+        );
+        assert_eq!(
+            nv_heap_command_for_mb(r"C:\My Games\victory-run\target\release\victory.exe", 2048, true),
+            r"& 'C:\My Games\victory-run\target\release\victory.exe' nv-profile --mb 2048 --allow-existing-profile"
+        );
+    }
+
+    #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
+        let fix = nv_heap_fix(None, &HeapTarget::Ours);
+        assert_eq!(fix.len(), 1, "{fix:?}");
         assert!(
-            nv_heap_fix(None)
-                .ends_with("victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)")
+            fix[0].ends_with("victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"),
+            "{fix:?}"
         );
     }
 
     #[test]
     fn heap_fix_names_this_victory_exe_in_full() {
         let exe = std::path::Path::new(r"C:\Games\My Xiaohu\bin\victory.exe");
-        let hint = nv_heap_fix(Some(exe));
+        let fix = nv_heap_fix(Some(exe), &HeapTarget::Ours);
+        assert_eq!(fix.len(), 1, "{fix:?}");
         assert!(
-            hint.contains(
+            fix[0].contains(
                 r"& 'C:\Games\My Xiaohu\bin\victory.exe' nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"
             ),
-            "{hint}"
+            "{fix:?}"
         );
     }
 
     #[test]
     fn heap_fix_for_prefers_pre_alias_path() {
         let own = std::path::Path::new(r"D:\Games\Xiaohu\bin\victory.exe");
-        let cmd = super::heap_fix_for(Some(own));
+        let fix = super::heap_fix_for(Some(own), &HeapTarget::Ours);
+        assert_eq!(fix.len(), 1, "{fix:?}");
         assert!(
-            cmd.ends_with(
+            fix[0].ends_with(
                 r"D:\Games\Xiaohu\bin\victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"
             ),
-            "{cmd}"
+            "{fix:?}"
         );
+    }
+
+    /// An executable the driver lists in another program's profile: the plain
+    /// command is refused there (`nvprofile::install_with`), so the advisor
+    /// names the profile and gives the opt-in as a separate choice instead of
+    /// only the refused command.
+    #[test]
+    fn heap_fix_in_an_existing_profile_names_it_and_gives_both_choices() {
+        let own = std::path::Path::new(r"E:\vt\bench-junc\target\release\victory.exe");
+        let target = HeapTarget::Existing("The Culling".to_owned());
+        let fix = nv_heap_fix(Some(own), &target);
+        assert_eq!(fix.len(), 3, "{fix:?}");
+        assert!(fix[0].contains("\"The Culling\""), "{fix:?}");
+        assert!(
+            fix[1].contains(r"E:\vt\bench-junc\target\release\victory.exe nv-profile --mb 2048"),
+            "the plain command, after a reassignment: {fix:?}"
+        );
+        assert!(fix[1].contains("NVIDIA Profile Inspector"), "{fix:?}");
+        assert!(fix[2].contains("\"The Culling\""), "{fix:?}");
+        assert!(
+            fix[2].contains(r"E:\vt\bench-junc\target\release\victory.exe nv-profile --mb 2048 --allow-existing-profile"),
+            "the opt-in, said as one: {fix:?}"
+        );
+        assert!(fix[2].contains("Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile"), "{fix:?}");
+        assert_eq!(
+            fix.iter().filter(|line| line.contains("--allow-existing-profile")).count(),
+            1,
+            "only the explicit choice opts in: {fix:?}"
+        );
+    }
+
+    /// Our own profile (control): one plain command, no opt-in.
+    #[test]
+    fn heap_fix_in_our_own_profile_never_opts_in() {
+        let own = std::path::Path::new(r"D:\Games\Xiaohu\bin\victory.exe");
+        let fix = nv_heap_fix(Some(own), &HeapTarget::Ours);
+        assert_eq!(fix.len(), 1, "{fix:?}");
+        assert!(!fix[0].contains("--allow-existing-profile"), "{fix:?}");
+    }
+
+    /// A full-path match `nv-profile` cannot write gets no command at all.
+    #[test]
+    fn heap_fix_for_a_profile_matched_by_path_gives_no_command() {
+        let own = std::path::Path::new(r"E:\vt\bench-junc\target\release\victory.exe");
+        assert!(nv_heap_fix(Some(own), &HeapTarget::ByPath).is_empty());
     }
 
     #[test]
@@ -775,11 +937,16 @@ mod tests {
         assert_eq!(recommended_nv_heap_mb(None), 2048);
 
         let own = std::path::Path::new(r"D:\Games\Xiaohu\bin\victory.exe");
-        let cmd6 = heap_fix_for_vram(Some(own), Some(6_144));
+        let cmd6 = heap_fix_for_vram(Some(own), &HeapTarget::Ours, Some(6_144)).join("\n");
         assert!(cmd6.contains("--mb 1024"), "{cmd6}");
         assert!(cmd6.contains("Fix-NVIDIA-ShaderHeap.cmd -MB 1024"), "{cmd6}");
-        let cmd8 = heap_fix_for_vram(Some(own), Some(8_192));
+        let cmd8 = heap_fix_for_vram(Some(own), &HeapTarget::Ours, Some(8_192)).join("\n");
         assert!(cmd8.contains("--mb 2048"), "{cmd8}");
+
+        let existing = HeapTarget::Existing("The Culling".to_owned());
+        let cmd6_ex = heap_fix_for_vram(Some(own), &existing, Some(6_144)).join("\n");
+        assert!(cmd6_ex.contains("--mb 1024 --allow-existing-profile"), "{cmd6_ex}");
+        assert!(cmd6_ex.contains("Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile"), "{cmd6_ex}");
     }
 
     #[test]
@@ -806,5 +973,31 @@ mod tests {
         assert_eq!(vram_tier_advice(Some(12_010), false), None);
         assert_eq!(vram_tier_advice(Some(0), false), None);
         assert_eq!(vram_tier_advice(None, false), None);
+    }
+
+    #[test]
+    fn no_advisor_switch_words_silence_the_advisor() {
+        use std::ffi::OsStr;
+        for word in ["1", "on", "ON", "true", "True", "yes", " YES ", "\"yes\""] {
+            assert!(
+                silenced_for(Some(OsStr::new(word)), None),
+                "{word:?} should silence the advisor"
+            );
+        }
+        for word in ["0", "off", "OFF", "false", "no", "", "\"0\""] {
+            assert!(
+                !silenced_for(Some(OsStr::new(word)), None),
+                "{word:?} should not silence the advisor"
+            );
+        }
+        assert!(
+            !silenced_for(None, None),
+            "unset should not silence the advisor"
+        );
+        // XIAOHU_NO_ADVISOR wins over VICTORY_NO_ADVISOR; unset or blank falls back.
+        assert!(!silenced_for(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+        assert!(!silenced_for(Some(OsStr::new("off")), Some(OsStr::new("on"))));
+        assert!(silenced_for(None, Some(OsStr::new("yes"))));
+        assert!(silenced_for(Some(OsStr::new("")), Some(OsStr::new("on"))));
     }
 }

@@ -933,6 +933,7 @@ impl Step {
 }
 
 impl Drop for Step {
+    #[inline]
     fn drop(&mut self) {
         if !trim_step_tls() {
             STEP.with(|s| s.set(NOT_STEP));
@@ -942,6 +943,7 @@ impl Drop for Step {
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline]
 pub(crate) fn step() -> Step {
     if !trim_step_tls() {
         STEP.with(|s| s.set(how::NONE));
@@ -950,6 +952,7 @@ pub(crate) fn step() -> Step {
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline]
 pub(crate) fn step_read(how: u8) {
     if !trim_step_tls() {
         STEP.with(|s| {

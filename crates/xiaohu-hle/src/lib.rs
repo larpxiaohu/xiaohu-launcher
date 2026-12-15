@@ -74,6 +74,7 @@ pub mod spatial_fallback;
 pub mod vehicle;
 mod process_memory;
 pub mod weather;
+pub mod xbox_triggers;
 pub mod actionnames;
 
 pub use host::HostPolicy;
@@ -84,6 +85,7 @@ pub use xiaohu_gpu::cardzones;
 pub use xiaohu_gpu::hwrt_policy;
 pub use xiaohu_gpu::dlss;
 pub use xiaohu_gpu::dlssfg;
+pub use xiaohu_gpu::framewarp;
 pub use xiaohu_gpu::mfg;
 pub use xiaohu_gpu::ffx;
 pub use xiaohu_gpu::fsr;
@@ -201,8 +203,11 @@ mod hitch_all_switches_tests {
     #[test]
     fn hitch_switch_defaults() {
         const CHILD: &str = "XIAOHU_TEST_HITCH_ALL_DEFAULTS";
-        const SWITCHES: [&str; 6] = [
+        const SWITCHES: [&str; 9] = [
             "XIAOHU_ALLOC_OFF_FRAME",
+            "VICTORY_ALLOC_OFF_FRAME",
+            "XIAOHU_SHARED_BUF_POOL",
+            "VICTORY_SHARED_BUF_POOL",
             "XIAOHU_HEAP_PASS_PRERESOLVE",
             "XIAOHU_FILE_READ_FAST",
             "XIAOHU_ASYNC_PAGING",
@@ -227,14 +232,46 @@ mod hitch_all_switches_tests {
         for var in SWITCHES {
             assert!(
                 std::env::var_os(var).is_none(),
-                "{var} should be unset in default-off verification child"
+                "{var} should be unset in default verification child"
             );
         }
 
-        // Fresh process: XIAOHU_FILE_READ_FAST (3.2.3) and XIAOHU_ASYNC_PAGING (3.2.4) are on by default, the other four stay off.
+        // Fresh process:
+        // - XIAOHU_FILE_READ_FAST (3.2.3), XIAOHU_ASYNC_PAGING (3.2.4), and XIAOHU_SHARED_BUF_POOL are ON by default.
+        // - XIAOHU_ALLOC_OFF_FRAME defaults to auto: OFF before adapter resolution or at <= 8 GB, ON at >= 10 GB (>= 9,216 MiB).
+        // - XIAOHU_HEAP_PASS_PRERESOLVE, XIAOHU_FENCE_WAKE_DIRECT, and XIAOHU_PIPELINE_AHEAD stay OFF by default.
         assert!(
             !xiaohu_gpu::alloc_off_frame(),
-            "XIAOHU_ALLOC_OFF_FRAME must resolve off by default"
+            "XIAOHU_ALLOC_OFF_FRAME must stay off before adapter VRAM resolution"
+        );
+        assert_eq!(
+            xiaohu_gpu::decide_alloc_off_frame(None, Some(6_144)),
+            (false, xiaohu_gpu::AllocOffFrameReason::AutoVramUnder10Gb),
+            "XIAOHU_ALLOC_OFF_FRAME must resolve off by default on 6 GB cards"
+        );
+        assert_eq!(
+            xiaohu_gpu::decide_alloc_off_frame(None, Some(8_192)),
+            (false, xiaohu_gpu::AllocOffFrameReason::AutoVramUnder10Gb),
+            "XIAOHU_ALLOC_OFF_FRAME must resolve off by default on 8 GB cards"
+        );
+        assert_eq!(
+            xiaohu_gpu::decide_alloc_off_frame(None, Some(10_240)),
+            (true, xiaohu_gpu::AllocOffFrameReason::AutoVramAtLeast10Gb),
+            "XIAOHU_ALLOC_OFF_FRAME must resolve ON by default on 10 GB cards"
+        );
+        xiaohu_gpu::init_alloc_off_frame();
+        assert!(
+            xiaohu_gpu::resolve_alloc_off_frame(Some(12_288)),
+            "XIAOHU_ALLOC_OFF_FRAME must resolve ON by default on 12 GB cards"
+        );
+        assert!(
+            xiaohu_gpu::alloc_off_frame(),
+            "XIAOHU_ALLOC_OFF_FRAME must stay ON after >= 10 GB resolution"
+        );
+        xiaohu_gpu::init_shared_buf_pool();
+        assert!(
+            xiaohu_gpu::shared_buf_pool(),
+            "XIAOHU_SHARED_BUF_POOL must resolve ON by default on all cards"
         );
         assert!(
             !xiaohu_gpu::heap_pass_preresolve(),

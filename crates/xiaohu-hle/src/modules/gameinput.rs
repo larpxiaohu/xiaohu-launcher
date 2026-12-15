@@ -2,7 +2,8 @@
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
 //! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! stand-in gamepad (`FALLBACK_BUTTONS`), and a pad that connects then goes
+//! on the stand-in's device (`takeover`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `XIAOHU_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
@@ -24,14 +25,17 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::HleModule;
 
+pub mod bindings;
 pub mod foxhound;
 pub(crate) mod fox_input;
+mod generic;
 pub mod mouse;
 mod drop_pause;
 mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod takeover;
 mod taps;
 
 /// Whether PlayStation button prompts should be shown: honors
@@ -199,17 +203,83 @@ fn format_pad_counts(xbox: u32, dualsense: u32, dualshock4: u32, other: u32) -> 
 
 /// Installs the DualSense adaptive-trigger hook when `VICTORY_DUALSENSE_TRIGGERS`
 /// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled, plus a console
-/// control handler so Ctrl+C / console close releases active triggers cleanly.
+/// control handler so Ctrl+C / Ctrl+Break / console close runs the
+/// orderly-shutdown hooks and releases active triggers and rumble cleanly.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
     #[cfg(windows)]
-    if playstation::enabled() {
-        install_console_ctrl_handler();
+    install_console_ctrl_handler();
+}
+
+/// What a console control event does before Windows' default handler ends
+/// the process: for Ctrl+C (0), Ctrl+Break (1) and closing the console
+/// window (2) it runs `orderly` (the orderly-shutdown hooks, so a run the
+/// player ended is not taken for a crash at the next start), then `release`
+/// (the pads). Other events (log-off, shut-down) do neither. Runs on the
+/// thread Windows makes for the event: a panic in either step is caught
+/// here, so the other step still runs and nothing unwinds into Windows.
+#[cfg(any(windows, test))]
+fn on_console_ctrl(ctrl_type: u32, orderly: impl FnOnce(), release: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if ctrl_type > 2 {
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(orderly)).is_err() {
+        tracing::warn!(
+            "console control: an orderly-shutdown step panicked; the pads are still released"
+        );
+    }
+    if catch_unwind(AssertUnwindSafe(release)).is_err() {
+        tracing::warn!("console control: releasing the pads panicked");
+    }
+}
+
+#[cfg(test)]
+mod console_ctrl_tests {
+    use super::on_console_ctrl;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ctrl_c_break_and_close_run_the_orderly_shutdown_then_release_the_pads() {
+        // Win32 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
+        for ctrl_type in [0, 1, 2] {
+            let order = RefCell::new(Vec::new());
+            on_console_ctrl(
+                ctrl_type,
+                || order.borrow_mut().push("orderly"),
+                || order.borrow_mut().push("release"),
+            );
+            assert_eq!(*order.borrow(), ["orderly", "release"], "event {ctrl_type}");
+        }
+        // Decoys: CTRL_LOGOFF_EVENT (5) and CTRL_SHUTDOWN_EVENT (6) run neither.
+        for ctrl_type in [5, 6] {
+            let (orderly, release) = (Cell::new(0), Cell::new(0));
+            on_console_ctrl(
+                ctrl_type,
+                || orderly.set(orderly.get() + 1),
+                || release.set(release.get() + 1),
+            );
+            assert_eq!((orderly.get(), release.get()), (0, 0), "event {ctrl_type}");
+        }
+    }
+
+    #[test]
+    fn a_panicking_shutdown_hook_still_releases_the_pads_and_does_not_unwind() {
+        let released = Cell::new(false);
+        on_console_ctrl(
+            0,
+            || panic!("a shutdown hook failed"),
+            || released.set(true),
+        );
+        assert!(
+            released.get(),
+            "the pads are released after a hook panicked"
+        );
     }
 }
 
 #[cfg(windows)]
-fn install_console_ctrl_handler() {
+pub(crate) fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -219,11 +289,12 @@ fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
-        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
-        if ctrl_type <= 2 {
-            stop_rumble();
-        }
-        0
+        on_console_ctrl(
+            ctrl_type,
+            super::lifecycle::run_orderly_shutdown_hooks,
+            stop_rumble,
+        );
+        0 // FALSE: Windows' default handler then ends the process.
     }
     INSTALLED.call_once(|| {
         // SAFETY: valid static process-lifetime console control handler.
@@ -240,9 +311,16 @@ pub fn dualsense_triggers_or_trace_enabled() -> bool {
 
 /// Stops motors and cleanly releases any active DualSense adaptive-trigger
 /// effects on all open PlayStation HID pads (waiting briefly for `effect_off()`
-/// `0x05` reports to flush before exit or restart).
+/// `0x05` reports to flush before exit or restart) and hard-zeroes Xbox impulse
+/// triggers when enabled.
 pub fn stop_rumble() {
+    crate::xbox_triggers::stop();
     playstation::stop_rumble_and_wait();
+}
+
+/// Whether host pad slot 0 is currently occupied by a PlayStation HID pad.
+pub(crate) fn host_slot0_is_playstation() -> bool {
+    host::slot0_is_playstation()
 }
 
 /// Clears active DualSense adaptive-trigger effects without locking shutdown.
@@ -411,6 +489,34 @@ impl LastInput {
 
 fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// Latest host gamepad right-stick axes `[right_x, right_y]` stored as `f32` bits
+/// for Frame Warp's pad turn extrapolation (`crate::mousehook`).
+static LAST_PAD_RIGHT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Returns the most recently polled host gamepad right-stick deflection
+/// `[right_x, right_y]` in `[-1.0, 1.0]`.
+pub fn pad_right_stick() -> [f32; 2] {
+    [
+        f32::from_bits(LAST_PAD_RIGHT[0].load(Ordering::Relaxed)),
+        f32::from_bits(LAST_PAD_RIGHT[1].load(Ordering::Relaxed)),
+    ]
+}
+
+fn note_pad_right_stick(pads: &[Option<PadState>; PADS]) {
+    let mut rx = 0.0f32;
+    let mut ry = 0.0f32;
+    for pad in pads.iter().flatten() {
+        if pad.right_x.abs() > rx.abs() {
+            rx = pad.right_x;
+        }
+        if pad.right_y.abs() > ry.abs() {
+            ry = pad.right_y;
+        }
+    }
+    LAST_PAD_RIGHT[0].store(rx.to_bits(), Ordering::Relaxed);
+    LAST_PAD_RIGHT[1].store(ry.to_bits(), Ordering::Relaxed);
 }
 
 /// The kind of device the player used last; `None` until any is used.
@@ -714,10 +820,14 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+fn menu_input(
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+    extra_actions: u32,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(&pads, &keys);
-    let taken = menu::input_with_state(held, pad_buttons, &raw_vks);
+    let taken = menu::input_with_state(held | extra_actions, pad_buttons, &raw_vks);
     // The mouse wheel turned over the open menu since the last poll: it
     // scrolls the menu (and never reaches the title while the menu is open).
     menu::wheel(mouse::take_menu_wheel_steps());
@@ -924,10 +1034,14 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency (plus trigger motors for PlayStation adaptive triggers).
-            // Include `FALLBACK` so `VICTORY_ONE_PAD=1` forwards rumble/triggers to host pads.
+            // Low and high frequency (plus trigger motors for PlayStation adaptive triggers
+            // or Xbox impulse triggers). Include `FALLBACK` so both `VICTORY_ONE_PAD=1` and
+            // a pad taking over the stand-in's device forward rumble/triggers to host pads.
             rumble_motors: if index <= FALLBACK {
-                if playstation::enabled() || playstation::trace_enabled() {
+                if playstation::enabled()
+                    || playstation::trace_enabled()
+                    || crate::xbox_triggers::enabled()
+                {
                     0xF
                 } else {
                     0x3
@@ -1052,6 +1166,7 @@ struct Slot {
 
 struct State {
     drop_pause: drop_pause::DropPause,
+    takeover: takeover::Takeover,
     slots: [Slot; DEVICES],
     taps: [taps::Taps; FALLBACK + 1],
     callbacks: Vec<Registration>,
@@ -1150,6 +1265,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 drop_pause: Default::default(),
+                takeover: Default::default(),
                 slots: Default::default(),
                 taps: Default::default(),
                 callbacks: Vec::new(),
@@ -1231,6 +1347,19 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
+        let (mut pads, mut keys) = (pads, keys);
+        let pad_menu_actions = if bindings::enabled() {
+            let outcome = bindings::apply(&mut pads, &mut keys, crate::settings::is_open());
+            if outcome.toggle_perf_panel {
+                xiaohu_gpu::overlay::perf::toggle();
+            }
+            outcome.menu_actions
+        } else {
+            if crate::settings::is_open() {
+                bindings::note_raw_held(&pads);
+            }
+            0
+        };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let mask = pads
@@ -1239,7 +1368,7 @@ impl Hub {
             .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
             .fold(0u8, |a, b| a | b);
         self.connected_pads.store(mask, Ordering::Relaxed);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), pad_menu_actions));
         if playstation::enabled() || playstation::trace_enabled() {
             let (lt, rt) = pads
                 .iter()
@@ -1250,6 +1379,12 @@ impl Hub {
             playstation::note_poll_context(
                 lt,
                 rt,
+                host::focused(),
+                crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input(),
+            );
+        }
+        if crate::xbox_triggers::enabled() {
+            crate::xbox_triggers::note_context(
                 host::focused(),
                 crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input(),
             );
@@ -1310,6 +1445,7 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
         mouse::retake_after_release();
+        note_pad_right_stick(&pads);
         self.last_pads = pads;
         self.last_fallback_us = now;
 
@@ -1359,14 +1495,22 @@ impl State {
             self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             return events;
         }
+        // A pad that connected beside the stand-in is on its device, so the
+        // device the title took as its gamepad stays.
+        let own = std::array::from_fn(|slot| self.slots[slot].connected);
+        let mut pads = pads;
+        let taken_over = self.takeover.poll(&mut pads, own, self.slots[FALLBACK].connected);
         for (slot, pad) in pads.into_iter().enumerate() {
             let tapped = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| merged(p, tapped));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fb_tapped = self.taps[FALLBACK].poll(typed, capture && !any_pad && !held_back, now);
-        let fallback = (!any_pad && !held_back).then_some(Value::Pad(fb_tapped));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
+        let fb_active = taken_over.is_some() || (!any_pad && !held_back);
+        let fb_tapped = self.taps[FALLBACK].poll(typed, capture && fb_active, now);
+        let fallback = taken_over
+            .map(|p| merged(p, fb_tapped))
+            .or_else(|| (!any_pad && !held_back).then_some(fb_tapped));
+        self.update(devices, FALLBACK, fallback.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         events
     }
@@ -1391,6 +1535,8 @@ impl State {
         let fb = self.taps[FALLBACK].poll(sample_fb(), capture, ts);
         let pad = if one_pad {
             self.last_pads.into_iter().flatten().fold(fb, merged)
+        } else if let Some(slot) = self.takeover.slot() {
+            self.last_pads[slot].map_or(fb, |p| merged(p, fb))
         } else {
             fb
         };
@@ -1933,6 +2079,26 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
+/// The host slot that rumble set on device `index` goes to: a pad's own, and
+/// for the stand-in's device the slot of the pad on it (`taken_over`), if
+/// any. The keyboard has none.
+fn rumble_slot(index: usize, taken_over: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    match index {
+        FALLBACK => taken_over(),
+        slot if slot < PADS => Some(slot),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rumble_on_the_stand_in_device_reaches_the_pad_on_it() {
+    assert_eq!(rumble_slot(FALLBACK, || Some(2)), Some(2));
+    assert_eq!(rumble_slot(FALLBACK, || None), None);
+    assert_eq!(rumble_slot(1, || Some(2)), Some(1));
+    assert_eq!(rumble_slot(KEYBOARD, || Some(2)), None);
+}
+
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
 // (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
 // The title sends trigger levels in slot 0x50.
@@ -1941,9 +2107,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let device = unsafe { &*this };
     let hub = device.hub();
     let one_pad = hub.one_pad;
-    if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
+    let one_pad_fallback = one_pad && device.index == FALLBACK;
+    let target_slot = if one_pad_fallback {
+        Some(0)
+    } else {
+        rumble_slot(device.index, || hub.state().takeover.slot())
+    };
+    let Some(slot) = target_slot else {
         return;
-    }
+    };
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1956,6 +2128,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
+    if crate::xbox_triggers::enabled() {
+        crate::xbox_triggers::set_title_triggers(slot, left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1963,15 +2138,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    if one_pad && device.index == FALLBACK {
+    if one_pad_fallback {
         let connected = hub.connected_pads.load(Ordering::Relaxed);
-        for slot in 0..PADS {
-            if connected & (1u8 << slot) != 0 {
-                hub.rumble[slot].store(wanted, Ordering::Relaxed);
+        for pad_slot in 0..PADS {
+            if connected & (1u8 << pad_slot) != 0 {
+                hub.rumble[pad_slot].store(wanted, Ordering::Relaxed);
             }
         }
     } else {
-        hub.rumble[device.index].store(wanted, Ordering::Relaxed);
+        hub.rumble[slot].store(wanted, Ordering::Relaxed);
     }
     stats::rumble(asked.elapsed());
 }
@@ -2213,6 +2388,10 @@ mod host {
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
+    pub(super) fn slot0_is_playstation() -> bool {
+        PS_SLOT_IDS[0].load(Ordering::Relaxed) != u64::MAX
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
@@ -2220,6 +2399,9 @@ mod host {
         hid_slots: [Option<u64>; PADS],
         hid_prev: [Option<PadState>; PADS],
         hid_changes: [u32; PADS],
+        generic_slots: [Option<u64>; PADS],
+        generic_prev: [Option<PadState>; PADS],
+        generic_changes: [u32; PADS],
     }
 
     impl Source for Host {
@@ -2286,6 +2468,34 @@ mod host {
                         }
                     }
                 }
+                if super::generic::enabled() {
+                    super::generic::fill_empty_slots(
+                        &mut self.merged,
+                        &mut self.generic_slots,
+                        super::generic::pads,
+                    );
+                    for i in 0..PADS {
+                        if self.generic_slots[i].is_some() {
+                            if let Some(pad) = self.merged[i] {
+                                if self.generic_prev[i] != Some(pad) {
+                                    self.generic_prev[i] = Some(pad);
+                                    self.generic_changes[i] =
+                                        self.generic_changes[i].wrapping_add(1);
+                                }
+                                let down = u32::from(xinput_buttons(pad.buttons))
+                                    | (u32::from(pad.left_trigger >= 0.5) << 16)
+                                    | (u32::from(pad.right_trigger >= 0.5) << 17);
+                                self.packets
+                                    .read_pad(i, self.generic_changes[i], down, &pad, false);
+                            }
+                        } else if self.generic_prev[i].take().is_some()
+                            && xinput[i].is_none()
+                            && self.hid_slots[i].is_none()
+                        {
+                            self.packets.gone(i);
+                        }
+                    }
+                }
             }
             self.merged[slot]
         }
@@ -2300,6 +2510,12 @@ mod host {
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
                     return;
+                }
+                if slot == 0 && crate::xbox_triggers::enabled() {
+                    crate::xbox_triggers::set_grip_motors(low, high);
+                    if crate::xbox_triggers::owns_slot(slot) {
+                        return;
+                    }
                 }
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
@@ -2558,6 +2774,7 @@ mod cpug_tests {
 
         let make_state = || State {
             drop_pause: Default::default(),
+            takeover: Default::default(),
             slots: Default::default(),
             taps: Default::default(),
             callbacks: Vec::new(),
@@ -2625,5 +2842,198 @@ mod cpug_tests {
         assert!(!default_on_zero_off(None, Some(OsStr::new("0"))));
         assert!(!default_on_zero_off(Some(OsStr::new("0")), Some(OsStr::new("1"))));
         assert!(default_on_zero_off(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn switches_unset_pass_pad_input_and_rumble_through_byte_for_byte() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. All new switches default OFF when unset.
+        assert!(!xiaohu_core::switch::on_either_in(
+            "XIAOHU_PAD_BINDINGS",
+            None,
+            "VICTORY_PAD_BINDINGS",
+            None,
+        ));
+        assert!(!xiaohu_core::switch::on_either_in(
+            "XIAOHU_GENERIC_PADS",
+            None,
+            "VICTORY_GENERIC_PADS",
+            None,
+        ));
+        assert!(!xiaohu_core::switch::on_either_in(
+            "XIAOHU_XBOX_TRIGGER_RUMBLE",
+            None,
+            "VICTORY_XBOX_TRIGGER_RUMBLE",
+            None,
+        ));
+        assert!(!bindings::enabled());
+        assert!(!generic::enabled());
+        assert!(!crate::xbox_triggers::enabled());
+        assert!(!crate::xbox_triggers::owns_slot(0));
+
+        // 2. Populate aggressive bindings in the live table; with XIAOHU_PAD_BINDINGS unset,
+        //    the poll path must NOT enter bindings::apply and must deliver the exact input bytes.
+        let _mouse_guard = mouse::test_lock();
+        let _bind_guard = bindings::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearBindings;
+        impl Drop for ClearBindings {
+            fn drop(&mut self) {
+                bindings::reset_all();
+            }
+        }
+        let _clear = ClearBindings;
+        bindings::set_action_for_button(
+            bindings::button_index("a").unwrap(),
+            bindings::TargetAction::Disabled,
+        );
+        bindings::set_action_for_button(
+            bindings::button_index("b").unwrap(),
+            bindings::TargetAction::PadButton(X),
+        );
+        bindings::set_action_for_button(
+            bindings::button_index("y").unwrap(),
+            bindings::TargetAction::Key(0x20),
+        );
+
+        let expected_pad = PadState {
+            buttons: A | B | Y | LEFT_SHOULDER | UP,
+            left_trigger: 0.725,
+            right_trigger: 0.375,
+            left_x: -0.625,
+            left_y: 0.875,
+            right_x: 0.25,
+            right_y: -0.5,
+        };
+        let expected_keys = vec![KeyState {
+            scan_code: 0x1E,
+            code_point: 0,
+            virtual_key: b'A',
+            dead_key: false,
+        }];
+        let recorded_rumble: Arc<Mutex<Vec<(usize, u16, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct FixedSource {
+            pad: PadState,
+            keys: Vec<KeyState>,
+            rumble_log: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+        }
+        impl Source for FixedSource {
+            fn pad(&mut self, slot: usize) -> Option<PadState> {
+                (slot == 0).then_some(self.pad)
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                let log = self.rumble_log.clone();
+                Box::new(move |slot, low, high| {
+                    log.lock().unwrap().push((slot, low, high));
+                })
+            }
+        }
+
+        crate::settings::set_menu_open_for_test(false);
+        let hub = Hub::new(
+            Box::new(FixedSource {
+                pad: expected_pad,
+                keys: expected_keys.clone(),
+                rumble_log: recorded_rumble.clone(),
+            }),
+            false,
+        );
+        hub.poll();
+
+        // Compare delivered PadState byte-for-byte against the source PadState.
+        let state = hub.state();
+        let delivered_pad = match &state.slots[0].history.back().expect("slot 0 reading").value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => panic!("expected pad reading"),
+        };
+        // SAFETY: PadState is #[repr(C)] with plain u32/f32 fields and no padding (28 bytes).
+        let got_bytes: [u8; size_of::<PadState>()] =
+            unsafe { std::mem::transmute_copy(&delivered_pad) };
+        let want_bytes: [u8; size_of::<PadState>()] =
+            unsafe { std::mem::transmute_copy(&expected_pad) };
+        assert_eq!(got_bytes, want_bytes, "off path must preserve PadState byte-for-byte");
+
+        // Compare delivered rumble against exact XInput scaling (trigger motors untouched).
+        drop(state);
+        let motors: [f32; 4] = [0.5, 0.25, 0.9, 0.8];
+        set_rumble(&hub.devices[0], &motors);
+        hub.rumble();
+        let want_low = (0.5f32 * f32::from(u16::MAX)) as u16;
+        let want_high = (0.25f32 * f32::from(u16::MAX)) as u16;
+        assert_eq!(
+            *recorded_rumble.lock().unwrap(),
+            vec![(0, want_low, want_high)]
+        );
+        if !playstation::enabled() && !playstation::trace_enabled() {
+            assert_eq!(hub.devices[0].info.rumble_motors, 0x3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    extern "system" fn ignore(_: u64, _: *mut c_void, _: *const Device, _: u64, _: u32, _: u32) {}
+
+    /// A hub's state with the title registered for gamepad connections.
+    fn state() -> State {
+        State {
+            drop_pause: Default::default(),
+            takeover: Default::default(),
+            slots: Default::default(),
+            taps: Default::default(),
+            callbacks: vec![Registration {
+                token: 1,
+                device: 0,
+                kind: GAMEPAD_KIND,
+                status: STATUS_CONNECTED,
+                context: 0,
+                callback: ignore,
+            }],
+            pending: Vec::new(),
+            running: Vec::new(),
+            last_pads: [None; PADS],
+            last_fallback_us: 0,
+        }
+    }
+
+    /// What the title is told in one poll: (device, connected) per callback.
+    fn told(
+        state: &mut State,
+        devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
+    ) -> Vec<(usize, bool)> {
+        let events = state.poll(devices, false, pads, Vec::new());
+        events
+            .iter()
+            .map(|e| (e.device, e.current & STATUS_CONNECTED != 0))
+            .collect()
+    }
+
+    #[test]
+    fn a_pad_connecting_beside_the_stand_in_leaves_the_titles_gamepad_connected() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let pad = Some(PadState::default());
+        let mut s = state();
+        assert_eq!(told(&mut s, &devices, [None; PADS]), [(FALLBACK, true)]);
+        // The title is told of no change: the device it took as its gamepad
+        // stays, and no "controller disconnected" screen comes up.
+        assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
+        assert_eq!(told(&mut s, &devices, [None, pad, None, None]), []);
+        // A second pad is a device of its own.
+        assert_eq!(told(&mut s, &devices, [None, pad, pad, None]), [(2, true)]);
+        // A pad there from the start is a device of its own, and the stand-in
+        // never connects.
+        let mut s = state();
+        assert_eq!(told(&mut s, &devices, [pad, None, None, None]), [(0, true)]);
     }
 }

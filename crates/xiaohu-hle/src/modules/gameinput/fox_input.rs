@@ -200,7 +200,7 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
     let keys = super::mouse::poll_keys_with_latch(keys);
     let keys = keys.as_ref();
     let on_map = crate::mapmouse::is_map_active();
-    let _ = crate::mousehook::refresh_radial_wheel_cache();
+    let _ = crate::mousehook::refresh_hud_state_cache();
     let now = Instant::now();
     let dt = m
         .last

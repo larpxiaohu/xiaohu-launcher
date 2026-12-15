@@ -1517,15 +1517,34 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Snapshot of installed and available physical RAM on the host (bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalMemory {
+    pub(crate) total_bytes: u64,
+    pub(crate) available_bytes: u64,
+}
+
+/// Installed and available physical RAM on the host in bytes, from
+/// `GlobalMemoryStatusEx`, or `None` if unavailable or zero total.
+pub(crate) fn physical_memory() -> Option<PhysicalMemory> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    // SAFETY: `MEMORYSTATUSEX` is plain Win32 data where zeroed bytes are valid.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(PhysicalMemory {
+            total_bytes: mem.ullTotalPhys,
+            available_bytes: mem.ullAvailPhys,
+        })
+    } else {
+        None
+    }
+}
+
+/// Available physical RAM on the host in bytes, from [`physical_memory`].
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    physical_memory().map(|m| m.available_bytes)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -4176,6 +4195,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             let sys_budget = host.video_memory().map(|[budget, ..]| budget);
             crate::cardmem::init_card12_profile(sys_budget);
             crate::perf_flags::resolve_alias_share_strict(host.dedicated_vram_mb());
+            crate::perf_flags::resolve_alloc_off_frame(host.dedicated_vram_mb());
+            crate::perf_flags::init_shared_buf_pool();
             crate::poolheap::log_pool_retire_setting();
             if xiaohu_shader::emit::direct_bindings().phase_a()
                 && crate::perf_flags::direct_bindings_fast()
@@ -6806,8 +6827,43 @@ struct Chunk {
     data: usize,
     gpu: u64,
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
-    /// ([`fill_late`]); an upload heap's buffer may only be read.
+    /// ([`fill_late`]); an upload heap's buffer may only be read. Also so for
+    /// a chunk in the card's memory with `upload` ([`scratch_twin`]).
     card: bool,
+    /// Where the chunk is in the card's own memory ([`scratch_twin`]): the
+    /// upload buffer the CPU writes (`data` maps it), copied into `buffer`
+    /// by the list's prelude before the list runs.
+    upload: Option<ID3D12Resource>,
+}
+
+/// Without a GPU upload heap (no large BAR) list scratch is upload memory
+/// in the PC's, and every draw's constants there are read over the bus.
+/// With `XIAOHU_SCRATCH_ON_CARD=1` (alias `VICTORY_SCRATCH_ON_CARD`, default
+/// off), a chunk is a buffer in the card's memory that draws read, with an
+/// upload buffer the CPU writes as before; the list's prelude copies the bytes
+/// used up ahead of the list in large copies ([`HostList::prelude_with_batch`]).
+#[inline(always)]
+fn scratch_twin() -> bool {
+    crate::perf_flags::scratch_on_card()
+}
+
+/// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
+/// the start; since the last frame line, preludes that copied and the bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SCRATCH_TWIN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// What a list's prelude gathers ([`HostList::prelude_with_batch`]), with its capacity kept.
+    static PRELUDE_BUFS: std::cell::RefCell<PreludeBufs> = std::cell::RefCell::new(PreludeBufs::default());
+}
+
+/// The scratch chunks copied up (twin, upload buffer, bytes used), the
+/// chunks touched by late fills, and their barriers.
+#[derive(Default)]
+struct PreludeBufs {
+    twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
+    chunks: Vec<(usize, usize)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -7083,6 +7139,27 @@ static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> = std::sync::LazyLock::ne
     Mutex::new(Spare::new(indexed))
 });
 
+/// Pairs a host-RAM upload scratch buffer with a card-memory `DEFAULT`-heap
+/// twin when `XIAOHU_SCRATCH_ON_CARD=1` and the host has no GPU upload heap.
+fn maybe_twin_scratch_chunk(
+    host: &Host,
+    buffer: ID3D12Resource,
+    card: bool,
+    size: u64,
+) -> (ID3D12Resource, Option<ID3D12Resource>, bool) {
+    match (!card && scratch_twin()).then(|| host.uav_buffer(Pool::Bind, size)).flatten() {
+        Some(twin) => {
+            name(&twin, || "list scratch, in the card's memory".into());
+            #[cfg(feature = "diagnostics")]
+            SCRATCH_TWIN[0].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            SCRATCH_TWIN[1].fetch_add(size, Ordering::Relaxed);
+            (twin, Some(buffer), true)
+        }
+        None => (buffer, None, card),
+    }
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -7094,6 +7171,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
+    let (buffer, upload, card) = maybe_twin_scratch_chunk(host, buffer, card, size);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
@@ -7103,6 +7181,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         data: data as usize,
         gpu,
         card,
+        upload,
     })
 }
 
@@ -7154,6 +7233,7 @@ fn prewarm_direct_bindings_scratch(host: &Host) {
                 break;
             };
             name(&buffer, || "list scratch (direct-bindings prewarm)".into());
+            let (buffer, upload, card) = maybe_twin_scratch_chunk(host, buffer, card, size);
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             ALIVE[1].fetch_add(1, Ordering::Relaxed);
@@ -7164,6 +7244,7 @@ fn prewarm_direct_bindings_scratch(host: &Host) {
                     data: data as usize,
                     gpu,
                     card,
+                    upload,
                 },
                 size,
             ));
@@ -10837,6 +10918,7 @@ pub(crate) fn settle_for_suspend() {
 pub(crate) fn renderer_resetting() {
     settle_now(WHY_SYNC);
     crate::dlssfg::before_resize();
+    crate::framewarp::before_resize();
     crate::slfg::resizing();
 }
 
@@ -17985,9 +18067,33 @@ impl HostList {
         let _zone = xiaohu_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() && batch_jobs.is_empty() {
+        let check_twins = scratch_twin();
+        if !check_twins && fills.is_empty() && batch_jobs.is_empty() {
             return None;
         }
+        // The list's scratch chunks in the card's memory ([`scratch_twin`]):
+        // the bytes used of each, from its upload buffer. A chunk before
+        // the one in use is copied whole (the list went on for want of room
+        // at its end).
+        // The vectors are the thread's, kept with their capacity from one
+        // prelude to the next, as this path runs for every list submitted.
+        let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        bufs.twins.clear();
+        bufs.chunks.clear();
+        if check_twins {
+            let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
+                let len = if i < s.current { *size } else { s.used };
+                if let Some(upload) = c.upload.as_ref().filter(|_| len > 0) {
+                    bufs.twins.push((c.buffer.clone(), upload.clone(), len));
+                }
+            }
+        }
+        if fills.is_empty() && batch_jobs.is_empty() && bufs.twins.is_empty() {
+            PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
+            return None;
+        }
+        let PreludeBufs { twins, chunks, barriers } = &mut bufs;
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list(self.compute))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
@@ -17997,18 +18103,40 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
+                // The scratch in the card's memory: what the CPU wrote, up
+                // from its upload buffer (in the common state, as every
+                // buffer is at a submission's start, taken to the copy
+                // state by the copy), then readable.
+                if !twins.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    SCRATCH_TWIN[2].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    SCRATCH_TWIN[3].fetch_add(twins.iter().map(|t| t.2).sum::<u64>(), Ordering::Relaxed);
+                    for (twin, upload, len) in twins.iter() {
+                        list.CopyBufferRegion(twin, 0, upload, 0, *len);
+                    }
+                    barriers.clear();
+                    barriers.extend(
+                        twins
+                            .iter()
+                            .map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
+                    );
+                    list.ResourceBarrier(barriers);
+                }
                 if !fills.is_empty() {
                     // Behind what the flights' shaders wrote to the copies,
                     // into the scratch (a GPU upload heap's buffer, in the
-                    // common state, taken to the copy state by the copy),
-                    // which the list's draws then read.
+                    // common state, taken to the copy state by the copy; or
+                    // one in the card's memory, readable after the copy up
+                    // above, taken back to the copy state first), which the
+                    // list's draws then read.
                     FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
                     if crate::perf_flags::scoped_barriers() {
                         let targets: Vec<&ID3D12Resource> =
                             fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer).collect();
-                        let barriers = crate::barriers::legacy_uav_barriers_for(&targets);
-                        if !barriers.is_empty() {
-                            list.ResourceBarrier(&barriers);
+                        let uav_barriers = crate::barriers::legacy_uav_barriers_for(&targets);
+                        if !uav_barriers.is_empty() {
+                            list.ResourceBarrier(&uav_barriers);
                         }
                     } else {
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -18016,18 +18144,43 @@ impl HostList {
                             ..Default::default()
                         }]);
                     }
-                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                    for (chunk, at, shadow, from, len) in &fills {
-                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                            chunks.push(chunk);
+                    for (i, (chunk, ..)) in fills.iter().enumerate() {
+                        let raw = chunk.as_raw() as usize;
+                        if !chunks.iter().any(|(ptr, _)| *ptr == raw) {
+                            chunks.push((raw, i));
                         }
                     }
-                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                        .iter()
-                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                        .collect();
-                    list.ResourceBarrier(&read);
+                    if !twins.is_empty() {
+                        barriers.clear();
+                        barriers.extend(chunks.iter().filter_map(|(_, i)| {
+                            let chunk = &fills[*i].0;
+                            twins
+                                .iter()
+                                .any(|(t, _, _)| t.as_raw() == chunk.as_raw())
+                                .then(|| {
+                                    transition(
+                                        chunk,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                    )
+                                })
+                        }));
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(barriers);
+                        }
+                    }
+                    for (chunk, at, shadow, from, len) in &fills {
+                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                    }
+                    barriers.clear();
+                    barriers.extend(chunks.iter().map(|(_, i)| {
+                        transition(
+                            &fills[*i].0,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )
+                    }));
+                    list.ResourceBarrier(barriers);
                 }
                 if !batch_jobs.is_empty() {
                     crate::indirect_batch::record_prelude(list, batch_jobs);
@@ -18040,6 +18193,11 @@ impl HostList {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
+        // The buffers' references are let go; only the capacity is kept.
+        bufs.twins.clear();
+        bufs.chunks.clear();
+        bufs.barriers.clear();
+        PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
         submit_command_list(list).ok()
@@ -20079,6 +20237,24 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// Copies from title memory while the caller holds a guard proving the source
+/// range is not GPU-owned. The guard must outlive this call.
+#[track_caller]
+pub(crate) fn copy_mapped_unowned(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_inner(dst, src, len, false, true);
+}
+
+#[track_caller]
+fn copy_mapped_inner(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    source_is_unowned: bool,
+) {
     let _zone = xiaohu_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
@@ -20093,7 +20269,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
+    if !source_is_unowned && crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
@@ -22829,6 +23005,23 @@ impl Meter {
                 );
             }
             late_line(frames);
+            #[cfg(feature = "diagnostics")]
+            {
+                let t = |i: usize| SCRATCH_TWIN[i].load(Ordering::Relaxed);
+                let (preludes, bytes) = (
+                    SCRATCH_TWIN[2].swap(0, Ordering::Relaxed),
+                    SCRATCH_TWIN[3].swap(0, Ordering::Relaxed),
+                );
+                if t(0) > 0 {
+                    tracing::debug!(
+                        "list scratch in the card's memory (XIAOHU_SCRATCH_ON_CARD): {} chunks {} MB made since the start; per frame {:.2} MB copied up in {:.1} preludes",
+                        t(0),
+                        t(1) >> 20,
+                        bytes as f64 / 1e6 / frames,
+                        preludes as f64 / frames,
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::queues::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -26402,6 +26595,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             self.present_queue_idle();
             let buffers = buffers();
@@ -26530,6 +26724,19 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let warped = if !streamline && clean.is_none() {
+                let warp_inputs = crate::dlssfg::take_warp_inputs();
+                crate::framewarp::record_present(
+                    list,
+                    shown,
+                    [own.0, own.1],
+                    whole,
+                    read_now || hide_ui,
+                    warp_inputs,
+                )
+            } else {
+                None
+            };
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -26546,7 +26753,11 @@ impl Host {
                 list.ResourceBarrier(&[transition(back, *state, next)]);
                 *state = next;
             };
-            let picture = clean.as_ref().unwrap_or(texture);
+            let picture = warped
+                .as_ref()
+                .map(|w| &w.resource)
+                .unwrap_or_else(|| clean.as_ref().unwrap_or(texture));
+            let picture_format = warped.as_ref().map_or(format, |w| w.format);
             let picture_state = if whole { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
             if let Some(source) = &clean {
                 copy.keep(source);
@@ -26560,9 +26771,12 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 crate::planes::record(
                     self, list, back, [width, height], format,
-                    (!whole).then_some((picture, format)),
+                    (!whole).then_some((picture, picture_format)),
                     over.iter().filter(|_| !hide_ui).map(|plane| (&plane.0.texture, plane.1)),
                 );
+            }
+            if let Some(w) = &warped {
+                crate::framewarp::finish_present(list, w);
             }
             if let Some(source) = &clean {
                 list.ResourceBarrier(&[transition(source, picture_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -26570,7 +26784,7 @@ impl Host {
             let capture_after_overlay = crate::capture::with_overlay();
             let mut capture = (!capture_after_overlay && crate::capture::wanted(frame))
                 .then(|| {
-                    if drawn || clean.is_some() {
+                    if drawn || clean.is_some() || warped.is_some() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, back)
                     } else {
@@ -27297,6 +27511,7 @@ fn retire_presenter(presenter: &mut Option<Presenter>) {
     // As before a resize: nothing of ours still holds a back buffer.
     settle_now(WHY_SYNC);
     crate::dlssfg::before_resize();
+    crate::framewarp::before_resize();
     crate::slfg::resizing();
     if let Some(p) = presenter.as_mut() {
         let dead_hwnd = p.hwnd;
@@ -28462,7 +28677,16 @@ impl Host {
     /// [`Host::card_mapped_buffer`] for a scratch taker that writes every byte
     /// it later reads (no zeroing needed when placed in a pooled `GPU_UPLOAD` heap).
     pub(crate) fn card_mapped_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.card_mapped_buffer_inner(pool, size, false, false)
+        self.card_mapped_buffer_inner(pool, size, false, false, true)
+    }
+
+    /// [`Host::card_mapped_buffer`] for a self-pooled arena (`staging::Staging`)
+    /// that overwrites every byte it reads and manages its own arena lifecycle:
+    /// bypasses `heaps::Kind::GpuUpload` so enabling both `XIAOHU_CARD_STAGING_32MB`
+    /// and `XIAOHU_BUF_COMMIT_POOL` never double-holds empty spares or WC-zeroes
+    /// 32 MiB arenas.
+    pub(crate) fn card_mapped_unpooled(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_inner(pool, size, false, false, false)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
@@ -28476,7 +28700,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        self.card_mapped_buffer_inner(pool, size, uav, true)
+        self.card_mapped_buffer_inner(pool, size, uav, true, true)
     }
 
     fn card_mapped_buffer_inner(
@@ -28485,10 +28709,11 @@ impl Host {
         size: u64,
         uav: bool,
         zeroed: bool,
+        allow_pool: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
         let kind = self.card_mapped_kind()?;
         let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
-        if crate::perf_flags::buf_commit_pool() && matches!(kind, CardMappedKind::GpuUpload) {
+        if allow_pool && crate::perf_flags::buf_commit_pool() && matches!(kind, CardMappedKind::GpuUpload) {
             crate::heaps::prewarm_buf_commit_once(&self.device, true);
             if let Some((buffer, fresh)) = crate::heaps::buffer_tracked(
                 &self.device,

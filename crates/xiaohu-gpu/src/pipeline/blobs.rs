@@ -46,6 +46,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) and `warm-map.bin`
@@ -685,6 +690,36 @@ fn warm_sources_digest() -> &'static [u8; 32] {
         h.update(BUILD_CONFIG.as_bytes());
         *h.finalize().as_bytes()
     })
+}
+
+/// Non-`xiaohu_shader::SWITCHES` environment variables that feed
+/// [`warm_map_fingerprint`] through `shader_cache::settings_digest`,
+/// `shader_replace`, `samplers`, or `sampler`.
+const WARM_MANIFEST_ENV_VARS: &[&str] = &[
+    "VICTORY_HW_RT",
+    "VICTORY_HW_RT_LIFT",
+    "VICTORY_HWRT_MIN_T",
+    "VICTORY_BVH_MISS",
+    "XIAOHU_SHADER_REPLACE",
+    "VICTORY_SHADER_REPLACE",
+    "XIAOHU_RT_COUNTERS",
+    "VICTORY_RT_COUNTERS",
+    "XIAOHU_NVIDIA_SHADOW_REPLACE",
+    "VICTORY_NVIDIA_SHADOW_REPLACE",
+    "XIAOHU_FORCE_191ECAED",
+    "VICTORY_FORCE_191ECAED",
+    "XIAOHU_STATIC_SAMPLERS_27",
+    "VICTORY_STATIC_SAMPLERS_27",
+    "XIAOHU_SAMPLER_SEC_BIAS",
+    "VICTORY_SAMPLER_SEC_BIAS",
+];
+
+/// Whether the environment variable `name` may change [`warm_map_fingerprint`]
+/// (a title pipeline's description or a shader translation).
+pub(super) fn affects_warm_manifest(name: &str) -> bool {
+    let key = name.to_ascii_uppercase();
+    xiaohu_shader::SWITCHES.contains(&key.as_str())
+        || WARM_MANIFEST_ENV_VARS.contains(&key.as_str())
 }
 
 pub(super) fn warm_map_fingerprint() -> [u8; 32] {
@@ -2078,37 +2113,119 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 // Main pipeline creation & caching path
 // ---------------------------------------------------------------------------
 
+/// Errors that make further creation attempts on the same device futile.
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// D3D12 can return a generic error from creation after removing its device.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: unrecognized GetDeviceRemovedReason result, keeping creation error"
+            );
+            error
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
 /// its blob then queued for the writers. Returned at once in every case.
 #[allow(dead_code)]
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_inner(parse_hex16(name), Some(name), kind, create)
+    let key_opt = parse_hex16(name);
+    pipeline_inner(
+        key_opt,
+        kind,
+        || match key_opt {
+            Some(ref key) => read_key(key, Some(name)),
+            None => Found::Absent,
+        },
+        |blob| {
+            // SAFETY: this reads the status of the device that just rejected creation.
+            create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+        },
+        persist_d3d12_blob,
+    )
 }
 
 /// Like [`pipeline`], taking the compact 16-byte `key` directly without hex
 /// formatting or parsing on the hot path.
 pub(crate) fn pipeline_key(
+    device: &ID3D12Device,
     key: [u8; 16],
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let checked = |blob: Option<&[u8]>| {
+        // SAFETY: this reads the status of the device that just rejected creation.
+        create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+    };
     if super::make::preload_process::child_active() {
-        return super::make::preload_process::child_create(key, create);
+        return super::make::preload_process::child_create(key, checked);
     }
-    pipeline_inner(Some(key), None, kind, create)
+    pipeline_inner(Some(key), kind, || read_key(&key, None), checked, persist_d3d12_blob)
 }
 
-fn pipeline_inner(
+fn persist_d3d12_blob(pso: &ID3D12PipelineState, key: [u8; 16], replace: bool) {
+    if !blobs_on() || DIR.get().is_none() {
+        return;
+    }
+    let asked = Instant::now();
+    let getting = xiaohu_tracy::zone!("pipeline blob: get from the host");
+    // SAFETY: a live pipeline; `[HEADER | blob_bytes]` is built in one
+    // allocation before the COM blob is released.
+    let record = unsafe { pso.GetCachedBlob() }.map(|blob| {
+        // SAFETY: the blob's own bytes, alive until it is released.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        (!bytes.is_empty()).then(|| build_record(bytes))
+    });
+    drop(getting);
+    COUNTS.get_blob.add(asked.elapsed());
+    match record {
+        Ok(Some(rec)) => queue(key, rec, replace),
+        Ok(None) => {
+            COUNTS.blob_failed.fetch_add(1, Relaxed);
+        }
+        Err(e) => {
+            if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    error = %e,
+                    "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run"
+                );
+            }
+        }
+    }
+}
+
+fn pipeline_inner<T>(
     key_opt: Option<[u8; 16]>,
-    name: Option<&str>,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
+    read_entry: impl Fn() -> Found,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    persist: impl FnOnce(&T, [u8; 16], bool),
+) -> windows::core::Result<T> {
     let mode = WARMING.get();
     let skip_kind = mode.skip_compute || kind != "compute";
     if mode.active && skip_kind && !driver_changed() && key_opt.is_some_and(|k| on_disk_key(&k)) {
@@ -2148,10 +2265,7 @@ fn pipeline_inner(
             // `queued_shard` nor in `store`, so avoid a redundant second lookup.
             Found::Absent
         } else {
-            match key_opt {
-                Some(ref key) => read_key(key, name),
-                None => Found::Absent,
-            }
+            read_entry()
         };
         if let Some(blob) = entry.blob_slice() {
             let created = Instant::now();
@@ -2177,6 +2291,7 @@ fn pipeline_inner(
                     }
                     return Ok(pso);
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2246,23 +2361,30 @@ fn pipeline_inner(
                                 let _call = call(CALL_LOAD, &key);
                                 create(Some(blob))
                             };
-                            if let Ok(pso) = made {
-                                drop(guard);
-                                let driver = created.elapsed();
-                                COUNTS.with_blob[kind_idx].add(driver);
-                                note_created(true, driver);
-                                COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
-                                LOADED.fetch_add(1, Relaxed);
-                                if !is_warming() {
-                                    crate::host::trail(|| {
-                                        format!(
-                                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                                            label_now(),
-                                            began.elapsed().as_secs_f64() * 1e3
-                                        )
-                                    });
+                            match made {
+                                Ok(pso) => {
+                                    drop(guard);
+                                    let driver = created.elapsed();
+                                    COUNTS.with_blob[kind_idx].add(driver);
+                                    note_created(true, driver);
+                                    COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
+                                    LOADED.fetch_add(1, Relaxed);
+                                    if !is_warming() {
+                                        crate::host::trail(|| {
+                                            format!(
+                                                "pipeline blobs: created {} from its blob in {:.1} ms",
+                                                label_now(),
+                                                began.elapsed().as_secs_f64() * 1e3
+                                            )
+                                        });
+                                    }
+                                    return Ok(pso);
                                 }
-                                return Ok(pso);
+                                Err(e) if device_lost(e.code()) => {
+                                    drop(guard);
+                                    return Err(e);
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -2280,29 +2402,33 @@ fn pipeline_inner(
                         PASSED_OVER.fetch_add(1, Relaxed);
                         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
                     }
-                    let retry = read_key(&key, name);
+                    let retry = read_entry();
                     if let Some(blob) = retry.blob_slice() {
                         let created = Instant::now();
                         let made = {
                             let _call = call(CALL_LOAD, &key);
                             create(Some(blob))
                         };
-                        if let Ok(pso) = made {
-                            let driver = created.elapsed();
-                            COUNTS.with_blob[kind_idx].add(driver);
-                            note_created(true, driver);
-                            COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
-                            LOADED.fetch_add(1, Relaxed);
-                            if !is_warming() {
-                                crate::host::trail(|| {
-                                    format!(
-                                        "pipeline blobs: created {} from its blob in {:.1} ms",
-                                        label_now(),
-                                        began.elapsed().as_secs_f64() * 1e3
-                                    )
-                                });
+                        match made {
+                            Ok(pso) => {
+                                let driver = created.elapsed();
+                                COUNTS.with_blob[kind_idx].add(driver);
+                                note_created(true, driver);
+                                COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
+                                LOADED.fetch_add(1, Relaxed);
+                                if !is_warming() {
+                                    crate::host::trail(|| {
+                                        format!(
+                                            "pipeline blobs: created {} from its blob in {:.1} ms",
+                                            label_now(),
+                                            began.elapsed().as_secs_f64() * 1e3
+                                        )
+                                    });
+                                }
+                                return Ok(pso);
                             }
-                            return Ok(pso);
+                            Err(e) if device_lost(e.code()) => return Err(e),
+                            Err(_) => {}
                         }
                     }
                 }
@@ -2347,38 +2473,8 @@ fn pipeline_inner(
             )
         });
     }
-    if !blobs_on() || DIR.get().is_none() {
-        return Ok(pso);
-    }
-    let Some(key) = key_opt else {
-        return Ok(pso);
-    };
-
-    let asked = Instant::now();
-    let getting = xiaohu_tracy::zone!("pipeline blob: get from the host");
-    // SAFETY: a live pipeline; `[HEADER | blob_bytes]` is built in one
-    // allocation before the COM blob is released.
-    let record = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        (!bytes.is_empty()).then(|| build_record(bytes))
-    });
-    drop(getting);
-    COUNTS.get_blob.add(asked.elapsed());
-    match record {
-        Ok(Some(rec)) => queue(key, rec, replace),
-        Ok(None) => {
-            COUNTS.blob_failed.fetch_add(1, Relaxed);
-        }
-        Err(e) => {
-            if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    error = %e,
-                    "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run"
-                );
-            }
-        }
+    if let Some(key) = key_opt {
+        persist(&pso, key, replace);
     }
     Ok(pso)
 }
@@ -2911,7 +3007,7 @@ pub(crate) fn wait_for_writer_idle() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -3421,6 +3517,72 @@ mod tests {
         }
     }
 
+    /// Settings-menu start options (overlay, display mode, HDR, DLSS preset,
+    /// stretch, M&K, DualSense, haptics, performance preset) reach no title
+    /// pipeline's description or shader translation, so changing one keeps
+    /// `warm-map.bin` intact on the next start. Shader-replacement and HW RT
+    /// switches stay in the warm-manifest identity.
+    #[test]
+    fn settings_menu_start_options_keep_the_warm_manifest() {
+        let src = include_str!("blobs.rs");
+        let fp_body = src
+            .split_once("fn warm_map_fingerprint()")
+            .and_then(|(_, rest)| rest.split_once("static WARM_MAP"))
+            .map(|(body, _)| body)
+            .expect("warm_map_fingerprint body");
+        assert!(!fp_body.contains("env::vars"), "warm_map_fingerprint must stay an explicit allowlist");
+        for key in [
+            "XIAOHU_PERF_OVERLAY",
+            "VICTORY_PANEL",
+            "XIAOHU_FPS_LINE",
+            "VICTORY_FPS_LINE",
+            "XIAOHU_PANEL_SCALE",
+            "XIAOHU_PANEL_CORNER",
+            "XIAOHU_PANEL_OPACITY",
+            "XIAOHU_PANEL_COLOR",
+            "XIAOHU_PANEL_SMALL_DETAIL",
+            "XIAOHU_NO_ADVISOR",
+            "XIAOHU_STRETCH",
+            "XIAOHU_DISPLAY_MODE",
+            "VICTORY_DISPLAY_MODE",
+            "XIAOHU_HDR",
+            "XIAOHU_HDR_MAX_NITS",
+            "XIAOHU_HDR_PAPER_WHITE",
+            "XIAOHU_DLSS_PRESET",
+            "VICTORY_DLSS_PRESET",
+            "XIAOHU_PERFORMANCE_PRESET",
+            "VICTORY_MNK",
+            "XIAOHU_MNK_PRESET",
+            "VICTORY_DS5_ICONS",
+            "VICTORY_DS5_TRIGGERS",
+            "XIAOHU_DS_TRIGGERS",
+            "XIAOHU_DS_TRIGGER_STRENGTH",
+            "XIAOHU_DS_LIGHTBAR",
+            "XIAOHU_DS_HAPTICS",
+            "XIAOHU_HAPTICS_GAIN_DB",
+            "XIAOHU_OPT_COPY_BATCH",
+            "XIAOHU_OPT_VIEW_MIRROR",
+            "XIAOHU_OPT_LIST_REUSE",
+            "XIAOHU_OPT_RELEASE_HELD",
+            "XIAOHU_OPT_FENCE_WAIT",
+            "XIAOHU_FAST_HEAP_TABLES",
+            "XIAOHU_OWNED_COPY_STATS",
+            "XIAOHU_SESSION_WATCH",
+            "XIAOHU_RESIDENCY_PRIORITY",
+            "XIAOHU_RESIDENCY_ALIAS_POOL",
+            "XIAOHU_TITLE_MEMORY",
+            "XIAOHU_SKIP_INTRO",
+            "XIAOHU_SKIP_BINK",
+            "XIAOHU_PAGER_WARM_POOL",
+        ] {
+            assert!(!affects_warm_manifest(key), "{key} must keep the warm manifest");
+            assert!(!fp_body.contains(key), "warm_map_fingerprint must not read {key}");
+        }
+        for key in ["XIAOHU_SHADER_REPLACE", "XIAOHU_HW_RT", "VICTORY_HW_RT"] {
+            assert!(affects_warm_manifest(key), "{key} must remain in the warm manifest identity");
+        }
+    }
+
     #[test]
     fn writer_channel_bound_scales_with_ram() {
         let gib = 1u64 << 30;
@@ -3569,5 +3731,108 @@ mod tests {
                 assert_eq!(name_key(kind, root, &code, state), fast_key);
             }
         }
+    }
+
+    #[test]
+    fn creation_failure_preserves_healthy_errors_and_recognizes_confirmed_removal() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+        let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+        assert_eq!(healthy.code(), E_INVALIDARG);
+        assert!(!device_lost(healthy.code()));
+
+        let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+        assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+
+        let generic = creation_failure(E_INVALIDARG.into(), || Err(E_FAIL.into()));
+        assert_eq!(generic.code(), E_INVALIDARG);
+        assert!(!device_lost(generic.code()));
+
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+            panic!("explicit device removal needs no follow-up query")
+        });
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn device_loss_does_not_retry_a_cached_pso() {
+        use std::cell::RefCell;
+
+        let blob_a = b"cached-pso-blob-a";
+        let record_a = build_record(blob_a);
+        let key = key_for(0x4682);
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let persisted = RefCell::new(false);
+            let result = pipeline_inner(
+                Some(key),
+                "graphics",
+                || Found::Disk(record_a.to_vec()),
+                |cached| -> windows::core::Result<()> {
+                    calls.borrow_mut().push(cached.is_some());
+                    Err(code.into())
+                },
+                |_, _, _| {
+                    *persisted.borrow_mut() = true;
+                    panic!("a failed PSO has no blob to persist");
+                },
+            );
+            assert_eq!(result.unwrap_err().code(), code);
+            assert!(!*persisted.borrow());
+            assert_eq!(calls.into_inner(), [true], "cached vs fresh attempts for {code:?}");
+        }
+    }
+
+    pub(in crate::pipeline) fn reset_after_cached_creation() -> windows::core::Result<()> {
+        use windows::Win32::Foundation::E_INVALIDARG;
+
+        let blob_a = b"cached-pso-blob-reset";
+        let record_a = build_record(blob_a);
+        let key = key_for(0x4683);
+        pipeline_inner(
+            Some(key),
+            "graphics",
+            || Found::Disk(record_a.to_vec()),
+            |cached| -> windows::core::Result<()> {
+                assert_eq!(cached, Some(blob_a.as_slice()), "must not retry on the reset device");
+                Err(creation_failure(E_INVALIDARG.into(), || Err(DXGI_ERROR_DEVICE_RESET.into())))
+            },
+            |_, _, _| panic!("a failed PSO has no blob to persist"),
+        )
+    }
+
+    #[test]
+    fn cached_oom_on_a_healthy_device_retries_without_the_blob() {
+        use std::cell::RefCell;
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+        let blob_a = b"cached-pso-blob-oom-a";
+        let record_a = build_record(blob_a);
+        let key = key_for(0x4684);
+        let calls = RefCell::new(Vec::new());
+        let saved = RefCell::new(None);
+        let result = pipeline_inner(
+            Some(key),
+            "graphics",
+            || Found::Disk(record_a.to_vec()),
+            |cached| {
+                calls.borrow_mut().push(cached.is_some());
+                if cached.is_some() {
+                    return Err(creation_failure(E_OUTOFMEMORY.into(), || Ok(())));
+                }
+                Ok(7u32)
+            },
+            |val, saved_key, replace| {
+                *saved.borrow_mut() = Some((*val, saved_key, replace));
+            },
+        );
+        assert_eq!(calls.into_inner(), [true, false]);
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(saved.into_inner(), Some((7, key, true)));
     }
 }

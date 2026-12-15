@@ -725,6 +725,117 @@ pub fn twin_scratch() -> bool {
     TWIN_SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static RT_POST_SCOPED_BARRIERS_INIT: OnceLock<bool> = OnceLock::new();
+static RT_POST_SCOPED_BARRIERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_RT_POST_SCOPED_BARRIERS` (alias `VICTORY_RT_POST_SCOPED_BARRIERS`)
+/// on the startup thread (default ON since 3.3.4; `=0` restores the previous path).
+///
+/// When enabled, `rt::give_sizes` drops the redundant entry global UAV barrier
+/// (already preceded by `record_jobs`'s post-build UAV barrier and the
+/// `UNORDERED_ACCESS -> COPY_SOURCE` transition on `post.resource`) and replaces
+/// the trailing global UAV barrier with deduplicated per-destination
+/// `uav_barrier_for(&copy.buffer)` barriers (emitting none when no buffer copy
+/// was recorded). Off preserves the exact previous barrier command stream.
+pub fn init_rt_post_scoped_barriers() {
+    let on = env_bool_with_alias(
+        &RT_POST_SCOPED_BARRIERS_INIT,
+        "XIAOHU_RT_POST_SCOPED_BARRIERS",
+        "VICTORY_RT_POST_SCOPED_BARRIERS",
+        "eliminate redundant global UAV barriers in RT post-build pass",
+    );
+    RT_POST_SCOPED_BARRIERS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn rt_post_scoped_barriers() -> bool {
+    RT_POST_SCOPED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CARD_STAGING_32MB_INIT: OnceLock<bool> = OnceLock::new();
+static CARD_STAGING_32MB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_CARD_STAGING_32MB` (alias `VICTORY_CARD_STAGING_32MB`) on
+/// the startup thread (default ON since 3.3.4; `=0` restores the previous path).
+///
+/// When enabled, `staging::Staging` raises its upload arena size from 16 MiB
+/// to 32 MiB (piece threshold from 4 MiB to 16 MiB) and places staging arenas
+/// in budget-gated card-mapped memory (`GPU_UPLOAD` / ReBAR or opt-in CVV,
+/// bypassing `heaps::Kind::GpuUpload` to prevent double-holding with
+/// `XIAOHU_BUF_COMMIT_POOL`) whenever `cardmem::reserve_place` stays within
+/// the active VRAM placement budget, falling back cleanly to host `UPLOAD`
+/// memory otherwise. Off preserves exact 16 MiB / 4 MiB host `UPLOAD` arenas
+/// (0 MiB VRAM held).
+pub fn init_card_staging_32mb() {
+    let on = env_bool_with_alias(
+        &CARD_STAGING_32MB_INIT,
+        "XIAOHU_CARD_STAGING_32MB",
+        "VICTORY_CARD_STAGING_32MB",
+        "budget-gated card-mapped 32 MiB staging arenas",
+    );
+    CARD_STAGING_32MB.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn card_staging_32mb() -> bool {
+    CARD_STAGING_32MB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SCRATCH_ON_CARD_INIT: OnceLock<bool> = OnceLock::new();
+static SCRATCH_ON_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_SCRATCH_ON_CARD` (alias `VICTORY_SCRATCH_ON_CARD`) on the
+/// startup thread (default OFF).
+///
+/// On GPUs without a GPU upload heap (no large BAR), list scratch lives in
+/// host `UPLOAD` memory and draws read constants over the PCIe/Thunderbolt bus.
+/// When enabled, each non-card list scratch chunk gets a `DEFAULT`-heap twin in
+/// card memory that draws read, while the CPU writes the upload buffer and the
+/// list's prelude copies used bytes up in large `CopyBufferRegion` transfers.
+/// Not used where the large-BAR card-mapped path already applies.
+pub fn init_scratch_on_card() {
+    let on = env_bool_default_off_with_alias(
+        &SCRATCH_ON_CARD_INIT,
+        "XIAOHU_SCRATCH_ON_CARD",
+        "VICTORY_SCRATCH_ON_CARD",
+        "card-memory twin for list scratch on GPUs without a large BAR",
+    );
+    SCRATCH_ON_CARD.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn scratch_on_card() -> bool {
+    SCRATCH_ON_CARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TEX_WORKER_POOLS_INIT: OnceLock<bool> = OnceLock::new();
+static TEX_WORKER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_TEX_WORKER_POOLS` (alias `VICTORY_TEX_WORKER_POOLS`) on the
+/// startup thread (default ON since 3.3.4; `=0` restores the previous path).
+///
+/// When enabled, replaces the texture detile and mip pre-creation worker
+/// threads with conservative CPU-scaled MPMC `WorkQueue` pools
+/// (`(logical_cpus / 4).clamp(1, 3)` for `xiaohu-textures` and
+/// `(logical_cpus / 4).clamp(1, 4)` for `xiaohu-mips-ahead` when
+/// `XIAOHU_MIP_HANDLES_AHEAD=1`), running every worker at
+/// `THREAD_PRIORITY_BELOW_NORMAL` so background work cannot starve frame
+/// threads on small CPUs. Off keeps the previous thread counts and priorities.
+pub fn init_tex_worker_pools() {
+    let on = env_bool_with_alias(
+        &TEX_WORKER_POOLS_INIT,
+        "XIAOHU_TEX_WORKER_POOLS",
+        "VICTORY_TEX_WORKER_POOLS",
+        "CPU-scaled below-normal texture detile and mip pre-creation worker pools",
+    );
+    TEX_WORKER_POOLS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn tex_worker_pools() -> bool {
+    TEX_WORKER_POOLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static SAMPLER_SANITIZE_INIT: OnceLock<bool> = OnceLock::new();
 static SAMPLER_SANITIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -1731,6 +1842,190 @@ fn twin_scratch_victory_alias() {
     assert!(!std::thread::spawn(twin_scratch).join().unwrap());
     init_twin_scratch();
     assert_eq!(std::thread::spawn(twin_scratch).join().unwrap(), expect);
+}
+#[test]
+fn rt_post_scoped_barriers_startup_thread() {
+    startup_test::check_default_on(
+        "XIAOHU_RT_POST_SCOPED_BARRIERS",
+        init_rt_post_scoped_barriers,
+        rt_post_scoped_barriers,
+    );
+}
+#[test]
+fn rt_post_scoped_barriers_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_RT_POST_SCOPED_BARRIERS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_RT_POST_SCOPED_BARRIERS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 4] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_RT_POST_SCOPED_BARRIERS")
+                .env_remove("VICTORY_RT_POST_SCOPED_BARRIERS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_RT_POST_SCOPED_BARRIERS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_RT_POST_SCOPED_BARRIERS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(rt_post_scoped_barriers).join().unwrap());
+    init_rt_post_scoped_barriers();
+    assert_eq!(std::thread::spawn(rt_post_scoped_barriers).join().unwrap(), expect);
+}
+#[test]
+fn card_staging_32mb_startup_thread() {
+    startup_test::check_default_on(
+        "XIAOHU_CARD_STAGING_32MB",
+        init_card_staging_32mb,
+        card_staging_32mb,
+    );
+}
+#[test]
+fn card_staging_32mb_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_CARD_STAGING_32MB_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_CARD_STAGING_32MB_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 4] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_CARD_STAGING_32MB")
+                .env_remove("VICTORY_CARD_STAGING_32MB");
+            if let Some(v) = primary {
+                child.env("XIAOHU_CARD_STAGING_32MB", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_CARD_STAGING_32MB", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(card_staging_32mb).join().unwrap());
+    init_card_staging_32mb();
+    assert_eq!(std::thread::spawn(card_staging_32mb).join().unwrap(), expect);
+}
+#[test]
+fn scratch_on_card_startup_thread() {
+    startup_test::check(
+        "XIAOHU_SCRATCH_ON_CARD",
+        init_scratch_on_card,
+        scratch_on_card,
+    );
+}
+#[test]
+fn scratch_on_card_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_SCRATCH_ON_CARD_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_SCRATCH_ON_CARD_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 4] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_SCRATCH_ON_CARD")
+                .env_remove("VICTORY_SCRATCH_ON_CARD");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SCRATCH_ON_CARD", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SCRATCH_ON_CARD", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(scratch_on_card).join().unwrap());
+    init_scratch_on_card();
+    assert_eq!(std::thread::spawn(scratch_on_card).join().unwrap(), expect);
+}
+#[test]
+fn tex_worker_pools_startup_thread() {
+    startup_test::check_default_on(
+        "XIAOHU_TEX_WORKER_POOLS",
+        init_tex_worker_pools,
+        tex_worker_pools,
+    );
+}
+#[test]
+fn tex_worker_pools_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_TEX_WORKER_POOLS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_TEX_WORKER_POOLS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 4] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_TEX_WORKER_POOLS")
+                .env_remove("VICTORY_TEX_WORKER_POOLS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_TEX_WORKER_POOLS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_TEX_WORKER_POOLS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(tex_worker_pools).join().unwrap());
+    init_tex_worker_pools();
+    assert_eq!(std::thread::spawn(tex_worker_pools).join().unwrap(), expect);
 }
 
 #[test]
@@ -4430,16 +4725,154 @@ pub(crate) fn loaded_tex_ahead() -> bool {
     env_bool_default_off(&ON, "XIAOHU_LOADED_TEX_AHEAD", "prepare loaded textures at placement")
 }
 
+/// Minimum reported DXGI dedicated VRAM in MiB (`9 GiB`) for enabling
+/// `XIAOHU_ALLOC_OFF_FRAME` automatically.
+///
+/// Covers 10 GB+ cards (10 / 11 / 12 / 16 / 24 GB; e.g. ~10,067 MiB on 10 GB
+/// cards, ~12,010–12,288 MiB on 12 GB cards) while keeping <= 8 GB cards
+/// (at most `8,192 MiB`, where 192–288 MiB of held-ahead card spares is unsafe
+/// unmeasured alongside ray tracing and frame generation) and unknown/UMA
+/// adapters OFF by default. 8 GB cards can opt in explicitly with `=1`.
+pub const ALLOC_OFF_FRAME_MIN_VRAM_MB: u64 = 9_216;
+
+/// Reason the effective `XIAOHU_ALLOC_OFF_FRAME` setting was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocOffFrameReason {
+    /// Explicitly forced on via `XIAOHU_ALLOC_OFF_FRAME` / `VICTORY_ALLOC_OFF_FRAME`.
+    ForcedOn,
+    /// Explicitly forced off via `XIAOHU_ALLOC_OFF_FRAME` / `VICTORY_ALLOC_OFF_FRAME`.
+    ForcedOff,
+    /// Automatically enabled because the host card has >= 10 GB dedicated VRAM.
+    AutoVramAtLeast10Gb,
+    /// Automatically kept off because the host card has < 10 GB (<= 8 GB) dedicated VRAM.
+    AutoVramUnder10Gb,
+    /// Automatically kept off because the host card's dedicated VRAM size is unknown.
+    AutoVramUnknown,
+}
+
+impl AllocOffFrameReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ForcedOn => "forced on",
+            Self::ForcedOff => "forced off",
+            Self::AutoVramAtLeast10Gb => "auto on (>= 10 GB dedicated VRAM)",
+            Self::AutoVramUnder10Gb => "auto off (< 10 GB dedicated VRAM)",
+            Self::AutoVramUnknown => "auto off (dedicated VRAM unknown)",
+        }
+    }
+}
+
+/// Pure decision table for `XIAOHU_ALLOC_OFF_FRAME`:
+/// - `Some(false)` (`=0`/`off`/`false`/`no`) turns off-frame allocation off everywhere.
+/// - `Some(true)` (`=1`/`on`/`true`/`yes`) forces off-frame allocation on everywhere.
+/// - `None` (unset / blank / `auto` / unknown) enables off-frame allocation on
+///   cards with >= 10 GB dedicated VRAM (`>= ALLOC_OFF_FRAME_MIN_VRAM_MB`,
+///   `9,216 MiB`, respecting `XIAOHU_SIMULATE_VRAM_MB`) and keeps it off below
+///   10 GB (`<= 8 GB`) or when dedicated VRAM is unknown.
+pub const fn decide_alloc_off_frame(
+    env_override: Option<bool>,
+    dedicated_vram_mb: Option<u64>,
+) -> (bool, AllocOffFrameReason) {
+    match env_override {
+        Some(true) => (true, AllocOffFrameReason::ForcedOn),
+        Some(false) => (false, AllocOffFrameReason::ForcedOff),
+        None => match dedicated_vram_mb {
+            Some(mb) if mb >= ALLOC_OFF_FRAME_MIN_VRAM_MB => {
+                (true, AllocOffFrameReason::AutoVramAtLeast10Gb)
+            }
+            Some(mb) if mb > 0 => (false, AllocOffFrameReason::AutoVramUnder10Gb),
+            _ => (false, AllocOffFrameReason::AutoVramUnknown),
+        },
+    }
+}
+
+/// Parses `XIAOHU_ALLOC_OFF_FRAME` (or alias `VICTORY_ALLOC_OFF_FRAME`).
+///
+/// A non-empty primary value wins over the alias. Recognises
+/// `1`/`true`/`on`/`yes` (`Some(true)`), `0`/`false`/`off`/`no` (`Some(false)`),
+/// and `auto` (`None`, without warning). Unset, blank, or unrecognised values
+/// return `None` (with the shared `word_in` warning on unrecognised words) so
+/// the automatic VRAM threshold applies.
+fn parse_alloc_off_frame_override(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Option<bool> {
+    let non_empty = |v: &&std::ffi::OsStr| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let (name, value) = if let Some(v) = primary.filter(non_empty) {
+        ("XIAOHU_ALLOC_OFF_FRAME", v)
+    } else if let Some(v) = alias.filter(non_empty) {
+        ("VICTORY_ALLOC_OFF_FRAME", v)
+    } else {
+        return None;
+    };
+    match xiaohu_core::switch::word_in(
+        name,
+        Some(value),
+        &["1", "true", "on", "yes", "0", "false", "off", "no", "auto"],
+    ) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn read_alloc_off_frame_override() -> Option<bool> {
+    parse_alloc_off_frame_override(
+        std::env::var_os("XIAOHU_ALLOC_OFF_FRAME").as_deref(),
+        std::env::var_os("VICTORY_ALLOC_OFF_FRAME").as_deref(),
+    )
+}
+
+static ALLOC_OFF_FRAME_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+static ALLOC_OFF_FRAME: OnceLock<bool> = OnceLock::new();
+
+/// Read and latch `XIAOHU_ALLOC_OFF_FRAME` (alias `VICTORY_ALLOC_OFF_FRAME`) on
+/// the startup thread so worker threads never touch the process environment.
+///
+/// The final effective decision (and its once-only info log with the card size)
+/// is latched in [`resolve_alloc_off_frame`] once the D3D12 host adapter is
+/// created.
+pub fn init_alloc_off_frame() {
+    let _ = ALLOC_OFF_FRAME_OVERRIDE.get_or_init(read_alloc_off_frame_override);
+}
+
+/// Latch and log (once, with the card's dedicated VRAM size) the effective
+/// `XIAOHU_ALLOC_OFF_FRAME` decision for this run.
+///
+/// Default `auto`: ON for cards with >= 10 GB dedicated VRAM (`>= 9,216 MiB`
+/// reported by DXGI, honouring `XIAOHU_SIMULATE_VRAM_MB`), OFF below 10 GB
+/// (`<= 8 GB`) or unknown VRAM; `=0` turns it off everywhere, `=1` forces it on
+/// everywhere (8 GB cards can try `=1`).
+pub fn resolve_alloc_off_frame(dedicated_vram_mb: Option<u64>) -> bool {
+    *ALLOC_OFF_FRAME.get_or_init(|| {
+        let env_override =
+            *ALLOC_OFF_FRAME_OVERRIDE.get_or_init(read_alloc_off_frame_override);
+        let (on, reason) = decide_alloc_off_frame(env_override, dedicated_vram_mb);
+        tracing::info!(
+            on,
+            reason = reason.as_str(),
+            card_vram_mb = dedicated_vram_mb.unwrap_or(0),
+            min_vram_mb = ALLOC_OFF_FRAME_MIN_VRAM_MB,
+            "perf: off-frame background allocation (XIAOHU_ALLOC_OFF_FRAME)"
+        );
+        on
+    })
+}
+
 /// Move pool heap growth, loaded texture placement, and uploaded buffer-object
 /// creation onto background allocation workers ahead of the frame path
-/// (`XIAOHU_ALLOC_OFF_FRAME`, default off).
+/// (`XIAOHU_ALLOC_OFF_FRAME`, default `auto`: ON for >= 10 GB dedicated VRAM,
+/// OFF below).
+#[inline]
 pub fn alloc_off_frame() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
-        &ON,
-        "XIAOHU_ALLOC_OFF_FRAME",
-        "move heap growth, loaded textures, and buffer-object copies off the frame path",
-    )
+    if let Some(&on) = ALLOC_OFF_FRAME.get() {
+        return on;
+    }
+    ALLOC_OFF_FRAME_OVERRIDE
+        .get()
+        .copied()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// Pool committed buffer allocations (`Host::shared_buffer`, `Host::card_mapped_buffer_as`,
@@ -4466,7 +4899,7 @@ pub(crate) fn log_warm_switches() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         loaded_tex_ahead();
-        alloc_off_frame();
+        init_alloc_off_frame();
         buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
@@ -4995,35 +5428,61 @@ fn hitch_subphase_gating_and_parsing() {
     assert_eq!(resolve_hitch_subphase(true, Some("  "), Some("true")), (true, None));
 }
 
-// XIAOHU_SHARED_BUF_POOL (default off)
+// XIAOHU_SHARED_BUF_POOL (default on)
 // ============================================================================
+
+/// Reason the effective `XIAOHU_SHARED_BUF_POOL` setting was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedBufPoolReason {
+    /// Enabled by default on all cards (holds 32 MiB system RAM, 0 MiB VRAM).
+    DefaultOn,
+    /// Explicitly forced on via `XIAOHU_SHARED_BUF_POOL` / `VICTORY_SHARED_BUF_POOL`.
+    ForcedOn,
+    /// Explicitly forced off via `XIAOHU_SHARED_BUF_POOL` / `VICTORY_SHARED_BUF_POOL`.
+    ForcedOff,
+}
+
+impl SharedBufPoolReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultOn => "default on",
+            Self::ForcedOn => "forced on",
+            Self::ForcedOff => "forced off",
+        }
+    }
+}
 
 static SHARED_BUF_POOL_INIT: OnceLock<bool> = OnceLock::new();
 static SHARED_BUF_POOL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+    std::sync::atomic::AtomicBool::new(true);
 
-fn resolve_shared_buf_pool<'a>(
-    primary: Option<&'a str>,
-    alias: Option<&'a str>,
-) -> (bool, Option<&'a str>) {
-    parse_default_off_bool(primary, alias)
+fn resolve_shared_buf_pool(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> (bool, SharedBufPoolReason) {
+    match xiaohu_core::switch::asked_either_in(
+        "XIAOHU_SHARED_BUF_POOL",
+        primary,
+        "VICTORY_SHARED_BUF_POOL",
+        alias,
+    ) {
+        Some(true) => (true, SharedBufPoolReason::ForcedOn),
+        Some(false) => (false, SharedBufPoolReason::ForcedOff),
+        None => (true, SharedBufPoolReason::DefaultOn),
+    }
 }
 
 /// Initializes `XIAOHU_SHARED_BUF_POOL` (alias `VICTORY_SHARED_BUF_POOL`,
-/// default off) on the startup thread and logs the pool size once.
+/// default on on all cards — 32 MiB system RAM, 0 MiB VRAM) on the startup
+/// thread and logs the effective value, reason, and pool size once.
 pub fn init_shared_buf_pool() {
     let on = *SHARED_BUF_POOL_INIT.get_or_init(|| {
-        let primary = std::env::var("XIAOHU_SHARED_BUF_POOL").ok();
-        let alias = std::env::var("VICTORY_SHARED_BUF_POOL").ok();
-        let (on, bad) = resolve_shared_buf_pool(primary.as_deref(), alias.as_deref());
-        if let Some(raw) = bad {
-            tracing::warn!(
-                value = raw,
-                "XIAOHU_SHARED_BUF_POOL: unrecognized value (defaulting to off)"
-            );
-        }
+        let primary = std::env::var_os("XIAOHU_SHARED_BUF_POOL");
+        let alias = std::env::var_os("VICTORY_SHARED_BUF_POOL");
+        let (on, reason) = resolve_shared_buf_pool(primary.as_deref(), alias.as_deref());
         tracing::info!(
             on,
+            reason = reason.as_str(),
             pool_mb = crate::heaps::SHARED_BUF_POOL_BLOCK >> 20,
             max_request_mb = crate::heaps::MOST_BYTES >> 20,
             vram_mb = 0u64,
@@ -5041,22 +5500,325 @@ pub fn shared_buf_pool() -> bool {
 
 #[cfg(test)]
 #[test]
-fn shared_buf_pool_defaults_off_and_parses_primary_and_alias() {
-    assert!(!shared_buf_pool());
-    assert_eq!(resolve_shared_buf_pool(None, None), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some(""), Some("")), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some("0"), Some("1")), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some("off"), None), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some("false"), None), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some("no"), None), (false, None));
-    assert_eq!(resolve_shared_buf_pool(Some("bogus"), Some("1")), (false, Some("bogus")));
-    assert_eq!(resolve_shared_buf_pool(Some("1"), None), (true, None));
-    assert_eq!(resolve_shared_buf_pool(Some(" ON "), None), (true, None));
-    assert_eq!(resolve_shared_buf_pool(Some("true"), None), (true, None));
-    assert_eq!(resolve_shared_buf_pool(Some("yes"), None), (true, None));
-    assert_eq!(resolve_shared_buf_pool(None, Some("1")), (true, None));
-    assert_eq!(resolve_shared_buf_pool(Some("  "), Some("true")), (true, None));
-    assert_eq!(resolve_shared_buf_pool(None, Some("invalid")), (false, Some("invalid")));
+fn shared_buf_pool_defaults_on_and_parses_primary_and_alias() {
+    use std::ffi::OsStr;
+    use SharedBufPoolReason as R;
+
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        resolve_shared_buf_pool(p.map(OsStr::new), a.map(OsStr::new))
+    };
+
+    assert!(shared_buf_pool());
+    assert_eq!(parse(None, None), (true, R::DefaultOn));
+    assert_eq!(parse(Some(""), Some("")), (true, R::DefaultOn));
+    assert_eq!(parse(Some("   "), Some("   ")), (true, R::DefaultOn));
+
+    // Explicit off restores legacy committed-resource behaviour.
+    for off in ["0", "off", "OFF", "false", " no ", " 0 "] {
+        assert_eq!(parse(Some(off), None), (false, R::ForcedOff), "primary {off:?}");
+        assert_eq!(parse(None, Some(off)), (false, R::ForcedOff), "alias {off:?}");
+    }
+    // Explicit on forces on.
+    for on in ["1", "on", " ON ", "true", "yes"] {
+        assert_eq!(parse(Some(on), None), (true, R::ForcedOn), "primary {on:?}");
+        assert_eq!(parse(None, Some(on)), (true, R::ForcedOn), "alias {on:?}");
+    }
+    // XIAOHU_ wins over VICTORY_ (including explicit off and unknown words).
+    assert_eq!(parse(Some("0"), Some("1")), (false, R::ForcedOff));
+    assert_eq!(parse(Some("1"), Some("0")), (true, R::ForcedOn));
+    assert_eq!(parse(Some("bogus"), Some("0")), (true, R::DefaultOn));
+    // Blank primary falls through to alias.
+    assert_eq!(parse(Some("  "), Some("0")), (false, R::ForcedOff));
+    assert_eq!(parse(Some("  "), Some("true")), (true, R::ForcedOn));
+    // Unknown alias keeps default on (with shared warning).
+    assert_eq!(parse(None, Some("invalid")), (true, R::DefaultOn));
+}
+
+#[cfg(test)]
+#[test]
+fn alloc_off_frame_decision_table() {
+    use AllocOffFrameReason as R;
+
+    // Auto (env unset): OFF for unknown/zero/<=8 GB (< 9,216 MiB), ON for >=10 GB (>= 9,216 MiB).
+    assert_eq!(decide_alloc_off_frame(None, None), (false, R::AutoVramUnknown));
+    assert_eq!(decide_alloc_off_frame(None, Some(0)), (false, R::AutoVramUnknown));
+    for mb in [512, 4_096, 5_980, 6_144, 7_899, 7_968, 8_016, 8_151, 8_192, ALLOC_OFF_FRAME_MIN_VRAM_MB - 1] {
+        assert_eq!(
+            decide_alloc_off_frame(None, Some(mb)),
+            (false, R::AutoVramUnder10Gb),
+            "expected alloc_off_frame auto OFF for {mb} MiB card"
+        );
+    }
+    for mb in [ALLOC_OFF_FRAME_MIN_VRAM_MB, 10_067, 10_240, 11_016, 11_264, 12_010, 12_288, 16_384, 24_576] {
+        assert_eq!(
+            decide_alloc_off_frame(None, Some(mb)),
+            (true, R::AutoVramAtLeast10Gb),
+            "expected alloc_off_frame auto ON for {mb} MiB card"
+        );
+    }
+
+    // Explicit =0 forces off everywhere (including 10 GB / 12 GB / 24 GB cards).
+    for vram in [None, Some(0), Some(6_144), Some(8_192), Some(10_240), Some(12_010), Some(12_288), Some(24_576)] {
+        assert_eq!(
+            decide_alloc_off_frame(Some(false), vram),
+            (false, R::ForcedOff),
+            "expected =0 to force off for {vram:?}"
+        );
+    }
+
+    // Explicit =1 forces on everywhere (including <= 6 GB, 8 GB, and unknown VRAM).
+    for vram in [None, Some(0), Some(4_096), Some(6_144), Some(7_899), Some(8_192), Some(10_240), Some(12_288)] {
+        assert_eq!(
+            decide_alloc_off_frame(Some(true), vram),
+            (true, R::ForcedOn),
+            "expected =1 to force on for {vram:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alloc_off_frame_env_parser() {
+    use std::ffi::OsStr;
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_alloc_off_frame_override(p.map(OsStr::new), a.map(OsStr::new))
+    };
+
+    assert_eq!(parse(None, None), None);
+    assert_eq!(parse(Some(""), Some("")), None);
+    assert_eq!(parse(Some("   "), Some("auto")), None);
+
+    for on in ["1", "on", "ON", "true", " yes ", " 1 "] {
+        assert_eq!(parse(Some(on), None), Some(true), "primary {on:?}");
+        assert_eq!(parse(None, Some(on)), Some(true), "alias {on:?}");
+    }
+    for off in ["0", "off", "OFF", "false", " no ", " 0 "] {
+        assert_eq!(parse(Some(off), None), Some(false), "primary {off:?}");
+        assert_eq!(parse(None, Some(off)), Some(false), "alias {off:?}");
+    }
+    for auto in ["auto", " AUTO ", "unknown_word"] {
+        assert_eq!(parse(Some(auto), None), None, "primary {auto:?}");
+    }
+
+    // Non-empty primary wins over alias (including explicit off, auto, or unknown).
+    assert_eq!(parse(Some("0"), Some("1")), Some(false));
+    assert_eq!(parse(Some("1"), Some("0")), Some(true));
+    assert_eq!(parse(Some("auto"), Some("1")), None);
+    assert_eq!(parse(Some("invalid"), Some("1")), None);
+    // Blank primary falls through to alias.
+    assert_eq!(parse(Some("   "), Some("0")), Some(false));
+    assert_eq!(parse(Some(""), Some("1")), Some(true));
+}
+
+#[cfg(test)]
+#[test]
+fn alloc_off_frame_startup_thread_logs_once_and_respects_vram() {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    const CHILD: &str = "XIAOHU_TEST_ALLOC_OFF_FRAME_CHILD";
+    const VRAM: &str = "XIAOHU_TEST_ALLOC_OFF_FRAME_VRAM";
+    const EXPECT: &str = "XIAOHU_TEST_ALLOC_OFF_FRAME_EXPECT";
+    const REASON: &str = "XIAOHU_TEST_ALLOC_OFF_FRAME_REASON";
+
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let test = current.name().unwrap();
+        let cases: &[(Option<&str>, Option<&str>, Option<u64>, bool, &str)] = &[
+            (None, None, Some(12_288), true, "auto on (>= 10 GB dedicated VRAM)"),
+            (None, None, Some(12_010), true, "auto on (>= 10 GB dedicated VRAM)"),
+            (None, None, Some(10_067), true, "auto on (>= 10 GB dedicated VRAM)"),
+            (None, None, Some(8_192), false, "auto off (< 10 GB dedicated VRAM)"),
+            (None, None, Some(6_144), false, "auto off (< 10 GB dedicated VRAM)"),
+            (None, None, None, false, "auto off (dedicated VRAM unknown)"),
+            (Some("0"), None, Some(12_288), false, "forced off"),
+            (Some("1"), None, Some(8_192), true, "forced on"),
+            (Some("1"), None, Some(6_144), true, "forced on"),
+            (None, Some("0"), Some(12_010), false, "forced off"),
+            (Some("0"), Some("1"), Some(12_010), false, "forced off"),
+            (Some("auto"), Some("0"), Some(12_010), true, "auto on (>= 10 GB dedicated VRAM)"),
+            (Some("bogus"), Some("0"), Some(12_010), true, "auto on (>= 10 GB dedicated VRAM)"),
+        ];
+        for &(primary, alias, vram, expect, reason) in cases {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env(REASON, reason)
+                .env_remove("XIAOHU_ALLOC_OFF_FRAME")
+                .env_remove("VICTORY_ALLOC_OFF_FRAME")
+                .env_remove(VRAM);
+            if let Some(v) = primary {
+                child.env("XIAOHU_ALLOC_OFF_FRAME", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_ALLOC_OFF_FRAME", v);
+            }
+            if let Some(mb) = vram {
+                child.env(VRAM, mb.to_string());
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "child failed for primary={primary:?} alias={alias:?} vram={vram:?} expect={expect}"
+            );
+        }
+        return;
+    }
+
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    let expected_reason = std::env::var(REASON).unwrap();
+    let vram = std::env::var(VRAM).ok().and_then(|v| v.parse::<u64>().ok());
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_bytes = bytes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || Capture(cap_bytes.clone()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    // Before init/resolve: worker sees false and emits nothing.
+    assert!(!std::thread::spawn(alloc_off_frame).join().unwrap());
+    assert!(bytes.lock().unwrap().is_empty());
+
+    init_alloc_off_frame();
+    assert_eq!(resolve_alloc_off_frame(vram), expect);
+    assert_eq!(std::thread::spawn(alloc_off_frame).join().unwrap(), expect);
+
+    // Second resolve with different VRAM is a no-op and does not log again.
+    let other_vram = if vram.unwrap_or(0) >= ALLOC_OFF_FRAME_MIN_VRAM_MB {
+        Some(4_096)
+    } else {
+        Some(16_384)
+    };
+    assert_eq!(resolve_alloc_off_frame(other_vram), expect);
+
+    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let info_lines: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains("perf: off-frame background allocation (XIAOHU_ALLOC_OFF_FRAME)"))
+        .collect();
+    assert_eq!(info_lines.len(), 1, "expected exactly 1 INFO line, got: {logged}");
+    assert!(
+        info_lines[0].contains(&format!("on={expect}")),
+        "missing on={expect} in: {}",
+        info_lines[0]
+    );
+    assert!(
+        info_lines[0].contains(&expected_reason),
+        "missing reason {expected_reason:?} in: {}",
+        info_lines[0]
+    );
+    assert!(
+        info_lines[0].contains(&format!("card_vram_mb={}", vram.unwrap_or(0))),
+        "missing card_vram_mb in: {}",
+        info_lines[0]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn shared_buf_pool_startup_thread_logs_once_and_honors_override() {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    const CHILD: &str = "XIAOHU_TEST_SHARED_BUF_POOL_CHILD";
+    const EXPECT: &str = "XIAOHU_TEST_SHARED_BUF_POOL_EXPECT";
+    const REASON: &str = "XIAOHU_TEST_SHARED_BUF_POOL_REASON";
+    const EXPECT_WARN: &str = "XIAOHU_TEST_SHARED_BUF_POOL_WARN";
+
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let test = current.name().unwrap();
+        let cases: &[(Option<&str>, Option<&str>, bool, &str, bool)] = &[
+            (None, None, true, "default on", false),
+            (Some("0"), None, false, "forced off", false),
+            (Some("off"), None, false, "forced off", false),
+            (Some("1"), None, true, "forced on", false),
+            (None, Some("0"), false, "forced off", false),
+            (Some("0"), Some("1"), false, "forced off", false),
+            (Some("bogus"), Some("0"), true, "default on", true),
+        ];
+        for &(primary, alias, expect, reason, expect_warn) in cases {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env(REASON, reason)
+                .env(EXPECT_WARN, if expect_warn { "1" } else { "0" })
+                .env_remove("XIAOHU_SHARED_BUF_POOL")
+                .env_remove("VICTORY_SHARED_BUF_POOL");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SHARED_BUF_POOL", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SHARED_BUF_POOL", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "child failed for primary={primary:?} alias={alias:?} expect={expect}"
+            );
+        }
+        return;
+    }
+
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    let expected_reason = std::env::var(REASON).unwrap();
+    let expect_warn = std::env::var(EXPECT_WARN).as_deref() == Ok("1");
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_bytes = bytes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || Capture(cap_bytes.clone()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    init_shared_buf_pool();
+    init_shared_buf_pool();
+    assert_eq!(std::thread::spawn(shared_buf_pool).join().unwrap(), expect);
+
+    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let info_lines: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains("perf: shared buffer pool for Host::shared_buffer (XIAOHU_SHARED_BUF_POOL)"))
+        .collect();
+    assert_eq!(info_lines.len(), 1, "expected exactly 1 INFO line, got: {logged}");
+    assert!(info_lines[0].contains(&format!("on={expect}")), "missing on={expect}: {}", info_lines[0]);
+    assert!(info_lines[0].contains(&expected_reason), "missing reason {expected_reason:?}: {}", info_lines[0]);
+    assert_eq!(
+        logged.contains("is not a switch word, its default is kept"),
+        expect_warn,
+        "shared warning mismatch in: {logged}"
+    );
 }
 
 // ============================================================================

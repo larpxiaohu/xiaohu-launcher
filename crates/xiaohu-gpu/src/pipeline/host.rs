@@ -1208,7 +1208,7 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(_) if gs => {
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
             retrying();
             (make(false), false)
         }
@@ -2157,6 +2157,7 @@ impl HostPipeline {
                 (existing.0.clone(), Some(existing))
             } else {
                 let made = super::blobs::pipeline_key(
+                    &host.device,
                     blob_key,
                     "compute",
                     // SAFETY: the description points at live data; the cached
@@ -2435,6 +2436,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(host, &root, desc, g.depth1(), blob_key, slot_slice);
             }
             super::blobs::pipeline_key(
+                &host.device,
                 blob_key,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -2615,6 +2617,7 @@ fn stream_pipeline<S>(
         .device2()
         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
     super::blobs::pipeline_key(
+        &host.device,
         blob_key,
         kind,
         |cached| {

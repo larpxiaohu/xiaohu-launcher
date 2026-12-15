@@ -897,19 +897,14 @@ impl Stream {
                 let write = |at: usize, v: f32| unsafe {
                     output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
                 };
-                let mut drain = converter.output.drain(..total_samples);
+                // Visit the contiguous spans before removing the whole prefix at once.
+                let values = converter.output.range(..total_samples).enumerate();
                 if deinterleaved {
-                    for i in 0..give {
-                        if let (Some(l), Some(r)) = (drain.next(), drain.next()) {
-                            write(i, l);
-                            write(chunk + i, r);
-                        }
-                    }
+                    values.for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
                 } else {
-                    for (idx, sample) in drain.enumerate() {
-                        write(idx, sample);
-                    }
+                    values.for_each(|(i, &v)| write(i, v));
                 }
+                converter.output.drain(..total_samples);
             }
         }
         let left = converter.output.len() / channels;
@@ -1517,9 +1512,11 @@ mod tests {
             let (given, state, data) = (second.frames, second.state, second.state_data);
             assert_eq!((given, state & OUTPUT_READY), (256, OUTPUT_READY));
             assert_eq!(data & 0xffff, 143);
-            // SAFETY: the output just written.
-            let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
-            let frame = |i: usize| if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
+            let frame = |i: usize| {
+                // SAFETY: the full output initialized all 512 samples. Borrow only between commands.
+                let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
+                if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) }
+            };
             for i in [0, 1, 199, 200, 255] {
                 assert_eq!(frame(i), ((i % 200) as f32, -((i % 200) as f32)), "frame {i}");
             }
@@ -1527,8 +1524,47 @@ mod tests {
             command.id.options = FLUSH;
             command.input_length = 0;
             let flushed = run(handle, (&raw const command).cast());
-            let given = flushed.frames;
-            assert_eq!(given, 143);
+            let (given, bytes) = (flushed.frames, flushed.output_length);
+            assert_eq!((given, bytes), (143, 4 * if deinterleaved { 256 + 143 } else { 2 * 143 }));
+            assert_eq!(frame(0), (56.0, -56.0));
+            assert_eq!(frame(142), (198.0, -198.0));
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// Stereo PCM at unity pitch, including command enqueue and result dequeue.
+    /// `cargo test --release -p xiaohu-hle --lib pcm_output_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn pcm_output_throughput() {
+        const FRAMES: u32 = 960;
+        const RUNS: u32 = 8192;
+        for options in [0, DEINTERLEAVED_OUTPUT] {
+            let (handle, base) = connect(CONVERT_PCM, FRAMES, options);
+            let start = activate(0, 2, 1.0);
+            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+            // The connection provides zeroed input and a separate output block.
+            let command = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: FRAMES,
+                input_length: FRAMES * 2 * 4,
+                input: base,
+                output_length: FRAMES * 2 * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            let process = || run(handle, (&raw const command).cast()).frames;
+            for _ in 0..64 {
+                process();
+            }
+            let before = std::time::Instant::now();
+            let frames: u32 = (0..RUNS).map(|_| process()).sum();
+            let elapsed = before.elapsed();
+            assert_eq!(frames, RUNS * FRAMES);
+            let layout = if options == 0 { "interleaved" } else { "planar" };
+            println!("{layout} {FRAMES} frames: {:?} per command", elapsed / RUNS);
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }

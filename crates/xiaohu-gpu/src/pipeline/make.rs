@@ -1425,6 +1425,15 @@ impl Pending {
                 }
             }
         };
+        self.make_with(host, started, reload_started);
+    }
+
+    fn make_with(
+        self: &Arc<Self>,
+        host: impl Fn() -> Option<HostPipeline> + Copy,
+        started: Option<Instant>,
+        reload_started: Option<Instant>,
+    ) {
         // A non-early, non-drawn graphics pipeline nothing has asked for is
         // made only for its blob (released below), so not at all when its blob
         // is there already (`super::blobs::unless_on_disk`). Early gameplay
@@ -1734,7 +1743,14 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                format!(
+                    "{} {} {}",
+                    s.stage,
+                    s.hash,
+                    super::entry_name(&s.container).unwrap_or("?"),
+                )
+            })
             .collect();
         named.join(", ")
     }
@@ -1821,6 +1837,7 @@ fn can_compile_drop_with_safe(p: &Pending, enabled: bool, safe: bool) -> bool {
         && !p.computes()
         && !p.lasting()
         && !p.screen
+        && !(p.base.is_none() && super::requires_cull_wait(&p.shaders))
         && !(safe && p.warmed.load(Ordering::Acquire))
 }
 
@@ -2077,18 +2094,6 @@ fn right_subtrees(names: usize, text: &[u8]) -> Vec<ChainingValue> {
 #[allow(dead_code)]
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
     key_of_described(shaders, graphics.map_or("", GraphicsState::describe_str))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it.
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -2712,6 +2717,21 @@ pub(crate) fn peek(p: &Pending) -> Option<HostPipelineRef<'_>> {
     p.get_live()
 }
 
+// Select the unbudgeted first-use wait only for a base culling pipeline.
+fn run_first_use_wait<R>(
+    pending: &Pending,
+    wait_for: impl FnOnce() -> R,
+    budgeted_wait: impl FnOnce() -> R,
+) -> R {
+    // Derive the base/quad relationship here so tests exercise the same decision
+    // that `ready` makes, rather than passing a precomputed boolean.
+    if pending.base.is_none() && super::requires_cull_wait(&pending.shaders) {
+        wait_for()
+    } else {
+        budgeted_wait()
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
@@ -2772,83 +2792,98 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
         return None;
     }
     let frame = crate::frame::current();
+    let mut skipped_quad = false;
     if !p.is_resolved() {
         start(p, REQUESTED);
-        let dropped_frame = p.dropped_frame.load(Ordering::Acquire);
-        // A budgeted wait missed in an earlier frame: this (later) frame
-        // waits in full ([`budgeted_wait`] gives `DefaultPath` for it).
-        let must_wait = dropped_frame != NO_DROPPED_FRAME;
-        let bw = budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            dropped_frame,
-            frame,
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        );
-        if matches!(bw, BudgetedWait::SkipQuadVariant) {
-            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-            // back to the already-compiled `base` pipeline while workers compile
-            // this variant in the background. Never hold the title's frame (even
-            // for compile-drop's probe) and spend 0 ms of the frame's wait budget.
-            let live = p.get_live()?;
-            p.record_use(frame);
-            return Some(live);
-        }
-        let safe = compile_drop_safe();
-        let skip_now = if safe {
-            safe_skip_compiling(p, frame)
-        } else {
-            p.dropped_while_compiled()
-        };
-        if !skip_now {
-            if p.can_compile_drop() && !super::blobs::warm_map_hit(&p.key) {
-                if safe {
-                    wait_compile_drop_safe(p, frame);
-                } else {
-                    wait_compile_drop(p, frame);
-                }
-            } else {
-                match bw {
-                    BudgetedWait::SkipQuadVariant => unreachable!(),
-                    BudgetedWait::SkipInFlight => {
-                        // Already queued and dropped earlier in this frame:
-                        // return at once (0 us) without spending more frame
-                        // budget or escalating into a same-frame `wait_for` /
-                        // inline `claim()`.
+        // When worker spawning failed (`!workers()`), `start` already built `p`
+        // synchronously; re-check before applying any budget/wait path.
+        if !p.is_resolved() {
+            skipped_quad = run_first_use_wait(
+                p,
+                || {
+                    // The title's indirect draws consume this chain's counters; stale
+                    // results from a prior frame make visibility flicker.
+                    wait_for(p, frame);
+                    false
+                },
+                || {
+                    let dropped_frame = p.dropped_frame.load(Ordering::Acquire);
+                    // A budgeted wait missed in an earlier frame: this (later) frame
+                    // waits in full ([`budgeted_wait`] gives `DefaultPath` for it).
+                    let must_wait = dropped_frame != NO_DROPPED_FRAME;
+                    let bw = budgeted_wait(
+                        p.lasting(),
+                        p.base.is_some(),
+                        dropped_frame,
+                        frame,
+                        pipeline_wait_budget(),
+                        quad_variant_waits(),
+                    );
+                    if matches!(bw, BudgetedWait::SkipQuadVariant) {
+                        // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                        // back to the already-compiled `base` pipeline while workers compile
+                        // this variant in the background. Never hold the title's frame (even
+                        // for compile-drop's probe) and spend 0 ms of the frame's wait budget.
+                        return true;
                     }
-                    BudgetedWait::Wait(budget) => {
-                        wait_budgeted(p, frame, budget);
-                        if !p.is_resolved() && !p.dropped_while_compiled() {
-                            // This pipeline has now lost a draw to the budget;
-                            // repeats in this frame skip, a later frame waits
-                            // in full (below), so an unknown one-time draw can
-                            // only be lost in one frame, never forever.
-                            record_budget_miss(&p.dropped_frame, frame);
-                        }
-                    }
-                    BudgetedWait::DefaultPath => {
-                        if must_wait || waits_for_all() {
-                            wait_for(p, frame);
+                    let safe = compile_drop_safe();
+                    let skip_now = if safe {
+                        safe_skip_compiling(p, frame)
+                    } else {
+                        p.dropped_while_compiled()
+                    };
+                    if !skip_now {
+                        if p.can_compile_drop() && !super::blobs::warm_map_hit(&p.key) {
+                            if safe {
+                                wait_compile_drop_safe(p, frame);
+                            } else {
+                                wait_compile_drop(p, frame);
+                            }
                         } else {
-                            wait(p, frame);
-                            if !p.is_resolved()
-                                && p.lasting()
-                                && (p.asked.load(Ordering::Relaxed) == frame
-                                    || p.evicted_once.load(Ordering::Relaxed))
-                            {
-                                wait_lasting(p, frame);
+                            match bw {
+                                BudgetedWait::SkipQuadVariant => unreachable!(),
+                                BudgetedWait::SkipInFlight => {
+                                    // Already queued and dropped earlier in this frame:
+                                    // return at once (0 us) without spending more frame
+                                    // budget or escalating into a same-frame `wait_for` /
+                                    // inline `claim()`.
+                                }
+                                BudgetedWait::Wait(budget) => {
+                                    wait_budgeted(p, frame, budget);
+                                    if !p.is_resolved() && !p.dropped_while_compiled() {
+                                        // This pipeline has now lost a draw to the budget;
+                                        // repeats in this frame skip, a later frame waits
+                                        // in full (below), so an unknown one-time draw can
+                                        // only be lost in one frame, never forever.
+                                        record_budget_miss(&p.dropped_frame, frame);
+                                    }
+                                }
+                                BudgetedWait::DefaultPath => {
+                                    if must_wait || waits_for_all() {
+                                        wait_for(p, frame);
+                                    } else {
+                                        wait(p, frame);
+                                        if !p.is_resolved()
+                                            && p.lasting()
+                                            && (p.asked.load(Ordering::Relaxed) == frame
+                                                || p.evicted_once.load(Ordering::Relaxed))
+                                        {
+                                            wait_lasting(p, frame);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
+                    false
+                },
+            );
         }
     }
     let out = p.get_live();
     if out.is_some() {
         p.record_use(frame);
-    } else if log_drops() {
+    } else if !skipped_quad && log_drops() {
         if p.drop_seen.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(
                 frame,
@@ -4051,17 +4086,68 @@ static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 /// 16-32 GB PC holds extra.
 const WORLD_LOAD_FLOOR: usize = 256;
 
+/// Retention tier for [`WORLD_LOAD_TIERS`]: requires Windows commit headroom
+/// and, above 1024 creations, installed and available physical RAM.
+struct WorldLoadTier {
+    min_commit_headroom: u64,
+    min_total_phys: u64,
+    min_avail_phys: u64,
+    cap: usize,
+}
+
 /// The larger caps, the highest first: from this much Windows commit
-/// headroom (bytes), at most this many creations.
-const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+/// headroom and physical RAM (bytes), at most this many creations. Tiers
+/// above 1024 also require physical RAM so a large page file on a 16-32 GiB
+/// machine cannot unlock workstation retention caps.
+const WORLD_LOAD_TIERS: [WorldLoadTier; 4] = [
+    WorldLoadTier {
+        min_commit_headroom: 48 << 30,
+        min_total_phys: 46 << 30,
+        min_avail_phys: 16 << 30,
+        cap: 4096,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 32 << 30,
+        min_total_phys: 30 << 30,
+        min_avail_phys: 12 << 30,
+        cap: 2048,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 16 << 30,
+        min_total_phys: 0,
+        min_avail_phys: 0,
+        cap: 1024,
+    },
+    WorldLoadTier {
+        min_commit_headroom: 8 << 30,
+        min_total_phys: 0,
+        min_avail_phys: 0,
+        cap: 512,
+    },
+];
 
 /// The most creations the world's load marks to keep, for the Windows commit
-/// headroom when the menu's hold ended: the cap of the first of
-/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
-fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
-    headroom_bytes
-        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
-        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+/// headroom and physical RAM when the menu's hold ended: the cap of the
+/// first of [`WORLD_LOAD_TIERS`] it reaches, else [`WORLD_LOAD_FLOOR`]. When
+/// commit headroom is unread, returns the floor; when physical RAM is
+/// unread, tiers above 1024 stay locked while `<= 1024` tiers still apply.
+fn world_load_cap(
+    headroom_bytes: Option<u64>,
+    phys: Option<crate::host::PhysicalMemory>,
+) -> usize {
+    let Some(headroom) = headroom_bytes else {
+        return WORLD_LOAD_FLOOR;
+    };
+    let (total_phys, avail_phys) =
+        phys.map_or((0, 0), |m| (m.total_bytes, m.available_bytes));
+    WORLD_LOAD_TIERS
+        .iter()
+        .find(|tier| {
+            headroom >= tier.min_commit_headroom
+                && total_phys >= tier.min_total_phys
+                && avail_phys >= tier.min_avail_phys
+        })
+        .map_or(WORLD_LOAD_FLOOR, |tier| tier.cap)
 }
 
 /// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
@@ -4595,12 +4681,15 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
 /// The menu's hold ended: sets the world load's cap for the commit headroom
-/// now ([`world_load_cap`]) and opens the world-load window
+/// and physical RAM now ([`world_load_cap`]) and opens the world-load window
 /// ([`in_world_load`]). Neither unless `XIAOHU_KEEP_LOAD_PIPELINES` (or
 /// `XIAOHU_KEEP_WORLD_LOAD` / `XIAOHU_PIPELINE_AHEAD`) is on.
 fn note_hold_ended() {
     if keep_world_load() || crate::perf_flags::pipeline_ahead() {
-        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        let cap = world_load_cap(
+            SystemCommit::sample().map(|c| c.headroom()),
+            crate::host::physical_memory(),
+        );
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -7893,17 +7982,150 @@ pub(crate) fn amd_leave_out_summary() -> String {
     }
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in XIAOHU_LEAVE_OUT");
+/// Compute temporal resolve for the see-through / glass reflection layer
+/// (`CS_TemporalResolve1_Alpha`). Opt-in skip while hardware ray tracing is off
+/// (`XIAOHU_GLASS_RESOLVE_SKIP=1`); kept whenever hardware ray tracing is on.
+const GLASS_RESOLVE_HASH: &str = "34992f2b65a789a5";
+
+/// Parses `XIAOHU_GLASS_RESOLVE_SKIP` (alias `VICTORY_GLASS_RESOLVE_SKIP`;
+/// `XIAOHU_` takes precedence), default off. Returns `(requested, invalid)`.
+fn parse_glass_resolve_skip(primary: Option<&str>, alias: Option<&str>) -> (bool, Option<String>) {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(val) = raw else {
+        return (false, None);
+    };
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "1" | "on" | "true" | "yes" => (true, None),
+        "0" | "off" | "false" | "no" => (false, None),
+        _ => (false, Some(val.to_owned())),
     }
-    if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (XIAOHU_AMD_GLASS_PREPASS=1 keeps it)");
+}
+
+/// Evaluates whether the glass temporal resolve should be left out for this run.
+/// Strictly inactive when `hw_rt` is true so ray-traced window reflections stay intact.
+fn glass_resolve_skip_active(
+    hw_rt: bool,
+    primary: Option<&str>,
+    alias: Option<&str>,
+) -> (bool, bool, Option<String>) {
+    let (requested, invalid) = parse_glass_resolve_skip(primary, alias);
+    (requested && !hw_rt, requested, invalid)
+}
+
+fn glass_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_GLASS_RESOLVE_SKIP").ok();
+        let alias = std::env::var("VICTORY_GLASS_RESOLVE_SKIP").ok();
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let (active, requested, invalid) =
+            glass_resolve_skip_active(hw_rt, primary.as_deref(), alias.as_deref());
+        if let Some(bad) = invalid {
+            tracing::warn!(
+                value = %bad,
+                "XIAOHU_GLASS_RESOLVE_SKIP: unrecognized value (expected 0/off or 1/on), keeping default off"
+            );
+        } else if requested && hw_rt {
+            tracing::info!(
+                "pipelines: XIAOHU_GLASS_RESOLVE_SKIP=1 ignored while hardware ray tracing is on (keeping {GLASS_RESOLVE_HASH} for RT window reflections)"
+            );
+        } else {
+            tracing::info!(
+                active,
+                hw_rt,
+                "pipelines: glass temporal resolve skip (XIAOHU_GLASS_RESOLVE_SKIP): {}",
+                if active {
+                    "on (leaving out 34992f2b65a789a5 while ray tracing is off)"
+                } else {
+                    "off"
+                }
+            );
+        }
+        active
+    });
+    skip && shaders
+        .iter()
+        .any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE_HASH))
+}
+
+fn left_out_from(
+    shaders: &[Arc<Shader>],
+    leave_out: &[String],
+    glass_prepass_skipped: bool,
+    amd_leave_out_skipped: bool,
+    glass_resolve_skipped: bool,
+) -> Option<&'static str> {
+    // Driver-crash safety workarounds, not diagnostic skips. Keep them
+    // authoritative even if a future shader-name classifier overlaps a hash.
+    if glass_prepass_skipped {
+        return Some(
+            "AMD amdxc64 breakable-glass prepass crash workaround (XIAOHU_AMD_GLASS_PREPASS=1 keeps it)",
+        );
     }
-    if !amd_leave_out().is_empty() && shaders.iter().any(|s| amd_leave_out().contains(&s.hash)) {
+    if amd_leave_out_skipped {
         return Some("AMD leave-out workaround (XIAOHU_AMD_LEAVE_OUT=0 keeps it)");
     }
+    // The culling guard overrides user-selected XIAOHU_LEAVE_OUT diagnostics so
+    // a producer cannot remain permanently absent from the dependency chain.
+    if super::requires_cull_wait(shaders) {
+        return None;
+    }
+    if glass_resolve_skipped {
+        return Some(
+            "see-through layer temporal resolve skipped while ray tracing is off (XIAOHU_GLASS_RESOLVE_SKIP=1)",
+        );
+    }
+    if !leave_out.is_empty()
+        && shaders.iter().any(|shader| leave_out.contains(&shader.hash))
+    {
+        return Some("named in XIAOHU_LEAVE_OUT");
+    }
     None
+}
+
+fn ignored_culling_leave_out_hash<'a>(
+    shaders: &'a [Arc<Shader>],
+    hashes: &[String],
+) -> Option<&'a str> {
+    if hashes.is_empty() || !super::requires_cull_wait(shaders) {
+        return None;
+    }
+    shaders
+        .iter()
+        .find(|shader| hashes.contains(&shader.hash))
+        .map(|shader| shader.hash.as_str())
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static WARNED_CULL_LEAVE_OUT: OnceLock<()> = OnceLock::new();
+    let hashes = leave_out();
+    let glass_prepass_skipped = amd_glass_left_out(shaders);
+    let amd_leave_out_skipped =
+        !amd_leave_out().is_empty() && shaders.iter().any(|s| amd_leave_out().contains(&s.hash));
+    let glass_resolve_skipped = glass_resolve_left_out(shaders);
+    if !glass_prepass_skipped
+        && !amd_leave_out_skipped
+        && !glass_resolve_skipped
+        && let Some(hash) = ignored_culling_leave_out_hash(shaders, hashes)
+    {
+        WARNED_CULL_LEAVE_OUT.get_or_init(|| {
+            tracing::warn!(
+                hash,
+                "pipelines: XIAOHU_LEAVE_OUT entry is ignored for a dependent culling pipeline while XIAOHU_CULL_FIRST is enabled; set XIAOHU_CULL_FIRST=0 to allow diagnostic skipping (said once)"
+            );
+        });
+    }
+    left_out_from(
+        shaders,
+        hashes,
+        glass_prepass_skipped,
+        amd_leave_out_skipped,
+        glass_resolve_skipped,
+    )
 }
 
 /// Vectored exception guard for AMD `amdxc64.dll` null-page crashes on
@@ -10097,7 +10319,7 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        for cap in [256, 512, 1024] {
+        for cap in [256, 512, 1024, 2048, 4096] {
             let last = u64::try_from(cap).unwrap() - 1;
             assert!(world_load_may_mark(0, cap, false), "cap {cap}");
             assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
@@ -10107,6 +10329,8 @@ mod tests {
         // A larger cap admits what a smaller one refuses.
         assert!(!world_load_may_mark(256, 256, false));
         assert!(world_load_may_mark(256, 512, false));
+        assert!(!world_load_may_mark(1024, 1024, false));
+        assert!(world_load_may_mark(1024, 4096, false));
     }
 
     #[test]
@@ -10146,13 +10370,65 @@ mod tests {
     #[test]
     fn world_load_cap_scales_with_commit_headroom() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(world_load_cap(None), 256, "unread: the floor");
-        assert_eq!(world_load_cap(Some(0)), 256);
-        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
-        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
-        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
-        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
-        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
+        let full_ram = Some(crate::host::PhysicalMemory {
+            total_bytes: 64 * GIB,
+            available_bytes: 32 * GIB,
+        });
+        assert_eq!(world_load_cap(None, full_ram), 256, "unread commit: the floor");
+        assert_eq!(world_load_cap(Some(0), full_ram), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1), full_ram), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB), full_ram), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1), full_ram), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB), full_ram), 1024);
+        assert_eq!(world_load_cap(Some(32 * GIB - 1), full_ram), 1024);
+        assert_eq!(world_load_cap(Some(32 * GIB), full_ram), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB - 1), full_ram), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB), full_ram), 4096);
+        assert_eq!(world_load_cap(Some(u64::MAX), full_ram), 4096);
+    }
+
+    #[test]
+    fn world_load_cap_guards_high_tiers_by_physical_ram() {
+        const GIB: u64 = 1 << 30;
+        let ram = |total, avail| {
+            Some(crate::host::PhysicalMemory {
+                total_bytes: total,
+                available_bytes: avail,
+            })
+        };
+        // Low physical RAM + large pagefile cannot unlock 2048 or 4096.
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(16 * GIB, 12 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(24 * GIB, 18 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(31 * GIB, 20 * GIB)), 2048);
+
+        // High-RAM host under available or total physical RAM pressure steps down.
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(61 * GIB, 16 * GIB - 1)), 2048);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(61 * GIB, 12 * GIB - 1)), 1024);
+        assert_eq!(world_load_cap(Some(64 * GIB), ram(46 * GIB - 1, 20 * GIB)), 2048);
+        assert_eq!(world_load_cap(Some(32 * GIB), ram(30 * GIB - 1, 16 * GIB)), 1024);
+
+        // Exact inclusive physical RAM boundaries for 2048 and 4096, plus 64 GiB usable.
+        assert_eq!(world_load_cap(Some(32 * GIB), ram(30 * GIB, 12 * GIB)), 2048);
+        assert_eq!(world_load_cap(Some(48 * GIB), ram(46 * GIB, 16 * GIB)), 4096);
+        assert_eq!(world_load_cap(Some(48 * GIB), ram(61 * GIB, 18 * GIB)), 4096);
+
+        // Unreadable physical RAM locks tiers > 1024 while keeping <= 1024 tiers.
+        assert_eq!(world_load_cap(Some(64 * GIB), None), 1024);
+        assert_eq!(world_load_cap(Some(16 * GIB), None), 1024);
+        assert_eq!(world_load_cap(Some(8 * GIB), None), 512);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1), None), 256);
+
+        // Unreadable commit headroom stays at floor even on a 64 GiB workstation.
+        assert_eq!(world_load_cap(None, ram(64 * GIB, 48 * GIB)), 256);
+    }
+
+    #[test]
+    fn physical_memory_bytes_reports_sane_host_totals() {
+        let mem = crate::host::physical_memory()
+            .expect("GlobalMemoryStatusEx should report physical RAM");
+        assert!(mem.total_bytes > 0);
+        assert!(mem.available_bytes <= mem.total_bytes);
+        assert!(crate::host::available_physical_ram().is_some());
     }
 
     #[test]
@@ -10403,6 +10679,43 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
+    }
+
+    #[test]
+    fn reset_after_cached_creation_wakes_a_waiter_without_retrying() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
+
+        let p = Arc::new(Pending::new_with_key(Vec::new(), None, "compute:reset".to_owned()));
+        // A draw/dispatch asked for this pipeline, so make_with builds it live rather than warming-only.
+        p.asked.store(0, Ordering::Relaxed);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let pipeline = &p;
+            let waiter = scope.spawn(move || {
+                let (lock, done) = &DONE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                ready.send(()).unwrap();
+                let (_held, timeout) = done
+                    .wait_timeout_while(held, Duration::from_secs(5), |_| !pipeline.is_resolved())
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(!timeout.timed_out());
+                assert!(pipeline.is_resolved() && pipeline.get_live().is_none());
+            });
+            waiting.recv().unwrap();
+            // The waiter has released the mutex inside wait_timeout_while.
+            drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
+            p.make_with(
+                || {
+                    let error = super::super::blobs::tests::reset_after_cached_creation().unwrap_err();
+                    assert_eq!(error.code(), DXGI_ERROR_DEVICE_RESET);
+                    // HostPipeline::new reports a failed creation to Pending as None.
+                    None
+                },
+                None,
+                None,
+            );
+            waiter.join().unwrap();
+        });
     }
 
     #[test]
@@ -11065,6 +11378,7 @@ mod tests {
             stage: "pixel",
             hash: crate::draw::BAKE_PIXEL_SHADERS[0].to_owned(),
             hash_u64: xiaohu_core::pipeline_in_flight::parse_hex16(crate::draw::BAKE_PIXEL_SHADERS[0]),
+            cull: false,
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -12831,5 +13145,180 @@ mod lru_tests {
         let (cands2, skipped2) = idx.collect_candidates(&fam, &p0, false, 1);
         assert!(cands2.is_empty());
         assert_eq!(skipped2, 2); // p1 (still unqueued in unit test) + p3
+    }
+
+    fn shader_with_cull(stage: &'static str, name: &str, cull: bool) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            hash_u64: u64::from_str_radix(name, 16).unwrap_or(0),
+            cull,
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            native_meta: OnceLock::new(),
+            quad_mask_ps: OnceLock::new(),
+            tess_domain_mesh: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+            lean: [OnceLock::new(), OnceLock::new()],
+            quad_mask_ps_fallback: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn culling_chain_bypasses_first_use_wait_budget_only_for_base_pipeline() {
+        let base = Arc::new(Pending::new(
+            vec![shader_with_cull("compute", "cull", true)],
+            None,
+        ));
+        let mut waited = false;
+        let mut budgeted = false;
+        run_first_use_wait(&base, || waited = true, || budgeted = true);
+        assert!(waited);
+        assert!(!budgeted);
+
+        // Exercise the real `Pending::quad_of` relationship: quad-mask variants
+        // inherit culling shaders but must keep the normal frame wait budget.
+        let quad = Pending::quad_of(&base);
+        waited = false;
+        budgeted = false;
+        run_first_use_wait(&quad, || waited = true, || budgeted = true);
+        assert!(!waited);
+        assert!(budgeted);
+
+        let ordinary = Pending::new(
+            vec![shader_with_cull("compute", "ordinary", false)],
+            None,
+        );
+        waited = false;
+        budgeted = false;
+        run_first_use_wait(&ordinary, || waited = true, || budgeted = true);
+        assert!(!waited);
+        assert!(budgeted);
+
+        // Base culling-chain pixel pipelines (e.g. PS_DownsampleMinDepth) must
+        // never be compile-dropped either, while their quad variants stay unaffected.
+        let cull_ps = Arc::new(Pending::new(
+            vec![
+                shader_with_cull("vertex", "vs", false),
+                shader_with_cull("pixel", "ps_cull", true),
+            ],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        assert!(!can_compile_drop_with_safe(&cull_ps, true, false));
+        assert!(!can_compile_drop_with_safe(&cull_ps, true, true));
+        let cull_ps_quad = Pending::quad_of(&cull_ps);
+        assert!(can_compile_drop_with_safe(&cull_ps_quad, true, false));
+    }
+
+    #[test]
+    fn culling_guard_identifies_only_leave_out_hashes_it_ignores() {
+        let culling = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let matching = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(
+            ignored_culling_leave_out_hash(&culling, &matching),
+            Some("0123456789abcdef")
+        );
+
+        let unrelated = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(ignored_culling_leave_out_hash(&unrelated, &matching), None);
+
+        let other_hash = vec!["fedcba9876543210".to_owned()];
+        assert_eq!(ignored_culling_leave_out_hash(&culling, &other_hash), None);
+    }
+
+    #[test]
+    fn culling_chain_overrides_leave_out_but_not_amd_crash_workaround() {
+        let cull = [shader_with_cull("compute", "0123456789abcdef", true)];
+        let hashes = vec!["0123456789abcdef".to_owned()];
+        assert_eq!(left_out_from(&cull, &hashes, false, false, false), None);
+        assert_eq!(left_out_from(&cull, &[], false, false, true), None);
+        assert_eq!(
+            left_out_from(&cull, &[], true, false, false),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (XIAOHU_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
+        assert_eq!(
+            left_out_from(&cull, &[], false, true, false),
+            Some("AMD leave-out workaround (XIAOHU_AMD_LEAVE_OUT=0 keeps it)")
+        );
+
+        let ordinary = [shader_with_cull("compute", "0123456789abcdef", false)];
+        assert_eq!(
+            left_out_from(&ordinary, &hashes, false, false, false),
+            Some("named in XIAOHU_LEAVE_OUT")
+        );
+        assert_eq!(
+            left_out_from(&ordinary, &[], true, false, false),
+            Some(
+                "AMD amdxc64 breakable-glass prepass crash workaround (XIAOHU_AMD_GLASS_PREPASS=1 keeps it)",
+            )
+        );
+        assert_eq!(
+            left_out_from(&ordinary, &[], false, true, false),
+            Some("AMD leave-out workaround (XIAOHU_AMD_LEAVE_OUT=0 keeps it)")
+        );
+    }
+
+    #[test]
+    fn glass_resolve_skip_defaults_off_and_stays_off_with_hw_rt() {
+        assert_eq!(GLASS_RESOLVE_HASH.len(), 16);
+        assert!(
+            GLASS_RESOLVE_HASH
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        // Default off in both RT modes.
+        assert_eq!(glass_resolve_skip_active(false, None, None), (false, false, None));
+        assert_eq!(glass_resolve_skip_active(true, None, None), (false, false, None));
+
+        // Opt-in turns on only when RT is off.
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert_eq!(
+                glass_resolve_skip_active(false, Some(on), None),
+                (true, true, None),
+                "primary={on:?}"
+            );
+            assert_eq!(
+                glass_resolve_skip_active(true, Some(on), None),
+                (false, true, None),
+                "hw_rt=true primary={on:?}"
+            );
+        }
+
+        // XIAOHU_ wins over VICTORY_; blank primary falls back to VICTORY_.
+        assert_eq!(
+            glass_resolve_skip_active(false, Some("0"), Some("1")),
+            (false, false, None)
+        );
+        assert_eq!(
+            glass_resolve_skip_active(false, Some("1"), Some("0")),
+            (true, true, None)
+        );
+        assert_eq!(
+            glass_resolve_skip_active(false, Some("   "), Some("1")),
+            (true, true, None)
+        );
+
+        // Unrecognized value keeps default off and surfaces the invalid token.
+        assert_eq!(
+            glass_resolve_skip_active(false, Some("maybe"), None),
+            (false, false, Some("maybe".to_owned()))
+        );
+    }
+
+    #[test]
+    fn glass_resolve_skip_leaves_out_ordinary_pipeline_beside_user_list() {
+        let glass = [shader_with_cull("compute", GLASS_RESOLVE_HASH, false)];
+        assert_eq!(left_out_from(&glass, &[], false, false, false), None);
+        assert_eq!(
+            left_out_from(&glass, &[], false, false, true),
+            Some(
+                "see-through layer temporal resolve skipped while ray tracing is off (XIAOHU_GLASS_RESOLVE_SKIP=1)",
+            )
+        );
     }
 }

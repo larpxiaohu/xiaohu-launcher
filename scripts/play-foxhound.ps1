@@ -430,7 +430,8 @@ try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Comm
 # goes through the link; $repoReal stays the folder itself. Read from XIAOHU_ only: the VICTORY_ switches of a start
 # are cleared before the game, and a restart from the F1 menu must come back to the same path.
 $repoReal = $repo
-if ($checks -and "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(1|on|true|yes)$' -and (Get-Command Get-StableRepo -ErrorAction SilentlyContinue)) {
+$stablePathOn = if ($checks -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue)) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+if ($checks -and $stablePathOn -and (Get-Command Get-StableRepo -ErrorAction SilentlyContinue)) {
     $repo = Get-StableRepo $repo
     $viaLink = $env:LOCALAPPDATA -and ($repo.TrimEnd('\') -ieq (Join-Path $env:LOCALAPPDATA 'victory-run'))
     if ($viaLink -and $repo -ne $repoReal) { Write-Host "Fixed launch path (XIAOHU_STABLE_PATH): $repo -> $repoReal" }
@@ -1481,13 +1482,17 @@ if (-not $PreloadOnly -and -not $menuRestart -and $checks `
     try {
         $nvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $victory -GpuName $gpuName
         if ($nvHeap -and $nvHeap.NeedsFix) {
-            $nvFixScript = Join-Path $PSScriptRoot 'fix-nvidia-shader-heap.ps1'
-            if (Test-Path -LiteralPath $nvFixScript -PathType Leaf) {
-                Write-Host 'NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes). Requesting one-time UAC approval to raise it to 2048 MiB...'
-                & $nvFixScript -MB 2048 -NoPause
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host 'Continuing without raising NVIDIA shader heap (you can run Fix-NVIDIA-ShaderHeap.cmd anytime).'
+            if ($nvHeap.CanAutoFix) {
+                $nvFixScript = Join-Path $PSScriptRoot 'fix-nvidia-shader-heap.ps1'
+                if (Test-Path -LiteralPath $nvFixScript -PathType Leaf) {
+                    Write-Host 'NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes). Requesting one-time UAC approval to raise it to 2048 MiB...'
+                    & $nvFixScript -MB 2048 -Exe $victory -NoPause
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Host 'Continuing without raising NVIDIA shader heap (you can run Fix-NVIDIA-ShaderHeap.cmd anytime).'
+                    }
                 }
+            } elseif ($nvHeap.Detail) {
+                Write-Host $nvHeap.Detail
             }
         }
     } catch { }

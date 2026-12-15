@@ -1183,25 +1183,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let gx0 = (px(g_left) as i32 + x_shift).max(0) as u32;
                 let gx1 = ((px(g_left + glyph[0].len() as u32 * big) as i32 + x_shift).max(0) as u32).min(width);
                 let gy1 = px(top_y + GLYPH_H * big).min(height);
-                for py in y0..gy1 {
-                    let (v0, v1) = ((py - y0) as f32 / k, (py + 1 - y0) as f32 / k);
-                    for px_i in gx0..gx1 {
-                        let (u0, u1) = ((px_i - gx0) as f32 / k, (px_i + 1 - gx0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
-                            }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            c.blend_cov(px_i as i32, py as i32, [colour[0], colour[1], colour[2], 255], cover);
-                        }
-                    }
-                }
+                raster_bitmap_glyph(&mut c, &glyph, gx0, gx1, y0, gy1, k, colour);
             }
             col += cw;
         }
@@ -1212,6 +1194,60 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         alpha_blend: look.glass,
+    }
+}
+
+/// Rasterises one 10x18 bitmap fallback glyph onto `c` over `[gx0, gx1) x [y0, gy1)`.
+///
+/// Each row of the glyph covers the same source columns. Compute their bounds
+/// once, in strips so even a large heading needs no heap space, and copy solid
+/// (`cover == 1.0`) pixels directly.
+fn raster_bitmap_glyph(
+    c: &mut Canvas<'_>,
+    glyph: &[[bool; 10]; 18],
+    gx0: u32,
+    gx1: u32,
+    y0: u32,
+    gy1: u32,
+    k: f32,
+    colour: [u8; 3],
+) {
+    const STRIP: usize = 16;
+    let width = c.width.max(0) as u32;
+    let height = c.height.max(0) as u32;
+    let gx1 = gx1.min(width);
+    let gy1 = gy1.min(height);
+    let solid = [colour[0], colour[1], colour[2], 255];
+    for strip_left in (gx0..gx1).step_by(STRIP) {
+        let mut columns = [(0.0f32, 0.0f32, 0usize, 0usize); STRIP];
+        let strip_end = (strip_left + STRIP as u32).min(gx1);
+        for (px_i, bounds) in (strip_left..strip_end).zip(&mut columns) {
+            let (u0, u1) = ((px_i - gx0) as f32 / k, (px_i + 1 - gx0) as f32 / k);
+            *bounds = (u0, u1, u0 as usize, glyph[0].len().min(u1.ceil() as usize));
+        }
+        let count = (strip_end - strip_left) as usize;
+        for py in y0..gy1 {
+            let (v0, v1) = ((py - y0) as f32 / k, (py + 1 - y0) as f32 / k);
+            for (dx, &(u0, u1, from, to)) in columns[..count].iter().enumerate() {
+                let mut cover = 0.0f32;
+                for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                    let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                    for gx in from..to {
+                        if glyph[gy][gx] {
+                            cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        }
+                    }
+                }
+                let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                if cover == 1.0 {
+                    let px_i = strip_left + dx as u32;
+                    c.pixels[(py * width + px_i) as usize] = solid;
+                } else if cover > 0.0 {
+                    let px_i = strip_left + dx as u32;
+                    c.blend_cov(px_i as i32, py as i32, solid, cover);
+                }
+            }
+        }
     }
 }
 
@@ -1253,14 +1289,15 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, opaque_fallback: bool) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    // Each input channel is a byte. Convert its 256 possible values only once.
+    static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        })
+    });
+    static ALPHA: std::sync::LazyLock<[u16; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| half(i as f32 / 255.0)));
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -1294,11 +1331,13 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
+                        let linear = &*LINEAR;
+                        let alpha = &*ALPHA;
                         let v = [
-                            half(linear(r)),
-                            half(linear(g)),
-                            half(linear(b)),
-                            half(f32::from(a) / 255.0),
+                            linear[r as usize],
+                            linear[g as usize],
+                            linear[b as usize],
+                            alpha[a as usize],
                         ];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
@@ -1513,9 +1552,9 @@ float4 ps(V v) : SV_Target {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             };
-            // SAFETY: live D3D12 device and valid compiled shader blobs.
+            let root = crate::root_sig_fallback::create_root_signature_or_text(&host.device, &ps, BLIT_HLSL)?;
+            // SAFETY: live D3D12 device, root signature, and valid compiled shader blobs.
             unsafe {
-                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &ps)?;
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     VS: code(&vs),
@@ -2043,6 +2082,95 @@ mod overlay_bounds_tests {
         assert_eq!(overlay_bounds(3440, 1440, vp2), (760, 180, 1920, 1080));
     }
     #[test]
+    fn bitmap_glyph_strip_bounds_match_reference_pixels() {
+        let colour = [235u8, 200, 90];
+        for bg in [[18u8, 22, 30, 255], [18, 22, 30, 140], [0, 0, 0, 0]] {
+            for k in [0.75f32, 1.0, 1.125, 2.25, 3.0] {
+                for ch in "W8Q@M".chars() {
+                    let glyph = super::font::glyph(ch);
+                    let w = (glyph[0].len() as f32 * k).round().max(1.0) as u32 + 4;
+                    let h = (glyph.len() as f32 * k).round().max(1.0) as u32 + 4;
+                    let (gx0, y0) = (2u32, 2u32);
+                    let gx1 = (gx0 + (glyph[0].len() as f32 * k).round() as u32).min(w);
+                    let gy1 = (y0 + (glyph.len() as f32 * k).round() as u32).min(h);
+
+                    let mut actual = vec![bg; (w * h) as usize];
+                    let mut c_act = super::Canvas {
+                        pixels: &mut actual,
+                        width: w as i32,
+                        height: h as i32,
+                    };
+                    super::raster_bitmap_glyph(&mut c_act, &glyph, gx0, gx1, y0, gy1, k, colour);
+
+                    let mut expected = vec![bg; (w * h) as usize];
+                    let mut c_exp = super::Canvas {
+                        pixels: &mut expected,
+                        width: w as i32,
+                        height: h as i32,
+                    };
+                    for py in y0..gy1 {
+                        let (v0, v1) = ((py - y0) as f32 / k, (py + 1 - y0) as f32 / k);
+                        for px_i in gx0..gx1 {
+                            let (u0, u1) = ((px_i - gx0) as f32 / k, (px_i + 1 - gx0) as f32 / k);
+                            let mut cover = 0.0f32;
+                            for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                                for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                                    if glyph[gy][gx] {
+                                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                    }
+                                }
+                            }
+                            let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                            if cover > 0.0 {
+                                c_exp.blend_cov(
+                                    px_i as i32,
+                                    py as i32,
+                                    [colour[0], colour[1], colour[2], 255],
+                                    cover,
+                                );
+                            }
+                        }
+                    }
+
+                    assert_eq!(actual, expected, "pixel mismatch for '{ch}' at {k}x on bg {bg:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enlarged_bitmap_glyph_keeps_every_column_across_strip_boundary() {
+        let bg = [18u8, 22, 30, 255];
+        let colour = [245u8, 245, 245];
+        for ch in "W8Q@M".chars() {
+            let glyph = super::font::glyph(ch);
+            let draw = |scale: u32| {
+                let w = glyph[0].len() as u32 * scale;
+                let h = glyph.len() as u32 * scale;
+                let mut pixels = vec![bg; (w * h) as usize];
+                let mut c = super::Canvas {
+                    pixels: &mut pixels,
+                    width: w as i32,
+                    height: h as i32,
+                };
+                super::raster_bitmap_glyph(&mut c, &glyph, 0, w, 0, h, scale as f32, colour);
+                (w, h, pixels)
+            };
+            let (sw, sh, small) = draw(1);
+            assert!(small.iter().any(|&p| p != bg), "glyph '{ch}' must draw pixels");
+            // At 3x a ten-column glyph (30 px) crosses the 16-px strip boundary and ends partway through the next.
+            let (lw, lh, large) = draw(3);
+            assert_eq!((lw, lh), (3 * sw, 3 * sh));
+            for (y, line) in large.chunks_exact(lw as usize).enumerate() {
+                for (x, pixel) in line.iter().enumerate() {
+                    assert_eq!(*pixel, small[y / 3 * sw as usize + x / 3], "'{ch}' at {x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn squeeze_fast_paths_match_reference_box_filter() {
         let (w, h) = (37u32, 23u32);
         let rgba: Vec<[u8; 4]> = (0..(w * h) as usize)
@@ -2284,5 +2412,76 @@ mod overlay_bounds_tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    #[test]
+    fn float_overlay_preserves_every_channel_value_and_row_padding() {
+        // The original per-channel transfer, evaluated directly for each sample.
+        let reference = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            super::half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        };
+        let picture = super::Picture {
+            width: 128,
+            height: 2,
+            pixels: (0..=255u8)
+                .map(|v| [v, !v, v.rotate_left(3), v.wrapping_mul(7)])
+                .collect(),
+            alpha_blend: true,
+        };
+        let pitch = 128 * 8 + 7;
+        let mut actual = vec![0xa5; 1 + pitch * 2];
+        let mut expected = actual.clone();
+        for (i, &[r, g, b, a]) in picture.pixels.iter().enumerate() {
+            let at = 1 + (i / 128) * pitch + (i % 128) * 8;
+            let words = [
+                reference(r),
+                reference(g),
+                reference(b),
+                super::half(f32::from(a) / 255.0),
+            ];
+            for (k, word) in words.into_iter().enumerate() {
+                expected[at + k * 2..at + k * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the deliberately unaligned destination has two full pitches of writable space.
+        unsafe { super::encode(&picture, super::Texel::Rgba16f, actual.as_mut_ptr().add(1), pitch, false) };
+        assert_eq!(actual, expected);
+    }
+
+    /// `cargo test --release -p xiaohu-gpu --lib bench_overlay_fp16 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_overlay_fp16() {
+        use std::hint::black_box;
+        let picture = super::Picture {
+            width: 288,
+            height: 192,
+            pixels: (0..288 * 192)
+                .map(|i| [i as u8, (i / 5) as u8, (i / 29) as u8, 255])
+                .collect(),
+            alpha_blend: false,
+        };
+        let pitch = picture.width as usize * super::Texel::Rgba16f.bytes();
+        let mut output = vec![0; pitch * picture.height as usize];
+        let mut encode = || {
+            // SAFETY: output holds every row at eight bytes per pixel.
+            unsafe {
+                super::encode(
+                    black_box(&picture),
+                    super::Texel::Rgba16f,
+                    output.as_mut_ptr(),
+                    pitch,
+                    false,
+                )
+            };
+            black_box(&output);
+        };
+        encode();
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            encode();
+        }
+        println!("288 x 192 FP16 overlay in {:?} per encode", start.elapsed() / 64);
     }
 }

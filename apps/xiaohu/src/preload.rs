@@ -727,18 +727,30 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        if let Some((heap_mb, true)) =
-            crate::nvprofile::startup_heap(crate::nvprofile::own_path())
-            && heap_mb.is_none_or(|mb| mb <= 512)
+        let own = crate::nvprofile::own_path();
+        let own_exe = own
+            .as_ref()
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_exe().ok());
+        if let Some(read) = crate::nvprofile::startup_heap(own)
+            && read.mb.is_none_or(|mb| mb <= 512)
         {
-            let mb = heap_mb.unwrap_or(512);
-            tracing::info!(
-                heap_mb = mb,
-                "preload: NVIDIA shader heap is <= 512 MiB; consider `victory.exe nv-profile --mb 2048` (or Fix-NVIDIA-ShaderHeap.cmd)"
-            );
-            println!(
-                "[preload] Advisory: NVIDIA shader heap is {mb} MiB (<= 512 MiB default); run `victory.exe nv-profile --mb 2048` (or Fix-NVIDIA-ShaderHeap.cmd) for smoother compilation and stability."
-            );
+            let fix = crate::advisor::heap_fix_for(own_exe.as_deref(), &read.target);
+            if !fix.is_empty() {
+                let mb = read.mb.unwrap_or(512);
+                tracing::info!(
+                    heap_mb = mb,
+                    target = ?read.target,
+                    "preload: NVIDIA shader heap is <= 512 MiB"
+                );
+                println!(
+                    "[preload] Advisory: NVIDIA shader heap is {mb} MiB (<= 512 MiB default)."
+                );
+                for line in fix {
+                    println!("[preload] {line}");
+                }
+            }
         }
     }
 

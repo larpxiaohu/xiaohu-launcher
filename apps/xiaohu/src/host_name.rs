@@ -326,8 +326,10 @@ mod tests {
             assert_eq!(module_file_name(), format!("{folder}xiaohu-host-test.exe"));
             assert_eq!(profile, &before[folder.len()..]);
             assert_ne!(profile, crate::nvprofile::own_name());
-            let unmasked = crate::advisor::heap_fix_for(Some(std::path::Path::new(&before)));
-            let masked = crate::advisor::heap_fix_for(None);
+            let ours = crate::advisor::HeapTarget::Ours;
+            let unmasked = crate::advisor::heap_fix_for(Some(std::path::Path::new(&before)), &ours)
+                .join("\n");
+            let masked = crate::advisor::heap_fix_for(None, &ours).join("\n");
             assert!(unmasked.contains(&before), "{unmasked}");
             assert!(!unmasked.contains("xiaohu-host-test.exe"), "{unmasked}");
             assert!(masked.contains("xiaohu-host-test.exe"), "{masked}");

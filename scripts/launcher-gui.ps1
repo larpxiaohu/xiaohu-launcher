@@ -971,7 +971,7 @@ function Resolve-VictoryExePath([string]$RepoRoot, $ReadingsObj = $null) {
     if ($ReadingsObj -and $ReadingsObj.BuiltFullPath -and (Test-Path -LiteralPath $ReadingsObj.BuiltFullPath -PathType Leaf)) {
         return [string]$ReadingsObj.BuiltFullPath
     }
-    foreach ($rel in @('target\release\victory.exe', 'bin\victory.exe', 'target\debug\victory.exe')) {
+    foreach ($rel in @('target\release\victory.exe', 'target\release\xiaohu.exe', 'bin\victory.exe', 'bin\xiaohu.exe', 'target\debug\victory.exe')) {
         $cand = Join-Path $RepoRoot $rel
         if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
     }
@@ -3247,7 +3247,17 @@ function Invoke-SelfTestHeadless {
         $chk6OptIn = @(Format-LaunchChecks $chk6Read $false 6144 $true '(auto)' $true)
         & $check (($chk6Fg | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 1 -and ($chk6OptIn | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 0) 'Format-LaunchChecks warns on 6 GB + FG when opt-in 6 GB profile is off'
         $nv512_6gb = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB)" $true 6144
-        & $check ($nv512_6gb.NeedsFix -and $nv512_6gb.TargetMB -eq 1024 -and $nv512_6gb.Detail -like '*Fix Shader Heap (1 GB)*') 'ConvertFrom-NvidiaShaderHeapOutput recommends 1 GB (1024 MiB) shader heap on 6 GB cards'
+        & $check ($nv512_6gb.NeedsFix -and $nv512_6gb.CanAutoFix -and $nv512_6gb.HeapTarget -eq 'Ours' -and $nv512_6gb.TargetMB -eq 1024 -and $nv512_6gb.Detail -like '*Fix Shader Heap (1 GB)*') 'ConvertFrom-NvidiaShaderHeapOutput recommends 1 GB (1024 MiB) shader heap on 6 GB cards'
+        $nvExHeadless = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"The Culling`", matched application `"victory.exe`" (lookup `"E:\vt\bench-junc\target\release\victory.exe`"), shader heap not set (the driver's 512 MiB)" $true 12288 'victory.exe'
+        & $check ($nvExHeadless.Checked -and $nvExHeadless.NeedsFix -and -not $nvExHeadless.CanAutoFix -and $nvExHeadless.HeapTarget -eq 'Existing' -and $nvExHeadless.ProfileName -eq 'The Culling' -and $nvExHeadless.Detail -like '*The Culling*-AllowExistingProfile*') 'ConvertFrom-NvidiaShaderHeapOutput flags foreign NVIDIA profile as Existing with both choices and CanAutoFix=false'
+        $nvPathHeadless = ConvertFrom-NvidiaShaderHeapOutput "E:\vt\bench-junc\target\release\victory.exe: profile `"Path Profile`", matched application `"E:\vt\bench-junc\target\release\victory.exe`" (lookup `"E:\vt\bench-junc\target\release\victory.exe`"), shader heap not set (the driver's 512 MiB)`nE:\vt\bench-junc\target\release\victory.exe: the basename lookup did not identify the same profile. ``nv-profile --mb`` uses basenames; check the application's path in NVIDIA Profile Inspector instead." $true 12288 'victory.exe'
+        & $check ($nvPathHeadless.Checked -and $nvPathHeadless.NeedsFix -and -not $nvPathHeadless.CanAutoFix -and $nvPathHeadless.HeapTarget -eq 'ByPath' -and $nvPathHeadless.HeapMB -eq 512 -and $nvPathHeadless.Detail -like '*NVIDIA Profile Inspector*') 'ConvertFrom-NvidiaShaderHeapOutput flags full-path junction mismatch as ByPath'
+        $nvLegacyHeadless = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Victory (shader heap)`", shader heap not set (the driver's 512 MiB)" $true 12288 'victory.exe'
+        & $check ($nvLegacyHeadless.Checked -and $nvLegacyHeadless.NeedsFix -and $nvLegacyHeadless.CanAutoFix -and $nvLegacyHeadless.HeapTarget -eq 'Ours') 'ConvertFrom-NvidiaShaderHeapOutput treats legacy Victory (shader heap) profile as Ours'
+        $cmdBare = Format-PowerShellNvHeapCommand 'E:\vt\bench-junc\target\release\victory.exe' 2048 -AllowExistingProfile
+        $cmdQuoted = Format-PowerShellNvHeapCommand "C:\My Games\O'Neil\victory.exe" 1024 -AllowExistingProfile
+        & $check ($cmdBare -ceq 'E:\vt\bench-junc\target\release\victory.exe nv-profile --mb 2048 --allow-existing-profile' -and $cmdQuoted -ceq "& 'C:\My Games\O''Neil\victory.exe' nv-profile --mb 1024 --allow-existing-profile") 'Format-PowerShellNvHeapCommand quotes paths safely and appends --allow-existing-profile'
+        & $check ((Test-StablePathEnabled '1' '0') -and -not (Test-StablePathEnabled '0' '1') -and (Test-StablePathEnabled '' 'yes') -and -not (Test-StablePathEnabled '' '')) 'Test-StablePathEnabled prefers XIAOHU_STABLE_PATH over VICTORY_STABLE_PATH'
         # Opt-in 6 GB bundle write + Resolve-LauncherPlayLaunch default-off invariance & opt-in behavior.
         $c6Dir = Join-Path $tmp 'card6'
         New-Item -ItemType Directory -Force $c6Dir | Out-Null
@@ -4670,7 +4680,11 @@ $ReadPc = {
     }
     if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
         try {
-            $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $exePath -GpuName $o.GpuName -CardMB $o.CardMB
+            $nvExe = $exePath
+            if ($nvExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+                $nvExe = Get-StableExe $nvExe $Repo
+            }
+            $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $nvExe -GpuName $o.GpuName -CardMB $o.CardMB
             if ($o.NvHeap -and $o.NvHeap.NeedsFix -and $o.NvHeap.Detail) {
                 $o.CheckLines = @($o.CheckLines) + @([string]$o.NvHeap.Detail)
             }
@@ -4767,13 +4781,14 @@ $RunReport = {
     return @{ Out = $out.Result; Err = $err.Result; Code = $p.ExitCode }
 }
 
-# Runs Fix-NVIDIA-ShaderHeap.cmd -MB <TargetMB> -NoPause in the background (triggers UAC once, applies --mb <TargetMB>, verifies).
+# Runs Fix-NVIDIA-ShaderHeap.cmd -MB <TargetMB> [-Exe <ExePath>] -NoPause in the background (triggers UAC once, applies --mb <TargetMB>, verifies).
 $RunNvHeapFix = {
-    param([string]$CmdPath, [string]$Repo, [int]$TargetMB = 2048)
+    param([string]$CmdPath, [string]$Repo, [int]$TargetMB = 2048, [string]$ExePath = '')
     $ErrorActionPreference = 'Continue'
     try {
         $mbArg = if ($TargetMB -eq 1024) { 1024 } else { 2048 }
-        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`" -MB $mbArg -NoPause`"")
+        $exeArg = if ($ExePath) { " -Exe `"$ExePath`"" } else { '' }
+        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`" -MB $mbArg$exeArg -NoPause`"")
         $psi.WorkingDirectory = $Repo
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
@@ -6555,7 +6570,7 @@ function Resolve-VictoryBinary {
     if ($script:Readings -and $script:Readings.BuiltFullPath -and (Test-Path -LiteralPath $script:Readings.BuiltFullPath -PathType Leaf)) {
         return [string]$script:Readings.BuiltFullPath
     }
-    foreach ($rel in @('target\release\victory.exe', 'bin\victory.exe', 'target\debug\victory.exe')) {
+    foreach ($rel in @('target\release\victory.exe', 'target\release\xiaohu.exe', 'bin\victory.exe', 'bin\xiaohu.exe', 'target\debug\victory.exe')) {
         $cand = Join-Path $repo $rel
         if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
     }
@@ -7334,6 +7349,21 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
     }
     if ($nv.Checked -and $nv.NeedsFix) {
         $mb = if ($nv.HeapMB -gt 0) { [int]$nv.HeapMB } else { 512 }
+        $heapTarget = if ($nv.ContainsKey('HeapTarget') -and $nv.HeapTarget) { [string]$nv.HeapTarget } else { 'Ours' }
+        if ($heapTarget -eq 'Existing') {
+            $prof = if ($nv.ContainsKey('ProfileName') -and $nv.ProfileName) { [string]$nv.ProfileName } else { 'another program' }
+            $optIn = if ($targetMB -eq 1024) { 'Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile' } else { 'Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile' }
+            Set-Row 'NvHeap' 'warn' "$mb MiB (in NVIDIA profile `"$prof`")" "Not changed automatically: this exe belongs to `"$prof`". Remove it from `"$prof`" in NVIDIA Profile Inspector and refresh, or opt in for every program in `"$prof`" with: $optIn (nv-profile --remove will not undo it)."
+            $ui.NvHeapActions.Visibility = 'Collapsed'
+            $ui.NvHeapFixBtn.IsEnabled = $false
+            return
+        }
+        if ($heapTarget -eq 'ByPath') {
+            Set-Row 'NvHeap' 'warn' "$mb MiB (full-path NVIDIA profile)" "Not changed automatically: NVIDIA matches this launch path by full path to a different profile than nv-profile writes. Set shader heap to $targetMB MiB for this path in NVIDIA Profile Inspector."
+            $ui.NvHeapActions.Visibility = 'Collapsed'
+            $ui.NvHeapFixBtn.IsEnabled = $false
+            return
+        }
         $subTxt = if ($targetMB -eq 1024) {
             'Can cause 0x887A0005 Device Lost crashes. Click below once (UAC prompt) to raise to 1024 MiB (recommended on 6 GB cards to save VRAM/commit).'
         } else {
@@ -8512,7 +8542,8 @@ function Start-PrebuildOverlay([string]$Choice) {
     # XIAOHU_STABLE_PATH=1: the prebuild runs through the same fixed path the game is then started through
     # (play-foxhound.ps1), so both use one GPU driver shader cache folder instead of one each.
     $pbDir = $repo
-    if ("$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(1|on|true|yes)$' -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+    if ($pbStable -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
         $viaLink = Get-StableExe $exe $repo
         if ($viaLink -and ($viaLink -ine $exe)) { $exe = $viaLink; $pbDir = Get-StableRepo $repo }
     }
@@ -9132,14 +9163,20 @@ $ui.NvHeapFixBtn.Add_Click({
         }
         $targetMB = if ("$($ui.NvHeapFixBtn.Tag)" -eq '1024') { 1024 } else { 2048 }
         $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
+        $fixExe = Resolve-VictoryBinary
+        if ($fixExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+            $fixExe = Get-StableExe $fixExe $repo
+        }
         $ui.NvHeapFixBtn.IsEnabled = $false
         $ui.NvHeapFixBtn.Content = 'Applying...'
         Set-Status "Running Fix-NVIDIA-ShaderHeap.cmd (approve the UAC prompt to set $targetMB MiB)..."
-        Start-Background $RunNvHeapFix @($cmd, $repo, $targetMB) {
+        Start-Background $RunNvHeapFix @($cmd, $repo, $targetMB, $fixExe) {
             param($res, $err)
             $ui.NvHeapFixBtn.Content = "Fix Shader Heap ($targetLabel)"
             if ($res -and $res.Ok) {
                 Set-Status "NVIDIA shader heap updated to $targetMB MiB. Refreshing This PC..."
+            } elseif ($res -and $res.Code -eq 3) {
+                Set-Status "NVIDIA shader heap NOT changed: executable belongs to another program's NVIDIA profile. See the NVIDIA Shader Heap row for both choices."
             } else {
                 $lastLine = if ($res -and $res.Output) {
                     @("$($res.Output)" -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 1) -join ''
@@ -9436,24 +9473,38 @@ function Invoke-SelfTest {
         & $check (-not $nvAmd.Checked -and -not $nvAmd.IsNvidia -and -not $nvAmd.NeedsFix -and $nvAmd.HeapMB -eq 0) 'Get-NvidiaShaderHeapStatus skips non-NVIDIA GPUs immediately'
         Show-NvidiaHeapStatus $nvAmd $true
         & $check ($ui.ValNvHeap.Text -eq 'Not applicable' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI hides/disables Fix Shader Heap button on AMD/Intel GPUs'
-        $nv512 = ConvertFrom-NvidiaShaderHeapOutput "2026-12-05 INFO victory: loaded settings`nxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB)`nvictory.exe: profile `"The Culling`", shader heap not set (the driver's 512 MiB)"
-        & $check ($nv512.Checked -and $nv512.IsNvidia -and $nv512.NeedsFix -and $nv512.HeapMB -eq 512 -and $nv512.Detail -like '*512 MiB*Fix Shader Heap (2 GB)*') 'NVIDIA shader heap parser detects default 512 MiB and flags NeedsFix'
+        $nv512 = ConvertFrom-NvidiaShaderHeapOutput "2026-12-05 INFO victory: loaded settings`nxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB)`nvictory.exe: in no profile, shader heap not set (the driver's 512 MiB)"
+        & $check ($nv512.Checked -and $nv512.IsNvidia -and $nv512.NeedsFix -and $nv512.CanAutoFix -and $nv512.HeapTarget -eq 'Ours' -and $nv512.HeapMB -eq 512 -and $nv512.Detail -like '*512 MiB*Fix Shader Heap (2 GB)*') 'NVIDIA shader heap parser detects default 512 MiB and flags NeedsFix + CanAutoFix when unassigned'
         Show-NvidiaHeapStatus $nv512 $true
-        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapActions.Visibility -eq 'Visible' -and $ui.NvHeapFixBtn.IsEnabled -and $ui.NvHeapFixBtn.Content -eq 'Fix Shader Heap (2 GB)') 'UI shows Fix Shader Heap (2 GB) button when NVIDIA heap is 512 MiB'
+        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapActions.Visibility -eq 'Visible' -and $ui.NvHeapFixBtn.IsEnabled -and $ui.NvHeapFixBtn.Content -eq 'Fix Shader Heap (2 GB)') 'UI shows Fix Shader Heap (2 GB) button when NVIDIA heap is 512 MiB and unassigned'
         Show-NvidiaHeapStatus $nv512 $true 6144
         & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapFixBtn.Content -eq 'Fix Shader Heap (1 GB)' -and $ui.NvHeapFixBtn.Tag -eq '1024') 'UI shows Fix Shader Heap (1 GB) and targets 1024 MiB on 6 GB cards'
+        $nvExisting = ConvertFrom-NvidiaShaderHeapOutput "2026-12-05 INFO victory: loaded settings`nvictory.exe: profile `"The Culling`", matched application `"victory.exe`" (lookup `"E:\vt\bench-junc\target\release\victory.exe`"), shader heap not set (the driver's 512 MiB)"
+        & $check ($nvExisting.Checked -and $nvExisting.NeedsFix -and -not $nvExisting.CanAutoFix -and $nvExisting.HeapTarget -eq 'Existing' -and $nvExisting.ProfileName -eq 'The Culling' -and $nvExisting.Detail -like '*The Culling*-AllowExistingProfile*') 'NVIDIA shader heap parser flags foreign profile as Existing (no silent auto-fix) with both choices'
+        Show-NvidiaHeapStatus $nvExisting $true
+        & $check ($ui.ValNvHeap.Text -like '*The Culling*' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI names foreign NVIDIA profile and hides one-click button instead of silently failing'
+        $nvByPath = ConvertFrom-NvidiaShaderHeapOutput "E:\vt\bench-junc\target\release\victory.exe: profile `"Custom Path Profile`", matched application `"E:\vt\bench-junc\target\release\victory.exe`" (lookup `"E:\vt\bench-junc\target\release\victory.exe`"), shader heap not set (the driver's 512 MiB)`nE:\vt\bench-junc\target\release\victory.exe: the basename lookup did not identify the same profile. ``nv-profile --mb`` uses basenames; check the application's path in NVIDIA Profile Inspector instead."
+        & $check ($nvByPath.Checked -and $nvByPath.NeedsFix -and -not $nvByPath.CanAutoFix -and $nvByPath.HeapTarget -eq 'ByPath' -and $nvByPath.HeapMB -eq 512 -and $nvByPath.Detail -like '*NVIDIA Profile Inspector*') 'NVIDIA shader heap parser detects full-path junction mismatch as ByPath'
+        Show-NvidiaHeapStatus $nvByPath $true
+        & $check ($ui.ValNvHeap.Text -like '*full-path*' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI flags full-path NVIDIA profile match and directs player to NVIDIA Profile Inspector'
         $nv2048 = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)"
         & $check ($nv2048.Checked -and $nv2048.IsNvidia -and -not $nv2048.NeedsFix -and $nv2048.HeapMB -eq 2048) 'NVIDIA shader heap parser accepts 2048 MiB as fixed'
         Show-NvidiaHeapStatus $nv2048 $true
         & $check ($ui.ValNvHeap.Text -eq 'OK (2048 MiB)' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI updates to OK (2048 MiB) and hides fix button once configured'
         $nv1024 = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Xiaohu (shader heap)`", shader heap 1024 MiB (0x40000000)"
         & $check ($nv1024.Checked -and -not $nv1024.NeedsFix -and $nv1024.HeapMB -eq 1024) 'NVIDIA shader heap parser accepts 1024 MiB as fixed'
+        $nvLegacy = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Victory (shader heap)`", shader heap not set (the driver's 512 MiB)"
+        & $check ($nvLegacy.Checked -and $nvLegacy.NeedsFix -and $nvLegacy.CanAutoFix -and $nvLegacy.HeapTarget -eq 'Ours') 'NVIDIA shader heap parser treats legacy Victory (shader heap) profile as ours'
         $nvMixed = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: in no profile, shader heap not set (the driver's 512 MiB)"
         & $check ($nvMixed.Checked -and $nvMixed.NeedsFix -and $nvMixed.HeapMB -eq 512) 'NVIDIA shader heap parser flags NeedsFix when victory.exe is still at 512 MiB'
         $nvDx = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Xiaohu (shader heap)`", matched application `"victory.exe`" (lookup `"victory.exe`"), shader heap 2048 MiB (0x80000000), dxcache dir not set (driver default), dxcache cap not set (inherits global/driver default)"
         & $check ($nvDx.Checked -and -not $nvDx.NeedsFix -and $nvDx.HeapMB -eq 2048) 'NVIDIA shader heap parser reads only the heap part when the line goes on with the DXCache folder and cap'
         $nvDx512 = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"victory.exe`""
         & $check ($nvDx512.Checked -and $nvDx512.NeedsFix -and $nvDx512.HeapMB -eq 512) 'NVIDIA shader heap parser still flags 512 MiB on the longer no-profile line'
+        $psBare = Format-PowerShellNvHeapCommand 'E:\vt\bench-junc\target\release\victory.exe' 2048 -AllowExistingProfile
+        $psQuoted = Format-PowerShellNvHeapCommand "C:\My Games\O'Neil\victory.exe" 1024 -AllowExistingProfile
+        & $check ($psBare -ceq 'E:\vt\bench-junc\target\release\victory.exe nv-profile --mb 2048 --allow-existing-profile' -and $psQuoted -ceq "& 'C:\My Games\O''Neil\victory.exe' nv-profile --mb 1024 --allow-existing-profile") 'Format-PowerShellNvHeapCommand quotes spaces/quotes and appends --allow-existing-profile'
+        & $check ((Test-StablePathEnabled '1' '0') -and -not (Test-StablePathEnabled '0' '1') -and (Test-StablePathEnabled '' 'yes') -and -not (Test-StablePathEnabled '' '')) 'Test-StablePathEnabled reads XIAOHU_STABLE_PATH with VICTORY_STABLE_PATH fallback (XIAOHU_ wins)'
         $dxNone = @(Get-NvDxcacheProfileArgs (New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)))
         $dxMap = New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)
         $dxMap['XIAOHU_NV_DXCACHE_DIR'] = 'D:\NvCache'

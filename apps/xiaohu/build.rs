@@ -181,27 +181,20 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Walks `dir` for the shaders' inputs: a rerun line for every file the
-/// compile reads (sources, includes, and the `.views`/`.interface` copies),
-/// and the newest include's modification time, since every `.hlsl` output
-/// depends on any include.
+/// Walks `dir` and its subdirectories for the shaders' inputs: a rerun line
+/// for every directory and every file the compile reads (sources, includes, and
+/// the `.views`/`.interface` copies), and the newest include's modification
+/// time, since every `.hlsl` output depends on any include.
 fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            shader_inputs(&path, newest);
-            continue;
-        }
-        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
-            continue;
-        }
-        println!("cargo:rerun-if-changed={}", path.display());
-        if matches!(kind, "hlsli" | "h") {
-            *newest = (*newest).max(modified(&path));
-        }
+    let inputs = shader_sources::collect_shader_inputs(dir).unwrap_or_else(|e| panic!("{e}"));
+    for subdir in inputs.dirs {
+        println!("cargo:rerun-if-changed={}", subdir.display());
+    }
+    for file in inputs.files {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    for include in inputs.includes {
+        *newest = (*newest).max(modified(&include));
     }
 }
 
@@ -419,7 +412,6 @@ fn replacements() {
             ));
             continue;
         };
-        let from = modified(path);
         if kind != "hlsl" {
             // A `.views`/`.interface` is data for the `.hlsl` of the same
             // name (the stem): one without it would be copied for nothing.
@@ -433,13 +425,12 @@ fn replacements() {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
-            if modified(&to) < from
-                && let Err(e) = std::fs::copy(path, &to)
-            {
-                failed.push(format!("{}: {e}", to.display()));
+            if let Err(e) = shader_sources::sync_sidecar(path, &to) {
+                failed.push(e);
             }
             continue;
         }
+        let from = modified(path);
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")

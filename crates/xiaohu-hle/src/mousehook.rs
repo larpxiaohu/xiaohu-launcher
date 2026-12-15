@@ -17,7 +17,7 @@
 //! matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -79,9 +79,36 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 /// Populated whenever MnK is enabled so HUD/wheel queries work under both
 /// `XIAOHU_MOUSE_CAMERA=direct` and `XIAOHU_MOUSE_CAMERA=stick`.
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
-/// The image, once the look hook is in (0: not hooked).
+/// The image, once the direct-mouse look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// True when `look_pull` is hooked in observe-only mode for pad Frame Warp
+/// without M&K direct camera (`BASE == 0`).
+static LOOK_OBSERVING: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// Last valid zoom scales read from `LookInputBlock` (`[+0x30]`, `[+0x34]`), as `f32` bits.
+static LAST_ZOOM: [AtomicU32; 2] = [AtomicU32::new(0x3F80_0000), AtomicU32::new(0x3F80_0000)];
+
+/// Monotonic mouse look accumulator and title pad-turn rate state for Frame Warp.
+#[derive(Default)]
+struct WarpLookTracker {
+    cum_mouse: [f64; 2],
+    pulled_cum: Option<[f64; 2]>,
+    pad_block: usize,
+    pad_last_us: u64,
+    pad_dt_s: f32,
+    pad_rate: [f32; 2],
+    pad_stick_then: [f32; 2],
+}
+
+static WARP_LOOK: Mutex<WarpLookTracker> = Mutex::new(WarpLookTracker {
+    cum_mouse: [0.0, 0.0],
+    pulled_cum: None,
+    pad_block: 0,
+    pad_last_us: 0,
+    pad_dt_s: 0.0,
+    pad_rate: [0.0, 0.0],
+    pad_stick_then: [0.0, 0.0],
+});
 /// Cached radial-wheel flag refreshed on the input poll so `look_returned`
 /// avoids walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
@@ -168,12 +195,51 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the input poll thread.
-pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+/// Result of probing the title's pause/shop HUD state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudMenuState {
+    /// Title HUD probe is not available (e.g. another build or uninitialized image base):
+    /// do not suppress vehicle overrides.
+    Unavailable,
+    /// HUD table resolved and no pause/shop menu is open.
+    Closed,
+    /// Frontend/pause flag or `pause_menu` / `shop_menu` component is visible.
+    Open,
+    /// HUD probe is active on build 1.0.2.1, but the local player pointer is
+    /// null or `hud_table()` could not resolve: fail closed for vehicle overrides.
+    Unknown,
+}
+
+impl HudMenuState {
+    /// Whether vehicle keyboard overrides (`driving` / `flying`) must yield.
+    pub fn blocks_vehicle_overrides(self) -> bool {
+        matches!(self, Self::Open | Self::Unknown)
+    }
+}
+
+/// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the input poll thread.
+pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
+    let (wheel, hud_menu) = query_hud_state();
+    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
+    note_hud_menu(&LAST_HUD_MENU, hud_menu);
+    (wheel, hud_menu)
+}
+
+/// Logs `state` when it differs from the last one noted in `last`, and says
+/// whether it did. The state decides whether the vehicle keys drive, and a
+/// release build's log shows info lines only.
+fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
+    let changed = last.swap(state as u8, Ordering::Relaxed) != state as u8;
+    if changed {
+        tracing::info!(
+            ?state,
+            vehicle_keys_yield = state.blocks_vehicle_overrides(),
+            "vehicle controls: pause / shop menu state changed"
+        );
+    }
+    changed
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -203,11 +269,185 @@ fn cached_pool_aim_active() -> bool {
     }
 }
 
+/// Converts raw mouse counts `(dx, dy)` into `[heading, pitch]` radians using
+/// sensitivity `sens`, per-axis title zoom scales `zoom`, and Y-axis inversion.
+/// World is Z-up, right-handed: `+dx` (right) turns clockwise (`-heading`),
+/// `-dy` (up) raises pitch (`+pitch`).
+fn look_turn(dx: i32, dy: i32, sens: f32, zoom: [f32; 2], invert_y: bool) -> [f32; 2] {
+    let dh = -(dx as f32) * sens * zoom[0];
+    let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * zoom[1];
+    [dh, dp]
+}
+
+/// Extrapolates a pad right-stick camera turn from the title's observed angular
+/// rate `[rad/s]` over `elapsed_s`, scaled per axis by how far the stick stands
+/// now compared to when the title last sampled it (`0` if released or reversed,
+/// capped at `1.5x` if pushed further).
+fn project_pad_turn(
+    rate: [f32; 2],
+    elapsed_s: f32,
+    stick_then: [f32; 2],
+    stick_now: [f32; 2],
+) -> [f32; 2] {
+    if !elapsed_s.is_finite() || elapsed_s <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let axis = |i: usize| {
+        let r = rate[i];
+        let then = stick_then[i];
+        let now = stick_now[i];
+        if !r.is_finite() || !then.is_finite() || !now.is_finite() {
+            return 0.0;
+        }
+        if then.abs() < 0.05 || now * then <= 0.0 {
+            return 0.0;
+        }
+        let scale = (now / then).clamp(0.0, 1.5);
+        r * elapsed_s * scale
+    };
+    [axis(0), axis(1)]
+}
+
+/// Records the title's own `(dHeading, dPitch)` delta from `look_pull` (before
+/// direct mouse counts are added) so Frame Warp can continue a held right-stick
+/// turn smoothly between ticks.
+fn note_title_pad_turn(block: usize, delta: [f32; 2]) {
+    let now = now_us();
+    let stick = crate::modules::gameinput::pad_right_stick();
+    let mut tracker = WARP_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let same_camera = tracker.pad_block == block || tracker.pad_block == 0;
+    if same_camera && tracker.pad_last_us != 0 {
+        let dt_us = now.saturating_sub(tracker.pad_last_us);
+        // Ignore blend-camera double-calls (< 1.5 ms) and stale pauses (> 100 ms).
+        if dt_us >= BLEND_US && dt_us <= LIVE_US {
+            let dt_s = dt_us as f32 * 1.0e-6;
+            if delta[0].is_finite() && delta[1].is_finite() {
+                tracker.pad_dt_s = dt_s;
+                tracker.pad_rate = [delta[0] / dt_s, delta[1] / dt_s];
+                tracker.pad_stick_then = stick;
+            }
+            tracker.pad_last_us = now;
+            tracker.pad_block = block;
+        } else if dt_us > LIVE_US {
+            tracker.pad_dt_s = 0.0;
+            tracker.pad_rate = [0.0, 0.0];
+            tracker.pad_stick_then = stick;
+            tracker.pad_last_us = now;
+            tracker.pad_block = block;
+        }
+    } else {
+        tracker.pad_block = block;
+        tracker.pad_last_us = now;
+        tracker.pad_dt_s = 0.0;
+        tracker.pad_rate = [0.0, 0.0];
+        tracker.pad_stick_then = stick;
+    }
+}
+
+/// Returns the live mouse + pad look sample for Frame Warp, or `None` while
+/// any menu, map, pause screen, radial wheel, pool aim, or F1 overlay is open
+/// or the title has not polled the camera recently.
+fn frame_warp_look_sample() -> Option<xiaohu_gpu::framewarp::LookSample> {
+    if BASE.load(Ordering::Acquire) == 0 && !LOOK_OBSERVING.load(Ordering::Acquire) {
+        return None;
+    }
+    if crate::settings::is_open()
+        || crate::mapmouse::is_map_active()
+        || is_menu_or_paused()
+        || cached_radial_wheel_active()
+        || cached_pool_aim_active()
+        || is_vertical_list_menu_active()
+    {
+        return None;
+    }
+    let now = now_us();
+    let last_look = LAST_LOOK_US.load(Ordering::Relaxed);
+    if last_look == 0 || now.saturating_sub(last_look) >= LIVE_US {
+        return None;
+    }
+    let mouse_active = camera_live() && mouse::mouse_captured();
+    let zoom = LAST_ZOOM
+        .each_ref()
+        .map(|z| f32::from_bits(z.load(Ordering::Relaxed)));
+    let mouse_pending = if mouse_active {
+        let dx = CAM_DX.load(Ordering::Relaxed);
+        let dy = CAM_DY.load(Ordering::Relaxed);
+        look_turn(
+            dx,
+            dy,
+            *CAMERA_SENS * mouse::camera_look_sensitivity(),
+            zoom,
+            mouse::look_invert_y(),
+        )
+    } else {
+        [0.0, 0.0]
+    };
+    let stick_now = crate::modules::gameinput::pad_right_stick();
+    let (mouse_cumulative, pad_turn) = {
+        let tracker = WARP_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let pad_elapsed = if tracker.pad_last_us != 0 && tracker.pad_dt_s > 0.0 {
+            let raw = now.saturating_sub(tracker.pad_last_us) as f32 * 1.0e-6;
+            raw.min(tracker.pad_dt_s).min(0.05)
+        } else {
+            0.0
+        };
+        let pad = project_pad_turn(
+            tracker.pad_rate,
+            pad_elapsed,
+            tracker.pad_stick_then,
+            stick_now,
+        );
+        (tracker.cum_mouse, pad)
+    };
+    let pad_active = !mouse::right_stick_mouse_active()
+        && (pad_turn[0] != 0.0
+            || pad_turn[1] != 0.0
+            || stick_now[0].abs() >= 0.05
+            || stick_now[1].abs() >= 0.05
+            || !mouse_active);
+    Some(xiaohu_gpu::framewarp::LookSample {
+        mouse_active,
+        mouse_pending,
+        mouse_cumulative,
+        pad_active,
+        pad_turn,
+    })
+}
+
+/// Returns the cumulative mouse look angle consumed by the title's latest
+/// `look_pull` (for stamping frame builds in `xiaohu_gpu::framewarp`).
+fn frame_warp_pulled_cum() -> Option<[f64; 2]> {
+    if BASE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    WARP_LOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pulled_cum
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        if xiaohu_gpu::framewarp::asked() && (dx != 0 || dy != 0) {
+            let zoom = LAST_ZOOM
+                .each_ref()
+                .map(|z| f32::from_bits(z.load(Ordering::Relaxed)));
+            let [dh, dp] = look_turn(
+                dx,
+                dy,
+                *CAMERA_SENS * mouse::camera_look_sensitivity(),
+                zoom,
+                mouse::look_invert_y(),
+            );
+            if dh.is_finite() && dp.is_finite() {
+                let mut tracker = WARP_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.cum_mouse[0] += f64::from(dh);
+                tracker.cum_mouse[1] += f64::from(dp);
+            }
+        }
     }
 }
 
@@ -268,6 +508,25 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // Observe the title's own pad/stick turn written by `look_pull` BEFORE we
+    // add direct mouse deltas, so Frame Warp works smoothly with a gamepad too.
+    if xiaohu_gpu::framewarp::asked() {
+        // SAFETY: `block` is the live `LookInputBlock` whose callee just filled `+0x00..+0x08`.
+        let delta = unsafe {
+            [
+                (block as *const f32).read_unaligned(),
+                (block as *const u8).add(4).cast::<f32>().read_unaligned(),
+            ]
+        };
+        note_title_pad_turn(block as usize, delta);
+    }
+
+    // Observe-only mode (pad Frame Warp without M&K direct camera): never write to `block`.
+    if BASE.load(Ordering::Relaxed) == 0 {
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        return;
+    }
+
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -281,6 +540,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
+    if xiaohu_gpu::framewarp::asked() {
+        let mut tracker = WARP_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.pulled_cum = Some(tracker.cum_mouse);
+    }
     if dx == 0 && dy == 0 {
         return;
     }
@@ -295,10 +558,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
-            // Z up, right handed: the mouse right (+dx) turns clockwise
-            // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            LAST_ZOOM[0].store(sx.to_bits(), Ordering::Relaxed);
+            LAST_ZOOM[1].store(sy.to_bits(), Ordering::Relaxed);
+            let [dh, dp] = look_turn(dx, dy, sens, [sx, sy], invert_y);
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -398,33 +660,63 @@ pub fn is_menu_or_paused() -> bool {
     }
     false
 }
-/// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+/// Classifies `(radial_wheel_active, HudMenuState)` from probe inputs so unit
+/// tests can cover every fallback path without live title memory.
+fn resolve_hud_state(
+    hook_active: bool,
+    pause_flag: bool,
+    has_local_player: bool,
+    table_result: Option<(bool, bool)>,
+) -> (bool, HudMenuState) {
+    if !hook_active {
+        return (false, HudMenuState::Unavailable);
+    }
+    if pause_flag {
+        return (false, HudMenuState::Open);
+    }
+    if !has_local_player {
+        return (false, HudMenuState::Unknown);
+    }
+    match table_result {
+        Some((_, true)) => (false, HudMenuState::Open),
+        Some((wheel, false)) => (wheel, HudMenuState::Closed),
+        None => (false, HudMenuState::Unknown),
+    }
+}
+
+/// Queries `(radial_wheel_active, hud_menu_state)` from the title's HUD flags and table.
+fn query_hud_state() -> (bool, HudMenuState) {
     let base = hud_query_base();
     if base == 0 {
-        return false;
+        return resolve_hud_state(false, false, false, None);
     }
     // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+        let pause_flag = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
             || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
+            || *((base + SYS_PAUSE) as *const u8) != 0;
+        if pause_flag {
+            return resolve_hud_state(true, true, false, None);
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        let has_local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0;
+        if !has_local_player {
+            return resolve_hud_state(true, false, false, None);
         }
+        let table_result = hud_table(base).map(|(entries, count)| {
+            let menu_or_shop = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+            let wheel = !menu_or_shop && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            (wheel, menu_or_shop)
+        });
+        resolve_hud_state(true, false, true, table_result)
     }
-    false
+}
+
+/// Whether the title shows its weapon / equipment / radio wheel
+/// (`hud_quick_select`), and no pause or shop menu.
+pub fn is_radial_wheel_active() -> bool {
+    query_hud_state().0
 }
 
 /// Whether `action_idx` (`0..CONTROL_ACTION_COUNT`) is mapped and active in
@@ -513,7 +805,9 @@ fn build_matches(blake3_hex: &str) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !mouse::mnk_enabled() {
+    let mnk = mouse::mnk_enabled();
+    let warp_needed = xiaohu_gpu::framewarp::env_requested();
+    if !mnk && !warp_needed {
         return;
     }
     if !build_matches(blake3_hex) {
@@ -535,26 +829,36 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     IMAGE_BASE.store(base, Ordering::Release);
-    if !*WANTED {
+    let direct_mouse = mnk && *WANTED;
+    if !direct_mouse && !warp_needed {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
         Err(e) => {
-            tracing::warn!(error = %e, "mouse camera: no direct camera (after_stub failed)");
+            tracing::warn!(error = %e, "mouse camera: no look hook (after_stub failed)");
             return;
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
+    xiaohu_gpu::framewarp::set_look_source(frame_warp_look_sample, frame_warp_pulled_cum);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
-            BASE.store(base, Ordering::Release);
-            tracing::info!(
-                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-                radians_per_count = *CAMERA_SENS,
-                "mouse camera: direct 1:1 camera hook installed (XIAOHU_MOUSE_CAMERA=direct)"
-            );
+            if direct_mouse {
+                BASE.store(base, Ordering::Release);
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                    radians_per_count = *CAMERA_SENS,
+                    "mouse camera: direct 1:1 camera hook installed (XIAOHU_MOUSE_CAMERA=direct)"
+                );
+            } else {
+                LOOK_OBSERVING.store(true, Ordering::Release);
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                    "frame warp: look hook installed in observe-only mode for gamepad camera turns"
+                );
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
@@ -568,8 +872,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        BASE, BUILD_1_0_2_1, IMAGE_BASE, active, build_matches, camera_live, hud_query_base,
-        parse_direct_camera,
+        BASE, BUILD_1_0_2_1, HudMenuState, IMAGE_BASE, active, build_matches, camera_live,
+        hud_query_base, note_hud_menu, parse_direct_camera, resolve_hud_state,
     };
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -662,6 +966,30 @@ mod tests {
     }
 
     #[test]
+    fn frame_warp_look_turn_and_pad_projection_handle_hold_release_reversal_and_cap() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        // Mouse right (+dx) turns clockwise (-heading), mouse up (-dy) raises pitch (+pitch).
+        assert!(near(super::look_turn(10, -4, 0.001, [1.0, 0.5], false), [-0.01, 0.002]));
+        assert!(near(super::look_turn(0, -4, 0.001, [1.0, 1.0], true), [0.0, -0.004]));
+
+        // Pad held steady: rate * elapsed.
+        assert!(near(
+            super::project_pad_turn([2.0, -1.0], 0.02, [1.0, -0.5], [1.0, -0.5]),
+            [0.04, -0.02]
+        ));
+        // Pad released or reversed: zero turn.
+        assert!(near(
+            super::project_pad_turn([2.0, -1.0], 0.02, [1.0, -0.5], [0.0, 0.5]),
+            [0.0, 0.0]
+        ));
+        // Pad pushed further: capped at 1.5x.
+        assert!(near(
+            super::project_pad_turn([2.0, 0.0], 0.02, [0.4, 0.0], [1.0, 0.0]),
+            [0.06, 0.0]
+        ));
+    }
+
+    #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
         assert!(parse_direct_camera(None));
         assert!(parse_direct_camera(Some("")));
@@ -709,5 +1037,61 @@ mod tests {
         assert!(!camera_live(), "direct camera must remain inactive when BASE == 0");
         IMAGE_BASE.store(prev_img, Ordering::Release);
         BASE.store(prev_base, Ordering::Release);
+    }
+
+    #[test]
+    fn resolve_hud_state_handles_unknown_table_and_uninstalled_hook() {
+        assert_eq!(
+            resolve_hud_state(false, false, false, None),
+            (false, HudMenuState::Unavailable)
+        );
+        assert!(!HudMenuState::Unavailable.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, true, false, None),
+            (false, HudMenuState::Open)
+        );
+        assert!(HudMenuState::Open.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, false, false, None),
+            (false, HudMenuState::Unknown)
+        );
+        assert!(HudMenuState::Unknown.blocks_vehicle_overrides());
+
+        assert_eq!(
+            resolve_hud_state(true, false, true, None),
+            (false, HudMenuState::Unknown)
+        );
+
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((false, true))),
+            (false, HudMenuState::Open)
+        );
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((true, false))),
+            (true, HudMenuState::Closed)
+        );
+        assert!(!HudMenuState::Closed.blocks_vehicle_overrides());
+        assert_eq!(
+            resolve_hud_state(true, false, true, Some((false, false))),
+            (false, HudMenuState::Closed)
+        );
+    }
+
+    /// The menu state is logged once per change: the first state, then only a
+    /// different one.
+    #[test]
+    fn hud_menu_state_is_noted_only_when_it_changes() {
+        let last = std::sync::atomic::AtomicU8::new(u8::MAX);
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "first state");
+        assert!(!note_hud_menu(&last, HudMenuState::Closed), "same state");
+        assert!(note_hud_menu(&last, HudMenuState::Open), "menu opened");
+        assert!(note_hud_menu(&last, HudMenuState::Unknown), "HUD unreadable");
+        assert!(
+            !note_hud_menu(&last, HudMenuState::Unknown),
+            "still unreadable"
+        );
+        assert!(note_hud_menu(&last, HudMenuState::Closed), "menu closed");
     }
 }

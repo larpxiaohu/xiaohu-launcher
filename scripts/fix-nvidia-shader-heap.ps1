@@ -4,6 +4,8 @@
 # and confirms the updated profile with `victory.exe nv-profile`. Windows PowerShell 5.1 compatible. ASCII only.
 param(
     [int]$MB = 2048,
+    [string]$Exe = '',
+    [switch]$AllowExistingProfile,
     [switch]$NoPause
 )
 
@@ -40,19 +42,28 @@ if (Test-Path -LiteralPath $launchChecks -PathType Leaf) {
 }
 
 $victory = ''
-if (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue) {
+if ($Exe -and (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    # Preserve junction / fixed launch paths (e.g. bench-junc or XIAOHU_STABLE_PATH) as given.
+    $victory = $Exe
+}
+if (-not $victory -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) {
     $victory = Resolve-XiaohuExe $repo 'release'
 }
 if (-not $victory) {
     foreach ($cand in @(
         (Join-Path $repo 'target\release\victory.exe'),
-        (Join-Path $repo 'bin\victory.exe')
+        (Join-Path $repo 'target\release\xiaohu.exe'),
+        (Join-Path $repo 'bin\victory.exe'),
+        (Join-Path $repo 'bin\xiaohu.exe')
     )) {
         if (Test-Path -LiteralPath $cand -PathType Leaf) {
             $victory = $cand
             break
         }
     }
+}
+if ($victory -and -not $Exe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+    $victory = Get-StableExe $victory $repo
 }
 
 # NVIDIA's own shader cache (DXCache) folder and size cap from victory-settings.txt
@@ -72,20 +83,32 @@ if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
     exit 1
 }
 
+$manualCmd = if (Get-Command Format-PowerShellNvHeapCommand -ErrorAction SilentlyContinue) {
+    Format-PowerShellNvHeapCommand $victory $MB -AllowExistingProfile:$AllowExistingProfile -ExtraArgs $dxArgs
+} else {
+    "& '$($victory.Replace("'", "''"))' nv-profile --mb $MB$(if ($AllowExistingProfile) { ' --allow-existing-profile' })$(if ($dxArgs.Count) { ' ' + ($dxArgs -join ' ') })"
+}
+
 if (-not (Test-IsAdministrator)) {
     Write-Host "Requesting Administrator permission (UAC) to set NVIDIA shader heap to $MB MiB..."
+    # Pass -Exe explicitly across UAC elevation: process-scoped XIAOHU_STABLE_PATH / junction paths do not
+    # survive ShellExecuteEx("runas") unless forwarded on the command line.
     $elevArgs = @(
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
         '-File', "`"$PSCommandPath`"",
-        '-MB', "$MB"
+        '-MB', "$MB",
+        '-Exe', "`"$victory`""
     )
+    if ($AllowExistingProfile) { $elevArgs += '-AllowExistingProfile' }
     if ($NoPause) { $elevArgs += '-NoPause' }
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
         $rc = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
         if ($rc -eq 0) {
             Write-Host "NVIDIA shader heap fix finished (target: $MB MiB)." -ForegroundColor Green
+        } elseif ($rc -eq 3) {
+            Write-Host 'NVIDIA shader heap NOT changed: executable belongs to another program''s NVIDIA profile (exit code 3).' -ForegroundColor Yellow
         } else {
             Write-Host "NVIDIA shader heap fix exited with code $rc." -ForegroundColor Yellow
         }
@@ -93,7 +116,7 @@ if (-not (Test-IsAdministrator)) {
     } catch {
         Write-Host "ERROR: Administrator elevation was canceled or failed: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host 'To apply manually, open an Administrator PowerShell and run:'
-        Write-Host "  & `"$victory`" nv-profile --mb $MB $($dxArgs -join ' ')"
+        Write-Host "  $manualCmd"
         Wait-ExitPause
         exit 1
     }
@@ -106,12 +129,34 @@ Write-Host "Engine: $victory"
 Write-Host ''
 Write-Host "Applying NVIDIA driver profile (0x001ABC0F = $MB MiB)..."
 if ($dxArgs.Count) { Write-Host "NVIDIA shader cache (DXCache) from victory-settings.txt: $($dxArgs -join ' ')" }
-& $victory nv-profile --mb $MB @dxArgs
+$nvApplyArgs = @('nv-profile', '--mb', "$MB") + @($dxArgs)
+if ($AllowExistingProfile) {
+    Write-Host 'Note: -AllowExistingProfile is set (existing non-Xiaohu NVIDIA profiles will also be updated).'
+    $nvApplyArgs += '--allow-existing-profile'
+}
+& $victory @nvApplyArgs
 $applyRc = $LASTEXITCODE
 Write-Host ''
 
+if ($applyRc -eq 3) {
+    $optInCmd = if (Get-Command Format-PowerShellNvHeapCommand -ErrorAction SilentlyContinue) {
+        Format-PowerShellNvHeapCommand $victory $MB -AllowExistingProfile -ExtraArgs $dxArgs
+    } else {
+        "& '$($victory.Replace("'", "''"))' nv-profile --mb $MB --allow-existing-profile$(if ($dxArgs.Count) { ' ' + ($dxArgs -join ' ') })"
+    }
+    $optInHelper = if ($MB -eq 1024) { 'Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile' } else { 'Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile' }
+    Write-Host 'REFUSED: this executable belongs to another program''s NVIDIA profile (exit code 3).' -ForegroundColor Yellow
+    Write-Host 'Nothing was changed. You have two choices:'
+    Write-Host '  1. Remove the executable from that profile in NVIDIA Profile Inspector, then run Fix-NVIDIA-ShaderHeap.cmd again.'
+    Write-Host '  2. Opt in to updating that existing profile (affects every program in it; nv-profile --remove will not undo it):'
+    Write-Host "       $optInHelper"
+    Write-Host '     or from an Administrator PowerShell:'
+    Write-Host "       $optInCmd"
+    Wait-ExitPause
+    exit 3
+}
 if ($applyRc -ne 0) {
-    Write-Host "FAILED: victory.exe nv-profile --mb $MB exited with code $applyRc." -ForegroundColor Red
+    Write-Host "FAILED: $([IO.Path]::GetFileName($victory)) nv-profile --mb $MB exited with code $applyRc." -ForegroundColor Red
     Write-Host 'Make sure an NVIDIA GPU and up-to-date NVIDIA driver (nvapi64.dll) are installed.'
     Wait-ExitPause
     exit $applyRc
@@ -125,23 +170,29 @@ foreach ($line in $verifyOut) {
 }
 Write-Host ''
 
-$victoryMb = $null
-$xiaohuMb = $null
-foreach ($line in $verifyOut) {
-    $s = "$line".Trim()
-    # Only the shader-heap part: the line may go on with ", dxcache dir not set (driver default)".
-    $h = if ($s -match '(?i)shader heap\s+([^,]*)') { $Matches[1] } else { $s }
-    if ($s -match '(?i)^victory\.exe:' -and $h -notmatch '(?i)not\s+set' -and $h -match '(?i)(\d+)\s*MiB') {
-        $v = [int]$Matches[1]
-        if ($null -eq $victoryMb -or $v -lt $victoryMb) { $victoryMb = $v }
-    } elseif ($s -match '(?i)^xiaohu\.exe:' -and $h -notmatch '(?i)not\s+set' -and $h -match '(?i)(\d+)\s*MiB') {
-        $v = [int]$Matches[1]
-        if ($null -eq $xiaohuMb -or $v -lt $xiaohuMb) { $xiaohuMb = $v }
+$verifyText = ($verifyOut | ForEach-Object { "$_" }) -join "`n"
+$parsed = if (Get-Command ConvertFrom-NvidiaShaderHeapOutput -ErrorAction SilentlyContinue) {
+    ConvertFrom-NvidiaShaderHeapOutput -Text $verifyText -IsNvidiaHint:$true -ExeName ([IO.Path]::GetFileName($victory))
+} else {
+    $null
+}
+$gotMb = if ($parsed -and $parsed.Checked) { [int]$parsed.HeapMB } else { $null }
+if ($null -eq $gotMb) {
+    foreach ($line in $verifyOut) {
+        $s = "$line".Trim()
+        $h = if ($s -match '(?i)shader heap\s+([^,]*)') { $Matches[1] } else { $s }
+        if ($s -match '(?i)\.exe:' -and $h -notmatch '(?i)not\s+set' -and $h -match '(?i)(\d+(?:\.\d+)?)\s*MiB') {
+            $v = [int][Math]::Round([double]$Matches[1])
+            if ($null -eq $gotMb -or $v -lt $gotMb) { $gotMb = $v }
+        }
     }
 }
-$gotMb = if ($null -ne $victoryMb) { $victoryMb } else { $xiaohuMb }
 
-if ($verifyRc -eq 0 -and $null -ne $gotMb -and $gotMb -ge $MB) {
+if ($parsed -and $parsed.HeapTarget -eq 'ByPath' -and ($null -eq $gotMb -or $gotMb -lt $MB)) {
+    Write-Host "WARNING: NVIDIA matches '$victory' by its full path to a different profile than nv-profile --mb writes." -ForegroundColor Yellow
+    Write-Host "Set the shader heap to $MB MiB for this executable path in NVIDIA Profile Inspector."
+    $exitCode = 1
+} elseif ($verifyRc -eq 0 -and $null -ne $gotMb -and $gotMb -ge $MB) {
     Write-Host "SUCCESS: NVIDIA shader heap is confirmed at $gotMb MiB." -ForegroundColor Green
     Write-Host 'Restart the game if it is running so the new shader heap limit takes effect.'
     $exitCode = 0
@@ -149,7 +200,7 @@ if ($verifyRc -eq 0 -and $null -ne $gotMb -and $gotMb -ge $MB) {
     Write-Host "WARNING: Profile update succeeded, but verification did not confirm $MB MiB. Review the output above." -ForegroundColor Yellow
     $exitCode = 1
 } else {
-    Write-Host "FAILED: Verification (victory.exe nv-profile) exited with code $verifyRc." -ForegroundColor Red
+    Write-Host "FAILED: Verification ($([IO.Path]::GetFileName($victory)) nv-profile) exited with code $verifyRc." -ForegroundColor Red
     $exitCode = $verifyRc
 }
 

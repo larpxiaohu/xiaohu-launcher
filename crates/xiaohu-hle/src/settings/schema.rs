@@ -284,12 +284,12 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "2 levels down" => push_unique_str(&mut aliases, "2"),
             _ => {}
         },
-        "first_person" | "nvapi_cvv" | "antilag2" | "vsync" | "mfg_unlocker" => match choice_text {
+        "first_person" | "nvapi_cvv" | "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" => match choice_text {
             "off" => {
                 for a in ["0", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-                if matches!(def.key, "vsync" | "mfg_unlocker") {
+                if matches!(def.key, "vsync" | "mfg_unlocker" | "frame_warp") {
                     push_unique_str(&mut aliases, "");
                     push_unique_str(&mut aliases, "default");
                 }
@@ -366,7 +366,7 @@ fn build_opt_spec(
         None => "Default".to_owned(),
     };
 
-    let is_toggle_opt = matches!(def.key, "antilag2" | "vsync" | "mfg_unlocker");
+    let is_toggle_opt = matches!(def.key, "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker");
     let mut values = Vec::with_capacity(def.choices.len() + usize::from(!is_toggle_opt));
     if !is_toggle_opt {
         values.push(ValueSpec {
@@ -1244,5 +1244,32 @@ mod tests {
         assert!(fps.iter().any(|k| k == "XIAOHU_FRAME_INTERVAL_MS"), "{fps:?}");
         let pill = read_keys("fps_pill");
         assert!(pill.iter().any(|k| k == "XIAOHU_FPS_LINE"), "{pill:?}");
+    }
+
+    #[test]
+    fn frame_warp_exports_as_default_off_live_toggle_writing_both_spellings() {
+        let schema = build_schema();
+        let fw = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "frame_warp" && s.page == "xiaohu")
+            .expect("frame_warp in xiaohu page schema");
+        assert_eq!(fw.section.as_deref(), Some("framegen"));
+        assert_eq!(fw.kind, "toggle");
+        assert_eq!(fw.default_id, "off");
+        assert!(!fw.restart_needed);
+        assert_eq!(fw.key, "XIAOHU_FRAME_WARP");
+        assert_eq!(fw.read_keys, vec!["XIAOHU_FRAME_WARP", "VICTORY_FRAME_WARP"]);
+        assert_eq!(fw.values.len(), 2);
+        let off = &fw.values[0];
+        let on = &fw.values[1];
+        assert_eq!(off.id, "off");
+        assert_eq!(on.id, "on");
+        assert!(off.writes.iter().any(|w| w.key == "XIAOHU_FRAME_WARP" && w.value == "0"));
+        assert!(off.writes.iter().any(|w| w.key == "VICTORY_FRAME_WARP" && w.value == "0"));
+        assert!(on.writes.iter().any(|w| w.key == "XIAOHU_FRAME_WARP" && w.value == "1"));
+        assert!(on.writes.iter().any(|w| w.key == "VICTORY_FRAME_WARP" && w.value == "1"));
+        assert!(schema.managed_keys.contains("XIAOHU_FRAME_WARP"));
+        assert!(schema.managed_keys.contains("VICTORY_FRAME_WARP"));
     }
 }

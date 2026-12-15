@@ -182,6 +182,11 @@ impl File {
             .retain(|l| entry(l).is_none_or(|(k, _)| k != key));
     }
 
+    pub(super) fn remove_where(&mut self, pred: impl Fn(&str) -> bool) {
+        self.lines
+            .retain(|l| entry(l).is_none_or(|(k, _)| !pred(k)));
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');

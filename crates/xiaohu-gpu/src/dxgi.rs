@@ -1939,6 +1939,23 @@ mod tests {
             (true, crate::perf_flags::AliasShareStrictReason::CardVramAtLeast8Gb)
         );
 
+        // Off-frame background allocation defaults OFF for simulated 6 GB and 8 GB,
+        // and ON for simulated 12 GB (and 10 GB+, i.e. >= 9,216 MiB).
+        assert_eq!(
+            crate::perf_flags::decide_alloc_off_frame(None, Some(sim6_mb)),
+            (false, crate::perf_flags::AllocOffFrameReason::AutoVramUnder10Gb)
+        );
+        assert_eq!(
+            crate::perf_flags::decide_alloc_off_frame(None, Some(sim8_mb)),
+            (false, crate::perf_flags::AllocOffFrameReason::AutoVramUnder10Gb)
+        );
+        let sim12_mb = cap_dedicated_mb_with(16_384, Some(12_288));
+        assert_eq!(sim12_mb, 12_288);
+        assert_eq!(
+            crate::perf_flags::decide_alloc_off_frame(None, Some(sim12_mb)),
+            (true, crate::perf_flags::AllocOffFrameReason::AutoVramAtLeast10Gb)
+        );
+
         // 12 GB Series X profile turns OFF under simulated 6 GB (budget 5,160 < 9,500 MiB).
         assert!(crate::cardmem::decide_card12_profile(
             None,

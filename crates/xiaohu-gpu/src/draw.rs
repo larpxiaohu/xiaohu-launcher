@@ -17907,7 +17907,7 @@ impl State {
                     // host copies are kept alive by the list, and the signature is cached.
                     unsafe {
                         if let Some(((param, dword), signature)) = &parts {
-                            self.sent.dispatch_parts(list, *param, *dword, crate::indirect::SPLIT, |part, _| {
+                            self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
                                 let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                                 list.list.ExecuteIndirect(signature, 1, bounded_ref, at, None, 0);
                             });
@@ -18144,7 +18144,7 @@ impl State {
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
-                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::SPLIT, |part, _| {
+                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
                         let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                         list.list.ExecuteIndirect(signature, 1, bounded_ref, at, None, 0);
                     });
@@ -18433,7 +18433,7 @@ impl State {
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
-                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::SPLIT, |part, _| {
+                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
                         let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                         list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                     });

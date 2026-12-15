@@ -24,6 +24,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("constcheck", "diagnostics-only constant buffer content validation"),
     ("copyback", "runtime GPU-to-CPU staging readbacks"),
     ("copystat", "allocation/copy statistics counters"),
+    ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("device", "Xbox D3D12X device COM wrapper; wave min lane count is hashed in warm_map_fingerprint"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
     ("dlssfg", "frame generation runtime dispatch state, not shader/PSO naming"),

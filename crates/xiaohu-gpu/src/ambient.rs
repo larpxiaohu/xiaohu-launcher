@@ -1992,12 +1992,17 @@ fn make_with(
 ) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&shader_source_for(part, opts), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is embedded in the shader bytecode.
+        let source = shader_source_for(part, opts);
+        let code = crate::host::compile(&source, entry, s!("cs_5_1"))?;
+        if root.is_none() {
+            root = Some(crate::root_sig_fallback::create_root_signature_or_text(
+                device,
+                &code,
+                &source,
+            )?);
+        }
+        // SAFETY: `root` and `code` live through `CreateComputePipelineState`.
         unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -2202,9 +2207,9 @@ unsafe impl Sync for NeutralPass {}
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
     let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
-    // SAFETY: the shader contains its root signature; the code lives through creation.
+    let root = crate::root_sig_fallback::create_root_signature_or_text(device, &code, NEUTRAL_SOURCE)?;
+    // SAFETY: `root` and `code` live through `CreateComputePipelineState`.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },

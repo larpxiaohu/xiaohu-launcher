@@ -1568,12 +1568,208 @@ impl CoalescedRead {
     }
 }
 
+/// Maximum capacity retained per worker TLS scratch slot (4 MiB) when
+/// `XIAOHU_DSTORAGE_TLS_SCRATCH=1` is enabled. Two slots (`Read` and `Packed`)
+/// hold at most 8 MiB per worker thread during active streaming and are
+/// released on the 30-second worker idle timeout, under memory pressure, or at
+/// thread exit. Outliers above 4 MiB are dropped immediately after the request
+/// finishes so a single large read never pins memory on the worker thread.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TLS_SCRATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn tls_scratch_enabled_from(primary: Option<&std::ffi::OsStr>, alias: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_DSTORAGE_TLS_SCRATCH",
+        primary,
+        "VICTORY_DSTORAGE_TLS_SCRATCH",
+        alias,
+    )
+    .unwrap_or(true)
+}
+
+/// Bounded thread-local scratch buffers (`XIAOHU_DSTORAGE_TLS_SCRATCH`,
+/// alias `VICTORY_DSTORAGE_TLS_SCRATCH`, default ON since 3.3.4; `=0` turns them off). When off, or when
+/// `XIAOHU_DSTORAGE_STAGING_WARM=1` is active, DirectStorage uses the shared
+/// `buffer_pool` (which tracks warm size classes and caps globally).
+fn tls_scratch_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var_os("XIAOHU_DSTORAGE_TLS_SCRATCH");
+        let alias = std::env::var_os("VICTORY_DSTORAGE_TLS_SCRATCH");
+        let on = tls_scratch_enabled_from(primary.as_deref(), alias.as_deref());
+        if on {
+            tracing::info!(
+                per_slot_cap_mb = SCRATCH_RETAIN_CAP >> 20,
+                max_per_thread_mb = (SCRATCH_RETAIN_CAP * 2) >> 20,
+                "dstorage: bounded thread-local scratch buffers enabled (XIAOHU_DSTORAGE_TLS_SCRATCH=1)"
+            );
+        }
+        on
+    })
+}
+
+fn tls_scratch_active() -> bool {
+    tls_scratch_enabled() && !staging_warm_enabled()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScratchSlot {
+    Read,
+    Packed,
+}
+
+impl ScratchSlot {
+    fn with<R>(self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        thread_local! {
+            static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        match self {
+            Self::Read => READ_SCRATCH.with_borrow_mut(f),
+            Self::Packed => PACKED_SCRATCH.with_borrow_mut(f),
+        }
+    }
+
+    /// Releases both TLS scratch slots on the calling thread back to the OS.
+    fn clear_current_thread() {
+        for slot in [Self::Read, Self::Packed] {
+            slot.with(|buf| {
+                *buf = Vec::new();
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = slot.with(std::mem::take);
+        if buf.len() < len {
+            // Avoid amortized doubling past SCRATCH_RETAIN_CAP when growing a warm buffer.
+            buf.reserve_exact(len - buf.len());
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn take_uninit(slot: ScratchSlot, needed: usize) -> Self {
+        if needed == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if needed > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: Vec::with_capacity(needed),
+                len: 0,
+                slot,
+            };
+        }
+        let mut buf = slot.with(std::mem::take);
+        buf.clear();
+        if buf.capacity() < needed {
+            buf.reserve_exact(needed);
+        }
+        Self { buf, len: 0, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    #[inline]
+    fn spare_capacity_mut(&mut self, needed: usize) -> &mut [std::mem::MaybeUninit<u8>] {
+        debug_assert!(self.buf.is_empty() && self.buf.capacity() >= needed);
+        &mut self.buf.spare_capacity_mut()[..needed]
+    }
+
+    /// Marks the first `len` bytes as initialized and live.
+    ///
+    /// # Safety
+    /// `len <= self.buf.capacity()` and the first `len` bytes must have been initialized.
+    #[inline]
+    unsafe fn assume_init(&mut self, len: usize) {
+        debug_assert!(len <= self.buf.capacity());
+        // SAFETY: caller guarantees `0..len` are initialized and within capacity.
+        unsafe { self.buf.set_len(len) };
+        self.len = len;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() == 0 {
+            return;
+        }
+        if buffer_pool::is_memory_pressure(buffer_pool::current_pressure_sample()) {
+            self.slot.with(|cached| {
+                *cached = Vec::new();
+            });
+            return;
+        }
+        if buf.capacity() <= SCRATCH_RETAIN_CAP {
+            self.slot.with(|cached| {
+                if cached.capacity() < buf.capacity() {
+                    *cached = buf;
+                }
+            });
+        }
+    }
+}
+
 /// Source data for a compressed request: either borrowed directly from title
-/// memory, held in a pooled scratch buffer, or sliced out of a coalesced batch
-/// read buffer.
+/// memory, held in a pooled scratch buffer, held in a bounded thread-local
+/// scratch buffer (`XIAOHU_DSTORAGE_TLS_SCRATCH=1`), or sliced out of a
+/// coalesced batch read buffer.
 enum SourceBytes {
     Borrowed(&'static [u8]),
     Pooled(buffer_pool::PooledBuf),
+    Scratch(ScratchBuf),
     Coalesced(CoalescedSlice),
 }
 
@@ -1585,6 +1781,7 @@ impl Deref for SourceBytes {
         match self {
             Self::Borrowed(s) => s,
             Self::Pooled(p) => p,
+            Self::Scratch(b) => b,
             Self::Coalesced(c) => c,
         }
     }
@@ -2552,6 +2749,7 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
             lanes.idle_workers -= 1;
             if timeout.timed_out() && lanes.staged == 0 {
                 drop(lanes);
+                ScratchSlot::clear_current_thread();
                 buffer_pool::drain_idle();
                 lanes = scheduler.lock();
             }
@@ -3691,17 +3889,36 @@ fn unpacked_source(
         .map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let needed = request.intermediate_size as usize;
+        if tls_scratch_active() {
+            if inflate_fast_enabled() {
+                let mut packed = ScratchBuf::take_uninit(ScratchSlot::Packed, needed);
+                let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
+                    .map_err(|hr| fail(request, file, hr, "zlib"))?;
+                // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
+                unsafe { packed.assume_init(n) };
+                drop(source);
+                return Ok(SourceBytes::Scratch(packed));
+            }
+            let mut packed = ScratchBuf::take(ScratchSlot::Packed, needed);
+            let n = inflate(&source, packed.as_mut_slice())
+                .map_err(|hr| fail(request, file, hr, "zlib"))?;
+            packed.truncate(n);
+            drop(source);
+            return Ok(SourceBytes::Scratch(packed));
+        }
         if inflate_fast_enabled() {
             let mut packed = buffer_pool::PooledBuf::take_uninit(needed);
             let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
                 .map_err(|hr| fail(request, file, hr, "zlib"))?;
             // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
             unsafe { packed.assume_init(n) };
+            drop(source);
             return Ok(SourceBytes::Pooled(packed));
         }
         let mut packed = buffer_pool::PooledBuf::take(needed);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
+        drop(source);
         return Ok(SourceBytes::Pooled(packed));
     }
     Ok(source)
@@ -3949,10 +4166,14 @@ fn crate_bcpack_tables() -> Result<&'static xiaohu_formats::bcpack_crate::Tables
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing. The bytes
 /// land in a pooled scratch buffer, as before.
-fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<SourceBytes, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(buffer_pool::PooledBuf::take(0));
+        return Ok(if tls_scratch_active() {
+            SourceBytes::Scratch(ScratchBuf::take(ScratchSlot::Read, 0))
+        } else {
+            SourceBytes::Pooled(buffer_pool::PooledBuf::take(0))
+        });
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -3964,13 +4185,22 @@ fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT>
     {
         return Err(END_OF_FILE);
     }
+    if tls_scratch_active() {
+        let mut bytes = ScratchBuf::take(ScratchSlot::Read, size);
+        // Test-only pause after allocation; the probe retains its lifetime guard
+        // in worker TLS until the enclosing execute call has finished.
+        #[cfg(test)]
+        queue_tests::observe_plain_payload(bytes.len());
+        read_into(request, bytes.as_mut_slice())?;
+        return Ok(SourceBytes::Scratch(bytes));
+    }
     let mut bytes = buffer_pool::PooledBuf::take(size);
     // Test-only pause after allocation; the probe retains its lifetime guard
     // in worker TLS until the enclosing execute call has finished.
     #[cfg(test)]
     queue_tests::observe_plain_payload(bytes.len());
     read_into(request, &mut bytes)?;
-    Ok(bytes)
+    Ok(SourceBytes::Pooled(bytes))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -3998,7 +4228,7 @@ fn read_source_with_group(
             return Ok(SourceBytes::Coalesced(slice));
         }
     }
-    Ok(SourceBytes::Pooled(read_file_bytes(request)?))
+    read_file_bytes(request)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -6717,6 +6947,156 @@ mod queue_tests {
         assert_eq!(zlib_on_cold, zlib_off, "zlib read cold ON must be byte-identical to OFF");
         assert_eq!(zlib_on_warm, zlib_off, "zlib read warm-reused ON must be byte-identical to OFF");
 
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tls_scratch_reuses_bounded_allocation_and_hides_stale_tail() {
+        ScratchSlot::clear_current_thread();
+
+        let mut first = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let first_ptr = first.as_ptr();
+        first.as_mut_slice().fill(0x5A);
+        drop(first);
+
+        let mut second = ScratchBuf::take(ScratchSlot::Read, 1024);
+        assert_eq!(second.as_ptr(), first_ptr, "steady read should reuse TLS buffer");
+        assert_eq!(second.len(), 1024);
+        second.truncate(128);
+        assert_eq!(second.len(), 128);
+        drop(second);
+
+        // Concurrent distinct slots must never collide on RefCell borrow.
+        let mut read_slot = ScratchBuf::take(ScratchSlot::Read, 256);
+        let mut packed_slot = ScratchBuf::take(ScratchSlot::Packed, 512);
+        read_slot.as_mut_slice().fill(1);
+        packed_slot.as_mut_slice().fill(2);
+        assert_eq!(read_slot.len(), 256);
+        assert_eq!(packed_slot.len(), 512);
+        drop(read_slot);
+        drop(packed_slot);
+
+        // Oversized outliers above SCRATCH_RETAIN_CAP must drop instead of pinning TLS memory.
+        let outlier = ScratchBuf::take(ScratchSlot::Read, SCRATCH_RETAIN_CAP + 4096);
+        assert!(outlier.buf.capacity() > SCRATCH_RETAIN_CAP);
+        drop(outlier);
+
+        let reused = ScratchBuf::take(ScratchSlot::Read, 256);
+        assert_eq!(
+            reused.as_ptr(),
+            first_ptr,
+            "retained bounded buffer must remain after outlier drop"
+        );
+        assert!(reused.buf.capacity() <= SCRATCH_RETAIN_CAP);
+        drop(reused);
+
+        // Idle cleanup releases both TLS slots on this thread.
+        ScratchSlot::clear_current_thread();
+        assert_eq!(ScratchSlot::Read.with(|b| b.capacity()), 0);
+        assert_eq!(ScratchSlot::Packed.with(|b| b.capacity()), 0);
+    }
+
+    #[test]
+    fn tls_scratch_switch_defaults_on_and_yields_to_staging_warm() {
+        use std::ffi::OsStr;
+
+        assert!(tls_scratch_enabled_from(None, None));
+        assert!(tls_scratch_enabled_from(Some(OsStr::new("")), None));
+        assert!(!tls_scratch_enabled_from(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+        assert!(tls_scratch_enabled_from(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        assert!(tls_scratch_enabled_from(None, Some(OsStr::new("on"))));
+        assert!(!tls_scratch_enabled_from(Some(OsStr::new("off")), None));
+
+        let prev_tls = TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.replace(Some(true)));
+        let prev_warm = TEST_WARM_OVERRIDE.with(|c| c.replace(Some(true)));
+        assert!(!tls_scratch_active(), "XIAOHU_DSTORAGE_STAGING_WARM=1 must take precedence");
+        TEST_WARM_OVERRIDE.with(|c| c.set(Some(false)));
+        assert!(tls_scratch_active(), "TLS scratch active when on and staging warm off");
+        TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.set(Some(false)));
+        assert!(!tls_scratch_active(), "TLS scratch inactive when off");
+        TEST_WARM_OVERRIDE.with(|c| c.set(prev_warm));
+        TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.set(prev_tls));
+    }
+
+    #[test]
+    fn tls_scratch_read_and_zlib_unpack_match_pooled_output() {
+        let plain_raw: Vec<u8> = (0usize..(128 * 1024))
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        let zlib_unpacked_len: usize = 256 * 1024;
+        let zlib_raw: Vec<u8> = (0..zlib_unpacked_len)
+            .map(|i| (((i / 5).wrapping_mul(11) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        let mut zlib_packed_buf = vec![0u8; zlib_rs::compress_bound(zlib_raw.len())];
+        let (zlib_packed, rc) = zlib_rs::compress_slice(
+            &mut zlib_packed_buf,
+            &zlib_raw,
+            zlib_rs::DeflateConfig::new(6),
+        );
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let zlib_offset = plain_raw.len() as u64;
+        let zlib_packed_len = zlib_packed.len();
+
+        let mut file_bytes = Vec::with_capacity(plain_raw.len() + zlib_packed_len);
+        file_bytes.extend_from_slice(&plain_raw);
+        file_bytes.extend_from_slice(zlib_packed);
+
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-tls-scratch-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state)
+            .cast::<Instance<File>>();
+        let source = file.cast_const().cast::<c_void>();
+
+        let prev_tls = TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.replace(Some(true)));
+        let prev_warm = TEST_WARM_OVERRIDE.with(|c| c.replace(Some(false)));
+        ScratchSlot::clear_current_thread();
+
+        let mut plain_out = vec![0xAAu8; plain_raw.len()];
+        let plain_req = Request {
+            options: 0,
+            destination: plain_out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: plain_raw.len() as u32,
+            source,
+            offset: 0,
+            source_size: plain_raw.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(execute(&plain_req, Some(&Destination::Title), None).is_ok());
+
+        let mut zlib_out = vec![0xBBu8; zlib_unpacked_len];
+        let zlib_req = Request {
+            options: ZLIB,
+            destination: zlib_out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: zlib_unpacked_len as u32,
+            source,
+            offset: zlib_offset,
+            source_size: zlib_packed_len as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(execute(&zlib_req, Some(&Destination::Title), None).is_ok());
+
+        ScratchSlot::clear_current_thread();
+        TEST_WARM_OVERRIDE.with(|c| c.set(prev_warm));
+        TEST_TLS_SCRATCH_OVERRIDE.with(|c| c.set(prev_tls));
+
+        assert_eq!(plain_out, plain_raw);
+        assert_eq!(zlib_out, zlib_raw);
         release::<File>(file);
         std::fs::remove_file(&path).unwrap();
     }

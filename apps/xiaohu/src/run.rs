@@ -85,12 +85,13 @@ pub fn run(
     // Respect an explicit `VICTORY_HW_RT=` / `XIAOHU_HW_RT=` reset in
     // `victory-settings.txt` over a stale `ray_tracing = on|off` in `settings.ini`,
     // matching `xiaohu_hle::settings::resolve_ray_tracing_menu_idx`.
+    let layer_value = xiaohu_hle::settings::layer_reader(&settings);
     let rt_cleared_in_file =
         xiaohu_core::config::settings_file_cleared_any(&["VICTORY_HW_RT", "XIAOHU_HW_RT"]);
     let ini_ray_tracing = if rt_cleared_in_file {
         None
     } else {
-        xiaohu_hle::settings::layer_value(&settings, "ray_tracing")
+        layer_value("ray_tracing")
     };
     let rt_decision = xiaohu_hle::hwrt_policy::init(ini_ray_tracing.as_deref());
     crate::outln!(
@@ -98,16 +99,16 @@ pub fn run(
         if rt_decision.enabled { "on" } else { "off" },
         rt_decision.reason_short()
     );
-    let keep = xiaohu_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+    let keep = layer_value("keep_graphics_pipelines");
     let keep_env = env_os_non_blank("XIAOHU_KEEP_GRAPHICS_PIPELINES", "VICTORY_KEEP_GRAPHICS_PIPELINES");
     xiaohu_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
-    let threads = xiaohu_hle::settings::layer_value(&settings, "preload_threads");
+    let threads = layer_value("preload_threads");
     xiaohu_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
     let images = cfg.cache_subdir("images")?;
-    let pipelines = pipelines_dir(&cfg, &settings)?;
+    let pipelines = pipelines_dir(&cfg, &settings, layer_value("pipeline_cache_dir"))?;
     let pipelines_for_report = pipelines.clone();
     xiaohu_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     // Our replacement shaders, before warmup key stamping or the title starts.
@@ -459,6 +460,21 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    {
+        let requested_res = xiaohu_hle::settings::requested_resolution();
+        let series_s = matches!(console, Console::SeriesS);
+        let already_ultrawide = requested_res.is_some_and(uses_native_ultrawide);
+        // SAFETY: mapped image is live and no title thread has started yet.
+        unsafe {
+            crate::native_scene::apply(
+                &hash,
+                image.base(),
+                series_s,
+                requested_res,
+                already_ultrawide,
+            );
+        }
+    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
@@ -489,6 +505,8 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Opt-in NVIDIA Reflex Frame Warp startup switch (default off; XIAOHU_FRAME_WARP / VICTORY_FRAME_WARP).
+    let _ = xiaohu_gpu::framewarp::init();
     // Direct 1:1 mouse camera (default ON when M&K is enabled; opt-out XIAOHU_MOUSE_CAMERA=stick).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::mousehook::install(&hash, image.base()) };
@@ -499,6 +517,9 @@ pub fn run(
         // SAFETY: read-only telemetry base for build 1.0.2.1 (no hooks).
         unsafe { xiaohu_hle::vehicle::enable_telemetry(&hash, image.base()) };
     }
+    // Opt-in Xbox impulse trigger motors (default OFF: XIAOHU_XBOX_TRIGGER_RUMBLE=1).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::xbox_triggers::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -590,9 +611,12 @@ fn env_os_non_blank(primary: &str, alias: &str) -> Option<std::ffi::OsString> {
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &xiaohu_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+fn pipelines_dir(
+    cfg: &xiaohu_core::Config,
+    settings: &Path,
+    setting: Option<String>,
+) -> Result<std::path::PathBuf> {
     use xiaohu_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
-    let setting = xiaohu_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = env_os_non_blank("XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR");
     if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
         let by = match from {

@@ -1,4 +1,6 @@
-//! Off-frame background allocation workers (`XIAOHU_ALLOC_OFF_FRAME`, default off).
+//! Off-frame background allocation workers (`XIAOHU_ALLOC_OFF_FRAME`, default
+//! `auto`: ON for >= 10 GB dedicated VRAM, OFF below; `XIAOHU_SHARED_BUF_POOL`,
+//! default ON).
 //!
 //! Moves four frame-blocking D3D12 allocation paths off the title's submit,
 //! recording, and heap-pass threads:
