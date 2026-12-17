@@ -77,8 +77,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -98,10 +98,13 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+    /// The title's `InitialLayout` passed to `create_at_address`
+    /// (`D3D12_BARRIER_LAYOUT`).
+    initial_layout: u32,
 }
 
 /// Byte range of a resource placed in an alias-pool heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PoolSpan {
     pub(crate) pool_id: u64,
     pub(crate) heap: usize,
@@ -126,6 +129,156 @@ impl PoolSpan {
     }
 }
 
+/// Metadata of a pooled texture currently in a defined (non-`UNDEFINED`) layout,
+/// used by [`PoolOverlapTracker`] to detect cross-pass or cross-frame live overlap
+/// between two textures sharing heap memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LivePoolEntry {
+    pub(crate) raw: usize,
+    pub(crate) address: usize,
+    pub(crate) span: PoolSpan,
+    pub(crate) layout: u32,
+    pub(crate) first_live_frame: u64,
+    pub(crate) last_seen_frame: u64,
+    pub(crate) shape: [u32; 3],
+    pub(crate) flags: u32,
+}
+
+/// Runtime cross-pass / cross-frame live-overlap detector for alias-pool textures.
+///
+/// Tracks overlapping placed textures (`span.has_overlap == true`) whose current
+/// submitted layout is defined (at least one subresource `!= LAYOUT_UNDEFINED`).
+/// If texture `A` remains in a defined layout while an overlapping peer `B`
+/// (`A.span.overlaps(B.span)`) is also live after a command list submission,
+/// emits a one-shot-per-pair conflict record naming both textures.
+#[derive(Default)]
+struct PoolOverlapTracker {
+    live: HashMap<usize, LivePoolEntry>,
+    reported_pairs: HashSet<(usize, usize)>,
+}
+
+/// Detected live-overlap conflict between two overlapping alias-pool textures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveOverlapConflict {
+    existing: LivePoolEntry,
+    incoming: LivePoolEntry,
+}
+
+impl PoolOverlapTracker {
+    /// Applies one submitted command list's pooled-texture post-list states:
+    /// releases (`live_layout == None`, i.e. all subresources in `LAYOUT_UNDEFINED`)
+    /// are processed first so normal same-list handoffs (`A -> UNDEFINED`,
+    /// `B: UNDEFINED -> live`) never false-positive; activations (`Some(layout)`)
+    /// are then checked against every remaining live texture with an overlapping
+    /// [`PoolSpan`]. Returns newly detected `(existing, incoming)` conflict pairs
+    /// (deduplicated once per unordered `(addr_a, addr_b)` pair).
+    fn apply_list(
+        &mut self,
+        updates: &[(usize, usize, PoolSpan, Option<u32>, [u32; 3], u32)],
+        frame: u64,
+    ) -> Vec<LiveOverlapConflict> {
+        for &(raw, _, _, live_layout, _, _) in updates {
+            if live_layout.is_none() {
+                self.live.remove(&raw);
+            }
+        }
+        let mut conflicts = Vec::new();
+        for &(raw, address, span, live_layout, shape, flags) in updates {
+            let Some(layout) = live_layout else { continue };
+            if !span.has_overlap {
+                continue;
+            }
+            let first_live_frame = self.live.get(&raw).map_or(frame, |e| e.first_live_frame);
+            let incoming = LivePoolEntry {
+                raw,
+                address,
+                span,
+                layout,
+                first_live_frame,
+                last_seen_frame: frame,
+                shape,
+                flags,
+            };
+            for existing in self.live.values() {
+                if existing.raw == raw || !existing.span.overlaps(span) {
+                    continue;
+                }
+                let key = if existing.address <= address {
+                    (existing.address, address)
+                } else {
+                    (address, existing.address)
+                };
+                if self.reported_pairs.insert(key) {
+                    conflicts.push(LiveOverlapConflict {
+                        existing: existing.clone(),
+                        incoming: incoming.clone(),
+                    });
+                }
+            }
+            self.live.insert(raw, incoming);
+        }
+        conflicts
+    }
+
+    fn remove(&mut self, raw: usize) {
+        self.live.remove(&raw);
+    }
+}
+
+static OVERLAP_TRACKER: OnceLock<Mutex<PoolOverlapTracker>> = OnceLock::new();
+
+fn overlap_tracker() -> std::sync::MutexGuard<'static, PoolOverlapTracker> {
+    OVERLAP_TRACKER
+        .get_or_init(|| Mutex::new(PoolOverlapTracker::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records the post-list live layouts of pooled textures touched by one
+/// submitted command list and emits a one-shot `WARN` naming any overlapping
+/// pair that is simultaneously live across lists or frames.
+pub(crate) fn note_submitted_pool_textures(
+    updates: &[(usize, usize, PoolSpan, Option<u32>, [u32; 3], u32)],
+    frame: u64,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let conflicts = overlap_tracker().apply_list(updates, frame);
+    for c in conflicts {
+        let a = &c.existing;
+        let b = &c.incoming;
+        let cross_frame = a.first_live_frame < frame;
+        tracing::warn!(
+            pool_id = a.span.pool_id,
+            heap = a.span.heap,
+            frame,
+            cross_frame,
+            existing_addr = format_args!("{:#x}", a.address),
+            existing_offset = format_args!("{:#x}", a.span.offset),
+            existing_size_kb = a.span.size >> 10,
+            existing_layout = a.layout,
+            existing_flags = format_args!("{:#x}", a.flags),
+            existing_mips = a.shape[0],
+            existing_live_since_frame = a.first_live_frame,
+            incoming_addr = format_args!("{:#x}", b.address),
+            incoming_offset = format_args!("{:#x}", b.span.offset),
+            incoming_size_kb = b.span.size >> 10,
+            incoming_layout = b.layout,
+            incoming_flags = format_args!("{:#x}", b.flags),
+            incoming_mips = b.shape[0],
+            "alias pool: live overlap detected between two textures sharing heap memory (one was not transitioned to UNDEFINED before the other became live; said once per pair)"
+        );
+    }
+}
+
+/// Removes a dropped pooled host texture from [`OVERLAP_TRACKER`].
+pub(crate) fn note_texture_dropped(raw: usize) {
+    if let Some(m) = OVERLAP_TRACKER.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).remove(raw);
+    }
+}
+
 /// Where a member's host copy lies.
 struct Place {
     heap: usize,
@@ -147,6 +300,10 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// Title addresses of persistent pool members intentionally excluded from
+    /// alias-pool heap placement so they receive lazy committed memory of their
+    /// own on first use without bumping `COUNT[LATE]`.
+    excluded: HashSet<usize>,
 }
 
 /// Frames a retired alias pool waits before arming its GPU-fence token for
@@ -900,11 +1057,22 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
-pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+/// `initial_layout`: the `D3D12_BARRIER_LAYOUT` passed to `create_at_address`.
+pub(crate) fn member(
+    object: usize,
+    address: usize,
+    end: usize,
+    desc: D3D12_RESOURCE_DESC,
+    casts: Box<[u32]>,
+    initial_layout: u32,
+) {
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    state()
+        .get_or_insert_with(State::default)
+        .members
+        .insert(address, Member { object, end, desc, casts, initial_layout });
 }
 
 /// `object` at `address` ended.
@@ -1087,7 +1255,14 @@ mod replaced_tests {
 
     /// A state with a layout per (range, placement); no heaps.
     fn laid_out(layouts: &[((usize, usize), u64)]) -> State {
-        let layout = |&(range, placement): &_| Layout { id: 0, range, placement, heaps: Vec::new(), places: HashMap::new() };
+        let layout = |&(range, placement): &_| Layout {
+            id: 0,
+            range,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            excluded: HashSet::new(),
+        };
         State { layouts: layouts.iter().map(layout).collect(), ..Default::default() }
     }
 
@@ -1220,6 +1395,32 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
+    if layout.excluded.contains(&address) {
+        return None;
+    }
+    match layout.places.get(&address) {
+        None => {
+            COUNT[LATE].fetch_add(1, Relaxed);
+            None
+        }
+        Some(place) if !same(&place.desc, desc) => {
+            COUNT[UNLIKE].fetch_add(1, Relaxed);
+            None
+        }
+        Some(place) => Some((
+            layout.heaps[place.heap].clone(),
+            PoolSpan {
+                pool_id: layout.id,
+                heap: place.heap,
+                offset: place.offset,
+                size: place.size,
+                has_overlap: place.has_overlap,
+            },
+        )),
+    }
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
@@ -1248,27 +1449,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
                     Ok(layout) => {
                         s.layouts.push(layout);
                         s.publish();
-                        let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement);
-                        layout.and_then(|layout| match layout.places.get(&address) {
-                            None => {
-                                COUNT[LATE].fetch_add(1, Relaxed);
-                                None
-                            }
-                            Some(place) if !same(&place.desc, desc) => {
-                                COUNT[UNLIKE].fetch_add(1, Relaxed);
-                                None
-                            }
-                            Some(place) => Some((
-                                layout.heaps[place.heap].clone(),
-                                PoolSpan {
-                                    pool_id: layout.id,
-                                    heap: place.heap,
-                                    offset: place.offset,
-                                    size: place.size,
-                                    has_overlap: place.has_overlap,
-                                },
-                            )),
-                        })
+                        s.layouts
+                            .iter()
+                            .find(|l| l.range == range && l.placement == placement)
+                            .and_then(|layout| lookup_place(layout, address, desc))
                     }
                     Err(Why::Busy) => {
                         COUNT[BUSY].fetch_add(1, Relaxed);
@@ -1282,27 +1466,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
                 }
             }
         } else {
-            let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement);
-            layout.and_then(|layout| match layout.places.get(&address) {
-                None => {
-                    COUNT[LATE].fetch_add(1, Relaxed);
-                    None
-                }
-                Some(place) if !same(&place.desc, desc) => {
-                    COUNT[UNLIKE].fetch_add(1, Relaxed);
-                    None
-                }
-                Some(place) => Some((
-                    layout.heaps[place.heap].clone(),
-                    PoolSpan {
-                        pool_id: layout.id,
-                        heap: place.heap,
-                        offset: place.offset,
-                        size: place.size,
-                        has_overlap: place.has_overlap,
-                    },
-                )),
-            })
+            s.layouts
+                .iter()
+                .find(|l| l.range == range && l.placement == placement)
+                .and_then(|layout| lookup_place(layout, address, desc))
         }
     };
     for id in dropped_ids {
@@ -1344,6 +1511,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
+        initial_layout: u32,
         size: u64,
         alignment: u64,
         heap: usize,
@@ -1363,8 +1531,29 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut phys_hints: Vec<(u32, u64)> = Vec::new();
     let mut section_ids: HashMap<usize, u32> = HashMap::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // Persistent textures excluded from alias-pool heap placement so they get
+    // lazy committed memory of their own on first use (never sharing bytes with
+    // transient targets and costing 0 MB if never materialized).
+    let mut excluded_info: Vec<(usize, D3D12_RESOURCE_DESC, u32, u64, &'static str)> = Vec::new();
+    let mut excluded_addrs: HashSet<usize> = HashSet::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
+        if let Some(reason) = persistent_exclusion_reason(&m.desc, m.initial_layout) {
+            if under(address, m.end).next().is_none() {
+                continue;
+            }
+            // SAFETY: a plain query on a live device.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
+            let castable = castable_info(host, &m.desc, &m.casts);
+            let size = if info.SizeInBytes == u64::MAX {
+                m.end.saturating_sub(address) as u64
+            } else {
+                info.SizeInBytes.max(castable.map_or(0, |c| c.0))
+            };
+            excluded_addrs.insert(address);
+            excluded_info.push((address, m.desc, m.initial_layout, size, reason));
+            continue;
+        }
         let idx = ones.len();
         let mut any = false;
         let mut min_hint = (u32::MAX, u64::MAX);
@@ -1401,27 +1590,52 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            initial_layout: m.initial_layout,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
         phys_hints.push(min_hint);
     }
+    let excluded_persistent = excluded_info.len();
+    let excluded_bytes: u64 = excluded_info.iter().map(|e| e.3).sum();
     // Whether this placement shares at all, decided once for it before any
     // host copy of it is made (`crate::cardmem::share_pool_of`): by the card
     // as before, or, with `XIAOHU_ALIAS_SHARE_BY_NEED=1`, by what its
     // members come to. The budget is read once, so the line states the
     // figure the decision was made on.
-    let own_each: u64 = ones.iter().map(|o| o.size).sum();
+    let own_each: u64 = ones.iter().map(|o| o.size).sum::<u64>().saturating_add(excluded_bytes);
     let budget = crate::cardmem::figures().map(|f| f.budget);
     let Some(why) = crate::cardmem::share_pool_of(own_each, budget) else {
         tracing::info!(
             "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB): not \
              shared, the card has room for it",
-            ones.len(),
+            ones.len() + excluded_persistent,
             own_each >> 20,
             (u128::from(own_each) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
             budget.unwrap_or(0) >> 20,
         );
         return Err(Why::Room);
     };
+    for &(address, desc, initial_layout, size, reason) in &excluded_info {
+        tracing::info!(
+            address = format_args!("{:#x}", address),
+            width = desc.Width,
+            height = desc.Height,
+            depth_or_array = desc.DepthOrArraySize,
+            mips = desc.MipLevels,
+            format = desc.Format.0,
+            flags = format_args!("{:#x}", desc.Flags.0),
+            initial_layout,
+            size_kb = size >> 10,
+            placement = "committed on first use",
+            reason,
+            "alias pool: excluded persistent texture from heap sharing"
+        );
+    }
     // Sharing that only a placement's need turned on never overlaps members
     // in part: the strict all-pages rule, whatever its own switch says (unless
     // the player explicitly opted into `XIAOHU_ALIAS_SHARE_NARROW`).
@@ -1429,8 +1643,38 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let narrow = crate::perf_flags::alias_share_narrow();
     let policy = SharePolicy::decide(strict, narrow);
     let descs: Vec<D3D12_RESOURCE_DESC> = ones.iter().map(|o| o.desc).collect();
+    let initial_layouts: Vec<u32> = ones.iter().map(|o| o.initial_layout).collect();
+    let excluded: Vec<Option<&'static str>> = vec![None; ones.len()];
+    let mut common_writable: Vec<String> = Vec::new();
+    let mut common_writable_total = 0usize;
+    for o in &ones {
+        if o.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && o.initial_layout == crate::barriers::LAYOUT_COMMON
+        {
+            common_writable_total += 1;
+            if common_writable.len() < 8 {
+                common_writable.push(format!(
+                    "{:#x} {}x{} f{} mips {} flags {:#x} ({} KB)",
+                    o.address,
+                    o.desc.Width,
+                    o.desc.Height,
+                    o.desc.Format.0,
+                    o.desc.MipLevels,
+                    o.desc.Flags.0,
+                    o.size >> 10,
+                ));
+            }
+        }
+    }
+    if common_writable_total > 0 {
+        tracing::info!(
+            count = common_writable_total,
+            sample = %common_writable.join("; "),
+            "alias pool: writable textures created with LAYOUT_COMMON initial layout"
+        );
+    }
     let ShareAnalysis { shares, own_pages, common, mut partial, narrow_stats } =
-        compute_share_matrix_for_policy(&descs, &by_page, policy);
+        compute_share_matrix_with_layouts(&descs, &initial_layouts, &by_page, policy);
     if tracing::enabled!(tracing::Level::DEBUG) && !partial.is_empty() {
         partial.sort_by(|a, b| a.0.total_cmp(&b.0));
         let describe = |i: usize| {
@@ -1513,7 +1757,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let s = build_shares_from_common(ones.len(), &own_pages, &common, limit);
             summary.push(format!("{limit}: {} MB", total_top(&pack_members(&slots, &s, heaps_n).1) >> 20));
         }
-        let (narrow_s, _) = build_shares_for_policy(&descs, &own_pages, &common, SharePolicy::Narrow);
+        let (narrow_s, _) =
+            build_shares_for_policy(&descs, &excluded, &own_pages, &common, SharePolicy::Narrow);
         summary.push(format!("narrow: {} MB", total_top(&pack_members(&slots, &narrow_s, heaps_n).1) >> 20));
         tracing::debug!("alias pool: heap size by share-fraction threshold: {}", summary.join(", "));
     }
@@ -1615,6 +1860,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 blocked_partial_pairs = narrow_stats.blocked_partial_pairs,
                 shared_partial_pairs = narrow_stats.shared_partial_pairs,
                 shoreline_isolated_pairs = narrow_stats.shoreline_isolated_pairs,
+                excluded_persistent,
+                excluded_persistent_kb = excluded_bytes >> 10,
                 own_mb = own >> 20,
                 heap_mb = held >> 20,
                 heaps = heaps.len(),
@@ -1628,6 +1875,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 disjoint_textures = tex_total.saturating_sub(tex_sharing),
                 sharing_pairs = common.len(),
                 partial_pairs = partial.len(),
+                shoreline_isolated_pairs = narrow_stats.shoreline_isolated_pairs,
+                excluded_persistent,
+                excluded_persistent_kb = excluded_bytes >> 10,
                 own_mb = own >> 20,
                 heap_mb = held >> 20,
                 heaps = heaps.len(),
@@ -1677,7 +1927,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
         }
     }
-    Ok(Layout { id, range, placement, heaps, places })
+    Ok(Layout { id, range, placement, heaps, places, excluded: excluded_addrs })
 }
 
 /// Alias-pool host-heap overlap policy.
@@ -1787,6 +2037,64 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
         && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
 
+/// Whether `desc` is a large square full-mip-chain colour compositing texture
+/// (e.g. pool #1's ten `2048x2048 mips=12` `RT|UAV` material-compositing
+/// textures, `21.4 MiB` each). Runtime live-overlap tracking proved that these
+/// textures are transitioned into `LAYOUT_COMMON` during asset load and stay
+/// live across thousands of frames without returning to `LAYOUT_UNDEFINED`;
+/// aliasing them with transient per-frame targets corrupts baked building
+/// albedo/tint surfaces (intermittent purple motel walls).
+fn is_persistent_compositing_texture(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count <= 1
+        && desc.Width >= 1024
+        && desc.Height >= 1024
+        && desc.Width == u64::from(desc.Height)
+        && desc.MipLevels >= 11
+        && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0
+        && desc.Flags.0
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0)
+            != 0
+}
+
+/// Returns the reason a pool member's contents must persist across frames and
+/// therefore must never share heap memory with any other pool member, or `None`
+/// if it is a normal transient alias-pool member.
+///
+/// Excluded cases (textures only; buffers always start in `LAYOUT_UNDEFINED`
+/// on `CreatePlacedResource2`):
+/// 1. Read-only / non-target / non-UAV textures (`Flags` has none of
+///    `ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`):
+///    cannot be transient render or compute targets; typically copy-uploaded
+///    once (palettes, LUTs, decal/material atlases) and read across frames.
+/// 2. Textures created in an explicit defined initial layout (neither
+///    `LAYOUT_UNDEFINED` nor `LAYOUT_COMMON`): live from creation rather than
+///    discarded out of `LAYOUT_UNDEFINED` on each pass.
+/// 3. Large square full-mip-chain colour compositing textures
+///    ([`is_persistent_compositing_texture`]), which stay live in
+///    `LAYOUT_COMMON` across frames after load.
+fn persistent_exclusion_reason(desc: &D3D12_RESOURCE_DESC, initial_layout: u32) -> Option<&'static str> {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return None;
+    }
+    const TRANSIENT_WRITABLE: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    if desc.Flags.0 & TRANSIENT_WRITABLE == 0 {
+        return Some("read-only texture (no RT/DS/UAV flags)");
+    }
+    if initial_layout != crate::barriers::LAYOUT_UNDEFINED
+        && initial_layout != crate::barriers::LAYOUT_COMMON
+    {
+        return Some("defined initial layout (not UNDEFINED/COMMON)");
+    }
+    if is_persistent_compositing_texture(desc) {
+        return Some("full-mip compositing texture (persists across frames in LAYOUT_COMMON)");
+    }
+    None
+}
+
 /// Returns whether two alias-pool members sharing `common_pages` console physical pages
 /// may overlap in a host heap under `policy`.
 fn pair_may_overlap(
@@ -1804,7 +2112,12 @@ fn pair_may_overlap(
     let large = pages_i.max(pages_j).max(1);
     match policy {
         SharePolicy::AnyPage => true,
-        SharePolicy::StrictAll => common_pages >= small,
+        SharePolicy::StrictAll => {
+            if is_shoreline_float_pair(desc_i, desc_j) && common_pages < large {
+                return false;
+            }
+            common_pages >= small
+        }
         SharePolicy::Narrow => {
             if is_shoreline_float_pair(desc_i, desc_j) && common_pages < large {
                 return false;
@@ -1864,19 +2177,39 @@ fn collect_page_overlaps(
     (own_pages, common, partial)
 }
 
-/// Computes which pairs of alias-pool members may overlap in a host heap under `policy`.
+/// Computes which pairs of alias-pool members may overlap in a host heap under
+/// `policy`, excluding any persistent member (`persistent_exclusion_reason`).
+fn compute_share_matrix_with_layouts(
+    descs: &[D3D12_RESOURCE_DESC],
+    initial_layouts: &[u32],
+    by_page: &HashMap<[usize; 2], Vec<usize>>,
+    policy: SharePolicy,
+) -> ShareAnalysis {
+    let excluded: Vec<Option<&'static str>> = descs
+        .iter()
+        .zip(initial_layouts.iter().copied())
+        .map(|(d, l)| persistent_exclusion_reason(d, l))
+        .collect();
+    let (own_pages, common, partial) = collect_page_overlaps(descs.len(), by_page);
+    let (shares, narrow_stats) = build_shares_for_policy(descs, &excluded, &own_pages, &common, policy);
+    ShareAnalysis { shares, own_pages, common, partial, narrow_stats }
+}
+
+/// Computes which pairs of alias-pool members may overlap in a host heap under
+/// `policy` assuming `LAYOUT_UNDEFINED` initial layout for every member.
+#[cfg(test)]
 fn compute_share_matrix_for_policy(
     descs: &[D3D12_RESOURCE_DESC],
     by_page: &HashMap<[usize; 2], Vec<usize>>,
     policy: SharePolicy,
 ) -> ShareAnalysis {
-    let (own_pages, common, partial) = collect_page_overlaps(descs.len(), by_page);
-    let (shares, narrow_stats) = build_shares_for_policy(descs, &own_pages, &common, policy);
-    ShareAnalysis { shares, own_pages, common, partial, narrow_stats }
+    let layouts = vec![crate::barriers::LAYOUT_UNDEFINED; descs.len()];
+    compute_share_matrix_with_layouts(descs, &layouts, by_page, policy)
 }
 
 fn build_shares_for_policy(
     descs: &[D3D12_RESOURCE_DESC],
+    excluded: &[Option<&'static str>],
     own_pages: &[u32],
     common: &HashMap<(usize, usize), u32>,
     policy: SharePolicy,
@@ -1894,6 +2227,9 @@ fn build_shares_for_policy(
         }
     }
     for (&(i, j), &n) in common {
+        if excluded[i].is_some() || excluded[j].is_some() {
+            continue;
+        }
         let small = own_pages[i].min(own_pages[j]).max(1);
         let large = own_pages[i].max(own_pages[j]).max(1);
         let is_partial = n < small;
@@ -1906,7 +2242,10 @@ fn build_shares_for_policy(
             }
         } else if is_partial {
             stats.blocked_partial_pairs += 1;
-        } else if policy == SharePolicy::Narrow && is_shoreline_float_pair(&descs[i], &descs[j]) && n < large {
+        } else if matches!(policy, SharePolicy::StrictAll | SharePolicy::Narrow)
+            && is_shoreline_float_pair(&descs[i], &descs[j])
+            && n < large
+        {
             stats.shoreline_isolated_pairs += 1;
         }
     }
@@ -3726,5 +4065,278 @@ mod kind_tests {
         };
         assert!(is_shoreline_float_pair(&storage_promoted, &target));
         assert!(is_shoreline_float_pair(&target, &storage_promoted));
+    }
+
+    fn tex2d_desc(
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        samples: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    /// Persistent textures (read-only / copy-uploaded palettes or textures created
+    /// in an explicit defined initial layout) must never share heap memory with
+    /// transient render targets even when console physical pages overlap 100%.
+    #[test]
+    fn persistent_readonly_and_defined_layout_textures_are_never_aliased() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let transient_a = tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1);
+        let transient_b = tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1);
+        let readonly_palette = tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1);
+        let defined_layout_tex = tex2d_desc(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav, 1);
+        let buf = buffer_desc(4 << 20);
+
+        let descs = [transient_a, transient_b, readonly_palette, defined_layout_tex, buf];
+        let layouts = [
+            crate::barriers::LAYOUT_UNDEFINED,
+            crate::barriers::LAYOUT_UNDEFINED,
+            crate::barriers::LAYOUT_UNDEFINED,
+            crate::barriers::LAYOUT_SHADER_RESOURCE,
+            crate::barriers::LAYOUT_UNDEFINED,
+        ];
+
+        assert!(persistent_exclusion_reason(&transient_a, layouts[0]).is_none());
+        assert!(persistent_exclusion_reason(&transient_b, layouts[1]).is_none());
+        assert!(persistent_exclusion_reason(&readonly_palette, layouts[2]).is_some());
+        assert!(persistent_exclusion_reason(&defined_layout_tex, layouts[3]).is_some());
+        assert!(persistent_exclusion_reason(&buf, layouts[4]).is_none());
+        // LAYOUT_COMMON writable textures are not statically excluded (to avoid
+        // VRAM blow-up), whereas explicit read/write initial layouts are.
+        assert!(persistent_exclusion_reason(&transient_a, crate::barriers::LAYOUT_COMMON).is_none());
+
+        // All five members share the exact same 4 physical pages on the console.
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for p in 0..4 {
+            by_page.insert([0, p], vec![0, 1, 2, 3, 4]);
+        }
+
+        for policy in [SharePolicy::AnyPage, SharePolicy::StrictAll, SharePolicy::Narrow] {
+            let analysis = compute_share_matrix_with_layouts(&descs, &layouts, &by_page, policy);
+            // Transient targets may still share with each other and the buffer.
+            assert!(analysis.shares[0][1], "policy {policy:?}");
+            assert!(analysis.shares[0][4], "policy {policy:?}");
+            // Neither persistent texture may share with ANY other member.
+            for persistent in [2usize, 3] {
+                for other in 0..descs.len() {
+                    assert!(
+                        !analysis.shares[persistent][other] && !analysis.shares[other][persistent],
+                        "persistent member {persistent} must not alias {other} under {policy:?}"
+                    );
+                }
+            }
+
+            // Pack and verify disjoint heap spans for both persistent textures.
+            let items: Vec<PackItem> = (0..descs.len())
+                .map(|i| PackItem {
+                    address: 0x269ca_0000 + i * 0x40_0000,
+                    size: 4 << 20,
+                    alignment: 64 << 10,
+                    heap: 0,
+                })
+                .collect();
+            let (offsets, _) = pack_members(&items, &analysis.shares, 1);
+            let overlaps = compute_member_overlaps(&items, &offsets);
+            assert!(overlaps[0] && overlaps[1], "transients share heap bytes");
+            assert!(!overlaps[2], "read-only palette must be disjoint in heap");
+            assert!(!overlaps[3], "defined-initial-layout texture must be disjoint in heap");
+        }
+    }
+
+    #[test]
+    fn strict_policy_also_isolates_asymmetric_shoreline_float_pair() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+
+        let storage = tex2d_desc(
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+        );
+        let target = tex2d_desc(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+        );
+        let mut by_page_sub: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        by_page_sub.insert([0, 0], vec![0, 1]);
+        by_page_sub.insert([0, 1], vec![0, 1]);
+        by_page_sub.insert([0, 2], vec![0]);
+        by_page_sub.insert([0, 3], vec![0]);
+
+        let strict_sub = compute_share_matrix_for_policy(&[storage, target], &by_page_sub, SharePolicy::StrictAll);
+        assert!(!strict_sub.shares[0][1]);
+        assert!(!strict_sub.shares[1][0]);
+        assert_eq!(strict_sub.narrow_stats.shoreline_isolated_pairs, 1);
+
+        let mut by_page_full: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for p in 0..4 {
+            by_page_full.insert([0, p], vec![0, 1]);
+        }
+        let strict_full = compute_share_matrix_for_policy(&[storage, target], &by_page_full, SharePolicy::StrictAll);
+        assert!(strict_full.shares[0][1]);
+        assert_eq!(strict_full.narrow_stats.shoreline_isolated_pairs, 0);
+    }
+
+    /// Simulates a texture written once and left in `SHADER_RESOURCE` across
+    /// frames while an overlapping transient target activates on the next frame:
+    /// `PoolOverlapTracker` must catch the exact pair without false-positiving
+    /// on normal same-list or cross-list `UNDEFINED` handoffs.
+    #[test]
+    fn overlap_tracker_detects_cross_frame_persistent_live_overlap_without_same_list_false_positives() {
+        let mut tracker = PoolOverlapTracker::default();
+        let span_a = PoolSpan { pool_id: 1, heap: 0, offset: 0, size: 4 << 20, has_overlap: true };
+        let span_b = PoolSpan { pool_id: 1, heap: 0, offset: 2 << 20, size: 4 << 20, has_overlap: true };
+        let span_c = PoolSpan { pool_id: 1, heap: 0, offset: 8 << 20, size: 4 << 20, has_overlap: false };
+
+        // 1. Frame 1: A goes live, then same list ends A -> UNDEFINED and activates B.
+        // Post-list state: A is None (all UNDEFINED), B is live (RT). Zero conflicts.
+        let c1 = tracker.apply_list(
+            &[
+                (100, 0x2b0d5_0000, span_a, None, [12, 1, 1], 0x5),
+                (200, 0x2800d_0000, span_b, Some(crate::barriers::LAYOUT_RENDER_TARGET), [1, 1, 1], 0x5),
+            ],
+            1,
+        );
+        assert!(c1.is_empty());
+
+        // 2. Frame 1 list 2: B is released (UNDEFINED), then list 3 activates A in SR. Zero conflicts.
+        assert!(tracker
+            .apply_list(&[(200, 0x2800d_0000, span_b, None, [1, 1, 1], 0x5)], 1)
+            .is_empty());
+        assert!(tracker
+            .apply_list(
+                &[(100, 0x2b0d5_0000, span_a, Some(crate::barriers::LAYOUT_SHADER_RESOURCE), [12, 1, 1], 0x5)],
+                10,
+            )
+            .is_empty());
+
+        // 3. Disjoint texture C activating never conflicts with A.
+        assert!(tracker
+            .apply_list(
+                &[(300, 0x29000_0000, span_c, Some(crate::barriers::LAYOUT_RENDER_TARGET), [1, 1, 1], 0x5)],
+                10,
+            )
+            .is_empty());
+
+        // 4. Frame 11: A was NEVER transitioned back to UNDEFINED (persists across frames),
+        // and overlapping transient B activates -> exact conflict reported once.
+        let c2 = tracker.apply_list(
+            &[(200, 0x2800d_0000, span_b, Some(crate::barriers::LAYOUT_RENDER_TARGET), [1, 1, 1], 0x5)],
+            11,
+        );
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].existing.address, 0x2b0d5_0000);
+        assert_eq!(c2[0].existing.first_live_frame, 10);
+        assert_eq!(c2[0].incoming.address, 0x2800d_0000);
+        assert_eq!(c2[0].incoming.last_seen_frame, 11);
+
+        // 5. Deduplicated once per pair on Frame 12.
+        let c3 = tracker.apply_list(
+            &[(200, 0x2800d_0000, span_b, Some(crate::barriers::LAYOUT_RENDER_TARGET), [1, 1, 1], 0x5)],
+            12,
+        );
+        assert!(c3.is_empty());
+
+        // 6. Drop cleanup removes raw pointer from live map.
+        tracker.remove(100);
+        assert!(!tracker.live.contains_key(&100));
+    }
+
+    /// Pool #1's 2048x2048 12-mip colour compositing textures (both `f28` UNORM
+    /// and `f27` typeless sRGB, `flags=0x5`) stay live in `LAYOUT_COMMON` across
+    /// frames after load and must be excluded at layout time, while transient
+    /// multi-mip targets (bloom/envmap/partial pyramids/depth) remain eligible.
+    #[test]
+    fn full_mip_compositing_textures_are_excluded_without_excluding_transient_pyramids() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let shaped = |w: u64, h: u32, mips: u16, fmt, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: fmt,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+
+        let u = crate::barriers::LAYOUT_UNDEFINED;
+        let comp_unorm = shaped(2048, 2048, 12, DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav);
+        let comp_srgb_typeless = shaped(2048, 2048, 12, DXGI_FORMAT_R8G8B8A8_TYPELESS, rt_uav);
+        let comp_1024 = shaped(1024, 1024, 11, DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav);
+        let comp_4096 = shaped(4096, 4096, 13, DXGI_FORMAT_R8G8B8A8_TYPELESS, rt_uav);
+
+        assert!(persistent_exclusion_reason(&comp_unorm, u).is_some());
+        assert!(persistent_exclusion_reason(&comp_srgb_typeless, u).is_some());
+        assert!(persistent_exclusion_reason(&comp_1024, u).is_some());
+        assert!(persistent_exclusion_reason(&comp_4096, u).is_some());
+
+        // Transient multi-mip pyramids, single-mip large RTs, and depth targets stay shareable.
+        let bloom_pyramid = shaped(960, 544, 6, DXGI_FORMAT_R11G11B10_FLOAT, rt_uav);
+        let small_mips = shaped(512, 512, 10, DXGI_FORMAT_R16G16B16A16_FLOAT, rt_uav);
+        let partial_1024 = shaped(1024, 1024, 6, DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav);
+        let single_mip_2048 = shaped(2048, 2048, 1, DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav);
+        let depth_2048 = shaped(2048, 2048, 12, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        for transient in [bloom_pyramid, small_mips, partial_1024, single_mip_2048, depth_2048] {
+            assert!(persistent_exclusion_reason(&transient, u).is_none());
+        }
+
+        // Even when a compositing texture shares 100% of a smaller transient's pages,
+        // compute_share_matrix_with_layouts forces them disjoint under every policy.
+        let descs = [comp_srgb_typeless, bloom_pyramid, single_mip_2048];
+        let layouts = [u, u, u];
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for p in 0..4 {
+            by_page.insert([0, p], vec![0, 1, 2]);
+        }
+        for policy in [SharePolicy::AnyPage, SharePolicy::StrictAll, SharePolicy::Narrow] {
+            let analysis = compute_share_matrix_with_layouts(&descs, &layouts, &by_page, policy);
+            assert!(!analysis.shares[0][1] && !analysis.shares[1][0], "policy {policy:?}");
+            assert!(!analysis.shares[0][2] && !analysis.shares[2][0], "policy {policy:?}");
+            assert!(analysis.shares[1][2] && analysis.shares[2][1], "policy {policy:?}");
+        }
+    }
+
+    /// Excluded persistent textures return `None` from `lookup_place` (so they
+    /// allocate lazy committed memory on first use) without bumping `COUNT[LATE]`.
+    #[test]
+    fn excluded_address_returns_none_from_lookup_place_without_bumping_late_counter() {
+        let mut excluded = HashSet::new();
+        excluded.insert(0x2b783_0000);
+        let layout = Layout {
+            id: 1,
+            range: (0x269ca_0000, 0x2cfe1_0000),
+            placement: 1,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            excluded,
+        };
+        let desc = D3D12_RESOURCE_DESC::default();
+        let late_before = COUNT[LATE].load(Relaxed);
+        let unlike_before = COUNT[UNLIKE].load(Relaxed);
+        assert!(lookup_place(&layout, 0x2b783_0000, &desc).is_none());
+        assert_eq!(COUNT[LATE].load(Relaxed), late_before);
+        assert_eq!(COUNT[UNLIKE].load(Relaxed), unlike_before);
     }
 }

@@ -1352,6 +1352,9 @@ pub struct Hooks {
     /// Six same-length weather-cycle rewrites (`crate::weather`,
     /// `XIAOHU_WEATHER=varied`).
     pub weather: Option<&'static [crate::weather::Site]>,
+    /// Verified same-length directional RT sun-shadow rate rewrites
+    /// (`crate::sun_shadow`, `XIAOHU_SUN_SHADOW_RATE=2|1`).
+    pub sun_shadow: Option<crate::sun_shadow::BuildSites>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2179,6 +2182,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         force_stereo_rva: 0x9AE_A534,
     }),
     weather: Some(&crate::weather::SITES),
+    sun_shadow: Some(crate::sun_shadow::BUILD_1021),
 }];
 
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on

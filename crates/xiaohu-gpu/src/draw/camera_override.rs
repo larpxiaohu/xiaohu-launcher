@@ -616,7 +616,10 @@ impl State {
         let slot = self.single(heap, host)?;
         // The allocation and raw descriptor are owned by this list until retirement.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst, 480) };
-        host.raw_at_list_held(slot, &buffer, offset, 480);
+        if host.raw_at_list_held(slot, &buffer, offset, 480).is_none() {
+            self.return_single(heap, slot);
+            return None;
+        }
         self.camera_copy = Some(Box::new(Cached {
             list: list.id(),
             part: self.part,

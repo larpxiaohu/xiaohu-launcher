@@ -359,6 +359,8 @@
     "setting.directional_shadow_quality.label": "太阳阴影品质",
     "setting.dlss_preset.about": "DLSS 超分神经网络模型预设：AUTO、K（快速 Transformer）、E（极速 CNN）、F（CNN）、J、M 或 L。",
     "setting.dlss_preset.label": "DLSS 模型预设",
+    "setting.dlss_rr_shadows.about": "可选的仅针对光线追踪阴影的 NVIDIA DLSS 光线重建（不改动反射和玻璃），在 NVIDIA RTX 显卡上启用 DLSS 和硬件光线追踪时生效。需要 nvngx_dlssd.dll（运行 Get-NVIDIA-DLSS.cmd）。默认关闭；下次启动时生效。",
+    "setting.dlss_rr_shadows.label": "DLSS 光线重建（阴影）",
     "setting.draw_scale.about": "统一调整物体和草地细节的显示距离。低于 100% 时会更积极地剔除小型物体；高于 100% 时，物体和草地细节会在更远处保持可见。单独设置的参数优先级更高。设为 100% 时保持游戏原始数值不变。",
     "setting.draw_scale.label": "绘制距离缩放",
     "setting.ds5_icons.about": "显示 PlayStation DualSense 按键提示替代 Xbox 图标（关、开或自动）。",

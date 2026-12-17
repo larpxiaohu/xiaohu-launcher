@@ -430,7 +430,7 @@ pub fn run(
     #[cfg(not(feature = "diagnostics"))]
     xiaohu_loader::dump_stacks_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     bvh_builder(&image, &hash)?;
     let _mainwake = crate::hooks::mainwake(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());
@@ -488,6 +488,8 @@ pub fn run(
     unsafe { xiaohu_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
+    let _sun_shadow_status =
+        crate::hooks::sun_shadow_rate(&hash, image.base(), image.info().size_of_image as usize);
     #[cfg(windows)]
     let _mod_image = crate::mod_api::attach(&hash, image.base(), image.info().size_of_image as usize, _tick_ready);
     // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
@@ -872,6 +874,7 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         crate::hooks::own_upscaler_sizes(image.base(), &mode);
     }
     if !dlss::wanted() {
+        xiaohu_hle::dlss_rr::note_non_dlss_upscaler("title TAA2 (upscaler off)");
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
@@ -942,8 +945,64 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         for line in xiaohu_hle::dlssfg::prepare() {
             crate::outln!("dlss           {line}");
         }
+        apply_rr_shadows_denoiser_bypass(hash, image.base(), image.info().size_of_image as usize);
     }
     Ok(())
+}
+
+/// Applies the two verified ray-traced shadow-mask denoiser bypass sites when
+/// `XIAOHU_DLSS_RR_SHADOWS=1` is active and NGX + startup VRAM guard checks passed.
+/// Leaves every reflection, glass, mirror, water, and SSR site untouched.
+/// When `XIAOHU_DLSS_RR_SHADOWS` is off (default), returns immediately without
+/// touching a single byte of the title image.
+fn apply_rr_shadows_denoiser_bypass(hash: &str, base: usize, image_size: usize) {
+    use xiaohu_hle::dlss_rr;
+    if !dlss_rr::ready() {
+        return;
+    }
+    let Some(sites) = xiaohu_game::identify(hash)
+        .map(|b| b.rr_shadow_patches)
+        .filter(|sites| !sites.is_empty())
+    else {
+        crate::outln!(
+            "title patch    XIAOHU_DLSS_RR_SHADOWS=1: shadow denoiser bypass patches are not known for this build"
+        );
+        return;
+    };
+    // SAFETY: build hash matches `KNOWN_BUILDS`, `base..base + image_size` is the
+    // mapped PE image, both sites are verified before writing, and no title thread has started.
+    match unsafe { xiaohu_game::apply_rr_patches(base, image_size, sites) } {
+        xiaohu_game::RrPatchOutcome::Applied(applied) => {
+            let active = dlss_rr::resolve_bypass_activation(true, applied, sites.len());
+            dlss_rr::set_bypass_active(active);
+            crate::outln!(
+                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: {applied} verified shadow denoiser-bypass patches applied (reflections/glass untouched)"
+            );
+        }
+        xiaohu_game::RrPatchOutcome::Differs { name, rva } => {
+            dlss_rr::set_bypass_active(false);
+            tracing::warn!(
+                patch = name,
+                rva = format_args!("{rva:#x}"),
+                "DLSS Ray Reconstruction (shadows): title patch verification mismatch; leaving both sites untouched"
+            );
+            crate::outln!(
+                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: site {name} (+{rva:#x}) did not match stock bytes; keeping stock shadow denoisers"
+            );
+        }
+        xiaohu_game::RrPatchOutcome::Failed { name, rva, error } => {
+            dlss_rr::set_bypass_active(false);
+            tracing::warn!(
+                patch = name,
+                rva = format_args!("{rva:#x}"),
+                error = %error,
+                "DLSS Ray Reconstruction (shadows): title patch failed and rolled back; keeping stock shadow denoisers"
+            );
+            crate::outln!(
+                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: site {name} (+{rva:#x}) failed ({error}); rolled back"
+            );
+        }
+    }
 }
 
 fn has_runtime_folder(dir: &Path) -> bool {

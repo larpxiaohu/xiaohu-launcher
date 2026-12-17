@@ -1605,6 +1605,9 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Monotonic non-zero identity of this host texture allocation (guards
+    /// cached references against ABA address reuse).
+    pub(crate) serial: u64,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1653,6 +1656,13 @@ pub(crate) struct HostTexture {
     /// Alias-pool byte span if this texture was placed in a shared alias-pool
     /// heap (`crate::poolheap`); `None` for committed and non-pool textures.
     pool_span: Option<crate::poolheap::PoolSpan>,
+    /// Title GPU virtual address if placed in an alias-pool heap (`0` otherwise).
+    pool_addr: usize,
+    /// True when `#6604` (`clearable_desc`) promoted a UAV-only texture to
+    /// `ALLOW_RENDER_TARGET` for alias-pool RTV clearing (`flagged && pool_span.is_some()`).
+    /// Transitions from `LAYOUT_UNDEFINED` without `DISCARD` must still set
+    /// `DISCARD` on the host barrier so D3D12 resets synthetic RT metadata (ID 1422).
+    promoted_rt: bool,
     /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
     pooled: bool,
 }
@@ -2156,7 +2166,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, pool_span)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, pool_span, promoted_rt)) =
+            host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
+        else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2199,6 +2211,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.pool_span = pool_span;
+        host.pool_addr = if pool_span.is_some() { at } else { 0 };
+        host.promoted_rt = promoted_rt;
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2534,6 +2548,24 @@ impl LayoutTracker {
         (cur != LAYOUT_MIXED).then_some(cur as u32)
     }
 
+    /// Returns a defined (non-`LAYOUT_UNDEFINED`) layout if any subresource is
+    /// currently live, or `None` if every subresource is in `LAYOUT_UNDEFINED`.
+    fn live_layout(&self, fast: bool) -> Option<u32> {
+        if fast && let Some(layout) = self.uniform_layout() {
+            return (layout != crate::barriers::LAYOUT_UNDEFINED).then_some(layout);
+        }
+        let layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            (layouts.all != crate::barriers::LAYOUT_UNDEFINED).then_some(layouts.all)
+        } else {
+            layouts
+                .each
+                .iter()
+                .copied()
+                .find(|&l| l != crate::barriers::LAYOUT_UNDEFINED)
+        }
+    }
+
     fn layouts_fast(&self) -> Vec<([u32; 6], u32)> {
         if let Some(layout) = self.uniform_layout() {
             return vec![(crate::barriers::WHOLE, layout)];
@@ -2664,9 +2696,11 @@ impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
+        let serial = NEXT_SERIAL.fetch_add(1, Relaxed);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2674,6 +2708,7 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
             texture,
+            serial,
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
@@ -2684,6 +2719,8 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pool_span: None,
+            pool_addr: 0,
+            promoted_rt: false,
         }
     }
 
@@ -2717,6 +2754,26 @@ impl HostTexture {
     #[inline]
     pub(crate) fn pool_span(&self) -> Option<crate::poolheap::PoolSpan> {
         self.pool_span
+    }
+
+    /// Title GPU virtual address if placed in an alias-pool heap (`0` otherwise).
+    #[inline]
+    pub(crate) fn pool_addr(&self) -> usize {
+        self.pool_addr
+    }
+
+    /// Whether `#6604` (`clearable_desc`) added `ALLOW_RENDER_TARGET` to this
+    /// placed alias-pool texture.
+    #[inline]
+    pub(crate) fn promoted_rt(&self) -> bool {
+        self.promoted_rt
+    }
+
+    /// Returns a defined (non-`LAYOUT_UNDEFINED`) layout if any subresource is
+    /// currently live, or `None` if all subresources are in `LAYOUT_UNDEFINED`.
+    #[inline]
+    pub(crate) fn live_layout(&self) -> Option<u32> {
+        self.layouts.live_layout(crate::perf_flags::texture_stated_fast())
     }
 
     /// Whether it lies in the alias pool's heap, where its memory may be
@@ -2828,6 +2885,10 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if self.pool_span.is_some() {
+            crate::poolheap::note_texture_dropped(self.texture.as_raw() as usize);
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -2944,6 +3005,40 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
 }
 
+/// A pinned reference to a live title texture resource, released on drop.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` points to a thread-safe reference-counted `Resource`.
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Pins a live title texture by raw address if it is still registered in
+/// [`TEXTURES`] and has a non-zero reference count.
+pub(crate) fn held_texture(addr: usize) -> Option<Held> {
+    if addr == 0 {
+        return None;
+    }
+    let live = textures();
+    if !live.contains(&addr) {
+        return None;
+    }
+    let this = addr as This;
+    object::try_add_ref(this).then_some(Held(this))
+}
+
 /// A title texture's host copy if it is made, without making it.
 pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
@@ -3041,6 +3136,7 @@ fn host_texture(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Box<[u32]>,
     Option<crate::poolheap::PoolSpan>,
+    bool,
 )> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -3095,7 +3191,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), None));
+        return Some((texture, Box::default(), None, false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -3247,7 +3343,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice(), span))
+            Some((t, casts.into_boxed_slice(), span, flagged && span.is_some()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3421,6 +3517,9 @@ impl Drop for Resource {
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // A submission that already took the first copy owns its source.
+        // A later submission must not start another copy as the host retires.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -3450,6 +3549,10 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            #[cfg(test)]
+            if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
+                probe();
+            }
             crate::host::retire(host);
             if let Some(twin) = twin.or(lazy_twin) {
                 crate::host::retire(twin);
@@ -3461,7 +3564,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3684,6 +3786,7 @@ pub(crate) extern "system" fn create_at_address(
                 (address + desc.width) as usize,
                 crate::poolheap::buffer_desc(size),
                 Box::default(),
+                layout,
             );
         } else if let Some(title) = footprint(&desc) {
             // (With the flag [`host_texture`] adds to the copy placed in the
@@ -3698,7 +3801,14 @@ pub(crate) extern "system" fn create_at_address(
             } else {
                 Vec::new()
             };
-            crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
+            crate::poolheap::member(
+                object,
+                address as usize,
+                (address + title.size) as usize,
+                plain,
+                casts.into_boxed_slice(),
+                layout,
+            );
         }
     }
     // The title's own texture objects at addresses (not those `texture_at`
@@ -3969,7 +4079,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4488,6 +4598,84 @@ mod tests {
         assert!(buffer_bytes(0x1000 as This).is_none());
         assert!(buffer_bytes(0xc000_0002_58a9_8ace as This).is_none());
         assert!(buffer_bytes(0x0000_0258_aae7_2b04 as This).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod copyback_tests {
+    use super::*;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use windows::core::Interface;
+
+    thread_local! {
+        pub(super) static BEFORE_TEXTURE_RETIRE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn resource() -> Box<Resource> {
+        let desc = copyable_footprints_tests::tex2d_desc(28, 1, 1, 1, 1);
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        new_resource(desc, heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[])
+    }
+
+    /// Keep a strong reference outside KEPT. Dropping the last Arc holding this
+    /// interface under KEPT would re-enter buffers::forget through Resource::drop.
+    pub(crate) fn resource_interface() -> ID3D12Resource {
+        let mut raw = std::ptr::null();
+        assert_eq!(object::hand_out(RESOURCE, resource(), &RESOURCE_IIDS[0], &RESOURCE_IIDS, &mut raw), S_OK);
+        // SAFETY: hand_out returned an owned resource interface. These CPU tests
+        // use only its IUnknown AddRef/Release slots, never submit it to a device.
+        unsafe { ID3D12Resource::from_raw(raw.cast_mut().cast()) }
+    }
+
+    pub(crate) fn host_texture() -> Arc<HostTexture> {
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(HostTexture {
+            texture: resource_interface(),
+            serial: 1,
+            layouts: LayoutTracker::new(0),
+            shape: [1; 3],
+            bytes: 0,
+            flags: 0,
+            filled: false,
+            fed: false.into(),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: false.into(),
+            casts: Box::default(),
+            cast_viewed: false.into(),
+            rest: None,
+            pooled: false,
+            pool_span: None,
+            pool_addr: 0,
+            promoted_rt: false,
+        })
+    }
+
+    #[test]
+    fn retirement_excludes_only_the_released_first_copy() {
+        use crate::copyback::buffers::tests::{in_copyback_child, queue_first, take_first_sources};
+        if !in_copyback_child() {
+            return;
+        }
+
+        let mut released = resource();
+        let live = resource();
+        let source = host_texture();
+        *released.host.made.get_mut().unwrap() = Some((source.clone(), None));
+        queue_first(std::ptr::from_ref(&*released) as usize, source.clone());
+        let other = host_texture();
+        queue_first(std::ptr::from_ref(&*live) as usize, other.clone());
+
+        BEFORE_TEXTURE_RETIRE.set(Some(Box::new(move || {
+            let copies = take_first_sources();
+            assert!(copies.iter().any(|copy| Arc::ptr_eq(copy, &other)), "missing live source");
+            assert!(!copies.iter().any(|copy| Arc::ptr_eq(copy, &source)),
+                "released source still queued alongside the live source at texture retirement");
+            assert_eq!(copies.len(), 1, "only the live resource can start a first copy");
+        })));
+        drop(released);
+        assert!(BEFORE_TEXTURE_RETIRE.take().is_none(), "texture retirement was never reached");
     }
 }
 
@@ -5606,7 +5794,7 @@ mod lazy_twin_tests {
 mod copyable_footprints_tests {
     use super::*;
 
-    fn tex2d_desc(format: u32, width: u64, height: u32, mips: u16, array_size: u16) -> ResourceDesc {
+    pub(super) fn tex2d_desc(format: u32, width: u64, height: u32, mips: u16, array_size: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3, // TEXTURE2D
             alignment: 0,

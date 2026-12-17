@@ -376,7 +376,7 @@ static ALIAS_SHARE_BY_NEED: OnceLock<bool> = OnceLock::new();
 /// When enabled, on a discrete NVIDIA card on native Windows whose budget is
 /// at or above the card rule's line and under 16 GiB (in practice a 16 GB
 /// card), a placement of the alias pool whose members would take over a
-/// quarter of the budget with memory of their own each shares host memory
+/// fifth (20 %) of the budget with memory of their own each shares host memory
 /// anyway, always under the strict all-pages rule (as
 /// `XIAOHU_ALIAS_SHARE_STRICT=1`, whatever that switch says). An explicit
 /// `XIAOHU_ALIAS_SHARE` decides first.

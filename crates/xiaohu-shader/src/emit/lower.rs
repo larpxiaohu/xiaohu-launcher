@@ -2021,7 +2021,7 @@ struct Lower<'a> {
     strides: FxMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: FxMap<(usize, Site, u8), V>,
+    shifts: FxMap<(usize, Site, u8, bool), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: FxMap<(usize, Site, u8), (V, V)>,
@@ -12894,7 +12894,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, true)?;
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
@@ -12944,7 +12944,7 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let shift = self.view_shift(src, true)?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -13332,7 +13332,7 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some(shift) = self.view_shift(&src, props.0 & 0x1000 == 0)?
                 {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
@@ -14066,6 +14066,22 @@ impl<'a> Lower<'a> {
         (in_heap, slot, offset)
     }
 
+    /// Where the bytes of a [`super::shader::BYTES_IN_HEAP`] word `entry`
+    /// begin in the heap view, in the current block: its 16-byte units and
+    /// the steps of 4 bytes of [`super::shader::BYTES_PLACE`].
+    fn heap_bytes(&mut self, entry: V) -> V {
+        // The place's steps land on bits 2..3; the units' shift drops the flag and the place.
+        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let at = self.s.m.i32(PLACE_AT);
+        let high = self.s.m.bin(c, Bin::LShr, entry, at);
+        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
+        let place = self.s.m.bin(c, Bin::And, high, mask);
+        self.s.m.bin(c, Bin::Or, units, place)
+    }
+
     /// Returns the promoted root CBV register (`b<reg>, space 2`) for `src` if
     /// selected by `self.direct`.
     fn promoted_cbv_reg(&self, src: &Source) -> Option<u8> {
@@ -14097,7 +14113,6 @@ impl<'a> Lower<'a> {
         let (slot, dword) = self.table_place(src)?;
         self.direct.promoted_srv(slot, dword)
     }
-
     /// Whether a descriptor `src` picks from is loaded through a root
     /// parameter of type `Table` (`all`: every one of them).
     fn through_tables(&self, src: &Source, all: bool) -> bool {
@@ -14485,7 +14500,7 @@ impl<'a> Lower<'a> {
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
-    fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    fn view_shift(&mut self, src: &Source, allow_in_heap: bool) -> Result<Option<V>, Why> {
         if let Some(srv) = self.promoted_srv(src) {
             if srv.dxil_kind != 11 || srv.shift_slot >= 16 {
                 return Ok(None);
@@ -14511,12 +14526,12 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, allow_in_heap);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift(src, index, allow_in_heap);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -14526,35 +14541,44 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, allow_in_heap)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
-    /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    /// through a table's list, the `t253` (`SLOT_SHIFTS`) dword of the word's
+    /// slot, or on raw SRVs (`allow_in_heap == true`) where its bytes begin in
+    /// the heap view ([`Self::heap_bytes`]) when bit 31 (`BYTES_IN_HEAP`) is
+    /// set, as the raw handle of [`Self::listed`] is then the heap view's.
+    fn listed_shift(&mut self, src: &Source, index: V, allow_in_heap: bool) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        if self.direct.packed_shifts {
+        if !allow_in_heap && !self.direct.packed_shifts {
+            return self.shift_at(index);
+        }
+        let (in_heap, _, _) = self.in_heap(index);
+        let c = self.cur;
+        let plain = if self.direct.packed_shifts {
             // Always read the slot's `t253` (`SLOT_SHIFTS`) dword for tabled
             // words too, never bits 28..29 packed into `t252`: those bits hold
             // the shift when the table word was built, while the heap slot and
             // its `t253` dword are rewritten in place when the slot takes
-            // another view. Mask bits 28..31 off and pass `0` for
-            // `BYTES_IN_HEAP` words so `shift_at` never indexes near the tail
-            // of `t253`.
-            let c = self.cur;
+            // another view.
             let mask = self.s.m.i32(super::PACKED_SLOT_MASK);
-            let plain = self.s.m.bin(c, Bin::And, index, mask);
-            let zero = self.s.m.i32(0);
-            let shift_idx = self.s.m.select(c, in_heap, zero, plain);
-            let shift = self.shift_at(shift_idx);
-            return self.s.m.select(c, in_heap, offset, shift);
+            self.s.m.bin(c, Bin::And, index, mask)
+        } else {
+            index
+        };
+        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+        // into `t253`, which faults smaller test tables and misses L1$ at tail).
+        let zero = self.s.m.i32(0);
+        let shift_idx = self.s.m.select(c, in_heap, zero, plain);
+        let shift = self.shift_at(shift_idx);
+        if !allow_in_heap {
+            return shift;
         }
-        let shift = self.shift_at(index);
+        let offset = self.heap_bytes(index);
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -18765,7 +18789,7 @@ impl<'a> Lower<'a> {
         // no stride the code or the host knows, and stops below.)
         if (!typed || format.is_some())
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some(shift) = self.view_shift(src, !uav)?
         {
             off = self.shifted(off, shift);
         }

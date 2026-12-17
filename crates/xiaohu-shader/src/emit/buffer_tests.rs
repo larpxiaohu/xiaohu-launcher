@@ -4748,6 +4748,265 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn bytes_in_heap_reads_bytes_place_offsets_for_every_width() {
+        use super::super::direct::{DirectBindings, with_direct_bindings};
+
+        const fn s_load_dwordx4_off(dst: u8, base: u8, off_bytes: u32) -> [u32; 2] {
+            [
+                (0x3D << 26) | (0x02 << 18) | ((dst as u32) << 6) | ((base as u32) >> 1),
+                (125 << 25) | (off_bytes & 0x1F_FFFF),
+            ]
+        }
+        const fn smem_buf(op: u32, sdata: u8, sbase: u8, offset: u32) -> [u32; 2] {
+            [
+                (0x3Du32 << 26) | (op << 18) | ((sdata as u32) << 6) | ((sbase as u32) >> 1),
+                (125u32 << 25) | (offset & 0x1F_FFFF),
+            ]
+        }
+        const SRC_DATA: [u32; 8] = [
+            0x1111_0000,
+            0x2222_0004,
+            0x3333_0008,
+            0x4444_000C,
+            0x5555_0010,
+            0x6666_0014,
+            0x7777_0018,
+            0x8888_001C,
+        ];
+        let src_dword = |byte: u32| SRC_DATA.get(byte as usize / 4).copied().unwrap_or(0);
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let heap_slot = super::super::heap_view_slot();
+        assert!(heap_slot >= 1, "heap_view_slot must leave slot 0 free for the UAV");
+
+        let emit_reading = |mode: DirectBindings, load: &[u32], dwords: u8| -> HostShader {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0)); // SRV in s[8:11]
+            words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // UAV in s[12:15]
+            words.extend_from_slice(load);
+            words.extend((0..dwords).flat_map(|k| buffer_store_dword(k, 12, 4 * u16::from(k))));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![
+                    UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                    UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 1, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                ],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let shader = with_direct_bindings(mode, || {
+                super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
+            });
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            shader
+        };
+
+        let scalar_x1_load = {
+            let mut load = smem_buf(0x08, 16, 8, 0).to_vec();
+            load.push(vop1(0x001, 0, sgpr(16)));
+            load
+        };
+        let scalar_x4_load = {
+            let mut load = smem_buf(0x0A, 16, 8, 0).to_vec();
+            load.extend((0..4u8).map(|k| vop1(0x001, k, sgpr(16 + k))));
+            load
+        };
+        let vector_x4_load = mubuf(0x0E, 0, 0, 8, false, 0).to_vec();
+        let narrow_load = [mubuf(0x08, 0, 0, 8, false, 0), mubuf(0x0A, 1, 0, 8, false, 2)].concat();
+
+        let run_case = |host: &Host, shader: &HostShader, word: u32| -> Result<[u32; 4], String> {
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            // SAFETY: plain D3D12 test dispatch; all resources outlive execution.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+
+                let src = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                src.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                std::ptr::copy_nonoverlapping(SRC_DATA.as_ptr(), p.cast::<u32>(), SRC_DATA.len());
+                src.Unmap(0, None);
+
+                let dst = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let zero_init = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                zero_init.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                zero_init.Unmap(0, None);
+                let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                let t252 = [word, 0u32];
+                std::ptr::copy_nonoverlapping(t252.as_ptr(), p.cast::<u32>(), t252.len());
+                lists.Unmap(0, None);
+
+                let shifts = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                shifts.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                let poison_t253 = [0u32, 12, 12, 12];
+                std::ptr::copy_nonoverlapping(poison_t253.as_ptr(), p.cast::<u32>(), poison_t253.len());
+                shifts.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: heap_slot + 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let samplers: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(&dst, None, Some(&uav), cpu);
+
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    &src,
+                    Some(&srv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step * heap_slot as usize },
+                );
+
+                list.CopyBufferRegion(&dst, 0, &zero_init, 0, 256);
+                list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        1 if slot == super::super::SLOT_TABLES => {
+                            list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress());
+                        }
+                        1 if slot == super::super::SLOT_SHIFTS => {
+                            list.SetComputeRootShaderResourceView(param, shifts.GetGPUVirtualAddress());
+                        }
+                        _ => return Err(format!("unexpected root view ({slot}, {kind})")),
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                let ud = vec![0u32; dwords];
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the dispatch did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut out = [0u32; 4];
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), 4);
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        for (mode_name, mode) in [("off", DirectBindings::Off), ("phase_a", DirectBindings::PhaseA)] {
+            let scalar_x1 = emit_reading(mode, &scalar_x1_load, 1);
+            let scalar_x4 = emit_reading(mode, &scalar_x4_load, 4);
+            let vector_x4 = emit_reading(mode, &vector_x4_load, 4);
+            let narrow = emit_reading(mode, &narrow_load, 2);
+
+            run_on_capable_backends(device, |label, host| {
+                for (units, place) in [(0u32, 0u32), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 3)] {
+                    let word = super::super::BYTES_IN_HEAP | (place << 28) | units;
+                    let byte = 16 * units + 4 * place;
+                    let case = format!("{label} {mode_name} BYTES_IN_HEAP units {units} place {place}");
+                    assert_eq!(run_case(host, &scalar_x1, word)?[0], src_dword(byte), "{case}: scalar dword");
+                    let want4 = [
+                        src_dword(byte),
+                        src_dword(byte + 4),
+                        src_dword(byte + 8),
+                        src_dword(byte + 12),
+                    ];
+                    assert_eq!(run_case(host, &scalar_x4, word)?, want4, "{case}: scalar dwordx4");
+                    assert_eq!(run_case(host, &vector_x4, word)?, want4, "{case}: vector dwordx4");
+                    let out = run_case(host, &narrow, word)?;
+                    assert_eq!(out[0], src_dword(byte) & 0xFF, "{case}: ubyte at byte 0");
+                    assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn dxil_opt_mul_is_bit_exact_on_zero_denorm_inf_and_nan_across_warp_and_gpu() {
         let values: [u32; 12] = [
             0x0000_0000, // +0.0

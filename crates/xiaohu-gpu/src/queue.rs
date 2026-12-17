@@ -97,8 +97,8 @@ enum PixOp {
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -407,8 +407,10 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !force && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(wait))
+                        if !force
+                            && crate::fence::queue_observation(wait.fence.as_this(), wait.target) < wait.target
+                            && !wait.met() =>
                     {
                         break;
                     }
@@ -547,8 +549,7 @@ pub(crate) fn release_held(by: Releaser) {
     let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // Only speculative queue/helper/watcher passes may return on contention;
-    // fence signals stay synchronous so a rapid fence rewind cannot hide an
-    // intermediate signal value, and present drains synchronously.
+    // fence signals and presents still drain synchronously.
     let mut guard = if opt && !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
@@ -614,7 +615,7 @@ fn any_waiting_ready() -> bool {
             let held = unsafe { &(*(q as *const Queue)).held };
             held.try_lock().is_ok_and(|held| match held.first() {
                 None => true,
-                Some(&Held::Wait(fence, value)) => crate::fence::value(fence as This) >= value,
+                Some(Held::Wait(wait)) => wait.met(),
                 Some(Held::Value(wait)) => wait.met(),
                 Some(Held::Run(..) | Held::Signal(..) | Held::Pix(..)) => true,
             })
@@ -722,8 +723,13 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(wait)) => {
+                format!(
+                    "a wait for the fence {:#x} to reach {} (now {})",
+                    wait.fence.addr(),
+                    wait.target,
+                    crate::fence::value(wait.fence.as_this())
+                )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
@@ -1099,7 +1105,19 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::queue_observation(fence, value);
+        let (now, behind) = {
+            // Lock order: queue held, then fence waiters, also on cancellation.
+            // set drops the waiters lock before any queue drain.
+            let mut held = lock(&queue(this).held);
+            let now = crate::fence::queue_observation(fence, value);
+            let behind = !held.is_empty();
+            if (behind || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
+            {
+                held.push(Held::Wait(wait));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1109,14 +1127,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(fence as usize, value));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1416,11 +1426,9 @@ extern "system" fn present<const MODS: bool>(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
-        let reflex = crate::reflex::present_begin();
         let xell = crate::xell::present_begin();
         let shown = host.present::<MODS>(&texture, &over, frame);
         crate::xell::present_end(xell);
-        crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
@@ -1909,9 +1917,22 @@ mod tests {
         drop(q);
     }
 
+    // TEST_LOCK protects the queue state, but host tests can still add
+    // flights to LINE. Tests that require synchronous queue signals need
+    // their own idle host line.
+    fn with_idle_host_line(name: &str, body: impl FnOnce()) {
+        crate::host::alone_in_process::alone(module_path!(), name, &[], body);
+    }
+
     #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
-        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_idle_host_line(
+            "held_pix_drains_in_strict_order_behind_fence_waits_and_signals",
+            check_held_pix_order,
+        );
+    }
+
+    fn check_held_pix_order() {
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
 
         let make_fence = |initial: u64| -> This {
@@ -2024,9 +2045,122 @@ mod tests {
         release_com(progress);
     }
 
+    fn make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                initial,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        out
+    }
+
+    fn make_queue() -> This {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        q
+    }
+
+    fn release_com(obj: This) -> u32 {
+        // SAFETY: obj is a live COM object created by this test; slot 2
+        // is IUnknown::Release and has this function signature.
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
+    // Observe progress in the drain itself. A queued signal can be deferred
+    // behind unrelated flights on the process-wide host line.
+    fn hold_pix_end(q: This) {
+        apply_pix_marker_with(q, crate::pix::DecodedMarker::end_event(), true, |_, _| {
+            panic!("PIX event must be held behind the wait");
+        });
+    }
+
+    // Caller holds RELEASING from the first signal through this drain.
+    fn drain_pix(q: This) -> Vec<PixOp> {
+        let mut drained = Vec::new();
+        drain_held_with(None, |owner, op| {
+            if std::ptr::eq(owner, queue(q)) {
+                drained.push(op);
+            }
+        });
+        drained
+    }
+
+    #[test]
+    fn queued_wait_remembers_a_threshold_reached_before_rewind() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (q, gate) = (make_queue(), make_fence(0));
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            // Like the relay, apply both signals before the helper drains.
+            crate::fence::set(gate, 10);
+            crate::fence::set(gate, 5);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(crate::fence::value(gate), 5);
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            assert!(drain_pix(q).is_empty());
+            crate::fence::set(gate, 10);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn wait_behind_blocked_work_does_not_latch_a_pre_registration_signal() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (q, first, gate) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(wait(q, first, 1), S_OK);
+        hold_pix_end(q);
+        // The queue cannot reach this wait yet. The earlier 10 no longer
+        // counts if the fence is back at 5 when the first wait clears.
+        crate::fence::set(gate, 10);
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            crate::fence::set(gate, 5);
+            crate::fence::set(first, 1);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+            crate::fence::set(gate, 10);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(first), 0);
+        assert_eq!(release_com(gate), 0);
+    }
+
     #[test]
     fn present_x_value_wait_override_is_scoped_to_presenting_queue() {
-        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_idle_host_line(
+            "present_x_value_wait_override_is_scoped_to_presenting_queue",
+            check_present_value_wait,
+        );
+    }
+
+    fn check_present_value_wait() {
         static PRESENTING_WORD: AtomicU64 = AtomicU64::new(0);
         static OTHER_WORD: AtomicU64 = AtomicU64::new(0);
         const EQUAL: u32 = 3;

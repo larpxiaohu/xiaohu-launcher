@@ -3,12 +3,14 @@
 #[derive(Default)]
 pub(super) struct Scopes {
     named: super::FastMap<usize, bool>,
+    pool_spans: Vec<(crate::poolheap::PoolSpan, bool)>,
     cuts: Vec<usize>,
 }
 
 impl Scopes {
     pub(super) fn end(&mut self) {
         self.named.clear();
+        self.pool_spans.clear();
     }
 
     /// Forces a new `ExecuteCommandLists` call at `at` and clears tracked
@@ -19,17 +21,18 @@ impl Scopes {
             self.cuts.push(at);
         }
         self.named.clear();
+        self.pool_spans.clear();
     }
 
     pub(super) fn title(
         &mut self,
         first: usize,
-        named: impl IntoIterator<Item = (usize, [bool; 2]), IntoIter: Clone>,
+        named: impl IntoIterator<Item = (usize, [bool; 2], Option<crate::poolheap::PoolSpan>), IntoIter: Clone>,
     ) {
         let uses = named
             .into_iter()
-            .map(|(copy, [before, after])| (copy, before, after));
-        if crate::barriers::scope_cut(&mut self.named, uses) {
+            .map(|(copy, [before, after], span)| (copy, before, after, span));
+        if crate::barriers::scope_cut_with_spans(&mut self.named, &mut self.pool_spans, uses) {
             self.cuts.push(first);
         }
     }
@@ -38,9 +41,9 @@ impl Scopes {
         &mut self,
         lists: &mut Vec<T>,
         list: T,
-        sources: &[(usize, bool, bool)],
+        sources: &[(usize, bool, bool, Option<crate::poolheap::PoolSpan>)],
     ) {
-        if crate::barriers::scope_cut(&mut self.named, sources.iter().copied()) {
+        if crate::barriers::scope_cut_with_spans(&mut self.named, &mut self.pool_spans, sources.iter().copied()) {
             self.cuts.push(lists.len());
         }
         lists.push(list);
@@ -109,8 +112,8 @@ mod tests {
         use Event::*;
         let mut scopes = Scopes::default();
         // Only the keys from HostList::uses; no title barrier in the first list.
-        scopes.title(0, [(7, [false; 2])]);
-        scopes.title(1, [(7, [true, false])]);
+        scopes.title(0, [(7, [false; 2], None)]);
+        scopes.title(1, [(7, [true, false], None)]);
         assert_eq!(
             submit(&scopes, &["shader read", "from undefined"], &[]),
             (
@@ -129,10 +132,10 @@ mod tests {
     fn barriers_do_not_split_work_for_an_access_before_a_group_fence() {
         use Event::*;
         let mut scopes = Scopes::default();
-        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(0, [(7, [false; 2], None)]);
         scopes.end();
-        scopes.title(1, [(8, [false; 2])]);
-        scopes.title(2, [(7, [true, false])]);
+        scopes.title(1, [(8, [false; 2], None)]);
+        scopes.title(2, [(7, [true, false], None)]);
         assert_eq!(
             submit(&scopes, &["read", "unrelated", "from undefined"], &[1]),
             (
@@ -153,8 +156,8 @@ mod tests {
         use Event::*;
         let mut lists = vec!["value write", "prelude", "discard"];
         let mut scopes = Scopes::default();
-        scopes.title(1, [(7, [false, true])]);
-        scopes.copyback(&mut lists, "readback", &[(7, true, true)]);
+        scopes.title(1, [(7, [false, true], None)]);
+        scopes.copyback(&mut lists, "readback", &[(7, true, true, None)]);
         // The late value write is marked immediately. Neither the cut before
         // the copy nor its return to UNDEFINED adds a signal of its own.
         assert_eq!(
@@ -190,10 +193,10 @@ mod tests {
     fn explicit_cut_separates_mid_submission_init_list_from_prior_readers() {
         use Event::*;
         let mut scopes = Scopes::default();
-        scopes.title(0, [(1, [false; 2])]);
+        scopes.title(0, [(1, [false; 2], None)]);
         scopes.cut(1);
         scopes.cut(2);
-        scopes.title(2, [(2, [true, false])]);
+        scopes.title(2, [(2, [true, false], None)]);
         assert_eq!(
             submit(&scopes, &["read_A", "discard_B", "use_B"], &[]),
             (
@@ -206,6 +209,76 @@ mod tests {
                 vec![],
                 41,
             )
+        );
+    }
+
+    #[test]
+    fn overlapping_pool_spans_cut_execution_scope_on_split_barriers() {
+        use crate::poolheap::PoolSpan;
+        use Event::*;
+
+        let span_a = PoolSpan { pool_id: 1, heap: 0, offset: 0, size: 4 << 20, has_overlap: true };
+        let span_b = PoolSpan { pool_id: 1, heap: 0, offset: 2 << 20, size: 4 << 20, has_overlap: true };
+        let span_c = PoolSpan { pool_id: 1, heap: 0, offset: 8 << 20, size: 4 << 20, has_overlap: true };
+
+        // 1. List 0 ends texture A with SyncAfter=NONE; List 1 uses DIFFERENT texture B
+        // overlapping A's heap span -> must cut ExecuteCommandLists between them.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false, true], Some(span_a))]);
+        scopes.title(1, [(2, [false, false], Some(span_b))]);
+        assert_eq!(
+            submit(&scopes, &["release_A_none", "use_overlapping_B"], &[]),
+            (
+                vec![
+                    Execute(vec!["release_A_none"]),
+                    Execute(vec!["use_overlapping_B"]),
+                    Signal(41),
+                ],
+                vec![],
+                41,
+            )
+        );
+
+        // 2. List 0 uses A without NONE; List 1 takes overlapping B with SyncBefore=NONE -> cut.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false, false], Some(span_a))]);
+        scopes.title(1, [(2, [true, false], Some(span_b))]);
+        assert_eq!(
+            submit(&scopes, &["use_A", "take_overlapping_B_none"], &[]),
+            (
+                vec![
+                    Execute(vec!["use_A"]),
+                    Execute(vec!["take_overlapping_B_none"]),
+                    Signal(41),
+                ],
+                vec![],
+                41,
+            )
+        );
+
+        // 3. Disjoint pool span C does NOT force a cut even after A's SyncAfter=NONE.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false, true], Some(span_a))]);
+        scopes.title(1, [(3, [true, false], Some(span_c))]);
+        assert_eq!(
+            submit(&scopes, &["release_A_none", "take_disjoint_C_none"], &[]),
+            (
+                vec![
+                    Execute(vec!["release_A_none", "take_disjoint_C_none"]),
+                    Signal(41),
+                ],
+                vec![],
+                41,
+            )
+        );
+
+        // 4. Overlapping spans with NO NONE sides do NOT force an unnecessary cut.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false, false], Some(span_a))]);
+        scopes.title(1, [(2, [false, false], Some(span_b))]);
+        assert_eq!(
+            submit(&scopes, &["synced_A", "synced_B"], &[]),
+            (vec![Execute(vec!["synced_A", "synced_B"]), Signal(41)], vec![], 41)
         );
     }
 }

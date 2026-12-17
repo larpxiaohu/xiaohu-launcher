@@ -4552,6 +4552,142 @@ pub fn weather(blake3_hex: &str, base: usize, size: usize) -> WeatherStatus {
     }
 }
 
+/// Startup outcome of the opt-in directional RT sun-shadow rate override
+/// (`XIAOHU_SUN_SHADOW_RATE=4|2|1`, default `4` = unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SunShadowRateStatus {
+    /// Default (`4`): title directional RT sun-shadow code left untouched.
+    Default,
+    /// `2` or `1`: all verified sites matched and were patched.
+    Applied(xiaohu_game::sun_shadow::SunShadowRate),
+    /// `2` or `1` asked on a build without verified sun-shadow sites.
+    UnsupportedBuild(xiaohu_game::sun_shadow::SunShadowRate),
+    /// `2` or `1` asked, but verified bytes did not match; nothing written.
+    Differs(xiaohu_game::sun_shadow::SunShadowRate),
+    /// `2` or `1` asked, but writing a site failed; every earlier site was reverted.
+    Failed(xiaohu_game::sun_shadow::SunShadowRate),
+}
+
+/// Parses `XIAOHU_SUN_SHADOW_RATE` (or `VICTORY_SUN_SHADOW_RATE`), falling back
+/// to `Quarter` (`4`, unchanged) with a warning on an unrecognized value.
+pub fn parse_sun_shadow_rate_env(raw: Option<&std::ffi::OsStr>) -> xiaohu_game::sun_shadow::SunShadowRate {
+    use xiaohu_game::sun_shadow::SunShadowRate;
+    let Some(raw) = raw else {
+        return SunShadowRate::Quarter;
+    };
+    let text = raw.to_string_lossy();
+    match SunShadowRate::parse(&text) {
+        Some(rate) => rate,
+        None => {
+            tracing::warn!(
+                value = %text,
+                "hook: unrecognized XIAOHU_SUN_SHADOW_RATE (expected 4, 2, or 1); keeping default 4 (unchanged)"
+            );
+            SunShadowRate::Quarter
+        }
+    }
+}
+
+/// Applies the opt-in directional RT sun-shadow rate override
+/// (`XIAOHU_SUN_SHADOW_RATE=4|2|1`, alias `VICTORY_SUN_SHADOW_RATE`) before
+/// any title thread starts. Leaves the title byte-identical when unset or `4`.
+pub fn sun_shadow_rate(blake3_hex: &str, base: usize, size: usize) -> SunShadowRateStatus {
+    use xiaohu_game::sun_shadow::SunShadowRate;
+    let raw = std::env::var_os("XIAOHU_SUN_SHADOW_RATE")
+        .or_else(|| std::env::var_os("VICTORY_SUN_SHADOW_RATE"));
+    let rate = parse_sun_shadow_rate_env(raw.as_deref());
+    if matches!(rate, SunShadowRate::Quarter) {
+        return SunShadowRateStatus::Default;
+    }
+    let Some(build) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.sun_shadow) else {
+        tracing::warn!(
+            rate = rate.as_str(),
+            "hook: XIAOHU_SUN_SHADOW_RATE left out: no verified sun-shadow sites for this build"
+        );
+        return SunShadowRateStatus::UnsupportedBuild(rate);
+    };
+    // SAFETY: mapped title image of `size` bytes at `base`; no title thread runs yet.
+    match unsafe { xiaohu_game::sun_shadow::apply(base, size, build, rate) } {
+        xiaohu_game::weather::PatchOutcome::Applied => {
+            let n = build.sites_for(rate).len();
+            match rate {
+                SunShadowRate::Half => tracing::info!(
+                    sites = n,
+                    "hook: XIAOHU_SUN_SHADOW_RATE=2 applied ({n} sites): RTDistantShadow upgraded from 4x temporal upsample (1/16 RPP) to full half-res (1/4 RPP, 2x2 render px); RTShadow floor raised to 1/2 RPP across all buckets"
+                ),
+                SunShadowRate::Full => tracing::info!(
+                    sites = n,
+                    "hook: XIAOHU_SUN_SHADOW_RATE=1 applied ({n} sites): RTShadow upgraded to full 1.0 RPP across all buckets (with rt_directional_shadows=high/ultra); RTDistantShadow upgraded to full half-res (1/4 RPP, 2x2 render px)"
+                ),
+                SunShadowRate::Quarter => {}
+            }
+            SunShadowRateStatus::Applied(rate)
+        }
+        xiaohu_game::weather::PatchOutcome::Differs => {
+            tracing::warn!(
+                rate = rate.as_str(),
+                "hook: XIAOHU_SUN_SHADOW_RATE left out: title bytes do not match expected build (nothing written)"
+            );
+            SunShadowRateStatus::Differs(rate)
+        }
+        xiaohu_game::weather::PatchOutcome::Failed(why) => {
+            tracing::warn!(
+                rate = rate.as_str(),
+                "hook: XIAOHU_SUN_SHADOW_RATE left out (reverted): {why}"
+            );
+            SunShadowRateStatus::Failed(rate)
+        }
+    }
+}
+
+#[cfg(test)]
+mod sun_shadow_overlap_tests {
+    use super::{
+        parse_sun_shadow_rate_env, SETTINGS_CAVE, SETTINGS_CAVE_LEN, SETTINGS_COPY,
+        SETTINGS_COPY_LEN,
+    };
+    use xiaohu_game::sun_shadow::{SunShadowRate, RATE_1_SITES, RATE_2_SITES};
+
+    #[test]
+    fn sun_shadow_env_defaults_to_quarter_and_parses_rates() {
+        assert_eq!(parse_sun_shadow_rate_env(None), SunShadowRate::Quarter);
+        assert_eq!(
+            parse_sun_shadow_rate_env(Some(std::ffi::OsStr::new("4"))),
+            SunShadowRate::Quarter
+        );
+        assert_eq!(
+            parse_sun_shadow_rate_env(Some(std::ffi::OsStr::new("2"))),
+            SunShadowRate::Half
+        );
+        assert_eq!(
+            parse_sun_shadow_rate_env(Some(std::ffi::OsStr::new("1"))),
+            SunShadowRate::Full
+        );
+        assert_eq!(
+            parse_sun_shadow_rate_env(Some(std::ffi::OsStr::new("bogus"))),
+            SunShadowRate::Quarter
+        );
+    }
+
+    #[test]
+    fn sun_shadow_sites_do_not_overlap_output_or_ui_pool_patches() {
+        let output_patches = [
+            ("settings_copy", SETTINGS_COPY as usize, SETTINGS_COPY_LEN),
+            ("settings_cave", SETTINGS_CAVE as usize, SETTINGS_CAVE_LEN),
+            ("sdr_mode", 0x0615_C100, 16),
+            ("temporal_scale", 0x028F_1E7E, 4),
+            ("ui_pool_series_s", 0x0247_AD45, 5),
+            ("ui_pool_series_x", 0x0247_AD4A, 5),
+        ];
+        for s in RATE_1_SITES.iter().chain(RATE_2_SITES.iter()) {
+            for (name, rva, len) in output_patches {
+                let apart = s.rva + s.len() <= rva || rva + len <= s.rva;
+                assert!(apart, "sun_shadow site {:#x} overlaps {name} at {rva:#x}", s.rva);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod weather_overlap_tests {
     use super::{SETTINGS_CAVE, SETTINGS_CAVE_LEN, SETTINGS_COPY, SETTINGS_COPY_LEN};

@@ -356,6 +356,8 @@
     "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
     "setting.dlss_preset.about": "DLSS Super Resolution model ön ayarı: AUTO, K (Transformer), E (hızlı CNN), F (CNN), J, M veya L.",
     "setting.dlss_preset.label": "DLSS ön ayarı",
+    "setting.dlss_rr_shadows.about": "NVIDIA RTX GPU üzerinde DLSS ve donanım ışın izleme etkinken yalnızca ışın izlemeli gölgeler için isteğe bağlı NVIDIA DLSS Ray Reconstruction (yansımalara ve camlara dokunmaz). nvngx_dlssd.dll gerekir (Get-NVIDIA-DLSS.cmd çalıştırın). Varsayılan olarak kapalı; sonraki başlatmada etkinleşir.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Gölgeler",
     "setting.draw_scale.about": "Nesne ve çim ayrıntılarının mesafesini birlikte ölçeklendirir. %100'ün altında küçük nesneler daha agresif biçimde elenir; %100'ün üzerinde nesne ve çim ayrıntıları daha uzak mesafelerden görünür. Tek tek ayarlanan değerler önceliklidir. %100'de oyunun özgün değerleri değişmez.",
     "setting.draw_scale.label": "Çizim mesafesi ölçeği",
     "setting.ds5_icons.about": "Xbox yerine PlayStation DualSense düğme simgelerini göster (kapalı, açık veya otomatik).",

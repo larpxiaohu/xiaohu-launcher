@@ -359,6 +359,8 @@
     "setting.directional_shadow_quality.label": "Ombres du soleil",
     "setting.dlss_preset.about": "Modèle DLSS Super Resolution : AUTO, K (Transformer), E (CNN rapide), F (CNN), J, M ou L.",
     "setting.dlss_preset.label": "Préréglage DLSS",
+    "setting.dlss_rr_shadows.about": "NVIDIA DLSS Ray Reconstruction en option uniquement pour les ombres ray-tracées (laisse les reflets et le verre intacts) lorsque DLSS et le ray tracing matériel sont actifs sur un GPU NVIDIA RTX. Nécessite nvngx_dlssd.dll (exécutez Get-NVIDIA-DLSS.cmd). Désactivé par défaut ; prend effet au prochain démarrage.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Ombres",
     "setting.draw_scale.about": "Ajuste ensemble la distance de détail des objets et de l’herbe. Sous 100 %, les petits objets sont éliminés plus agressivement ; au-dessus de 100 %, les détails des objets et de l’herbe restent visibles de plus loin. Les réglages individuels explicites restent prioritaires. À 100 %, les valeurs d’origine du jeu ne changent pas.",
     "setting.draw_scale.label": "Échelle de distance d’affichage",
     "setting.ds5_icons.about": "Afficher les icônes PlayStation DualSense au lieu de Xbox (désactivé, activé ou auto).",

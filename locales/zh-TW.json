@@ -358,6 +358,8 @@
     "setting.directional_shadow_quality.label": "太陽陰影品質",
     "setting.dlss_preset.about": "DLSS 超解析模型預設：AUTO、K（快速 Transformer）、E（極速 CNN）、F（CNN）、J、M 或 L。",
     "setting.dlss_preset.label": "DLSS 模型預設",
+    "setting.dlss_rr_shadows.about": "可選的僅針對光線追蹤陰影的 NVIDIA DLSS 光線重建（不更動反射與玻璃），在 NVIDIA RTX 顯示卡上啟用 DLSS 與硬體光線追蹤時生效。需要 nvngx_dlssd.dll（執行 Get-NVIDIA-DLSS.cmd）。預設關閉；下次啟動時生效。",
+    "setting.dlss_rr_shadows.label": "DLSS 光線重建（陰影）",
     "setting.draw_scale.about": "統一調整物件與草地細節的顯示距離。低於 100% 時會更積極地剔除小型物件；高於 100% 時，物件與草地細節會在更遠處保持可見。個別明確設定的參數優先級較高。設為 100% 時維持遊戲原始數值不變。",
     "setting.draw_scale.label": "繪製距離縮放",
     "setting.ds5_icons.about": "顯示 PlayStation DualSense 按鍵提示取代 Xbox 圖示（關、開或自動）。",

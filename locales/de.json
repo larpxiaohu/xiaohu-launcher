@@ -359,6 +359,8 @@
     "setting.directional_shadow_quality.label": "Sonnenschatten",
     "setting.dlss_preset.about": "DLSS-Modell-Preset: AUTO, K (Transformer), E (CNN schnell), F (CNN), J, M oder L. In victory-settings.txt gespeichert.",
     "setting.dlss_preset.label": "DLSS-Preset",
+    "setting.dlss_rr_shadows.about": "Optionale NVIDIA DLSS Ray Reconstruction nur für Raytracing-Schatten (Reflexionen und Glas bleiben unverändert), wenn DLSS und Hardware-Raytracing auf einer NVIDIA-RTX-GPU aktiv sind. Benötigt nvngx_dlssd.dll (Get-NVIDIA-DLSS.cmd ausführen). Standardmäßig aus; wirkt ab dem nächsten Start.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Schatten",
     "setting.draw_scale.about": "Skaliert die Detailentfernung von Objekten und Gras gemeinsam. Unter 100 % werden kleine Objekte aggressiver ausgeblendet; über 100 % bleiben Objekt- und Grasdetails aus größerer Entfernung sichtbar. Explizite Einzelwerte haben Vorrang. Bei 100 % bleiben die ursprünglichen Spielwerte unverändert.",
     "setting.draw_scale.label": "Sichtweitenskalierung",
     "setting.ds5_icons.about": "PlayStation-DualSense-Tastensymbole statt Xbox-Symbolen anzeigen (aus, ein oder auto).",

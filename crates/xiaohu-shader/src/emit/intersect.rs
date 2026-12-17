@@ -290,7 +290,7 @@ impl<'a> Lower<'a> {
                 // Plus the bytes the host's raw view begins early by, as
                 // every raw read through a view from a table or the heap
                 // (`shader.rs` `SLOT_SHIFTS`).
-                let byte = match self.view_shift(src)? {
+                let byte = match self.view_shift(src, true)? {
                     Some(shift) => self.shifted(byte, shift),
                     None => byte,
                 };

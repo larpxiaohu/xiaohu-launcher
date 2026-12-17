@@ -47,7 +47,7 @@ pub(crate) mod abi;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -151,6 +151,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
@@ -708,18 +709,22 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
         return None;
     }
+    const REFLEX_GET_STATE: &CStr = c"slReflexGetState";
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
         if code != 0 || f.is_null() {
-            tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            // Only the meter needs GetState. Its absence leaves Reflex and DLSS-G usable.
+            if name != REFLEX_GET_STATE {
+                tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            }
             return None;
         }
         Some(f)
     };
     macro_rules! f {
-        ($feature:expr, $name:literal, $t:ty) => {
+        ($feature:expr, $name:expr, $t:ty) => {
             // SAFETY: the function of that name has the header's signature.
             function($feature, $name).map(|f| unsafe { std::mem::transmute::<*mut c_void, $t>(f) })
         };
@@ -728,6 +733,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, REFLEX_GET_STATE, abi::SlReflexGetState),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
@@ -827,6 +833,25 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
+// GetState writes lowLatencyAvailable, which PCL markers read via Reflex.
+// Sleep and SetOptions also share plugin state, but markers must not wait for Sleep.
+// Order: reflex::GIVING (SetOptions and markers) -> REFLEX_STATE_GATE.read()
+// -> REFLEX_DIRECT.lock() (SetOptions and Sleep). GetState takes only
+// REFLEX_STATE_GATE.try_write() and skips a busy sample.
+static REFLEX_STATE_GATE: RwLock<Option<ReflexBuffer>> = RwLock::new(None);
+static REFLEX_DIRECT: Mutex<()> = Mutex::new(());
+
+fn with_reflex_direct<R>(call: impl FnOnce() -> R) -> R {
+    let _state = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    let _direct = REFLEX_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    call()
+}
+
+fn with_pcl_marker<R>(call: impl FnOnce() -> R) -> R {
+    let _state = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    call()
+}
+
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
@@ -838,24 +863,85 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
         virtual_key: 0,
         id_thread: 0,
     };
-    // SAFETY: filled options.
-    unsafe { set(&options) }
+    with_reflex_direct(|| {
+        // SAFETY: initialized options, serialized with Sleep and GetState.
+        unsafe { set(&options) }
+    })
+}
+
+// Keep Send and Sync local to this unchained output buffer. Other SL structures
+// may point to a caller's extensions through BaseStructure::next.
+struct ReflexBuffer(Box<abi::ReflexState>);
+
+// SAFETY: all next pointers are initialized to null before each synchronous
+// query, never followed by us, and the plugin retains no reference.
+unsafe impl Send for ReflexBuffer {}
+
+// SAFETY: readers never dereference the extension pointers. Only reports()
+// passes the storage to the plugin, with exclusive access for the entire call.
+unsafe impl Sync for ReflexBuffer {}
+
+impl ReflexBuffer {
+    fn new() -> Self {
+        // SAFETY: integers, bools and raw pointers all admit zero. Construct
+        // directly on the heap, including in unoptimized builds.
+        Self(unsafe { Box::<abi::ReflexState>::new_zeroed().assume_init() })
+    }
+
+    fn reports(&mut self, query: impl FnOnce(&mut abi::ReflexState) -> i32) -> Option<Vec<crate::reflex::FrameTiming>> {
+        let state = self.0.as_mut();
+        state.base = abi::BaseStructure::new(abi::REFLEX_STATE, 2);
+        state.low_latency_available = false;
+        state.latency_report_available = false;
+        state.stats_window_message = 0;
+        state.flash_indicator_driver_controlled = false;
+        state.frame_report.fill(abi::ReflexReport::default());
+        state.frame_report2.fill(abi::ReflexReport2::default());
+        if query(state) != abi::RESULT_OK || !state.latency_report_available {
+            return None;
+        }
+        Some(state.frame_report.iter().map(crate::reflex::FrameTiming::from).collect())
+    }
+}
+
+/// Latest driver reports for the periodic frame meter, if the plugin has them.
+pub(crate) fn reflex_latency_reports() -> Option<Vec<crate::reflex::FrameTiming>> {
+    let get = FUNCTIONS.get()?.reflex_get_state?;
+    try_reflex_reports(|state| {
+        // SAFETY: the live plugin gets exclusive, initialized v2 storage.
+        unsafe { get(state) }
+    })
+}
+
+fn try_reflex_reports(query: impl FnOnce(&mut abi::ReflexState) -> i32) -> Option<Vec<crate::reflex::FrameTiming>> {
+    let mut buffer = match REFLEX_STATE_GATE.try_write() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let reports = buffer.get_or_insert_with(ReflexBuffer::new).reports(query);
+    drop(buffer);
+    reports
 }
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { sleep(token) }
+    with_reflex_direct(|| {
+        // SAFETY: a live frame token, serialized with SetOptions and GetState.
+        unsafe { sleep(token) }
+    })
 }
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { marker(kind, token) }
+    with_pcl_marker(|| {
+        // SAFETY: a live frame token, serialized with GetState.
+        unsafe { marker(kind, token) }
+    })
 }
 
 // Frame generation at the present.
@@ -1437,7 +1523,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         }
         fits
     });
-    let tagged = inputs.as_ref().is_some_and(|f| {
+    let had_hudless = state.hudless_tagged;
+    let tag = |f: &crate::dlssfg::ForStreamline| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1469,7 +1556,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         // The colour without the layer's panels, or (once, after one) none.
         match hudless_resource.as_mut() {
             Some(r) => tags.push(abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))),
-            None if state.hudless_tagged => tags.push(abi::ResourceTag::new(
+            None if had_hudless => tags.push(abi::ResourceTag::new(
                 std::ptr::null_mut(),
                 abi::BUFFER_HUDLESS_COLOR,
                 abi::VALID_UNTIL_PRESENT,
@@ -1500,15 +1587,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
-    });
-    if !tagged && state.on {
-        // A menu, load or rejected input invalidates the previous tags.
+    };
+    let clear_tags = || {
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        let count = if state.hudless_tagged { 4 } else { 3 };
+        let count = if had_hudless { 4 } else { 3 };
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
-    }
+    };
+    let tagged = present_with_tags(state, inputs, sizes, tag, clear_tags, |f| f.keep, |state, on| {
+        switch(functions, state, on, wanted, size)
+    });
     state.hudless_tagged = tagged && (hudless.is_some() || title.is_some());
     if hudless.is_some() {
         state.overlay_idle_presents = 0;
@@ -1520,9 +1609,26 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             trim_overlay_hudless_idle();
         }
     }
+}
+
+/// Only successfully tagged inputs can enable generation for this present.
+fn present_with_tags<T>(
+    state: &mut State,
+    inputs: Option<T>,
+    sizes: Option<[[u32; 2]; 3]>,
+    tag: impl FnOnce(&T) -> bool,
+    clear_tags: impl FnOnce(),
+    keep: impl FnOnce(T) -> Box<dyn std::any::Any + Send>,
+    switch: impl FnOnce(&mut State, bool),
+) -> bool {
+    let tagged = inputs.as_ref().is_some_and(tag);
+    if !tagged && state.on {
+        // A menu, load or rejected input invalidates the previous tags.
+        clear_tags();
+    }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(keep(f));
         let retire = retire_inputs();
         let keep_limit = if retire { kept_limit(buffers()) } else { 4 };
         while state.kept.len() > keep_limit {
@@ -1530,10 +1636,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             if retire { crate::host::retire(old); }
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(state, tagged);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+    tagged
 }
 
 fn retire_inputs() -> bool {
@@ -1821,26 +1928,49 @@ pub(crate) fn after_present() {
     }
 }
 
-/// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
-pub(crate) fn resizing() {
-    if !live() {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+/// Switch off frame generation before replacing the back buffers. On failure
+/// keep the current swap chain and retry at the next present.
+#[must_use]
+pub(crate) fn resizing() -> bool {
+    // Lock order: the host holds the presenter lock before taking STATE.
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    resizing_with(live(), state.as_mut(), &FG_PER, &QUIET, |options| {
+        let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        s.rearm.on_resize();
-        FG_PER.store(1, Relaxed);
-        QUIET.store(0, Relaxed);
+        // SAFETY: the presenting thread keeps the viewport and options alive for the call.
+        Some(unsafe { set_options(&viewport, options) })
+    })
+}
+
+fn resizing_with(
+    live: bool,
+    state: Option<&mut State>,
+    fg_per: &AtomicU32,
+    quiet: &AtomicU32,
+    set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
+) -> bool {
+    let Some(s) = state.filter(|s| s.on) else { return true };
+    if !live {
+        once!(warn, "Streamline: frame generation is still on but Streamline is unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
     }
+    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    let Some(code) = set_options(&options) else {
+        once!(warn, "Streamline: slDLSSGSetOptions unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
+    };
+    if code != abi::RESULT_OK {
+        once!(warn, code, result = abi::result_name(code),
+            "Streamline: slDLSSGSetOptions failed to disable frame generation, retrying the swap chain change at the next present (said once)");
+        return false;
+    }
+    s.on = false;
+    s.generated = 0;
+    s.previous_sizes = None;
+    s.rearm.on_resize();
+    fg_per.store(1, Relaxed);
+    quiet.store(0, Relaxed);
+    true
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1910,8 +2040,113 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Exercise consecutive frame tokens with local input slots and a scripted driver.
+    pub(crate) fn check_deferred_frame(
+        off_error: i32,
+        mut change: impl FnMut(bool, &dyn Fn(bool) -> Option<[u32; 2]>) -> bool,
+    ) {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State::default();
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        let submitted = Mutex::new(Some([1, 2]));
+        let earlier = Mutex::new(None);
+        let take = |enabled| crate::dlssfg::take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+            *earlier.lock().unwrap() = Some(ids);
+            Some(ids)
+        });
+        let mut pending = vec![(2, [3, 4]), (4, [5, 6])];
+        let mut tags = Vec::new();
+        let mut enables = Vec::new();
+        let mut present = |token, state: &mut State| {
+            present_with_tags(state, take(true), sizes, |ids| {
+                tags.push((token, *ids));
+                true
+            }, || panic!("unexpected null tags on token {token}"), |ids| Box::new(ids), |state, on| {
+                if on && !state.on {
+                    enables.push(token);
+                }
+                state.on = on;
+                state.generated = if on { 2 } else { 0 };
+            });
+        };
+        present(1, &mut state);
+        assert!(state.on);
+        *submitted.lock().unwrap() = crate::dlssfg::take_pending(&mut pending, 2);
+        let released = resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+            assert_eq!(options.mode, abi::DLSSG_OFF);
+            Some(off_error)
+        });
+        assert!(!change(released, &take));
+        let history_after_skip = *earlier.lock().unwrap();
+        assert!(state.on);
+        assert_eq!(state.generated, 2);
+        assert_eq!(state.previous_sizes, sizes);
+        assert_eq!((fg_per.load(Relaxed), quiet.load(Relaxed)), (3, 7));
+
+        let released = resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| Some(abi::RESULT_OK));
+        assert!(change(released, &take));
+        assert!(!state.on);
+        present(3, &mut state); // No new dispatch after the skipped token 2.
+        let enabled_without_dispatch = state.on;
+        *submitted.lock().unwrap() = crate::dlssfg::take_pending(&mut pending, 4);
+        assert!(change(true, &take));
+        present(4, &mut state);
+        assert_eq!(tags, [(1, [1, 2]), (4, [5, 6])]);
+        assert_eq!(enables, [1, 4]);
+        assert!(!enabled_without_dispatch);
+        assert_eq!(history_after_skip, None);
+    }
+
+    #[test]
+    fn resizing_without_streamline_defers_only_while_generation_is_on() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        let resize = |state: Option<&mut State>| {
+            resizing_with(false, state, &fg_per, &quiet, |_| panic!("Streamline is not live"))
+        };
+        assert!(resize(None));
+        assert!(resize(Some(&mut State::default())));
+        assert!(!resize(Some(&mut state)));
+        assert!(state.on);
+        assert_eq!(state.generated, 2);
+        assert_eq!(state.previous_sizes, sizes);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(quiet.load(Relaxed), 7);
+    }
+
+    #[test]
+    fn resizing_retries_until_streamline_releases_the_old_buffers() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        for result in [Some(abi::RESULT_FEATURE_NOT_SUPPORTED), Some(abi::RESULT_WARN_OUT_OF_VRAM), None] {
+            let ready = resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+                assert_eq!(options.mode, abi::DLSSG_OFF);
+                assert_eq!(options.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+                result
+            });
+            assert!(!ready, "resize allowed after {result:?}");
+            assert!(state.on);
+            assert_eq!(state.generated, 2);
+            assert_eq!(state.previous_sizes, sizes);
+            assert_eq!(fg_per.load(Relaxed), 3);
+            assert_eq!(quiet.load(Relaxed), 7);
+        }
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| Some(abi::RESULT_OK)));
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+        assert_eq!(state.previous_sizes, None);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(quiet.load(Relaxed), 0);
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| panic!("already off")));
+    }
 
     #[test]
     fn port2512_present_queues_refusal_and_status_for_the_logger() {
@@ -1919,6 +2154,75 @@ mod tests {
         queue_warning(WARN_STATUS);
         assert_eq!(PENDING_WARNINGS.swap(0, Acquire), WARN_REFUSAL | WARN_STATUS);
         assert_eq!(PENDING_WARNINGS.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn reflex_latency_skips_direct_calls_and_markers_without_delaying_markers() {
+        std::thread::scope(|scope| {
+            let probe = |also_mark: bool| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    if also_mark {
+                        assert!(matches!(REFLEX_DIRECT.try_lock(), Err(TryLockError::WouldBlock)));
+                    }
+                    let mut called = false;
+                    let reports = try_reflex_reports(|state| {
+                        called = true;
+                        state.latency_report_available = true;
+                        abi::RESULT_OK
+                    });
+                    let marker = also_mark.then(|| with_pcl_marker(|| abi::RESULT_OK));
+                    let _ = tx.send((called, reports.is_some(), marker));
+                });
+                // Release the outer gate before joining even if a call blocks.
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+            };
+            let direct = with_reflex_direct(|| probe(true));
+            assert_eq!(direct, Ok((false, false, Some(abi::RESULT_OK))), "marker during Sleep");
+            let marker = with_pcl_marker(|| probe(false));
+            assert_eq!(marker, Ok((false, false, None)), "GetState during a PCL marker");
+        });
+
+        let mut reports = try_reflex_reports(|state| {
+            state.latency_report_available = true;
+            state.frame_report[63].frame_id = 79;
+            state.frame_report[63].gpu_render_start_time = 1_000;
+            state.frame_report[63].gpu_render_end_time = 2_250;
+            abi::RESULT_OK
+        }).expect("GetState after all readers release");
+        assert_eq!(reports.len(), 64);
+        let mut last = 78;
+        let line = crate::reflex::latency_line_for_test(&mut reports, &mut last);
+        assert_eq!(last, 79);
+        assert_eq!(line.as_deref(), Some("frames=1, gpu n=1 avg=1.25 ms max=1.25 ms"));
+        assert!(crate::reflex::latency_line_for_test(&mut reports, &mut last).is_none());
+    }
+
+    #[test]
+    fn reflex_latency_requires_success_and_available_reports_on_each_query() {
+        let mut buffer = ReflexBuffer::new();
+        let failed = buffer.reports(|state| {
+            assert_eq!(state.base.kind, abi::REFLEX_STATE);
+            assert_eq!(state.base.version, 2);
+            assert!(state.base.next.is_null());
+            assert_eq!(state.frame_report[63].base.kind, abi::REFLEX_REPORT);
+            assert_eq!(state.frame_report2[63].base.kind, abi::REFLEX_REPORT2);
+            state.latency_report_available = true;
+            state.frame_report[63].frame_id = 77;
+            -1
+        });
+        assert!(failed.is_none());
+        assert!(buffer.reports(|state| {
+            assert_eq!(state.frame_report[63].frame_id, 0);
+            state.frame_report[0].frame_id = 78;
+            abi::RESULT_OK
+        }).is_none());
+        let reports = buffer.reports(|state| {
+            assert_eq!(state.frame_report[0].frame_id, 0);
+            state.latency_report_available = true;
+            abi::RESULT_OK
+        });
+        assert!(reports.is_some());
     }
 
     #[test]

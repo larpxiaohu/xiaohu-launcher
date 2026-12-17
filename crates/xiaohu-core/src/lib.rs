@@ -1,5 +1,7 @@
 //! Shared plumbing for every xiaohu crate and tool.
 //!
+//! * [`commit`]: Windows' commit limit: refusals recorded for the crash
+//!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -8,6 +10,7 @@
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 
+pub mod commit;
 pub mod config;
 pub mod host_call;
 pub mod i18n;

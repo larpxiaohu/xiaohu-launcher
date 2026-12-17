@@ -58,7 +58,14 @@ use windows::core::Interface;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
-/// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
+/// The strength where the settings name none: off (`0.0`), leaving the
+/// upscaled picture unsharpened by default. Players can opt in to a light
+/// sharpening (e.g. `0.2`) via `F10 -> Picture -> Upscaler sharpening`,
+/// `XIAOHU_SHARPENING`, or `VICTORY_NIS_SHARPEN`.
+pub const DEFAULT: f64 = 0.0;
+
+/// The strength asked for, 0 (off) to 1, as an `f32`'s bits. Nothing until
+/// the settings have asked ([`ask`]), which they do at the start.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 /// Number of [`ask`] calls seen; used so `settings::load`'s initial default push
 /// does not clobber `VICTORY_NIS_SHARPEN` when `XIAOHU_SHARPENING` is unset, while

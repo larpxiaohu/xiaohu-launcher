@@ -160,6 +160,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("upscaler_sharpening"),
     Page0Item::Opt("resolution"),
     Page0Item::Extra("ray_tracing"),
+    Page0Item::Extra("dlss_rr_shadows"),
     Page0Item::Opt("exposure"),
     Page0Item::Opt("texture_detail"),
     Page0Item::Extra("performance_preset"),
@@ -1532,6 +1533,8 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_PROMPTS",
     "XIAOHU_CORES",
     "XIAOHU_DLSS_PRESET",
+    "XIAOHU_DLSS_RR_SHADOWS",
+    "VICTORY_DLSS_RR_SHADOWS",
     "XIAOHU_DS_TRIGGERS",
     "XIAOHU_PERF_OVERLAY",
     "XIAOHU_HW_RT",
@@ -2413,7 +2416,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
 fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
-        "ray_tracing" => MenuIcon::Sun,
+        "ray_tracing" | "dlss_rr_shadows" => MenuIcon::Sun,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,

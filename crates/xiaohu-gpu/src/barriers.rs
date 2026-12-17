@@ -131,7 +131,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -354,6 +354,7 @@ fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u
 /// the *previous* lists before adding any of its own accesses. Texture uses
 /// need not specify a subresource, so the cut is conservative per host copy.
 /// The new scope remembers every access, including a read with no barrier.
+#[cfg(test)]
 pub(crate) fn scope_cut(
     scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
     named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
@@ -365,6 +366,55 @@ pub(crate) fn scope_cut(
     }
     for (t, _, after_none) in named {
         *scope.entry(t).or_insert(false) |= after_none;
+    }
+    cut
+}
+
+/// Like [`scope_cut`], and additionally cuts the `ExecuteCommandLists` scope
+/// when two different alias-pool textures occupy overlapping heap bytes
+/// (`PoolSpan::overlaps`) and either the earlier list ended with
+/// `SyncAfter = SYNC_NONE` or the incoming list begins with
+/// `SyncBefore = SYNC_NONE`. Without this cross-resource span check, split
+/// barriers releasing texture A (`-> UNDEFINED, SyncAfter = NONE`) and taking
+/// overlapping texture B (`UNDEFINED -> ..., SyncBefore = NONE`) in adjacent
+/// lists execute concurrently inside the same `ExecuteCommandLists` call.
+pub(crate) fn scope_cut_with_spans(
+    scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
+    spans: &mut Vec<(crate::poolheap::PoolSpan, bool)>,
+    named: impl IntoIterator<Item = (usize, bool, bool, Option<crate::poolheap::PoolSpan>), IntoIter: Clone>,
+) -> bool {
+    let named = named.into_iter();
+    let cut = named.clone().any(|(t, before_none, _, span)| {
+        if scope
+            .get(&t)
+            .is_some_and(|after_none| *after_none || before_none)
+        {
+            return true;
+        }
+        if let Some(span) = span
+            && span.has_overlap
+        {
+            return spans
+                .iter()
+                .any(|&(prev_span, prev_after_none)| prev_span.overlaps(span) && (prev_after_none || before_none));
+        }
+        false
+    });
+    if cut {
+        scope.clear();
+        spans.clear();
+    }
+    for (t, _, after_none, span) in named {
+        *scope.entry(t).or_insert(false) |= after_none;
+        if let Some(span) = span
+            && span.has_overlap
+        {
+            if let Some(entry) = spans.iter_mut().find(|(s, _)| *s == span) {
+                entry.1 |= after_none;
+            } else {
+                spans.push((span, after_none));
+            }
+        }
     }
     cut
 }
@@ -1441,32 +1491,59 @@ impl Read {
                 TwinBarrierCopy::None => {}
             }
         }
-        let mut zeros = false;
-        // (Only an entry out of the undefined layout takes a texture into
-        // use: the others cost no query of the resource.)
-        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED && copy.pooled() {
-            // SAFETY: a plain query on a live resource.
-            let desc = unsafe { copy.texture.GetDesc() };
-            if let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) {
-                note_taken(taken);
-                let list = match taken {
-                    Taken::Cleared => Some(&mut self.zeroed),
-                    Taken::Copied => Some(&mut self.copied),
-                    _ => None,
-                };
-                zeros = list.is_some();
-                list.into_iter().for_each(|list| list.push(self.textures.len()));
-            }
-        }
+        let mut sync_before = before.2;
+        let mut flags = r.flags;
+        let zeros = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [sync_before, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
+    }
+
+    /// Shared alias-pool transition handling for both [`Read::texture`] and
+    /// [`Read::texture_fast`] (keeps `SwitchMode::Verify` identical).
+    fn handle_pooled_take(
+        &mut self,
+        copy: &crate::resource::HostTexture,
+        r: &TextureRecord,
+        sync_before: &mut u32,
+        flags: &mut u32,
+    ) -> bool {
+        if r.layout[0] != LAYOUT_UNDEFINED || r.layout[1] == LAYOUT_UNDEFINED || !copy.pooled() {
+            return false;
+        }
+        pooled_entry_fixup(r.layout, copy.promoted_rt(), sync_before, flags);
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { copy.texture.GetDesc() };
+        let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) else {
+            return false;
+        };
+        if self.direct {
+            note_taken(taken);
+            let list = match taken {
+                Taken::Cleared => Some(&mut self.zeroed),
+                Taken::Copied => Some(&mut self.copied),
+                _ => None,
+            };
+            let zeros = list.is_some();
+            if let Some(list) = list {
+                list.push(self.textures.len());
+            }
+            zeros
+        } else if taken == Taken::Copied {
+            // Compute lists cannot call ClearRenderTargetView, but CopyTextureRegion
+            // for non-RT UAV textures (`Taken::Copied`) is valid on compute lists.
+            note_taken(taken);
+            self.copied.push(self.textures.len());
+            true
+        } else {
+            false
+        }
     }
 
     /// Records a scoped legacy UAV sync requirement on `twin` under
@@ -1612,30 +1689,16 @@ impl Read {
                 TwinBarrierCopy::None => {}
             }
         }
-        let mut zeros = false;
-        // (Only an entry out of the undefined layout takes a texture into
-        // use: the others cost no query of the resource.)
-        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED && copy.pooled() {
-            // SAFETY: a plain query on a live resource.
-            let desc = unsafe { copy.texture.GetDesc() };
-            if let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) {
-                note_taken(taken);
-                let list = match taken {
-                    Taken::Cleared => Some(&mut self.zeroed),
-                    Taken::Copied => Some(&mut self.copied),
-                    _ => None,
-                };
-                zeros = list.is_some();
-                list.into_iter().for_each(|list| list.push(self.textures.len()));
-            }
-        }
+        let mut sync_before = before.2;
+        let mut flags = r.flags;
+        let zeros = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [sync_before, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
     }
@@ -2931,25 +2994,78 @@ fn taken(
     format: u32,
     samples: u32,
 ) -> Option<Taken> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
     if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
         return None;
     }
     let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
     let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let depth = made.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let can_clear = target && !depth && (!typeless(format) || clear_format(format).is_some());
     Some(if flags & 1 == 0 {
         Taken::Kept
     } else if written_layout(layout[1]) && !unordered {
         Taken::Written
     } else if samples > 1 {
         Taken::Samples
-    } else if target && !typeless(format) {
+    } else if can_clear {
         Taken::Cleared
     } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         Taken::Copied
     } else {
         Taken::Other
     })
+}
+
+/// Applies host-side barrier safety fixes for a pooled alias-heap texture
+/// transitioning out of `LAYOUT_UNDEFINED`:
+/// 1. Upgrades `SYNC_NONE` on `sync_before` to `SYNC_ALL` for every pooled take
+///    (including `Taken::Written`, `Taken::Kept`, `Taken::Other`, and compute
+///    lists), so the GPU waits for any overlapping alias-pool member to finish
+///    before accessing the shared heap memory.
+/// 2. For `#6604`-promoted UAV-only textures (`promoted_rt == true`, where
+///    `clearable_desc` added `ALLOW_RENDER_TARGET`), adds
+///    `D3D12_TEXTURE_BARRIER_FLAG_DISCARD` (`1`) when the title passed
+///    `flags == 0`, resetting synthetic RT compression metadata and preventing
+///    D3D12 Debug Layer Error ID 1422 / stale ROP color-compression tags.
+fn pooled_entry_fixup(layout: [u32; 2], promoted_rt: bool, sync_before: &mut u32, flags: &mut u32) {
+    if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
+        return;
+    }
+    if *sync_before == SYNC_NONE {
+        *sync_before = SYNC_ALL;
+    }
+    if promoted_rt && (*flags & 1) == 0 {
+        *flags |= 1;
+    }
+}
+
+/// Concrete zero-bit-preserving RTV format for a typeless colour texture
+/// (`DXGI_FORMAT_*_TYPELESS`), so `ClearRenderTargetView(&[0.0; 4])` can zero
+/// pooled typeless render targets (such as `R8G8B8A8_UNORM_SRGB + UAV`, which
+/// `resource::host_desc` creates as `R8G8B8A8_TYPELESS`). Returns `None` for
+/// depth-stencil, 3-channel, and BC-compressed typeless formats.
+fn clear_format(format: u32) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let concrete = match DXGI_FORMAT(format as i32) {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R8G8_TYPELESS => DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8X8_TYPELESS => DXGI_FORMAT_B8G8R8X8_UNORM,
+        _ => return None,
+    };
+    Some(concrete.0 as u32)
 }
 
 /// Counts what became of pooled textures taken into use, and says the
@@ -3514,11 +3630,17 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
         };
         let mut slot = 0usize;
+        let view_format = if typeless(desc.Format.0 as u32) {
+            let Some(concrete) = clear_format(desc.Format.0 as u32) else { return };
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(concrete as i32)
+        } else {
+            desc.Format
+        };
         for mip in mip_range {
             for slice in slice_range.clone() {
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
                 slot += 1;
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: view_format, ..Default::default() };
                 match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
                     Some(RtvKind::Texture3D) => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
@@ -4281,6 +4403,7 @@ mod tests {
         };
         const R11G11B10: u32 = 26;
         const RGBA8_TYPELESS: u32 = 27;
+        const BC7_TYPELESS: u32 = 97;
         let u = LAYOUT_UNDEFINED;
         for to in [
             LAYOUT_UNORDERED_ACCESS,
@@ -4293,10 +4416,14 @@ mod tests {
             assert_eq!(taken(1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared), "layout {to}");
             assert_eq!(taken(1, UNORDERED, R11G11B10, 1), Some(Taken::Copied), "layout {to}");
             assert_eq!(taken(1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied), "layout {to}");
-            assert_eq!(taken(1, TARGET | UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Other), "layout {to}");
+            // Colour typeless render targets (e.g. R8G8B8A8_UNORM_SRGB + UAV -> R8G8B8A8_TYPELESS)
+            // are cleared through a concrete RTV format (`clear_format`).
+            assert_eq!(taken(1, TARGET | UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Cleared), "layout {to}");
+            assert_eq!(taken(1, TARGET | UNORDERED, BC7_TYPELESS, 1), Some(Taken::Other), "layout {to}");
             assert_eq!(taken(0, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Kept), "layout {to}");
             assert_eq!(taken(1, TARGET, R11G11B10, 4), Some(Taken::Samples), "layout {to}");
             assert_eq!(taken(1, DEPTH, 40, 1), Some(Taken::Other), "layout {to}");
+            assert_eq!(taken(1, DEPTH, 39, 1), Some(Taken::Other), "layout {to}");
             assert_eq!(taken(1, NONE, R11G11B10, 1), Some(Taken::Other), "layout {to}");
         }
         for to in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST, LAYOUT_RESOLVE_DEST] {
@@ -5788,5 +5915,85 @@ mod scoped_barrier_tests {
         ];
         merge_texture_runs(&mut unknown, |_| None);
         assert_eq!(unknown.len(), 2);
+    }
+
+    #[test]
+    fn typeless_colour_render_targets_resolve_concrete_clear_format_and_are_cleared() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL as DEPTH, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UNORDERED,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        // Concrete RTV clear format for typeless colour textures (zero-bit preserving).
+        assert_eq!(clear_format(DXGI_FORMAT_R8G8B8A8_TYPELESS.0 as u32), Some(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
+        assert_eq!(clear_format(DXGI_FORMAT_B8G8R8A8_TYPELESS.0 as u32), Some(DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32));
+        assert_eq!(clear_format(DXGI_FORMAT_R16G16B16A16_TYPELESS.0 as u32), Some(DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32));
+        assert_eq!(clear_format(DXGI_FORMAT_R32_TYPELESS.0 as u32), Some(DXGI_FORMAT_R32_FLOAT.0 as u32));
+
+        // Depth-stencil, 3-channel, and BC typeless formats are never RTV-cleared.
+        for unsupported in [
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_R32G32B32_TYPELESS,
+            DXGI_FORMAT_BC7_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ] {
+            assert_eq!(clear_format(unsupported.0 as u32), None, "format {unsupported:?}");
+        }
+
+        // Pool #1 sRGB+UAV targets (R8G8B8A8_TYPELESS, RT|UAV) are cleared on DISCARD,
+        // while depth textures (R32_TYPELESS, DEPTH) remain Taken::Other.
+        assert_eq!(
+            taken(
+                [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+                1,
+                TARGET | UNORDERED,
+                DXGI_FORMAT_R8G8B8A8_TYPELESS.0 as u32,
+                1
+            ),
+            Some(Taken::Cleared)
+        );
+        assert_eq!(
+            taken(
+                [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+                1,
+                DEPTH,
+                DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                1
+            ),
+            Some(Taken::Other)
+        );
+    }
+
+    #[test]
+    fn pooled_entry_fixup_syncs_all_undefined_takes_and_discards_promoted_rt() {
+        // 1. Taken::Written (`UNDEFINED -> RT`, flags=1) with SYNC_NONE gets SYNC_ALL.
+        let (mut sync, mut flags) = (SYNC_NONE, 1u32);
+        pooled_entry_fixup([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], false, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_ALL, 1));
+
+        // 2. Non-promoted `Taken::Kept` (`UNDEFINED -> UAV`, flags=0) gets SYNC_ALL, keeps flags=0.
+        let (mut sync, mut flags) = (SYNC_NONE, 0u32);
+        pooled_entry_fixup([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], false, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_ALL, 0));
+
+        // 3. `#6604`-promoted UAV-only texture (`promoted_rt=true`, flags=0) gets BOTH
+        // SYNC_ALL and DISCARD (`flags |= 1`) to reset synthetic RT compression metadata.
+        let (mut sync, mut flags) = (SYNC_NONE, 0u32);
+        pooled_entry_fixup([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], true, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_ALL, 1));
+
+        // 4. Already-synced promoted RT with flags=0 keeps its existing sync and adds DISCARD.
+        let (mut sync, mut flags) = (SYNC_COMPUTE_SHADING, 0u32);
+        pooled_entry_fixup([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], true, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_COMPUTE_SHADING, 1));
+
+        // 5. Release (`-> UNDEFINED`) or defined-to-defined transitions are untouched.
+        let (mut sync, mut flags) = (SYNC_NONE, 0u32);
+        pooled_entry_fixup([LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED], true, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_NONE, 0));
+        pooled_entry_fixup([LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], true, &mut sync, &mut flags);
+        assert_eq!((sync, flags), (SYNC_NONE, 0));
     }
 }

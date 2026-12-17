@@ -358,6 +358,8 @@
     "setting.directional_shadow_quality.label": "Качество теней солнца",
     "setting.dlss_preset.about": "DLSS Super Resolution model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt.",
     "setting.dlss_preset.label": "DLSS Preset",
+    "setting.dlss_rr_shadows.about": "Опциональная NVIDIA DLSS Ray Reconstruction только для теней с трассировкой лучей (отражения и стёкла не затрагиваются) при активных DLSS и аппаратной трассировке лучей на GPU NVIDIA RTX. Требуется nvngx_dlssd.dll (запустите Get-NVIDIA-DLSS.cmd). По умолчанию выключено; применяется при следующем запуске.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Тени",
     "setting.draw_scale.about": "Совместно меняет дальность детализации объектов и травы. Ниже 100% мелкие объекты отсекаются агрессивнее; выше 100% детализация объектов и травы сохраняется на большем расстоянии. Явные настройки отдельных параметров имеют приоритет. При 100% значения игры не меняются.",
     "setting.draw_scale.label": "Масштаб дальности прорисовки",
     "setting.ds5_icons.about": "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto).",

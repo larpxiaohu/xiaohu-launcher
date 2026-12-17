@@ -27,6 +27,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("cullfirst", "runtime-only classification of dependent culling shader pipelines and their skip guard"),
     ("device", "Xbox D3D12X device COM wrapper; wave min lane count is hashed in warm_map_fingerprint"),
     ("dlss", "upscaler dispatch runtime state, not shader/PSO naming"),
+    ("dlss_rr", "opt-in shadows-only DLSS Ray Reconstruction guide capture and runtime timing, not shader/PSO naming"),
     ("dlssfg", "frame generation runtime dispatch state, not shader/PSO naming"),
     ("drawpairs", "diagnostics-only draw pair tracking"),
     ("dxgi", "DXGI adapter and swapchain helpers"),

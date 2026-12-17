@@ -152,6 +152,14 @@ pub(crate) struct Shadow {
     needs_zero: bool,
 }
 
+/// Whether making a buffer view can succeed later on the same copy.
+pub(crate) enum BufferFailure {
+    /// The requested view is incompatible with this copy.
+    Refused,
+    /// The host could not create a required resource this time.
+    Retry,
+}
+
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
 /// and the buffers placed in it from another 64 KiB line on
 /// ([`Shadow::on_element`]).
@@ -2448,6 +2456,11 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
     whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
 }
 
+/// Offset in a logical buffer, excluding any padding of its allocation.
+pub(crate) fn logical_offset((start, len): (u64, u64), address: u64) -> Option<u64> {
+    address.checked_sub(start).filter(|&at| at < len)
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     #[inline(always)]
@@ -2469,7 +2482,7 @@ impl Shadow {
 
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        logical_offset(self.span(), address)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2535,7 +2548,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }
@@ -2550,12 +2562,13 @@ impl Shadow {
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = xiaohu_tracy::zone_fine!("mirror: refresh asked");
+        let Some(offset) = self.offset_in(address) else { return };
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_refresh(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -2636,10 +2649,11 @@ impl Shadow {
     /// or holds this copy whose card buffer is the layer's.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn refresh_asked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
+        let Some(offset) = self.offset_in(address) else { return false };
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.refresh_asked(self, address as usize, len as usize)
     }
 
@@ -2864,6 +2878,15 @@ impl Shadow {
         Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
     }
 
+    /// Give an isolated descriptor test a registered copy with real alias grids.
+    #[cfg(test)]
+    pub(crate) fn register_test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
+        let copy = Self::test_fed(bytes);
+        register(1, copy.start, bytes.len() as u64);
+        buffers_mut().get_mut(&(copy.start, 1)).unwrap().shadow = Some(copy.clone());
+        copy
+    }
+
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
     /// zeroed, that no CPU maps, placed over a host heap of its own
@@ -2896,7 +2919,7 @@ impl Shadow {
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.
-    /// `None` if the copy has no such buffer.
+    /// A missing grid is permanent. Failure to place its buffer is retryable.
     ///
     /// A host typed buffer view begins a whole number of elements into its
     /// buffer (`FirstElement`); the console's begins at any address on 4
@@ -2925,21 +2948,21 @@ impl Shadow {
     /// copy is a buffer of its own with no heap to place in: its views off
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
-    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
-        let lines = self.lines.as_ref()?;
-        let offset = address.checked_sub(self.start)?;
-        let from = grid_start(offset, element, LEAD)?;
+    pub(crate) fn on_element(&self, address: u64, element: u64) -> Result<(ID3D12Resource, u64, u64), BufferFailure> {
+        let lines = self.lines.as_ref().ok_or(BufferFailure::Refused)?;
+        let offset = address.checked_sub(self.start).ok_or(BufferFailure::Refused)?;
+        let from = grid_start(offset, element, LEAD).ok_or(BufferFailure::Refused)?;
         let end = LEAD + lines.bytes;
         if from >= end {
-            return None;
+            return Err(BufferFailure::Refused);
         }
         let bytes = end - from;
         let at = LEAD + offset - from;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
-            return Some((buffer.1.clone(), at, bytes));
+            return Ok((buffer.1.clone(), at, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let buffer = host().and_then(|h| h.uav_buffer_from(&lines.heap, from, bytes)).ok_or(BufferFailure::Retry)?;
         crate::host::name(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
         });
@@ -2950,7 +2973,7 @@ impl Shadow {
             end >> 20
         );
         made.push((from, buffer.clone()));
-        Some((buffer, at, bytes))
+        Ok((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5369,6 +5392,13 @@ pub(crate) fn prepare_uploaded_copy(key: (u64, usize), object: Arc<crate::bufobj
     true
 }
 
+/// Exercise the same take and registration as a creation without title hooks.
+#[cfg(test)]
+pub(crate) fn register_taken_for_test(resource: usize, start: u64, len: u64) {
+    assert!(crate::regions::take(start as usize, len as usize));
+    insert(resource, start, len, Registered::Taken(false));
+}
+
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
@@ -5439,7 +5469,12 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
-        crate::descriptor::stage::changed(start, told);
+        // Only a take changes clamp_outside_taken for adjacent views.
+        if taken {
+            crate::descriptor::stage::taken_changed(start, told);
+        } else {
+            crate::descriptor::stage::changed(start, told);
+        }
     }
     for obj in &removed_objects {
         drop_prepared(obj);
@@ -5610,7 +5645,7 @@ pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
                 gone.extend(entry.shadow);
             }
         }
-        crate::descriptor::stage::changed(start, end);
+        crate::descriptor::stage::taken_changed(start, end);
         gone
     };
     for shadow in gone {
@@ -6214,7 +6249,7 @@ pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(1)?;
     let map = buffers();
@@ -7300,6 +7335,19 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     (start, end.next_multiple_of(grid) - start)
 }
 
+/// The unclamped window containing a view. Taking or releasing bytes anywhere
+/// in it can change the gap selected by `clamp_outside_taken`, even when the
+/// view's own bytes do not overlap the changed range.
+pub(crate) fn window_watch((start, end): (u64, u64)) -> (u64, u64) {
+    // A watch may include an invalid extent even when just the view
+    // resolved. Its upper bound is for overlap tests, never allocation.
+    if end > u64::MAX - (WINDOW - 1) {
+        return (start & !(WINDOW - 1), u64::MAX);
+    }
+    let (base, len) = window_of(start, end, WINDOW);
+    (base, base + len)
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,
@@ -8323,7 +8371,7 @@ mod grid_start_tests {
 
         let changes = crate::descriptor::stage::changes_in(seq_before, seq_after)
             .expect("stage change log kept evicted window");
-        assert!(changes.contains(&(w8.0, w8.0 + w8.1)));
+        assert!(changes.ranges.contains(&(w8.0, w8.0 + w8.1)));
 
         // An owned window overlapping a range is never evicted.
         let kept = take_overlapping_windows(&mut loose, owned_win.0, owned_win.0 + 0x1000, |&owned| owned);
@@ -8353,7 +8401,7 @@ mod grid_start_tests {
         // Views over the taken range are told changed so they re-resolve.
         let changes = crate::descriptor::stage::changes_in(seq_before, seq_after)
             .expect("stage change log recorded taken buffer");
-        assert!(changes.iter().any(|&(s, e)| s <= taken_start && e >= taken_start + taken_len));
+        assert!(changes.ranges.iter().any(|&(s, e)| s <= taken_start && e >= taken_start + taken_len));
 
         // 2. An ask inside the newly taken buffer resolves to the taken buffer in `BUFFERS`.
         {

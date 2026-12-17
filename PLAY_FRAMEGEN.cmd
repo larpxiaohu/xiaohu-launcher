@@ -6,7 +6,7 @@ rem   PLAY_FRAMEGEN.cmd 1..8     start that mode directly (8 = 16 GB RAM profile
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game
 rem   PLAY_FRAMEGEN.cmd report   a short report of the last run (no names or paths), also on the clipboard
-rem   Optional: set GTA6_RENDER_SCALE=medium (0.5, default) or high (0.75) before running.
+rem   Optional: set GTA6_RENDER_SCALE=medium (0.58, default) or high (0.75) before running.
 setlocal
 if not defined VICTORY_REPORT_DETAILS set "VICTORY_REPORT_DETAILS=1"
 rem Set only by the F1 menu's restart (crates\victory-gpu\src\host\menu.rs): never by an ordinary start.
@@ -49,7 +49,7 @@ for /f "tokens=1" %%V in ("%XIAOHU_VER%") do set "XIAOHU_BRAND=Xiaohu v%%V"
 echo ================================================
 echo   GTA VI - %XIAOHU_BRAND%, DLSS/FSR + frame generation
 echo   (RTX 50: frame generation 4x automatically)
-echo   (Render scale: Medium 0.5 default; set GTA6_RENDER_SCALE=high for 0.75)
+echo   (Render scale: Medium 0.58 default; set GTA6_RENDER_SCALE=high for 0.75)
 echo   (GUI: double-click Xiaohu-Launcher.cmd)
 echo ================================================
 echo   1. Series X 1440p + frame gen

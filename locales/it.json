@@ -356,6 +356,8 @@
     "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
     "setting.dlss_preset.about": "DLSS Super Resolution model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt.",
     "setting.dlss_preset.label": "DLSS Preset",
+    "setting.dlss_rr_shadows.about": "NVIDIA DLSS Ray Reconstruction opzionale solo per le ombre in ray tracing (lascia invariati riflessi e vetri) quando DLSS e ray tracing hardware sono attivi su una GPU NVIDIA RTX. Richiede nvngx_dlssd.dll (esegui Get-NVIDIA-DLSS.cmd). Disattivo per impostazione predefinita; ha effetto al prossimo avvio.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Ombre",
     "setting.draw_scale.about": "Regola insieme la distanza dei dettagli di oggetti ed erba. Sotto il 100%, gli oggetti piccoli vengono esclusi più aggressivamente; sopra il 100%, i dettagli di oggetti ed erba restano visibili da più lontano. Le impostazioni esplicite dei singoli parametri hanno la precedenza. Al 100%, i valori originali del gioco restano invariati.",
     "setting.draw_scale.label": "Scala della distanza di rendering",
     "setting.ds5_icons.about": "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto).",

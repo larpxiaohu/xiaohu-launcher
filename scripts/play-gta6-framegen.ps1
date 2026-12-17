@@ -14,11 +14,11 @@
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
 #        9 Series X 1080p + frame generation 2x (Series X detail at 1920x1080 output)
 # Render scale (DLSS and FSR): -RenderScale medium|high (or GTA6_RENDER_SCALE=medium|high|0.33..1.0).
-#   medium = 0.5 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
+#   medium = 0.58 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
 param(
     [ValidateSet('1', '2', '3', '4', '5', '6', '7', '9')][string]$Mode = '3',
     [string]$GameDir = '',
-    # Render scale for DLSS and FSR: medium (0.5, Recommended) or high (0.75), or 0.33..1.0. Reads GTA6_RENDER_SCALE if empty.
+    # Render scale for DLSS and FSR: medium (0.58, Recommended) or high (0.75), or 0.33..1.0. Reads GTA6_RENDER_SCALE if empty.
     [string]$RenderScale = '',
     [switch]$Check,
     [switch]$PreloadOnly,
@@ -120,7 +120,7 @@ function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
     $raw = if ($ParamVal -and $ParamVal.Trim()) { $ParamVal.Trim() } elseif ($EnvVal -and $EnvVal.Trim()) { $EnvVal.Trim() } else { '' }
     $t = $raw.ToLowerInvariant()
     if (-not $t -or $t -eq 'medium') {
-        return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $false }
+        return @{ Choice = 'medium'; Value = '0.58'; Label = 'Medium (0.58, Recommended)'; Fallback = $false }
     }
     if ($t -eq 'high') {
         return @{ Choice = 'high'; Value = '0.75'; Label = 'High (0.75)'; Fallback = $false }
@@ -128,7 +128,7 @@ function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
     $num = 0.0
     if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num) -and $num -ge 0.33 -and $num -le 1.0) {
         if ([math]::Abs($num - 0.5) -lt 0.0001) {
-            return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $false }
+            return @{ Choice = 'medium'; Value = '0.58'; Label = 'Medium (0.58, Recommended)'; Fallback = $false }
         }
         if ([math]::Abs($num - 0.75) -lt 0.0001) {
             return @{ Choice = 'high'; Value = '0.75'; Label = 'High (0.75)'; Fallback = $false }
@@ -136,7 +136,7 @@ function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
         $fmt = $num.ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
         return @{ Choice = 'custom'; Value = $fmt; Label = "Custom ($fmt)"; Fallback = $false }
     }
-    return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $true; Raw = $raw }
+    return @{ Choice = 'medium'; Value = '0.58'; Label = 'Medium (0.58, Recommended)'; Fallback = $true; Raw = $raw }
 }
 $scaleInfo = Resolve-StartRenderScale $RenderScale $env:GTA6_RENDER_SCALE
 $dlssPreset = if ($scaleInfo.Choice -eq 'high') { 'quality' } else { 'performance' }

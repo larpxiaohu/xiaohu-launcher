@@ -3316,6 +3316,7 @@ pub(super) mod tests {
     #[test]
     fn warm_map_roundtrip_and_fingerprint_invalidation() {
         let dir = unique_temp_dir("warm-map");
+        let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
         let path = dir.join(WARM_MAP_FILE);
         let fp1 = *blake3::hash(b"fingerprint-1").as_bytes();
         let fp2 = *blake3::hash(b"fingerprint-2").as_bytes();

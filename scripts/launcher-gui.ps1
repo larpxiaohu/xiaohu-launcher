@@ -311,7 +311,7 @@ function Set-DriverNoticeDismissed([string]$Dir, [string]$DriverVersion, [bool]$
 
 $RenderScaleIniKey = 'render_scale'
 $RenderScales = @(
-    @{ Id = 'medium'; Label = 'Medium'; Scale = '0.5'; Sub = '0.5 (half each way)'; Tag = 'RECOMMENDED' }
+    @{ Id = 'medium'; Label = 'Medium'; Scale = '0.58'; Sub = '0.58 (a little over half each way)'; Tag = 'RECOMMENDED' }
     @{ Id = 'high';   Label = 'High';   Scale = '0.75'; Sub = '0.75 (sharper picture)'; Tag = '' }
 )
 function Resolve-RenderScale([string]$Raw) {
@@ -913,7 +913,7 @@ function Resolve-LauncherPlayLaunch {
         if (-not (& $hasKey @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAMEGEN'))) { $envOut['XIAOHU_FRAME_GENERATION'] = 'off' }
         if (-not (& $hasKey @('XIAOHU_TEXTURE_DETAIL', 'VICTORY_TEXTURE_DETAIL'))) { $envOut['XIAOHU_TEXTURE_DETAIL'] = '1' }
         if (-not (& $hasKey @('XIAOHU_STREAM_BUDGET', 'VICTORY_STREAM_BUDGET'))) { $envOut['XIAOHU_STREAM_BUDGET'] = '2500' }
-        if (-not (& $hasKey @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE', 'VICTORY_MENU_DLSS'))) { $envOut['GTA6_RENDER_SCALE'] = '0.5' }
+        if (-not (& $hasKey @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE', 'VICTORY_MENU_DLSS'))) { $envOut['GTA6_RENDER_SCALE'] = '0.58' }
     }
 
     $wrote = $false
@@ -3325,9 +3325,9 @@ function Invoke-SelfTestHeadless {
         $c16High = Get-PlayCommand '16' -RenderScale 'high'
         $cBad = Get-PlayCommand '1' -RenderScale 'ultra'
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"" -and $c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") 'Get-PlayCommand produces expected PLAY_FRAMEGEN.cmd / PLAY_16GB.cmd commands'
-        & $check ($c3.RenderScale -eq 'medium' -and $c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand defaults render scale to Medium (0.5)'
-        & $check ($c3Med.ScaleValue -eq '0.5' -and $c3Med.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.RenderScale -eq 'high' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75' -and $c16High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
-        & $check ($cBad.RenderScale -eq 'medium' -and $cBad.ScaleValue -eq '0.5' -and $cBad.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand falls back to Medium (0.5) for unknown render scale'
+        & $check ($c3.RenderScale -eq 'medium' -and $c3.ScaleValue -eq '0.58' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.58') 'Get-PlayCommand defaults render scale to Medium (0.58)'
+        & $check ($c3Med.ScaleValue -eq '0.58' -and $c3Med.Env['GTA6_RENDER_SCALE'] -eq '0.58' -and $c3High.RenderScale -eq 'high' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75' -and $c16High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.58 for Medium and 0.75 for High'
+        & $check ($cBad.RenderScale -eq 'medium' -and $cBad.ScaleValue -eq '0.58' -and $cBad.Env['GTA6_RENDER_SCALE'] -eq '0.58') 'Get-PlayCommand falls back to Medium (0.58) for unknown render scale'
         & $check ($c3.Env['XIAOHU_LAUNCHED_BY'] -eq 'xiaohu-launcher' -and $c16.Env['XIAOHU_LAUNCHED_BY'] -eq 'xiaohu-launcher') 'Get-PlayCommand passes XIAOHU_LAUNCHED_BY=xiaohu-launcher launch token'
 
         $rsIniDir = Join-Path $tmp 'render-scale-ini'
@@ -3464,7 +3464,7 @@ function Invoke-SelfTestHeadless {
                 $sRsMenu = @{}; $rRsMenu = Set-RenderScaleSetting $sRsMenu '0.75' ([ordered]@{ VICTORY_MENU_DLSS = 'balanced' }) $false
                 $sRsOff = @{}; $rRsOff = Set-RenderScaleSetting $sRsOff '0.75' ([ordered]@{}) $true
                 $rsRestart = Format-RestartArgs @{ Exe = 'game.exe'; Build = 'release'; Res = '1080'; Dlss = 'quality'; RenderScale = '0.75'; FrameGenX = 2; FgType = 'auto'; Fps = 0 } @{}
-                $rsOk = ($rsMedVal -eq '0.5' -and $rsHighVal -eq '0.75' -and $rsNumVal -eq '0.75' -and $rsBadVal -eq '' -and
+                $rsOk = ($rsMedVal -eq '0.58' -and $rsHighVal -eq '0.75' -and $rsNumVal -eq '0.75' -and $rsBadVal -eq '' -and
                     $rRs0 -eq '0.75' -and $sRs0['XIAOHU_UPSCALER_SCALE'] -eq '0.75' -and
                     $rRsMenu -eq '' -and (-not $sRsMenu.ContainsKey('XIAOHU_UPSCALER_SCALE')) -and
                     $rRsOff -eq '' -and (-not $sRsOff.ContainsKey('XIAOHU_UPSCALER_SCALE')) -and
@@ -5631,9 +5631,9 @@ $Xaml = @'
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="RENDER SCALE" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,10,0"/>
                     <UniformGrid x:Name="ScaleGrid" Columns="2" Margin="0,0,-6,0" KeyboardNavigation.DirectionalNavigation="Contained">
-                      <RadioButton x:Name="ScaleMedium" Style="{StaticResource ScaleChoice}" Tag="medium" AutomationProperties.Name="Render scale: Medium (Recommended), 0.5">
+                      <RadioButton x:Name="ScaleMedium" Style="{StaticResource ScaleChoice}" Tag="medium" AutomationProperties.Name="Render scale: Medium (Recommended), 0.58">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                          <TextBlock Text="Medium 0.5" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                          <TextBlock Text="Medium 0.58" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
                           <Border Style="{StaticResource PillAccent}" Margin="7,0,0,0" VerticalAlignment="Center"><TextBlock Text="REC" Style="{StaticResource PillText}"/></Border>
                         </StackPanel>
                       </RadioButton>
@@ -9152,7 +9152,7 @@ $ui.Card6ApplyBtn.Add_Click({
         $script:RenderScaleChangedInSession = $true
         Select-RenderScale 'medium'
         $null = Set-SavedRenderScale $script:SettingsDir 'medium'
-        Set-Status '6 GB VRAM profile applied to victory-settings.txt (Mode 7 + Medium 0.5 scale). Refreshing This PC...'
+        Set-Status '6 GB VRAM profile applied to victory-settings.txt (Mode 7 + Medium 0.58 scale). Refreshing This PC...'
         Start-Readings
     })
 $ui.NvHeapFixBtn.Add_Click({
@@ -9434,7 +9434,7 @@ function Invoke-SelfTest {
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"") "mode 3 runs: cmd $($c3.Arguments)"
         & $check ($c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") "16 GB runs: cmd $($c16.Arguments)"
         & $check ($cc.Arguments -like '*PLAY_FRAMEGEN.cmd" check"') 'Check setup runs PLAY_FRAMEGEN.cmd check'
-        & $check ($c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
+        & $check ($c3.ScaleValue -eq '0.58' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.58' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.58 for Medium and 0.75 for High'
         & $check ((-not $c3.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and $c3FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0') 'Get-PlayCommand leaves XIAOHU_FLIP_COVER unset when ticked and passes 0 when unticked'
         & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
         & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
@@ -9639,7 +9639,7 @@ function Invoke-SelfTest {
         Select-RenderScale 'high'
         & $check ($script:RenderScale -eq 'high' -and $ui.ScaleHigh.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: High (0.75)*') 'UI selects High render scale and updates PLAY summary'
         Select-RenderScale 'medium'
-        & $check ($script:RenderScale -eq 'medium' -and $ui.ScaleMedium.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: Medium (0.5)*') 'UI selects Medium render scale and updates PLAY summary'
+        & $check ($script:RenderScale -eq 'medium' -and $ui.ScaleMedium.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: Medium (0.58)*') 'UI selects Medium render scale and updates PLAY summary'
         & $check ((Get-SavedFlipCover $tmp) -eq 'on') 'launcher.ini defaults flip_cover to on when absent'
         $null = Set-SavedFlipCover $tmp 'off'
         & $check ((Get-SavedFlipCover $tmp) -eq 'off' -and (Read-LauncherIni $tmp)['mode'] -eq '7') 'launcher.ini saves flip_cover=off while keeping mode=7'

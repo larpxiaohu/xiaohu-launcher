@@ -510,6 +510,59 @@ fn try_schedule_background_refresh(guard: RefreshGuard, dir: &Path) {
     // and clears `refresh_in_flight` without blocking the caller.
 }
 
+#[cfg(test)]
+struct TestBypassEntry {
+    id: u64,
+    dir: PathBuf,
+}
+
+#[cfg(test)]
+fn test_bypass_dirs() -> &'static RwLock<Vec<TestBypassEntry>> {
+    static DIRS: OnceLock<RwLock<Vec<TestBypassEntry>>> = OnceLock::new();
+    DIRS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+#[cfg(test)]
+fn is_test_dir_bypassed(dir: &Path) -> bool {
+    test_bypass_dirs()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|entry| dir.starts_with(&entry.dir))
+}
+
+#[cfg(test)]
+pub(crate) struct TestSpaceBypass {
+    id: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestSpaceBypass {
+    fn drop(&mut self) {
+        let mut dirs = test_bypass_dirs()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        dirs.retain(|entry| entry.id != self.id);
+    }
+}
+
+/// Exempts `dir` (and its subdirectories) from the real-drive 4 GiB disk-free
+/// reserve while the returned guard is alive, so disk-writing cache unit tests
+/// remain deterministic even when the host temporary volume is low on space.
+#[cfg(test)]
+pub(crate) fn bypass_for_test_dir(dir: &Path) -> TestSpaceBypass {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    test_bypass_dirs()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(TestBypassEntry {
+            id,
+            dir: dir.to_path_buf(),
+        });
+    TestSpaceBypass { id }
+}
+
 /// Fast enqueue-path check for shader and pipeline cache writers.
 ///
 /// After the volume's one-time initial query (run outside any lock), this
@@ -518,6 +571,10 @@ fn try_schedule_background_refresh(guard: RefreshGuard, dir: &Path) {
 /// Background writers refresh free space via [`allow_write`]; while paused,
 /// refreshes are scheduled non-blockingly off-thread at most every 500 ms.
 pub(crate) fn allow_enqueue(dir: &Path) -> bool {
+    #[cfg(test)]
+    if is_test_dir_bypassed(dir) {
+        return true;
+    }
     if !enabled() {
         return true;
     }
@@ -543,6 +600,10 @@ pub(crate) fn allow_enqueue(dir: &Path) -> bool {
 /// Any OS free-space query runs outside the per-volume mutex. Logs once when
 /// writes pause and once when writes resume.
 pub(crate) fn allow_write(dir: &Path, bytes: u64) -> bool {
+    #[cfg(test)]
+    if is_test_dir_bypassed(dir) {
+        return true;
+    }
     if !enabled() {
         return true;
     }
@@ -943,5 +1004,59 @@ mod tests {
             Some((true, Transition::Resumed { free_bytes: RESUME_BYTES }))
         );
         assert!(!entry.paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_dir_bypass_overrides_paused_volume_and_restores_on_drop() {
+        let dir = Path::new(r"\\xiaohu-test-paused-volume\share\target-cache");
+        let sub = dir.join("ab");
+        let sibling = Path::new(r"\\xiaohu-test-paused-volume\share\other-cache");
+
+        // Prime a synthetic non-existent UNC volume entry as paused (< 4 GiB)
+        // without touching any real drive-letter volume state; stamp `last_checked`
+        // ahead of now so `saturating_duration_since` stays 0 and never triggers a
+        // real SMB probe even under heavy scheduling jitter.
+        let entry = volume_entry(dir);
+        let future = Instant::now() + Duration::from_secs(60);
+        let (allowed, _) = entry.allow_write_with(|| future, 0, || Some(1 * GIB));
+        assert!(!allowed);
+        assert!(entry.paused.load(Ordering::Acquire));
+
+        let reserve_active = enabled();
+        if reserve_active {
+            assert!(!allow_write(dir, 64));
+            assert!(!allow_enqueue(dir));
+        }
+        assert!(!is_test_dir_bypassed(dir));
+
+        {
+            let outer = bypass_for_test_dir(dir);
+            assert!(is_test_dir_bypassed(dir));
+            assert!(is_test_dir_bypassed(&sub));
+            assert!(!is_test_dir_bypassed(sibling));
+            assert!(allow_write(dir, 64));
+            assert!(allow_write(&sub, 64));
+            assert!(allow_enqueue(dir));
+            assert!(allow_enqueue(&sub));
+            if reserve_active {
+                assert!(!allow_write(sibling, 64));
+                assert!(!allow_enqueue(sibling));
+            }
+
+            // Overlapping guard on the same directory must not remove the outer guard on drop.
+            {
+                let _inner = bypass_for_test_dir(dir);
+                assert!(is_test_dir_bypassed(dir));
+            }
+            assert!(is_test_dir_bypassed(dir));
+            assert!(allow_write(dir, 64));
+            drop(outer);
+        }
+
+        assert!(!is_test_dir_bypassed(dir));
+        if reserve_active {
+            assert!(!allow_write(dir, 64));
+            assert!(!allow_enqueue(dir));
+        }
     }
 }

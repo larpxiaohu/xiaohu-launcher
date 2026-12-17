@@ -315,6 +315,7 @@ fn cached_coalesces_concurrent_misses_and_retries_errors() {
         "xiaohu-shader-coalesce-{}-{unique}",
         std::process::id()
     ));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
     let cache = Cache::open(&dir).unwrap();
     let build = [0x11u8; 32];
     let rules = [0x22u8; 32];
@@ -403,6 +404,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("xiaohu-shader-boundary-{}-{unique}", std::process::id()));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
     let cache = Cache::open(&dir).expect("create empty shader cache");
     let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
         let build = build();
@@ -443,6 +445,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("xiaohu-shader-scoped-{}-{unique}", std::process::id()));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
     let cache = Cache::open(&dir).expect("open scoped cache");
 
     let stub = |tag: u8| -> HostShader {

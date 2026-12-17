@@ -24,7 +24,7 @@ param(
     [ValidateSet('1080', '1440', '1080to1440', '4k', '936', '720')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'ultraquality', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
-    # Render scale for DLSS and FSR: medium (0.5), high (0.75), or a number from 0.33 to 1.0 (empty leaves -Dlss to decide).
+    # Render scale for DLSS and FSR: medium (0.58), high (0.75), or a number from 0.33 to 1.0 (empty leaves -Dlss to decide).
     [string]$RenderScale = '',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
@@ -314,11 +314,11 @@ function Resolve-ReflexSettings([hashtable]$Settings, $Menu, [hashtable]$More) {
         $Settings.Remove('VICTORY_REFLEX_BOOST')
     }
 }
-# Normalizes -RenderScale (medium -> 0.5, high -> 0.75, or a number 0.33..1.0); empty/invalid returns ''.
+# Normalizes -RenderScale (medium -> 0.58, high -> 0.75, or a number 0.33..1.0); empty/invalid returns ''.
 function Resolve-RenderScaleValue([string]$Raw) {
     $t = "$Raw".Trim().ToLowerInvariant()
     if (-not $t) { return '' }
-    if ($t -eq 'medium') { return '0.5' }
+    if ($t -eq 'medium') { return '0.58' }
     if ($t -eq 'high') { return '0.75' }
     $num = 0.0
     if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num)) {

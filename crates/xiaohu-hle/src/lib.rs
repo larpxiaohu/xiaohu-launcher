@@ -84,6 +84,7 @@ pub use xiaohu_gpu::cardmem;
 pub use xiaohu_gpu::cardzones;
 pub use xiaohu_gpu::hwrt_policy;
 pub use xiaohu_gpu::dlss;
+pub use xiaohu_gpu::dlss_rr;
 pub use xiaohu_gpu::dlssfg;
 pub use xiaohu_gpu::framewarp;
 pub use xiaohu_gpu::mfg;

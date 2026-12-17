@@ -1272,4 +1272,35 @@ mod tests {
         assert!(schema.managed_keys.contains("XIAOHU_FRAME_WARP"));
         assert!(schema.managed_keys.contains("VICTORY_FRAME_WARP"));
     }
+
+    #[test]
+    fn dlss_rr_shadows_exports_under_ray_tracing_default_off_restart_only() {
+        let schema = build_schema();
+        let at = |id: &str| {
+            schema
+                .settings
+                .iter()
+                .position(|s| s.id == id && s.page == "xiaohu")
+                .unwrap_or_else(|| panic!("{id} in xiaohu page schema"))
+        };
+        let rt = at("ray_tracing");
+        assert_eq!(at("dlss_rr_shadows"), rt + 1);
+
+        let rr = &schema.settings[rt + 1];
+        assert_eq!(rr.section.as_deref(), Some("visual"));
+        assert_eq!(rr.kind, "toggle");
+        assert_eq!(rr.default_id, "off");
+        assert!(rr.restart_needed);
+        assert_eq!(rr.key, "XIAOHU_DLSS_RR_SHADOWS");
+        assert_eq!(
+            rr.read_keys,
+            vec!["XIAOHU_DLSS_RR_SHADOWS", "VICTORY_DLSS_RR_SHADOWS"]
+        );
+        assert_eq!(rr.values.len(), 2);
+        assert_eq!(rr.values[0].id, "off");
+        assert_eq!(rr.values[0].value, "0");
+        assert_eq!(rr.values[1].id, "on");
+        assert_eq!(rr.values[1].value, "1");
+        assert!(schema.managed_keys.contains("XIAOHU_DLSS_RR_SHADOWS"));
+    }
 }

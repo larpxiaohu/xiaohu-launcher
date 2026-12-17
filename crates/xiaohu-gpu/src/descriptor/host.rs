@@ -8,7 +8,12 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+use crate::shadow::{BufferFailure, Shadow};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -19,8 +24,340 @@ use crate::host::host;
 mod stripes;
 use stripes::Stripes;
 
+/// Only live buffer slots need a shadow. Store it under the same stripe
+/// as the slot's record key, including slots first mirrored outside a pass.
 #[repr(align(64))]
-struct MadeStripe(Mutex<()>);
+struct MadeStripe<T = Shadow>(Mutex<Installed<T>>);
+
+struct Installed<T> {
+    shown: crate::host::FastMap<u32, Arc<T>>,
+    // A weak identity prevents address reuse without pinning a refused heap.
+    refused: crate::host::FastMap<u32, (u64, Weak<T>)>,
+}
+
+impl<T> Default for Installed<T> {
+    fn default() -> Self {
+        Self { shown: Default::default(), refused: Default::default() }
+    }
+}
+
+impl<T> Installed<T> {
+    fn refused(&mut self, index: u32, key: u64, wanted: Option<*const T>) -> bool {
+        let Some((record, backing)) = self.refused.get(&index) else { return false };
+        if *record == key && wanted == Some(backing.as_ptr()) && backing.strong_count() != 0 {
+            return true;
+        }
+        self.refused.remove(&index);
+        false
+    }
+
+    fn current(&mut self, index: u32, key: u64, wanted: Option<&Arc<T>>) -> bool {
+        let wanted = wanted.map(Arc::as_ptr);
+        self.refused(index, key, wanted) || self.shown.get(&index).map(Arc::as_ptr) == wanted
+    }
+}
+
+// A hint only. The pending map is published and drained under its mutex.
+// Clear before draining so a concurrent enqueue always gets another turn.
+static HAS_PENDING_REBINDS: AtomicBool = AtomicBool::new(false);
+
+/// Settle before taking any heap or stripe lock. Empty submissions leave the
+/// request for the next batch, which can actually refresh the new copies.
+pub(crate) fn handoff(settle: impl FnOnce(), drain: impl FnOnce()) {
+    handoff_if(&HAS_PENDING_REBINDS, settle, drain);
+}
+
+fn handoff_if(pending: &AtomicBool, settle: impl FnOnce(), drain: impl FnOnce()) {
+    if pending.load(Relaxed) {
+        pending.store(false, Relaxed);
+        settle();
+        drain();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    key: u64,
+    watch: BufferWatch,
+}
+
+/// One outstanding refresh per slot. A newer swap supersedes the older one:
+/// even a list recorded before both swaps can only see the last descriptor.
+struct Swap<T> {
+    generation: u64,
+    shadow: Arc<T>,
+    read: (u64, u64),
+}
+
+/// Checked submission-time reads as (installed copy, title address, bytes).
+pub(crate) type Refreshes<T = Shadow> = Vec<(Arc<T>, u64, u64)>;
+
+struct Access<T> {
+    lists: usize,
+    replacing: bool,
+    readers: BTreeMap<u64, usize>,
+    swaps: BTreeMap<u32, Swap<T>>,
+}
+
+struct BufferUsers<T = Shadow> {
+    state: Mutex<Access<T>>,
+    ready: Condvar,
+    pending_rebinds: Mutex<BTreeMap<u32, Pending>>,
+    swap_gen: AtomicU64,
+    live_swaps: AtomicBool,
+    #[cfg(test)]
+    write_state_locks: AtomicU64,
+}
+
+impl<T> Default for BufferUsers<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Access {
+                lists: 0,
+                replacing: false,
+                readers: BTreeMap::new(),
+                swaps: BTreeMap::new(),
+            }),
+            ready: Condvar::new(),
+            pending_rebinds: Mutex::default(),
+            swap_gen: AtomicU64::new(0),
+            live_swaps: AtomicBool::new(false),
+            #[cfg(test)]
+            write_state_locks: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A list keeps its original generation until reset, including repeat submissions.
+pub(crate) struct BufferRead<T = Shadow> {
+    users: Arc<BufferUsers<T>>,
+    generation: u64,
+}
+
+struct Replacement<'a, T>(&'a BufferUsers<T>);
+
+enum Selection<'a, T> {
+    Keep { shadow: Option<Arc<T>>, retry: bool },
+    Replace(Replacement<'a, T>, Option<Arc<T>>),
+}
+
+impl<T> BufferUsers<T> {
+    fn read(self: &Arc<Self>) -> BufferRead<T> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Only a sole recorder's short CPU write closes admission. A submission
+        // never closes it, even while waiting for the GPU.
+        let mut state = self.ready.wait_while(state, |s| s.replacing).unwrap_or_else(|e| e.into_inner());
+        let generation = self.swap_gen.load(Relaxed);
+        *state.readers.entry(generation).or_default() += 1;
+        state.lists += 1;
+        BufferRead { users: self.clone(), generation }
+    }
+
+    fn select<'a>(&'a self, installed: Option<&Arc<T>>, wanted: Option<Arc<T>>) -> Selection<'a, T> {
+        let changed = installed.map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr);
+        if changed && let Some(permit) = self.try_replace(1) {
+            return Selection::Replace(permit, wanted);
+        }
+        Selection::Keep { shadow: installed.cloned(), retry: changed }
+    }
+
+    fn try_replace(&self, own_reads: usize) -> Option<Replacement<'_, T>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lists != own_reads || state.replacing {
+            return None;
+        }
+        state.replacing = true;
+        Some(Replacement(self))
+    }
+
+    fn queue(&self, index: u32, pending: Pending, flag: &AtomicBool) {
+        let mut queued = self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner());
+        if queued.insert(index, pending).is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::REBIND_QUEUED, 1);
+        flag.store(true, Relaxed);
+    }
+
+    fn pick(
+        &self,
+        installed: &mut Installed<T>,
+        index: u32,
+        pending: Pending,
+        wanted: Option<Arc<T>>,
+        flag: &AtomicBool,
+    ) -> Selection<'_, T> {
+        if installed.refused(index, pending.key, wanted.as_ref().map(Arc::as_ptr)) {
+            return Selection::Keep { shadow: None, retry: false };
+        }
+        let selection = self.select(installed.shown.get(&index), wanted);
+        if matches!(selection, Selection::Keep { retry: true, .. }) {
+            self.queue(index, pending, flag);
+        }
+        selection
+    }
+
+    fn pending(&self) -> BTreeMap<u32, Pending> {
+        let pending = std::mem::take(&mut *self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::REBIND_DRAINED, pending.len() as u64);
+        pending
+    }
+
+    fn has_swaps(&self) -> bool {
+        // Acquire pairs with note_swaps. The making stripe serializes writers
+        // of the same slot. Only By::Drain inserts into swaps, under the
+        // submission lock shared with refreshes(), so it cannot miss an insert.
+        self.live_swaps.load(Acquire)
+    }
+
+    fn note_swaps(&self, state: &Access<T>) {
+        // Release under state pairs with has_swaps. The map stays locked
+        // for every access, including pruning by the last older reader.
+        self.live_swaps.store(!state.swaps.is_empty(), Release);
+    }
+
+    // Lock order: submitted -> making stripe -> state. Generation and log
+    // are published together under state. The atomic is just a fast reject
+    // on submission, serialized with all swaps by submitted.
+    fn publish(
+        &self,
+        installed: &mut Installed<T>,
+        index: u32,
+        shown: Option<Arc<T>>,
+        batch: Option<&mut Refreshes<T>>,
+        read: Option<(u64, u64)>,
+    ) {
+        installed.refused.remove(&index);
+        let old = match shown {
+            Some(shadow) => installed.shown.insert(index, shadow),
+            None => installed.shown.remove(&index),
+        };
+        let Some(batch) = batch else {
+            // A later title write supersedes the logged descriptor too.
+            if old.is_some() && self.has_swaps() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                self.write_state_locks.fetch_add(1, Relaxed);
+                state.swaps.remove(&index);
+                self.note_swaps(&state);
+            }
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.swap_gen.fetch_add(1, Relaxed) + 1;
+        state.swaps.remove(&index);
+        if let (Some(shadow), Some(read)) = (installed.shown.get(&index), read) {
+            batch.push((shadow.clone(), read.0, read.1));
+            if state.lists != 0 {
+                state.swaps.insert(index, Swap { generation, shadow: shadow.clone(), read });
+            }
+        }
+        self.note_swaps(&state);
+    }
+}
+
+impl<T> BufferRead<T> {
+    /// Append the slots swapped after this recording sampled the heap.
+    pub(crate) fn refreshes(&self, out: &mut Refreshes<T>) {
+        if self.generation == self.users.swap_gen.load(Relaxed) || !self.users.has_swaps() {
+            return;
+        }
+        let state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
+        for swap in state.swaps.values().filter(|s| s.generation > self.generation) {
+            out.push((swap.shadow.clone(), swap.read.0, swap.read.1));
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(drawstat::SWAP_REPLAYED, 1);
+        }
+    }
+}
+
+impl<T> Drop for Replacement<'_, T> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).replacing = false;
+        self.0.ready.notify_all();
+    }
+}
+
+impl<T> Drop for BufferRead<T> {
+    fn drop(&mut self) {
+        let mut state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lists -= 1;
+        if let Some(count) = state.readers.get_mut(&self.generation) {
+            *count -= 1;
+            if *count == 0 {
+                state.readers.remove(&self.generation);
+                let oldest = state.readers.keys().next().copied().unwrap_or(u64::MAX);
+                state.swaps.retain(|_, swap| swap.generation > oldest);
+                self.users.note_swaps(&state);
+            }
+        }
+    }
+}
+
+impl Pending {
+    // Use the ordinary placed-buffer maker without dereferencing a title
+    // object that may already have been released. Its descriptor words are
+    // identical, and the address and width came from the same record.
+    fn for_submit(self, view: View) -> Option<View> {
+        let unordered = matches!(view, View::Unordered(..));
+        let words = match view {
+            View::Placed(_, resource, _) if resource[0] == 1 => return Some(view),
+            View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => words,
+            _ => return None,
+        };
+        let (base, width) = self.watch.extent?;
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = width as u32;
+        resource[5] = (width >> 32) as u32;
+        let mut desc = [0; 16];
+        desc[..10].copy_from_slice(&words);
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        Some(View::Placed(unordered, resource, desc))
+    }
+}
+
+/// Only issued on a list's first use of this heap, before its first indexed draw.
+pub(crate) struct BufferPass<'a>(&'a HostHeap);
+
+impl BufferPass<'_> {
+    /// The record, installed shadow and decision to retry are one observation.
+    pub(crate) fn pick_buffer(&self, index: u32, handle: u64) -> (Option<View>, BufferPick) {
+        let mut pick = BufferPick::default();
+        let view = self.0.make_from(index, handle, By::Draw, Again::Pick(&mut pick));
+        (view, pick)
+    }
+
+    /// Like [`BufferPass::pick_buffer`] for the heap pass, batching COM
+    /// retirements and freed-slot removals into `batch` when provided.
+    pub(crate) fn pick_buffer_with_batch(
+        &self,
+        index: u32,
+        handle: u64,
+        batch: Option<&mut HeapResolveBatch>,
+    ) -> (Option<View>, BufferPick) {
+        let mut pick = BufferPick::default();
+        let view = self
+            .0
+            .make_from_inner(index, handle, By::HeapPass, Again::Pick(&mut pick), false, true, false, false, batch)
+            .0;
+        (view, pick)
+    }
+}
+
+/// What the title slot actually shows, sampled under its making stripe.
+/// A null descriptor has no shadow even if the lookup found a resource.
+#[derive(Default)]
+pub(crate) struct BufferPick {
+    pub(crate) shadow: Option<Arc<crate::shadow::Shadow>>,
+    pub(crate) watch: Option<BufferWatch>,
+    pub(crate) entry: Option<u32>,
+    pub(crate) retry: bool,
+    pub(crate) held: bool,
+}
 
 /// Cache-line-isolated read-mostly `(start, end)` range for `HostHeap::heap_view`
 /// (`XIAOHU_DESC_HEAP_VIEW_INLINE`), kept away from mutated atomics (`free`,
@@ -255,7 +592,8 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Arc<Vec<Mutex<Option<ID3D12Resource>>>>,
+    buffer_users: Arc<BufferUsers>,
     /// Lock-free 1-bit-per-dynamic-slot bitmap indicating whether `kept[dynamic_base + i]`
     /// currently holds `Some(_)` (`XIAOHU_DESC_RELEASE_BITMAP`), so `release` and
     /// `release_dynamic_batch` skip locking empty dynamic `kept` slots.
@@ -422,16 +760,28 @@ fn note_buffer_should_change(
 
 /// Whether a making of a title slot takes the slot's record for changed
 /// ([`HostHeap::make_from`]).
-#[derive(Clone, Copy)]
-enum Again<'a> {
+enum Again<'a, T = Shadow> {
     /// Only if the record is not the one the slot was last made from.
     No,
     /// Whether it is or not ([`HostHeap::remake`]).
     Yes,
+    /// Mirror and check the backing even when the record did not change.
+    Pick(&'a mut BufferPick),
+    /// An unchanged record whose previous backing was in flight.
+    Rebind(Pending, &'a mut Refreshes<T>),
     /// As `Yes`, for a slot that has to let go of a resource placed in one
     /// of these heaps of replaced layouts of the alias pool
     /// ([`HostHeap::lets_go`]); nothing is made of any other.
-    Placed(&'a [usize]),
+    Placed(&'a [usize], &'a mut Refreshes<T>),
+}
+
+impl<'a, T> Again<'a, T> {
+    fn batch(self, by: By) -> Option<&'a mut Refreshes<T>> {
+        match (by, self) {
+            (By::Drain, Self::Placed(_, batch) | Self::Rebind(_, batch)) => Some(batch),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -477,8 +827,7 @@ fn names_title_texture(view: &View) -> bool {
     }
 }
 
-/// Buffer views left null because the host would refuse them
-/// ([`buffer_view_ok`]), since the start.
+/// Buffer views refused by validation or creation since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the host device is gone, and why (the first time it is asked
@@ -1049,7 +1398,7 @@ impl HostHeap {
             sampler,
             heap_view_range: HeapViewRange::default(),
             heap_view_tried: Mutex::new(false),
-            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::default())).collect(),
             stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1057,7 +1406,8 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
+            buffer_users: Arc::default(),
             dynamic_kept_bits: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1350,7 +1700,11 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 78;
+    pub(super) const REBIND_QUEUED: usize = 78;
+    pub(super) const REBIND_DRAINED: usize = 79;
+    pub(super) const REBIND_REFUSED: usize = 80;
+    pub(super) const SWAP_REPLAYED: usize = 81;
+    const N: usize = SWAP_REPLAYED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1406,7 +1760,7 @@ pub(crate) mod drawstat {
     }
 
     /// The thread's counts into the totals.
-    fn flush() {
+    pub(crate) fn flush() {
         BASE.get_or_init(|| (std::time::Instant::now(), ticks()));
         LOCAL.with(|l| {
             for (cell, total) in l.iter().zip(&TOTAL) {
@@ -1558,6 +1912,10 @@ pub(crate) mod drawstat {
             v[REPEAT_COMPARED],
             v[REPEAT_DIFFERENT],
         );
+        tracing::debug!(
+            "indexed buffer rebinds per frame: {:.1} queued, {:.1} drained, {:.1} refused, {:.1} swaps replayed",
+            v[REBIND_QUEUED], v[REBIND_DRAINED], v[REBIND_REFUSED], v[SWAP_REPLAYED],
+        );
         let [highest, past] = super::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
         tracing::debug!(
             "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
@@ -1653,6 +2011,22 @@ impl HostHeap {
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
     /// list's dword names with `xiaohu_shader::emit::CONSTANTS_IN_HEAP`
     /// or `BYTES_IN_HEAP`.
+    #[inline]
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a buffer view's bytes on any 4 bytes: the bits
+    /// of a list's dword under `xiaohu_shader::emit::BYTES_IN_HEAP`, its
+    /// units and its place (`BYTES_PLACE`).
+    #[inline]
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        placed_units(self.heap_offset(address, size)?)
+    }
+
+    /// The byte at which the `size` bytes at title address `address` begin
+    /// in the heap view, if they lie in it.
     ///
     /// The heap view is a raw view of the title's graphics heap fed in the
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
@@ -1664,7 +2038,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     #[inline]
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         if crate::perf_flags::desc_heap_view_inline() {
             use std::sync::atomic::Ordering::Acquire;
             let range = &self.heap_view_range.0;
@@ -1672,26 +2046,23 @@ impl HostHeap {
             let end = range[1].load(Acquire);
             let start = range[0].load(Acquire);
             if end != 0 {
-                let off = address.wrapping_sub(start);
-                return (address >= start && address + u64::from(size) <= end && (off & 15) == 0)
-                    .then(|| (off >> 4) as u32);
+                return (address >= start && address + u64::from(size) <= end).then(|| address - start);
             }
             if start == u64::MAX {
                 return None;
             }
             return self.heap_view_init(address, size);
         }
-        self.heap_view_legacy(address, size)
+        self.heap_offset_legacy(address, size)
     }
 
     #[inline(never)]
-    fn heap_view_legacy(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset_legacy(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::Acquire;
         let range = &self.heap_view_range.0;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within =
+            |start: u64, end: u64| (address >= start && address + u64::from(size) <= end).then(|| address - start);
+        // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
         if end != 0 {
@@ -1705,13 +2076,11 @@ impl HostHeap {
 
     #[cold]
     #[inline(never)]
-    fn heap_view_init(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_view_init(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let range = &self.heap_view_range.0;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within =
+            |start: u64, end: u64| (address >= start && address + u64::from(size) <= end).then(|| address - start);
         if self.sampler || self.dynamic == 0 {
             return None;
         }
@@ -1741,7 +2110,11 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(xiaohu_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if self.raw_at(self.dynamic_base, &buffer, 0, len).is_none() {
+            // Pairs with the Acquire load of start above. No range was published.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -2003,12 +2376,12 @@ impl HostHeap {
     /// still has to let go of a resource placed in one of `heaps`
     /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
     /// flight may read the slot.
-    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize], fresh: &mut Refreshes) -> Option<usize> {
         let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
         let before = shown()?;
         let heap = crate::poolheap::heap_of(&before)?;
         let which = heaps.iter().position(|&h| h == heap)?;
-        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps));
+        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
         (shown().as_ref() != Some(&before)).then_some(which)
     }
 
@@ -2738,17 +3111,18 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        self.raw_at_inner(index, buffer, offset, len, true);
+    /// the host placed after the buffer. Only a successful view may be
+    /// named by a list or by the heap's range.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        self.raw_at_inner(index, buffer, offset, len, true)
     }
 
     /// As [`HostHeap::raw_at`] for a dynamic slot whose `buffer` is already
     /// held alive by the recording `HostList` for the entire lifetime of the
     /// submission (`XIAOHU_RAW_AT_LIST_HELD`): skips `HostHeap::keep_shown`
     /// mutex lock and COM `AddRef`/`Release` churn.
-    pub(crate) fn raw_at_list_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        self.raw_at_inner(index, buffer, offset, len, false);
+    pub(crate) fn raw_at_list_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        self.raw_at_inner(index, buffer, offset, len, false)
     }
 
     fn raw_at_inner(
@@ -2758,8 +3132,13 @@ impl HostHeap {
         offset: u64,
         len: u64,
         keep_in_slot: bool,
-    ) {
-        let Some(host) = host() else { return };
+    ) -> Option<()> {
+        self.set_shift(index, 0);
+        self.set_stride(index, 0);
+        let Some(host) = host() else {
+            self.keep(index, None);
+            return None;
+        };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2775,24 +3154,33 @@ impl HostHeap {
             },
         };
         if srv_exceeds_element_limit(&host.device, offset / 4, elements, 4) {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.null_raw_at(index);
-            return;
+            if keep_in_slot {
+                self.keep(index, None);
+            }
+            return None;
         }
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
-        self.set_stride(index, 0);
+        let Some(buffer) = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
+            return None;
+        };
         if keep_in_slot {
             self.keep_shown(index, buffer);
         } else {
             #[cfg(feature = "diagnostics")]
             crate::host::shown_after_let_go(buffer, index, "held by a list");
         }
+        Some(())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.cpu(index));
+        if let Some(host) = host() {
+            null_buffer_view(&host.device, self.cpu(index));
+        }
         self.set_shift(index, 0);
         self.set_stride(index, 0);
         if !crate::perf_flags::raw_at_list_held() || !self.held_by_lists(index) {
@@ -3090,6 +3478,25 @@ impl HostHeap {
         let _ = self.make_from_inner(index, handle, By::Drain, Again::Yes, false, false, true, false, None);
     }
 
+    pub(super) fn rebind_pending(&self, heap: &super::Heap, fresh: &mut Refreshes) {
+        // Release pending_rebinds before acquiring any making stripe.
+        for (index, pending) in self.buffer_users.pending() {
+            if let Some(handle) = heap.handle(index) {
+                self.make_from(index, handle, By::Drain, Again::Rebind(pending, fresh));
+            }
+        }
+    }
+
+    /// Keep the shared slots and their resources through this list's last
+    /// execution, including lists that skip the once-per-frame pass.
+    pub(crate) fn hold_buffers<'a>(&'a self, list: &'a crate::host::HostList) -> Option<BufferPass<'a>> {
+        if !list.first(Arc::as_ptr(&self.buffer_users) as usize) {
+            return None;
+        }
+        list.hold_buffers(self.buffer_users.read());
+        list.hold(Box::new(self.kept.clone()));
+        Some(BufferPass(self))
+    }
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
@@ -3150,6 +3557,7 @@ impl HostHeap {
     /// Like [`HostHeap::mirror_heap_slot`], batching COM retirements and
     /// freed-slot `buffers.slots` removals into `batch`
     /// (`XIAOHU_HEAP_PASS_PRERESOLVE`).
+    #[allow(dead_code)]
     pub(crate) fn mirror_heap_slot_batched(
         &self,
         index: u32,
@@ -3352,11 +3760,11 @@ impl HostHeap {
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let mut installed = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let _made_guard = {
+        let mut installed = {
             let free = if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
                 stripe.try_lock().ok()
@@ -3401,8 +3809,8 @@ impl HostHeap {
             }
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let placed_pass = matches!(again, Again::Placed(_));
-        if let Again::Placed(heaps) = again {
+        let placed_pass = matches!(again, Again::Placed(..));
+        if let Again::Placed(heaps, _) = again {
             // (Asked under the lock: the slot may have been made again, by
             // the title's write or a draw, since it was found.)
             if self.lets_go(index, prev_made == key, view.as_ref(), heaps).is_none() {
@@ -3419,7 +3827,93 @@ impl HostHeap {
         // stands behind it, so what it says names no object of the title's.)
         #[cfg(feature = "diagnostics")]
         let pass = placed_pass;
-        let again = !matches!(again, Again::No);
+        let force = matches!(again, Again::Yes | Again::Placed(..));
+        let mut selected = None;
+        // A submission holds no title object alive. Revalidate the key under
+        // the stripe and use the captured address for object-backed views.
+        // Placed views can have a different padded extent since recording.
+        #[cfg(feature = "diagnostics")]
+        let pending_rebind = matches!(again, Again::Rebind(..));
+        if let Again::Rebind(pending, _) = again {
+            if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
+                return (None, None, None, false);
+            }
+            let Some(v) = view.and_then(|v| pending.for_submit(v)) else {
+                return (None, None, None, false);
+            };
+            view = Some(v);
+        }
+        let (mut pick, fresh) = match again {
+            Again::Pick(out) => (Some(out), None),
+            other => (None, other.batch(by)),
+        };
+        let drain_watch = if fresh.is_some() {
+            view.as_ref().and_then(buffer_watch)
+        } else {
+            None
+        };
+        if let Some((base, width)) = drain_watch.and_then(|w| w.extent) {
+            let wanted = crate::shadow::find(base, width);
+            if !placed_pass && installed.current(index, key, wanted.as_ref()) {
+                return (view, entry, None, false);
+            }
+            selected = Some(wanted);
+        }
+        let mut replacement = None;
+        // A placed create forces a remake even for the same record. Its
+        // normal write path would install a null until the next draw. Keep
+        // the live slot instead and report the write to the next pass.
+        // Lock order: making stripe, then admission or the changed set.
+        if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
+            replacement = self.buffer_users.try_replace(0);
+            if (replacement.is_none() || installed.refused.contains_key(&index))
+                && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = view.as_ref().and_then(buffer_watch)
+            {
+                let wanted = crate::shadow::find(base, width);
+                if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
+                    return (view, entry, None, false);
+                }
+                if replacement.is_none() && installed.shown.get(&index).map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr) {
+                    self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                }
+            }
+            if replacement.is_none() {
+                self.changed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index, Some(by), self.trace_pass_sources);
+                return (view, entry, None, false);
+            }
+        }
+        if let Some(out) = pick.as_deref_mut() {
+            if self.buffer_slot_held(index) {
+                out.held = true;
+                return (None, None, None, false);
+            }
+            out.entry = super::entry_of([tag, i, generation]);
+            out.watch = view.as_ref().and_then(buffer_watch);
+            if prev_made == key && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = out.watch {
+                // A table bind may have made this slot before the very first
+                // pass. Compare against what was installed, never a prior pass.
+                let wanted = crate::shadow::find(base, width);
+                // Lock order: making stripe, then the short admission lock.
+                match self.buffer_users.pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS) {
+                    Selection::Keep { shadow, retry } => {
+                        out.shadow = shadow;
+                        out.retry = retry;
+                        return (view, entry, None, false);
+                    }
+                    Selection::Replace(permit, wanted) => {
+                        replacement = Some(permit);
+                        selected = Some(wanted);
+                    }
+                }
+            }
+        }
+        let backing = selected.is_some() && !placed_pass;
+        let again = force || backing;
+        // Keep admission closed through every return path, including nulls.
+        let _replacement = replacement;
         // A buffer view slot the title freed keeps what it shows, and its
         // stride, until the title's pool has it back, for the lists that may
         // pick it by an index from before the free
@@ -3438,6 +3932,9 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+            if let Some(out) = pick {
+                out.held = true;
+            }
             return (view, entry, None, preresolve_only);
         }
         let Some(view) = view else {
@@ -3526,6 +4023,7 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null_with_batch(index, batch.as_deref_mut());
+                self.buffer_users.publish(&mut installed, index, None, fresh, None);
                 self.note_buffer_with_batch(index, None, by, prev_made, batch.as_deref_mut());
                 crate::texevents::not_shown(handle);
             } else if for_draw {
@@ -3593,7 +4091,13 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            let stride_word = self.note_buffer_with_batch(index, Some(&view), by, prev_made, batch.as_deref_mut());
+            // A rebind changes neither membership nor stride. Reporting it
+            // as a title write would bypass stale-slot deferral next pass.
+            let stride_word = if !backing {
+                self.note_buffer_with_batch(index, Some(&view), by, prev_made, batch.as_deref_mut())
+            } else {
+                view_stride_word(&view)
+            };
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -3636,7 +4140,7 @@ impl HostHeap {
                 }
             }
             let is_buf = if mirror_fast { is_buffer } else { view.is_buffer() };
-            let later = !for_draw && (is_buf || waiting.is_some());
+            let later = !for_draw && drain_watch.is_none() && (is_buf || waiting.is_some());
             if !clear_made_if_null {
                 if mirror_fast {
                     // Invalidate while mutating so lock-free readers never observe a
@@ -3661,6 +4165,8 @@ impl HostHeap {
             }
             // With the bytes a raw buffer view begins early by.
             let mut event_unshown = false;
+            let mut shown = None;
+            let mut failure = None;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -3694,7 +4200,22 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                let (made, found_buf) = make_with_buffer(&view, self.cpu(index), capture_buffer);
+                let extent = drain_watch.or_else(|| pick.as_ref()?.watch).and_then(|w| w.extent);
+                let (made, found_buf) = make_with_buffer_ext(
+                    &view,
+                    self.cpu(index),
+                    extent,
+                    capture_buffer,
+                    &mut failure,
+                    |address, len| {
+                        let shadow = match selected {
+                            Some(wanted) => wanted.map(crate::shadow::Found::Shared),
+                            None => find_buffer(address, len),
+                        }?;
+                        shown = Some(Arc::clone(&shadow));
+                        Some(shadow)
+                    },
+                );
                 prefound = found_buf;
                 made
             };
@@ -3740,6 +4261,24 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            // A null slot shows no copy. Only a validation failure is stable
+            // for this record and backing. Another slot may place the alias
+            // before the next pass, without any change to the registry.
+            let refused = match failure {
+                Some(BufferFailure::Refused) => shown.take(),
+                Some(BufferFailure::Retry) => {
+                    shown = None;
+                    if let Some(out) = pick.as_deref_mut() {
+                        out.retry = true;
+                    } else if let Some(watch) = drain_watch {
+                        // A repeated submission need not record another draw.
+                        // Retry under the next drain, without reporting a title write.
+                        self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                    }
+                    None
+                }
+                None => None,
+            };
             if !skip_keep_none {
                 self.keep_with_batch(index, kept_res, batch.as_deref_mut());
             }
@@ -3754,6 +4293,23 @@ impl HostHeap {
             }
             if preresolve_only && !has_kept {
                 return (None, None, None, true);
+            }
+            // Publish only after the actual make (including null/refusal).
+            // A change during the make is in the next pass's event interval.
+            if let Some(out) = pick {
+                out.shadow = shown.clone();
+            }
+            let read = drain_watch.and_then(|watch| {
+                let shadow = shown.as_ref()?;
+                watch.checked_read(|address| shadow.offset_in(address))
+            });
+            self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+            if let Some(copy) = refused {
+                installed.refused.insert(index, (key, Arc::downgrade(&copy)));
+                #[cfg(feature = "diagnostics")]
+                if pending_rebind {
+                    drawstat::add(drawstat::REBIND_REFUSED, 1);
+                }
             }
         }
         (Some(view), entry, prefound, false)
@@ -4106,19 +4662,22 @@ fn buffer_copy_watched_with(
     view: &View,
     prefound: Option<PrefoundBuffer>,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    let (range, pre_extent, pre_shadow) = match prefound {
-        Some(p) => (p.range.or_else(|| buffer_range(view)), Some(p.extent), Some(p.found)),
-        None => (buffer_range(view), None, None),
+    let (address, len, extent, watch, pre_shadow) = match prefound {
+        Some(p) => {
+            let (address, len) = p.range.or_else(|| buffer_range(view))?;
+            if len == 0 {
+                return None;
+            }
+            let extent = Some(p.extent);
+            let end = address.saturating_add(len);
+            let watch = (p.extent.0.min(address), p.extent.0.saturating_add(p.extent.1.max(1)).max(end));
+            (address, len, extent, watch, Some(p.found))
+        }
+        None => {
+            let BufferWatch { read: (address, len), extent, watch } = buffer_watch(view)?;
+            (address, len, extent, watch, None)
+        }
     };
-    let (address, len) = range?;
-    if len == 0 {
-        return None;
-    }
-    let extent = pre_extent.or_else(|| buffer_extent_with_range(view, Some((address, len))));
-    let end = address.saturating_add(len);
-    let watch = extent.map_or((address, end), |(base, width)| {
-        (base.min(address), base.saturating_add(width.max(1)).max(end))
-    });
     if let Some((base, width)) = extent
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
@@ -4134,6 +4693,39 @@ fn buffer_copy_watched_with(
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
+}
+
+/// The read, lookup extent and exact watch of a buffer view. Computing
+/// these never looks up a second shadow after a descriptor was installed.
+#[derive(Clone, Copy)]
+pub(crate) struct BufferWatch {
+    pub(crate) read: (u64, u64),
+    extent: Option<(u64, u64)>,
+    pub(crate) watch: (u64, u64),
+}
+
+impl BufferWatch {
+    /// Descriptor validation uses the padded host allocation. Refreshes
+    /// address the logical copy, which can end inside that allocation.
+    pub(crate) fn checked_read(&self, offset_in: impl FnOnce(u64) -> Option<u64>) -> Option<(u64, u64)> {
+        let (address, len) = self.read;
+        offset_in(address)?;
+        address.checked_add(len)?;
+        Some((address, len))
+    }
+}
+
+fn buffer_watch(view: &View) -> Option<BufferWatch> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let extent = buffer_extent_with_range(view, Some((address, len)));
+    let end = address.saturating_add(len);
+    let watch = extent.map_or((address, end), |(base, width)| {
+        (base.min(address), base.saturating_add(width.max(1)).max(end))
+    });
+    Some(BufferWatch { read: (address, len), extent, watch })
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4842,24 +5434,23 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     })
 }
 
-fn buffer_srv_found(
+fn find_buffer(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    if copy_memo() {
+        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    } else {
+        crate::shadow::found(address, len)
+    }
+}
+
+fn buffer_srv(
+    shadow: &Shadow,
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    capture: bool,
-) -> (Option<(Kept, u32)>, Option<crate::shadow::Found>) {
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(buffer_null::NO_COPY);
-        return (None, None);
-    };
-    let made = buffer_srv_on(&shadow, address, len, desc, at)
-        .map(|(on_grid, shift)| (Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift));
-    (made, capture.then_some(shadow))
+) -> Result<(Kept, u32), BufferFailure> {
+    let (on_grid, shift) = buffer_srv_on(shadow, address, len, desc, at)?;
+    Ok((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -4993,7 +5584,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Option<ID3D12Resource>, u32)> {
+) -> Result<(Option<ID3D12Resource>, u32), BufferFailure> {
     use buffer_null as w;
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
@@ -5043,80 +5634,87 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
-            let Some((grid, at_grid, bytes)) = grid else {
-                // D3D12 Revised Create Views (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`):
-                // non-power-of-two 12-byte typed formats (`R32G32B32_*`) only require
-                // 4-byte channel alignment for `OffsetInBytes`, so off-element views
-                // (e.g. `offset=4160, element=12`) can be created safely via
-                // `ID3D12Device15::TryCreateShaderResourceView` without device removal.
-                if typed
-                    && element == 12
-                    && offset.is_multiple_of(4)
-                    && matches!(
-                        format,
-                        DXGI_FORMAT_R32G32B32_FLOAT
-                            | DXGI_FORMAT_R32G32B32_UINT
-                            | DXGI_FORMAT_R32G32B32_SINT
-                    )
-                    && let Some(start_byte) = buffer
-                        .FirstElement
-                        .checked_mul(12)
-                        .and_then(|b| offset.checked_add(b))
-                {
-                    let width = shadow.host_shape().0;
-                    if start_byte < width {
-                        let room = (width - start_byte) / 12;
-                        let count = u32::try_from(room)
-                            .map_or(buffer.NumElements, |r| buffer.NumElements.min(r));
-                        let size_bytes = u64::from(count) * 12;
-                        if count > 0
-                            && start_byte.saturating_add(size_bytes) <= width
-                            && let Some(host) = host()
-                            && try_byte_offset_srv(
-                                &host.device,
-                                &shadow.buffer,
-                                format,
-                                start_byte,
-                                size_bytes,
-                                at,
-                            )
-                        {
-                            crate::shows::wrote(
-                                at,
-                                Some(&shadow.buffer),
-                                "as a 12-byte offset buffer view",
-                            );
-                            #[cfg(feature = "diagnostics")]
-                            made_how(
-                                false,
-                                title_format,
-                                (
-                                    structured.FirstElement,
-                                    structured.NumElements,
-                                    structured.StructureByteStride,
-                                    title_raw,
-                                ),
-                                None,
-                                offset,
-                            );
-                            return Some((None, 0));
+            let grid = if element > 0 {
+                shadow.on_element(address, element)
+            } else {
+                Err(BufferFailure::Refused)
+            };
+            let (grid, at_grid, bytes) = match grid {
+                Ok(found) => found,
+                Err(err) => {
+                    // D3D12 Revised Create Views (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`):
+                    // non-power-of-two 12-byte typed formats (`R32G32B32_*`) only require
+                    // 4-byte channel alignment for `OffsetInBytes`, so off-element views
+                    // (e.g. `offset=4160, element=12`) can be created safely via
+                    // `ID3D12Device15::TryCreateShaderResourceView` without device removal.
+                    if typed
+                        && element == 12
+                        && offset.is_multiple_of(4)
+                        && matches!(
+                            format,
+                            DXGI_FORMAT_R32G32B32_FLOAT
+                                | DXGI_FORMAT_R32G32B32_UINT
+                                | DXGI_FORMAT_R32G32B32_SINT
+                        )
+                        && let Some(start_byte) = buffer
+                            .FirstElement
+                            .checked_mul(12)
+                            .and_then(|b| offset.checked_add(b))
+                    {
+                        let width = shadow.host_shape().0;
+                        if start_byte < width {
+                            let room = (width - start_byte) / 12;
+                            let count = u32::try_from(room)
+                                .map_or(buffer.NumElements, |r| buffer.NumElements.min(r));
+                            let size_bytes = u64::from(count) * 12;
+                            if count > 0
+                                && start_byte.saturating_add(size_bytes) <= width
+                                && let Some(host) = host()
+                                && try_byte_offset_srv(
+                                    &host.device,
+                                    &shadow.buffer,
+                                    format,
+                                    start_byte,
+                                    size_bytes,
+                                    at,
+                                )
+                            {
+                                crate::shows::wrote(
+                                    at,
+                                    Some(&shadow.buffer),
+                                    "as a 12-byte offset buffer view",
+                                );
+                                #[cfg(feature = "diagnostics")]
+                                made_how(
+                                    false,
+                                    title_format,
+                                    (
+                                        structured.FirstElement,
+                                        structured.NumElements,
+                                        structured.StructureByteStride,
+                                        title_raw,
+                                    ),
+                                    None,
+                                    offset,
+                                );
+                                return Ok((None, 0));
+                            }
                         }
                     }
+                    once!(
+                        offset,
+                        element,
+                        "buffer view: not on an element of its host copy, left null"
+                    );
+                    let why = match () {
+                        () if element == 0 => w::REFUSED,
+                        () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
+                        () => w::OFF_ELEMENT,
+                    };
+                    left_null(why, false, address, len, element, buffer.FirstElement);
+                    null_buffer(why);
+                    return Err(err);
                 }
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
-                let why = match () {
-                    () if element == 0 => w::REFUSED,
-                    () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
-                    () => w::OFF_ELEMENT,
-                };
-                left_null(why, false, address, len, element, buffer.FirstElement);
-                null_buffer(why);
-                return None;
             };
             #[cfg(feature = "diagnostics")]
             {
@@ -5149,7 +5747,7 @@ fn buffer_srv_on(
             width,
             "buffer view: the title's view has no elements, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5165,13 +5763,13 @@ fn buffer_srv_on(
             width,
             "buffer view: the host would refuse it, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     // The console has no component mapping; one the host does not know is the default's.
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
+    let host = host().ok_or(BufferFailure::Retry)?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
@@ -5181,11 +5779,18 @@ fn buffer_srv_on(
     };
     if srv_exceeds_element_limit(&host.device, first, count, bytes) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        left_null(w::REFUSED, false, address, len, bytes, first);
-        null_buffer(w::REFUSED);
-        return None;
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, bytes, first);
+        null_buffer(why);
+        return Err(BufferFailure::Refused);
     }
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at).is_none() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return Err(BufferFailure::Refused);
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -5194,47 +5799,27 @@ fn buffer_srv_on(
         window.map(|w| w.2),
         offset,
     );
-    Some((on_grid, shift))
+    Ok((on_grid, shift))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// bytes) on its host copy, as [`buffer_srv`]; refused if the copy cannot be
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav_found(
-    address: u64,
-    len: u64,
-    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    capture: bool,
-) -> (Option<(Kept, u32)>, Option<crate::shadow::Found>) {
-    use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(w::NO_COPY);
-        return (None, None);
-    };
-    let made = buffer_uav_on(&shadow, address, len, desc, at);
-    (made, capture.then_some(shadow))
-}
-
-fn buffer_uav_on(
-    shadow: &crate::shadow::Shadow,
+fn buffer_uav(
+    shadow: &Shadow,
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Result<(Kept, u32), BufferFailure> {
     use buffer_null as w;
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
         null_buffer(w::NOT_WRITABLE);
-        return None;
+        return Err(BufferFailure::Refused);
     }
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
@@ -5272,7 +5857,7 @@ fn buffer_uav_on(
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
-            return None;
+            return Err(BufferFailure::Refused);
         }
         buffer.FirstElement += offset / element;
     }
@@ -5302,7 +5887,7 @@ fn buffer_uav_on(
             width,
             "unordered buffer view: the title's view has no elements, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5318,9 +5903,9 @@ fn buffer_uav_on(
             width,
             "unordered buffer view: the host would refuse it, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
-    let host = host()?;
+    let host = host().ok_or(BufferFailure::Retry)?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -5335,7 +5920,7 @@ fn buffer_uav_on(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    Ok((Some(shadow.buffer.clone()), shift))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -5867,7 +6452,7 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
-    make_with_buffer(view, at, false).0
+    make_with_buffer_ext(view, at, None, false, &mut None, find_buffer).0
 }
 
 /// [`make`] returning the [`PrefoundBuffer`] resolved during buffer-view creation
@@ -5878,18 +6463,50 @@ pub(super) fn make_with_buffer_for_stage(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> (Option<(Kept, u32)>, Option<PrefoundBuffer>) {
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
-    make_with_buffer(view, at, true)
+    make_with_buffer_ext(view, at, None, true, &mut None, find_buffer)
 }
 
-fn make_with_buffer(
+fn make_with_buffer_ext(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    extent: Option<(u64, u64)>,
     capture_buffer: bool,
+    failure: &mut Option<BufferFailure>,
+    find: impl FnOnce(u64, u64) -> Option<crate::shadow::Found>,
 ) -> (Option<(Kept, u32)>, Option<PrefoundBuffer>) {
     let Some(host) = host() else {
         return (None, None);
     };
     let device = &host.device;
+    let buffer_srv_or_uav = |unordered: bool,
+                             address: u64,
+                             len: u64,
+                             range: Option<(u64, u64)>,
+                             srv_override: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+                             uav_override: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+                             words: &[u32; 10]| {
+        let Some(shadow) = find(address, len) else {
+            null_buffer(buffer_null::NO_COPY);
+            let prefound = capture_buffer.then_some(PrefoundBuffer {
+                range,
+                extent: (address, len),
+                found: None,
+            });
+            return (None, prefound);
+        };
+        let made = if unordered {
+            buffer_uav(&shadow, address, len, uav_override.unwrap_or_else(|| uav_desc(words)), at)
+        } else {
+            buffer_srv(&shadow, address, len, srv_override.unwrap_or_else(|| srv_desc(words)), at)
+        };
+        let made = made.map_err(|why| *failure = Some(why)).ok();
+        let prefound = capture_buffer.then_some(PrefoundBuffer {
+            range,
+            extent: (address, len),
+            found: Some(shadow),
+        });
+        (made, prefound)
+    };
     match view {
         &View::Constant(address, size) => {
             if address == 0 || size == 0 {
@@ -5966,14 +6583,7 @@ fn make_with_buffer(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                let base = data as u64;
-                let (made, found) = buffer_srv_found(base, len, srv_desc(desc), at, capture_buffer);
-                let prefound = capture_buffer.then_some(PrefoundBuffer {
-                    range: None,
-                    extent: (base, len),
-                    found,
-                });
-                (made, prefound)
+                buffer_srv_or_uav(false, data as u64, len, None, None, None, desc)
             } else {
                 (None, None)
             }
@@ -5983,14 +6593,7 @@ fn make_with_buffer(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        let base = data as u64;
-                        let (made, found) = buffer_uav_found(base, len, uav_desc(desc), at, capture_buffer);
-                        let prefound = capture_buffer.then_some(PrefoundBuffer {
-                            range: None,
-                            extent: (base, len),
-                            found,
-                        });
-                        (made, prefound)
+                        buffer_srv_or_uav(true, data as u64, len, None, None, None, desc)
                     }
                     _ => (None, None),
                 };
@@ -6092,19 +6695,15 @@ fn make_with_buffer(
                     } else {
                         None
                     };
-                    let len = if fed {
-                        width
-                    } else {
-                        let read_end = range.map_or(base.saturating_add(width), |(at, l)| at.saturating_add(l));
-                        crate::shadow::view_extent(base, width, read_end)
+                    let (addr, len) = match extent {
+                        Some(ext) => ext,
+                        None if fed => (base, width),
+                        None => {
+                            let read_end = range.map_or(base.saturating_add(width), |(at, l)| at.saturating_add(l));
+                            (base, crate::shadow::view_extent(base, width, read_end))
+                        }
                     };
-                    let (made, found) = buffer_uav_found(base, len, host_desc, at, capture_buffer);
-                    let prefound = capture_buffer.then_some(PrefoundBuffer {
-                        range,
-                        extent: (base, len),
-                        found,
-                    });
-                    return (made, prefound);
+                    return buffer_srv_or_uav(true, addr, len, range, None, Some(host_desc), words);
                 } else {
                     let host_desc = srv_desc(words);
                     let range = if capture_buffer || !fed {
@@ -6115,19 +6714,15 @@ fn make_with_buffer(
                     } else {
                         None
                     };
-                    let len = if fed {
-                        width
-                    } else {
-                        let read_end = range.map_or(base.saturating_add(width), |(at, l)| at.saturating_add(l));
-                        crate::shadow::view_extent(base, width, read_end)
+                    let (addr, len) = match extent {
+                        Some(ext) => ext,
+                        None if fed => (base, width),
+                        None => {
+                            let read_end = range.map_or(base.saturating_add(width), |(at, l)| at.saturating_add(l));
+                            (base, crate::shadow::view_extent(base, width, read_end))
+                        }
                     };
-                    let (made, found) = buffer_srv_found(base, len, host_desc, at, capture_buffer);
-                    let prefound = capture_buffer.then_some(PrefoundBuffer {
-                        range,
-                        extent: (base, len),
-                        found,
-                    });
-                    return (made, prefound);
+                    return buffer_srv_or_uav(false, addr, len, range, Some(host_desc), None, words);
                 }
             }
             if crate::texevents::takes(view) {
@@ -6160,22 +6755,16 @@ fn make_with_buffer(
             }
             // The resource description's width, after the alignment, cut
             // to the buffer it pads ([`buffer_extent`]).
-            let range = buffer_range(view);
-            let Some((address, len)) = buffer_extent_with_range(view, range) else {
+            let range = if capture_buffer || extent.is_none() {
+                buffer_range(view)
+            } else {
+                None
+            };
+            let Some((address, len)) = extent.or_else(|| buffer_extent_with_range(view, range)) else {
                 return (None, None);
             };
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-            let (made, found) = if *unordered {
-                buffer_uav_found(address, len, uav_desc(words), at, capture_buffer)
-            } else {
-                buffer_srv_found(address, len, srv_desc(words), at, capture_buffer)
-            };
-            let prefound = capture_buffer.then_some(PrefoundBuffer {
-                range,
-                extent: (address, len),
-                found,
-            });
-            (made, prefound)
+            buffer_srv_or_uav(*unordered, address, len, range, None, None, words)
         }
     }
 }
@@ -6619,9 +7208,9 @@ fn write_null(
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return null_buffer_view(&host.device, at);
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(&host.device, at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D. For waiting/unloaded placed texture SRVs of
         // floating/normalized colour formats, bind a 1x1 neutral (0.5, 0.5,
@@ -6820,14 +7409,10 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+pub(crate) fn null_buffer_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = null_buffer_view_desc();
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
     crate::shows::wrote(at, None, "null");
 }
 
@@ -7626,6 +8211,15 @@ fn release_dynamic_batch_no_kept(
         too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
     }
 }
+/// The bits under `xiaohu_shader::emit::BYTES_IN_HEAP` of a list's dword for
+/// bytes `at` bytes into the heap view, if `at` is on 4 bytes: its units of
+/// 16 bytes, and in `BYTES_PLACE` its steps of 4 bytes into the first.
+fn placed_units(at: u64) -> Option<u32> {
+    let place = xiaohu_shader::emit::BYTES_PLACE;
+    at.is_multiple_of(4)
+        .then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7670,6 +8264,270 @@ mod tests {
     }
 
     #[test]
+    fn first_pick_compares_with_the_mirrored_slot_even_without_a_cached_pick() {
+        let users = Arc::new(BufferUsers::default());
+        let _pass = users.read();
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        // The mirror chose A just before an adjacent take made lookup return B.
+        match users.select(Some(&a), Some(b.clone())) {
+            Selection::Replace(_permit, Some(selected)) => assert!(Arc::ptr_eq(&selected, &b)),
+            _ => panic!("a first pass must replace the stale mirror"),
+        }
+        assert!(matches!(users.select(Some(&b), Some(b.clone())), Selection::Keep { retry: false, .. }));
+        assert!(matches!(users.select(Some(&b), None), Selection::Replace(_, None)));
+    }
+
+    #[test]
+    fn deferred_refresh_pins_the_slot_until_the_old_list_is_released() {
+        let users = Arc::new(BufferUsers::default());
+        let (old, _) = crate::host::pix_test_support::mock_host_list();
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        old.hold(Box::new(users.read()));
+        let _next = users.read();
+        for wanted in [Some(b.clone()), None] {
+            match users.select(Some(&a), wanted) {
+                Selection::Keep { shadow: Some(shown), retry: true } => assert!(Arc::ptr_eq(&shown, &a)),
+                _ => panic!("an earlier list can still fetch A through this slot"),
+            }
+        }
+        assert!(matches!(users.select(None, Some(b.clone())), Selection::Keep { shadow: None, retry: true }));
+        old.release();
+        assert!(matches!(users.select(Some(&a), Some(b)), Selection::Replace(_, Some(_))));
+    }
+
+    fn retry_view() -> Pending {
+        Pending {
+            key: 42,
+            watch: BufferWatch { read: (0x1020, 8), extent: Some((0x1000, 64)), watch: (0x1000, 0x1040) },
+        }
+    }
+
+    #[test]
+    fn overlapping_readers_handoff_before_the_next_batch_and_replay_on_open_lists() {
+        let users = Arc::new(BufferUsers::default());
+        let flag = AtomicBool::new(false);
+        let stripe = MadeStripe(Mutex::default());
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let l1 = users.read();
+        let l2 = users.read();
+        {
+            let mut slot = stripe.0.lock().unwrap();
+            users.publish(&mut slot, 7, Some(a.clone()), None, None);
+            for _ in 0..2 {
+                match users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag) {
+                    Selection::Keep { shadow: Some(old), retry: true } => assert!(Arc::ptr_eq(&old, &a)),
+                    _ => panic!("a live slot must queue a retry"),
+                }
+            }
+        }
+        let l3 = users.read();
+        let settled = std::cell::Cell::new(false);
+        let mut batch = Vec::new();
+        handoff_if(&flag, || {
+            assert!(stripe.0.try_lock().is_ok());
+            assert!(users.pending_rebinds.try_lock().is_ok());
+            drop(l1);
+            settled.set(true);
+        }, || {
+            assert!(settled.get());
+            assert_eq!(users.state.lock().unwrap().lists, 2);
+            let pending = users.pending();
+            assert_eq!(pending.len(), 1);
+            let mut slot = stripe.0.lock().unwrap();
+            assert_eq!(*slot.shown[&7], 1);
+            let remake = Again::Rebind(pending[&7], &mut batch);
+            users.publish(&mut slot, 7, Some(b.clone()), remake.batch(By::Drain), Some(pending[&7].watch.read));
+        });
+        assert_eq!(batch, [(b.clone(), 0x1020, 8)]);
+        handoff_if(&flag, || panic!("idle submission settled"), || unreachable!());
+        for reader in [&l2, &l3, &l3] {
+            let mut refresh = Vec::new();
+            reader.refreshes(&mut refresh);
+            assert_eq!(refresh, batch);
+        }
+        let l4 = users.read();
+        let mut refresh = Vec::new();
+        l4.refreshes(&mut refresh);
+        assert!(refresh.is_empty());
+        let mut slot = stripe.0.lock().unwrap();
+        assert!(matches!(users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag),
+            Selection::Keep { shadow: Some(shown), retry: false } if Arc::ptr_eq(&shown, &b)));
+        assert!(!flag.load(Relaxed));
+        drop((l2, l3));
+        assert!(users.state.lock().unwrap().swaps.is_empty());
+    }
+
+    #[test]
+    fn pruned_swaps_restore_the_lock_free_write_path() {
+        let users = Arc::new(BufferUsers::default());
+        let mut installed = Installed::default();
+        let old = users.read();
+        let mut batch = Vec::new();
+        for index in [7, 8] {
+            users.publish(&mut installed, index, Some(Arc::new(index)), Some(&mut batch), Some((0x1000, 4)));
+        }
+        users.publish(&mut installed, 8, None, None, None);
+        assert_eq!(users.write_state_locks.load(Relaxed), 1);
+        assert!(users.has_swaps());
+        let current = users.read();
+        drop(old);
+        assert!(users.state.lock().unwrap().swaps.is_empty());
+        assert!(!users.has_swaps(), "a past generation must not force a state lock");
+        users.publish(&mut installed, 7, None, None, None);
+        assert!(installed.shown.is_empty());
+        assert_eq!(users.write_state_locks.load(Relaxed), 1, "idle title write locked state");
+        drop(current);
+    }
+
+    #[test]
+    fn placed_drain_refreshes_older_lists_and_only_the_current_backing() {
+        let users = Arc::new(BufferUsers::default());
+        let old = users.read();
+        let mut installed = Installed::default();
+        let mut batch = Vec::new();
+        assert!(Again::<i32>::No.batch(By::Drain).is_none());
+        assert!(Again::Placed(&[1], &mut batch).batch(By::Write).is_none());
+        let mut drain = |slot, copy| {
+            batch.clear();
+            let placed = Again::Placed(&[1], &mut batch);
+            users.publish(&mut installed, slot, Some(Arc::new(copy)), placed.batch(By::Drain), Some((0x1020, 8)));
+            assert_eq!(batch, [(Arc::new(copy), 0x1020, 8)]);
+        };
+        drain(7, 2);
+        let newer = users.read();
+        let mut refresh = Vec::new();
+        newer.refreshes(&mut refresh);
+        assert!(refresh.is_empty());
+        old.refreshes(&mut refresh);
+        assert_eq!(refresh, [(Arc::new(2), 0x1020, 8)]);
+        for copy in 3..=128 {
+            drain(7, copy);
+        }
+        assert_eq!(users.state.lock().unwrap().swaps.len(), 1);
+        for reader in [&old, &newer] {
+            refresh.clear();
+            reader.refreshes(&mut refresh);
+            assert_eq!(refresh, [(Arc::new(128), 0x1020, 8)]);
+        }
+        users.publish(&mut installed, 7, None, None, None);
+        refresh.clear();
+        old.refreshes(&mut refresh);
+        assert!(refresh.is_empty());
+    }
+
+    #[test]
+    fn stripe_publishes_actual_make_and_retries_a_missing_or_changed_backing() {
+        let users = Arc::new(BufferUsers::default());
+        let stripe = MadeStripe(Mutex::default());
+        let flag = AtomicBool::new(false);
+        let (_old, _next) = (users.read(), users.read());
+        let b = Arc::new(2);
+        let mut slot = stripe.0.lock().unwrap();
+        users.publish(&mut slot, 7, Some(Arc::new(1)), None, None);
+        users.publish(&mut slot, 8, Some(Arc::new(3)), None, None);
+        users.publish(&mut slot, 7, None, None, None);
+        assert!(matches!(users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag),
+            Selection::Keep { shadow: None, retry: true }));
+        assert_eq!(users.pending()[&7].key, 42);
+        users.publish(&mut slot, 7, Some(b.clone()), None, None);
+        assert!(matches!(users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag),
+            Selection::Keep { shadow: Some(shown), retry: false } if Arc::ptr_eq(&shown, &b)));
+        assert!(users.pending().is_empty());
+        assert_eq!(*slot.shown[&8], 3);
+    }
+
+    #[test]
+    fn refusal_is_weak_and_expires_on_either_identity_change() {
+        let users = Arc::new(BufferUsers::default());
+        let flag = AtomicBool::new(false);
+        let (_old, _next) = (users.read(), users.read());
+        let mut installed = Installed::default();
+        let pending = retry_view();
+        let copy = Arc::new(1);
+        for (key, wanted) in [(pending.key + 1, copy.clone()), (pending.key, Arc::new(2))] {
+            installed.refused.insert(7, (pending.key, Arc::downgrade(&copy)));
+            for _ in 0..4 {
+                assert!(matches!(users.pick(&mut installed, 7, pending, Some(copy.clone()), &flag),
+                    Selection::Keep { shadow: None, retry: false }));
+                handoff_if(&flag, || panic!("unchanged refusal settled"), || unreachable!());
+            }
+            let changed = Pending { key, ..pending };
+            assert!(matches!(users.pick(&mut installed, 7, changed, Some(wanted), &flag),
+                Selection::Keep { shadow: None, retry: true }));
+            assert!(installed.refused.is_empty());
+            handoff_if(&flag, || {}, || assert_eq!(users.pending()[&7].key, key));
+            assert!(users.pending().is_empty());
+        }
+        let weak = Arc::downgrade(&copy);
+        installed.refused.insert(7, (pending.key, weak.clone()));
+        drop(copy);
+        assert!(weak.upgrade().is_none());
+        // A Weak retains the allocation, so compare the saved address
+        // directly to exercise liveness without relying on allocator reuse.
+        assert!(!installed.refused(7, pending.key, Some(weak.as_ptr())));
+        assert!(installed.refused.is_empty());
+        let fresh = Arc::new(1);
+        installed.refused.insert(7, (pending.key, weak.clone()));
+        assert!(!installed.current(7, pending.key, Some(&fresh)));
+        assert!(installed.refused.is_empty());
+        installed.refused.insert(7, (pending.key, weak));
+        assert!(matches!(users.pick(&mut installed, 7, pending, Some(fresh), &flag),
+            Selection::Keep { shadow: None, retry: true }));
+        assert!(installed.refused.is_empty());
+        assert_eq!(users.pending()[&7].key, pending.key);
+    }
+
+    #[test]
+    fn padded_descriptor_at_byte_32_does_not_refresh_a_16_byte_buffer() {
+        let base = 0x5772_0000_0000u64;
+        let width = 16;
+        let allocation = 64 * 1024;
+        // The registry and change log are process-wide.
+        const CHILD: &str = "XIAOHU_TEST_PADDED_BUFFER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", "descriptor::host::tests::padded_descriptor_at_byte_32_does_not_refresh_a_16_byte_buffer"])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"),
+                "{report}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        crate::shadow::register(1, base, width);
+        let span = crate::shadow::extent(base).expect("registered buffer");
+        assert_eq!(span, (base, 16));
+        // A raw SRV at dword eight passes the host allocation check.
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 8, 1, 0, true, allocation, false));
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = width as u32;
+        let mut desc = [0; 16];
+        desc[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        desc[1] = 1;
+        desc[6] = 1;
+        desc[8] = 1;
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        let read = |first| {
+            let mut words = desc;
+            words[4] = first;
+            buffer_watch(&View::Placed(false, resource, words)).unwrap()
+        };
+        let offset = |address| crate::shadow::logical_offset(span, address);
+        let outside = read(8);
+        assert_eq!(outside.read, (base + 32, 4));
+        assert_eq!(outside.checked_read(offset), None);
+        assert_eq!(outside.watch, (base, base + 36));
+        assert_eq!(read(0).checked_read(offset), Some((base, 4)));
+        crate::shadow::unregister(1, base);
+    }
+
+    #[test]
     fn heap_pass_slot_bitmap_full_union_keeps_clean_live_and_dirty_removed_slots() {
         use std::sync::atomic::AtomicU64;
         let mut bitmap = BufferChanges::new(131, true);
@@ -7711,6 +8569,22 @@ mod tests {
         assert_eq!(dirty.len(), 3);
         assert_eq!(dirty.drain(), [0, 4095, 4096]);
         assert_eq!(slots_from_words(&dirty.take_live_words(&live)), [0]);
+    }
+
+    #[test]
+    fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
+        // How translated shaders read a heap word's bytes (`heap_bytes` in xiaohu-shader's `emit::lower`).
+        let read = |word: u32| word << 4 | (word >> 26 & 0xC);
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 0x1230, 0x123c, 0x7ffe_fffc] {
+            let units = placed_units(at).unwrap_or_else(|| panic!("{at:#x} is on 4 bytes"));
+            let word = xiaohu_shader::emit::BYTES_IN_HEAP | units;
+            assert_eq!(u64::from(read(word)), at, "word {word:#010x} for byte {at:#x}");
+            assert_eq!(units & 0x0fff_ffff, (at / 16) as u32, "units of byte {at:#x}");
+        }
+        assert_eq!(placed_units(0x18), Some(2 << 28 | 1));
+        for at in [1u64, 2, 6, 0x1232] {
+            assert_eq!(placed_units(at), None, "byte {at:#x} is off 4");
+        }
     }
 
     /// A view of an object shows it until it ends; one of an address only
@@ -9544,7 +10418,7 @@ mod tests {
         );
 
         // 6. Microbench: lock-free `made[index]` check vs `made_locks` stripe mutex lock (unchanged slot).
-        let made_locks: Vec<MadeStripe> = (0..64).map(|_| MadeStripe(Mutex::new(()))).collect();
+        let made_locks: Vec<MadeStripe> = (0..64).map(|_| MadeStripe(Mutex::default())).collect();
         let made_keys: Vec<AtomicU64> = (0..4096u64).map(|i| AtomicU64::new(0x1_0000_0000 | (i + 1))).collect();
         let m_iters = 400_000usize;
         let t_m_old = Instant::now();

@@ -355,6 +355,8 @@
     "setting.directional_shadow_quality.label": "Cienie słońca",
     "setting.dlss_preset.about": "Model DLSS Super Resolution: AUTO, K (Transformer), E (szybki CNN), F (CNN), J, M lub L.",
     "setting.dlss_preset.label": "Preset DLSS",
+    "setting.dlss_rr_shadows.about": "Opcjonalne NVIDIA DLSS Ray Reconstruction wyłącznie dla cieni śledzenia promieni (pozostawia odbicia i szkło bez zmian), gdy DLSS i sprzętowe śledzenie promieni są aktywne na karcie NVIDIA RTX. Wymaga nvngx_dlssd.dll (uruchom Get-NVIDIA-DLSS.cmd). Domyślnie wyłączone; działa od następnego uruchomienia.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Cienie",
     "setting.draw_scale.about": "Wspólnie skaluje zasięg szczegółów obiektów i trawy. Poniżej 100% małe obiekty są odrzucane agresywniej; powyżej 100% szczegóły obiektów i trawy pozostają widoczne z większej odległości. Jawne ustawienia poszczególnych parametrów mają pierwszeństwo. Przy 100% oryginalne wartości gry pozostają bez zmian.",
     "setting.draw_scale.label": "Skala zasięgu rysowania",
     "setting.ds5_icons.about": "Ikony przycisków PlayStation DualSense zamiast Xbox (wył., wł. lub auto).",

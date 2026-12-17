@@ -4,7 +4,7 @@ rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_16GB.cmd          start with the 16 GB RAM profile
 rem   PLAY_16GB.cmd check    only show paths and what is ready
 rem   PLAY_16GB.cmd report   a short report of the last run (no names or paths), also on the clipboard
-rem   Optional: set GTA6_RENDER_SCALE=medium (0.5, default) or high (0.75) before running.
+rem   Optional: set GTA6_RENDER_SCALE=medium (0.58, default) or high (0.75) before running.
 setlocal
 if not defined VICTORY_REPORT_DETAILS set "VICTORY_REPORT_DETAILS=1"
 rem Set only by the F1 menu's restart (crates\victory-gpu\src\host\menu.rs): never by an ordinary start.

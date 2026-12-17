@@ -49,6 +49,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -67,9 +68,12 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer. Both ends live until [`ran`].
+/// The frame is set by `buffers::sent` after recording succeeds.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
+
+// Placeholder only: frame zero is valid too. buffers::sent overwrites it before deferral.
+const UNSENT: u64 = 0;
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -228,7 +232,7 @@ pub(crate) fn mapped(
 /// sides of the barriers around each read (neither if no bracket is needed).
 pub(crate) struct Behind {
     pub(crate) list: ID3D12CommandList,
-    pub(crate) sources: Vec<(usize, bool, bool)>,
+    pub(crate) sources: Vec<(usize, bool, bool, Option<crate::poolheap::PoolSpan>)>,
 }
 
 /// The list behind submission `number` of `runs` that copies each texture
@@ -262,8 +266,8 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    for (i, Back(_, copy, _)) in kept.iter().enumerate() {
+        if !first_pointer(&kept, i, |Back(_, copy, _)| Arc::as_ptr(copy) as usize) {
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -273,7 +277,7 @@ pub(crate) fn behind(
         // A source already in a readable layout is accessed without a bracket.
         let before_none = there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
         let after_none = back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
-        scope.push((Arc::as_ptr(copy) as usize, before_none, after_none));
+        scope.push((Arc::as_ptr(copy) as usize, before_none, after_none, copy.pool_span()));
         to.extend(there);
         from.extend(back);
     }
@@ -290,17 +294,21 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
-    }
+    textures_recorded(last, kept, frame);
     Some(Behind { list, sources: scope })
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {
+    if !kept.is_empty() {
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
+    }
+}
+
+/// After the submission completes, count each copy and drop its references
+/// to the source texture and readback buffer.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

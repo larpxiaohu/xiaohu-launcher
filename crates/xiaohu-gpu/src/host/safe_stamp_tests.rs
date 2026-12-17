@@ -544,7 +544,7 @@ mod mock_host {
 
 // Drive the same queue path without spawning a real-device relay.
 fn send(host: &Host, list: &ID3D12GraphicsCommandList, caller: &ID3D12Fence) -> windows::core::Result<()> {
-    host.send_frame(list.cast()?, caller, 1, true)
+    host.send_frame(list.cast()?, caller, 1, true, None)
 }
 
 fn land_ready(host: &Host) -> usize {
@@ -607,7 +607,7 @@ fn run_own_retires_during_and_after_execution_without_another_submit() {
 }
 
 fn compute_flight(host: &Host) {
-    let (submitted, sent) = host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2]).unwrap();
+    let (submitted, sent) = host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2], None).unwrap();
     let flight = Flight {
         number: sent.number,
         queue: sent.queue,
@@ -724,13 +724,35 @@ fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
     let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
-    assert!(host.run_own(&mock_host::new_mock_non_command_list(), &caller, 1).is_err());
+    assert!(host.run_own(&mock_host::new_mock_non_command_list(), &caller, 1, None).is_err());
     assert!(host.take_ops().is_empty());
     let list = mock_host::new_mock_graphics_list();
-    host.send_frame(list.cast().unwrap(), &caller, 1, false).unwrap();
+    host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
     assert!(line().line.is_empty());
     assert_eq!(submissions(), (55, 55));
     assert_window_idle();
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn reflex_synchronous_generation_only_ends_on_a_display_signal() {
+    let _state = StateGuard::enter(55, 55);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    for display in [false, true] {
+        let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+        let total = crate::reflex::testing::with_frame(|frame, ends| {
+            host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+            assert_eq!(ends.get(), 0, "preparation has already waited");
+            // A failed GetBuffer ends the attempt here, without a display list.
+            if display {
+                host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(frame)).unwrap();
+                assert_eq!(ends.get(), 1, "before frame cleanup");
+            }
+        });
+        assert_eq!(total, usize::from(display), "after frame cleanup");
+    }
     host.assert_no_unexpected_calls();
 }
 
@@ -845,7 +867,7 @@ fn run_own_default_off_keeps_legacy_fast_path() {
     let host = mock_host::MockHostGuard::new();
     let list = mock_host::new_mock_graphics_list();
     let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
-    host.run_own(&list, &caller, 1).unwrap();
+    host.run_own(&list, &caller, 1, None).unwrap();
     let ops = host.take_ops();
     assert_eq!(ops.len(), 2, "legacy fast path emits Execute + caller Signal only");
     assert!(line().line.is_empty(), "legacy fast path leaves the retirement line untouched");

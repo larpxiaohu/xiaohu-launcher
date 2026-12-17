@@ -82,6 +82,22 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Increments the reference count only if the object still has at least one
+/// live reference (safe when called under a registry lock that prevents the
+/// backing allocation from being freed until the lock is released).
+pub(crate) fn try_add_ref(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: caller holds the registry lock that keeps `this` alive until
+    // `Drop` removes it from the registry.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n > 0).then(|| n.saturating_add(1))
+    })
+    .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

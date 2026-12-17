@@ -175,6 +175,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// A private, registered view heap for submission tests. Drop unregisters it.
+#[cfg(test)]
+pub(crate) fn registered_test_view_heap() -> Box<Heap> {
+    let mut heap = test_view_heap();
+    let size = heap.end();
+    let memory = Memory::zeroed(size, 64).expect("test descriptor records");
+    heap.start = memory.address();
+    heap.memory = Some(memory);
+    let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    shader_heaps_change(|heaps| heaps.push((heap.start, heap.end(), at)));
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -710,6 +723,19 @@ fn remake_now(handle: u64, by: host::By) {
     }
 }
 
+/// After settling, recheck only queued slots in still-live heaps. The
+/// registry pins their record storage through the stripe-protected make.
+pub(crate) fn rebind_pending(fresh: &mut host::Refreshes) {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in live.iter() {
+        // SAFETY: dropping a registered heap must first take the write lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.rebind_pending(heap, fresh);
+        }
+    }
+}
+
 /// The view slots, as (title heap, index), that show a resource placed in
 /// one of `heaps`, by address those of replaced layouts of the title's alias
 /// pool (`crate::poolheap`), which their records do not name any more. The
@@ -732,13 +758,13 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
 }
 
 /// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
-/// submission's drain does a buffer view, left null for the draw that reads
-/// it; null too if the record names no view, one that has ended, or a
-/// texture, whose view is made by what reads the slot next. One made again
+/// placed buffer view with its new backing, or null if the record names
+/// no view, one that has ended, or a texture, whose view is made by what
+/// reads the slot next. One made again
 /// since it was found is left.
 /// How many let go of a resource in each of `heaps`. No submission in flight
 /// may read the slots.
-pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize], fresh: &mut host::Refreshes) -> Vec<usize> {
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut let_go = vec![0; heaps.len()];
     for &(at, index) in slots {
@@ -748,7 +774,7 @@ pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<u
         // SAFETY: as in `slots_placed_in`.
         let heap = unsafe { &*(at as *const Heap) };
         if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
-            && let Some(which) = host.remake_placed_in(index, handle, heaps)
+            && let Some(which) = host.remake_placed_in(index, handle, heaps, fresh)
         {
             let_go[which] += 1;
         }
@@ -2242,14 +2268,9 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
 }
 
-/// The table entry the record at `handle` names, if it names one: a view of
-/// a resource object, which that resource's release ends ([`forget`]). A
-/// view its record holds whole is of no resource object.
-pub(crate) fn entry_at(handle: u64) -> Option<u32> {
-    if handle == 0 {
-        return None;
-    }
-    let [tag, i, generation] = read_record::<3>(handle);
+/// The table entry named by the same record snapshot as the view. A view
+/// the record holds whole is of no resource object.
+fn entry_of([tag, i, generation]: [u32; 3]) -> Option<u32> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
 }
 

@@ -158,6 +158,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: false,
     },
     ExtraDef {
+        key: "dlss_rr_shadows",
+        victory_var: "XIAOHU_DLSS_RR_SHADOWS",
+        xiaohu_var: Some("VICTORY_DLSS_RR_SHADOWS"),
+        label_key: "setting.dlss_rr_shadows.label",
+        label_fallback: "DLSS RR shadows",
+        about_key: "setting.dlss_rr_shadows.about",
+        about_fallback: "Opt-in NVIDIA DLSS Ray Reconstruction for ray-traced shadows only (leaves reflections and glass untouched) when DLSS and hardware ray tracing are active on an NVIDIA RTX GPU. Requires nvngx_dlssd.dll (run Get-NVIDIA-DLSS.cmd). Off by default; takes effect at next start.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
         key: "display_mode",
         victory_var: "XIAOHU_DISPLAY_MODE",
         xiaohu_var: Some("XIAOHU_DISPLAY_MODE"),
@@ -1650,7 +1663,7 @@ fn ours(target: Target, value: Option<f64>) {
             value.unwrap_or(0.5),
             crate::console::current() == crate::console::Console::SeriesS,
         )),
-        Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(xiaohu_gpu::sharpen::DEFAULT)),
         Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => xiaohu_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -4068,6 +4081,19 @@ mod tests {
     };
 
     static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // The strength the layer uses where none is set is one the menu offers,
+    // and the one it names as the default (kept off unless the player opts in).
+    #[test]
+    fn the_sharpening_left_unset_is_the_choice_the_menu_names() {
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("sharpening setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        let choice = s.choices.iter().find(|c| c.text == named).expect("the default is one of the choices");
+        assert_eq!(choice.value, xiaohu_gpu::sharpen::DEFAULT);
+        assert_eq!(xiaohu_gpu::sharpen::DEFAULT, 0.0, "default stays off (no sharpening)");
+        assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
+        assert!(s.choices.iter().any(|c| c.text == "0.2" && c.value == 0.2), "0.2 stays an opt-in choice");
+    }
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {

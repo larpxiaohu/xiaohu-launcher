@@ -356,6 +356,8 @@
     "setting.directional_shadow_quality.label": "Sun shadow quality",
     "setting.dlss_preset.about": "DLSS Super Resolution model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt.",
     "setting.dlss_preset.label": "DLSS Preset",
+    "setting.dlss_rr_shadows.about": "Opt-in NVIDIA DLSS Ray Reconstruction for ray-traced shadows only (leaves reflections and glass untouched) when DLSS and hardware ray tracing are active on an NVIDIA RTX GPU. Requires nvngx_dlssd.dll (run Get-NVIDIA-DLSS.cmd). Off by default; takes effect at next start.",
+    "setting.dlss_rr_shadows.label": "DLSS RR Shadows",
     "setting.draw_scale.about": "Scales object and grass detail distances together. Below 100%, small-object culling becomes more aggressive; above 100%, object and grass detail remain visible farther away. Explicit overrides for individual settings take precedence. At 100%, the title's original values are unchanged.",
     "setting.draw_scale.label": "Draw distance scale",
     "setting.ds5_icons.about": "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto).",
