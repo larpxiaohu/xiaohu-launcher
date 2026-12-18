@@ -530,6 +530,27 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// Discards a closed layer-list zone entry on this thread when that list is
+/// omitted before `ExecuteCommandLists` (for example a covered `sync_list`),
+/// returning its timestamp slot to `SPARE` so `layers_landed` never reads
+/// unexecuted timestamps.
+pub(crate) fn discard_layer(list_raw: usize) {
+    if !on() || list_raw == 0 {
+        return;
+    }
+    let removed = LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        layers
+            .iter()
+            .rposition(|x| x.list == list_raw && !x.ahead)
+            .map(|idx| layers.remove(idx))
+    });
+    if let Some(layer) = removed {
+        layer.zones.reset();
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+    }
+}
+
 /// What a mark of the layer's own work under `name` is told from the one
 /// before it by ([`OnList::key`]).
 fn key(name: &'static str) -> u64 {

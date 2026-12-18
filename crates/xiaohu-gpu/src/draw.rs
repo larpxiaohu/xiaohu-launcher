@@ -13270,6 +13270,7 @@ impl State {
         } else {
             None
         };
+        crate::barriers::drop_covered::work(list);
         match split_base {
             Some((param, dword)) => {
                 // More than the host runs in one dimension: in parts.
@@ -14980,6 +14981,7 @@ impl State {
                             "mesh dispatch: group count exceeds D3D12 65,535 limit, clamping"
                         );
                     }
+                    crate::barriers::drop_covered::work(list);
                     if first_mesh_draw {
                         let t0 = std::time::Instant::now();
                         // SAFETY: an open list with everything set; D3D12 caps mesh
@@ -17918,6 +17920,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -18127,6 +18130,7 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             // SAFETY: an open list with everything set.
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -18667,6 +18671,7 @@ impl State {
                     let counter_buf = counter_slot.as_ref().map(|(s, _, _)| &s.as_arc(&self.indirect_ranges).buffer);
                     // SAFETY: an open list with everything set; the scratch buffer and
                     // host copies are kept alive by the list, and the signature is cached.
+                    crate::barriers::drop_covered::work(list);
                     unsafe {
                         if let Some(((param, dword), signature)) = &parts {
                             self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
@@ -18904,6 +18909,7 @@ impl State {
             // SAFETY: an open list with everything set; the scratch buffer and
             // host copies are kept alive by the list, and the signature is cached.
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
                     self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
@@ -19193,6 +19199,7 @@ impl State {
         {
             let _z = xiaohu_tracy::zone_fine!("exec_ind: d3d12_call");
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
                     self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
@@ -19603,6 +19610,7 @@ fn sanitize_mesh_indirect(
     };
     let constants = [stride / 4, max, args_word_offset, has_count, count_word_offset];
     list.leave_mesh();
+    crate::barriers::drop_covered::work(list);
     // SAFETY: an open direct command list; our cached compute root signature
     // and PSO; live source, optional count, and list-owned scratch buffers.
     unsafe {
@@ -21399,7 +21407,16 @@ fn record_global_barrier(list: &HostList, barrier: D3D12_GLOBAL_BARRIER) {
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
     };
     // SAFETY: `list.list7` is an open enhanced-barrier list and `barrier` outlives the call.
+    list.noted_barrier();
     unsafe { list.list7.Barrier(&[group]) };
+    crate::barriers::drop_covered::barrier(
+        list,
+        &[crate::barriers::Global {
+            sync: [barrier.SyncBefore.0 as u32, barrier.SyncAfter.0 as u32],
+            access: [barrier.AccessBefore.0 as u32, barrier.AccessAfter.0 as u32],
+        }],
+        &[],
+    );
     // Its sync after may take in execute-indirect: the batch clamp's open
     // stretch ends here (`crate::indirect_batch`).
     if crate::indirect_batch::light_on() {

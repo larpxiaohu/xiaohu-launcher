@@ -1141,6 +1141,7 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_lazy_depth_twins();
     xiaohu_gpu::init_full_view_clear();
     xiaohu_gpu::init_scoped_barriers();
+    xiaohu_gpu::init_barrier_drop_covered();
     xiaohu_gpu::init_thin_pool_split();
     xiaohu_gpu::init_table_word_intern();
     xiaohu_gpu::init_vram_governor();

@@ -259,6 +259,12 @@ fn compile(
         "-Qstrip_reflect",
         "-Qstrip_debug",
     ]);
+    // A replacement whose equivalence to the title's program was proven with
+    // strict IEEE float order (no reassociation) carries this line and is
+    // built with `-Gis` in every variant.
+    if std::fs::read_to_string(from).is_ok_and(|s| s.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis")) {
+        command.arg("-Gis");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: Windows SDK dxc (1.8) rejects 1.9, and
         // the DXIL it emits matches every existing replacement shader.
@@ -312,9 +318,12 @@ fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
+    let candidate_sources = shaders.join("replace-candidates");
     let nvidia_small_sources = sources.join("nvidia-small");
     let nvidia_structured_sources = sources.join("nvidia-structured");
     let out = repo.join("target").join("shader-replace");
+    let candidates_out = out.join("candidates");
+    let wide_candidates_out = candidates_out.join("heap-2097152");
     let nvidia_od_out = out.join("nvidia-od");
     let nvidia_small_out = out.join("nvidia-small");
     let nvidia_structured_out = out.join("nvidia-structured");
@@ -327,9 +336,12 @@ fn replacements() {
     let wide_nvidia_structured_out = wide_out.join("nvidia-structured");
     let wide_rt_counters_out = wide_out.join("rt-counters");
     println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", candidate_sources.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
     println!("cargo:rerun-if-changed={}", nvidia_structured_sources.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", candidates_out.display());
+    println!("cargo:rerun-if-changed={}", wide_candidates_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_structured_out.display());
@@ -519,6 +531,71 @@ fn replacements() {
                     continue;
                 }
                 jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters, None));
+            }
+        }
+    }
+    // Optional opt-in candidate replacements in `shaders/replace-candidates/`
+    // -> `target/shader-replace/candidates/<name>.dxil` (and `candidates/heap-2097152/`).
+    // Loaded only when `XIAOHU_REPLACE_CANDIDATES=1` (default off).
+    if let Ok(entries) = std::fs::read_dir(&candidate_sources) {
+        let mut candidate_files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        candidate_files.sort();
+        for path in candidate_files {
+            if !path.is_file() {
+                continue;
+            }
+            let (Some(name), Some(kind)) = (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|e| e.to_str()),
+            ) else {
+                continue;
+            };
+            if !matches!(kind, "hlsl" | "views" | "interface") {
+                continue;
+            }
+            let Some(profile) = profile(name) else {
+                failed.push(format!(
+                    "{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}",
+                    path.display()
+                ));
+                continue;
+            };
+            if kind != "hlsl" {
+                let source = candidate_sources.join(format!("{name}.hlsl"));
+                if !source.is_file() {
+                    failed.push(format!(
+                        "{}: no source named {}",
+                        path.display(),
+                        source.display()
+                    ));
+                    continue;
+                }
+                std::fs::create_dir_all(&candidates_out)
+                    .unwrap_or_else(|e| panic!("{}: {e}", candidates_out.display()));
+                let to = candidates_out.join(format!("{name}.{kind}"));
+                if let Err(e) = shader_sources::sync_sidecar(&path, &to) {
+                    failed.push(e);
+                }
+                continue;
+            }
+            let from = modified(&path);
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_layout = source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+            });
+            let mut variants: Vec<(PathBuf, &'static str, Option<u32>)> =
+                vec![(candidates_out.clone(), "-O3", uses_layout.then_some(1_000_000))];
+            if uses_layout {
+                variants.push((wide_candidates_out.clone(), "-O3", Some(2_097_152)));
+            }
+            for (dir, opt_flag, heap_size) in variants {
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((path.clone(), to, profile, opt_flag, heap_size, false, None));
             }
         }
     }

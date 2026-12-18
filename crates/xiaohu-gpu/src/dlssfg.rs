@@ -2263,6 +2263,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     crate::cardzones::own(list, CARD_INPUTS);
     list.leave_mesh();
+    crate::barriers::drop_covered::opaque(list);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their

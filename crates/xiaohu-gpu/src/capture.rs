@@ -383,6 +383,56 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// One-shot Photo Mode screenshot request with a lock-free idle fast path.
+struct PendingScreenshot {
+    pending: std::sync::atomic::AtomicBool,
+    path: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl PendingScreenshot {
+    const fn new() -> Self {
+        Self {
+            pending: std::sync::atomic::AtomicBool::new(false),
+            path: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn request(&self, path: PathBuf) {
+        let mut slot = self.path.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(path);
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn take(&self) -> Option<PathBuf> {
+        if !self.pending.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.path.lock().unwrap_or_else(|e| e.into_inner());
+        let path = slot.take();
+        self.pending
+            .store(false, std::sync::atomic::Ordering::Release);
+        path
+    }
+}
+
+static PENDING_SCREENSHOT: PendingScreenshot = PendingScreenshot::new();
+
+/// Schedules the next presented 8-bit SDR frame to be saved as a full-size PNG
+/// at `path`, excluding our own overlay. Returns immediately so the caller
+/// (which may be the presenting thread) never blocks.
+pub fn request_screenshot(path: PathBuf) {
+    PENDING_SCREENSHOT.request(path);
+}
+
+/// Consumes any queued Photo Mode screenshot path. Costs a single atomic load
+/// when no screenshot is pending.
+#[inline]
+pub(crate) fn take_pending_screenshot() -> Option<PathBuf> {
+    PENDING_SCREENSHOT.take()
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `XIAOHU_CAPTURE_WORLD`: every 16th frame too
@@ -1033,6 +1083,232 @@ fn read_back_of(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenshotFormat {
+    Rgba8,
+    Bgra8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenshotSkip {
+    HdrActive,
+    UnsupportedFormat(i32),
+}
+
+fn classify_screenshot_format(
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+) -> Result<ScreenshotFormat, ScreenshotSkip> {
+    if hdr_active {
+        return Err(ScreenshotSkip::HdrActive);
+    }
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_TYPELESS => Ok(ScreenshotFormat::Rgba8),
+        DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_TYPELESS => Ok(ScreenshotFormat::Bgra8),
+        other => Err(ScreenshotSkip::UnsupportedFormat(other.0)),
+    }
+}
+
+pub(crate) fn check_screenshot_supported(
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+) -> Result<(), ScreenshotSkip> {
+    classify_screenshot_format(format, hdr_active).map(|_| ())
+}
+
+pub(crate) fn log_screenshot_skip(path: &std::path::Path, skip: ScreenshotSkip) {
+    match skip {
+        ScreenshotSkip::HdrActive => {
+            tracing::warn!(
+                path = %path.display(),
+                "screenshot: not saved; HDR output is active (only 8-bit SDR frames are supported)"
+            );
+        }
+        ScreenshotSkip::UnsupportedFormat(format) => {
+            tracing::warn!(
+                format,
+                path = %path.display(),
+                "screenshot: not saved; format is not 8-bit SDR"
+            );
+        }
+    }
+}
+
+fn screenshot_copy_len(width: u32, height: u32, pitch: usize) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let last_row = usize::try_from(height - 1).ok()?.checked_mul(pitch)?;
+    let last_px = usize::try_from(width - 1)
+        .ok()?
+        .checked_mul(4)?
+        .checked_add(3)?;
+    let total = last_row.checked_add(last_px)?;
+    isize::try_from(total).ok()?;
+    Some(total)
+}
+
+/// Copies the mapped 8-bit SDR rows and dispatches scanline packing, PNG
+/// encoding, and disk I/O onto `spawn` (off the render thread). Refuses HDR
+/// and non-8-bit formats with a warning and writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn save_screenshot_with<'a>(
+    path: PathBuf,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+    budget: &'a WriterBudget,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
+) -> bool {
+    let bgra = match classify_screenshot_format(format, hdr_active) {
+        Ok(ScreenshotFormat::Rgba8) => false,
+        Ok(ScreenshotFormat::Bgra8) => true,
+        Err(skip) => {
+            log_screenshot_skip(&path, skip);
+            return false;
+        }
+    };
+    if saved_size(width, height, true).is_none() || raw_byte_len(width, height).is_none() {
+        tracing::warn!(
+            width,
+            height,
+            path = %path.display(),
+            "screenshot: not saved; invalid frame dimensions"
+        );
+        return false;
+    }
+    let Some(copy_len) = screenshot_copy_len(width, height, pitch) else {
+        tracing::warn!(
+            width,
+            height,
+            pitch,
+            path = %path.display(),
+            "screenshot: not saved; frame size overflow"
+        );
+        return false;
+    };
+    if !rows_cover_capture(width, height, pitch, width, height, 1, rows.len())
+        || rows.len() < copy_len
+    {
+        tracing::warn!(
+            width,
+            height,
+            pitch,
+            rows_len = rows.len(),
+            path = %path.display(),
+            "screenshot: not saved; frame rows truncated"
+        );
+        return false;
+    }
+    let Some(permit) = budget.try_reserve(copy_len) else {
+        tracing::warn!(
+            width,
+            height,
+            copy_len,
+            path = %path.display(),
+            "screenshot: not saved; background writer budget saturated"
+        );
+        return false;
+    };
+    let pixels = rows[..copy_len].to_vec();
+    let write = Box::new(move || {
+        let _permit = permit;
+        let Some((w, h, raw)) = png_rows(width, height, pitch, bgra, &pixels, true) else {
+            tracing::warn!(
+                path = %path.display(),
+                "screenshot: not saved; could not pack PNG scanlines"
+            );
+            return;
+        };
+        drop(pixels);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "screenshot: not saved; could not create folder"
+            );
+            return;
+        }
+        match std::fs::write(&path, png_bytes(w, h, 8, None, &raw)) {
+            Ok(()) => tracing::info!(
+                path = %path.display(),
+                width = w,
+                height = h,
+                "screenshot: saved"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "screenshot: not saved"
+            ),
+        }
+    });
+    if let Err(e) = spawn(write) {
+        tracing::warn!(
+            error = %e,
+            "screenshot: not saved; could not start writer thread"
+        );
+        return false;
+    }
+    true
+}
+
+/// Saves a Photo Mode screenshot read back by [`read_back`] as a full-size
+/// 8-bit PNG on a background thread. Refuses HDR and non-8-bit frames.
+pub(crate) fn save_screenshot_read_back(
+    path: PathBuf,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    let hdr_active = crate::hdr::hdr_active();
+    if let Err(skip) = classify_screenshot_format(f.Format, hdr_active) {
+        log_screenshot_skip(&path, skip);
+        return;
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (the submission was waited for); the mapping
+    // spans the footprint's rows.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!(
+                path = %path.display(),
+                "screenshot: not saved; could not map readback buffer"
+            );
+            return;
+        }
+        let len = (f.RowPitch as usize).saturating_mul(f.Height as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        save_screenshot_with(
+            path,
+            f.Format,
+            hdr_active,
+            f.Width,
+            f.Height,
+            f.RowPitch as usize,
+            rows,
+            &WRITER_BUDGET,
+            |write| {
+                std::thread::Builder::new()
+                    .name("photo-screenshot".into())
+                    .spawn(write)
+                    .map(|_| ())
+            },
+        );
+        buffer.Unmap(0, None);
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit colour, or 10-bit:
 /// an HDR10 swap chain's, tone-mapped to sRGB, or a 10-bit SDR one's).
 pub(crate) fn save_read_back(
@@ -1435,6 +1711,7 @@ pub(crate) fn draw_bytes(
             }
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
+            crate::barriers::drop_covered::work(list);
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
@@ -2998,5 +3275,211 @@ mod png_tests {
         assert!(!take_warn_once(&said));
         assert!(!take_warn_once(&said));
         assert!(said.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod photo_screenshot_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct WarnCollector(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnCollector {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().level() != &tracing::Level::WARN {
+                return;
+            }
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut msg = Msg(String::new());
+            event.record(&mut msg);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn sample_bgra(width: u32, height: u32, pitch: usize) -> Vec<u8> {
+        let mut buf = vec![0xEEu8; pitch * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * pitch + x * 4;
+                buf[off] = (x * 17) as u8;
+                buf[off + 1] = (y * 31) as u8;
+                buf[off + 2] = 0x90;
+                buf[off + 3] = 0xFF;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn pending_screenshot_is_none_when_idle_and_consumes_once() {
+        let slot = PendingScreenshot::new();
+        assert_eq!(slot.take(), None);
+        let p = PathBuf::from(r"E:\vt\tmp\neon-photo\shot.png");
+        slot.request(p.clone());
+        assert_eq!(slot.take(), Some(p));
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn classify_screenshot_format_accepts_8bit_sdr_and_refuses_hdr() {
+        for fmt in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        ] {
+            assert_eq!(classify_screenshot_format(fmt, false), Ok(ScreenshotFormat::Rgba8));
+            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+        }
+        for fmt in [
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        ] {
+            assert_eq!(classify_screenshot_format(fmt, false), Ok(ScreenshotFormat::Bgra8));
+            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+        }
+        for fmt in [
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            assert_eq!(
+                classify_screenshot_format(fmt, false),
+                Err(ScreenshotSkip::UnsupportedFormat(fmt.0))
+            );
+            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+        }
+    }
+
+    #[test]
+    fn hdr_refusal_logs_warning_and_writes_no_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-photo-hdr-refusal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hdr_path = dir.join("hdr.png");
+        let tenbit_path = dir.join("tenbit.png");
+        let pixels = sample_bgra(4, 3, 20);
+        let budget = WriterBudget::new(2, 1024 * 1024);
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        tracing::subscriber::with_default(WarnCollector(Arc::clone(&warnings)), || {
+            let hdr_ok = save_screenshot_with(
+                hdr_path.clone(),
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                true,
+                4,
+                3,
+                20,
+                &pixels,
+                &budget,
+                |_| panic!("HDR screenshot must not spawn a writer"),
+            );
+            assert!(!hdr_ok);
+
+            let tenbit_ok = save_screenshot_with(
+                tenbit_path.clone(),
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                false,
+                4,
+                3,
+                20,
+                &pixels,
+                &budget,
+                |_| panic!("10-bit screenshot must not spawn a writer"),
+            );
+            assert!(!tenbit_ok);
+        });
+
+        assert!(!hdr_path.exists());
+        assert!(!tenbit_path.exists());
+        assert!(!dir.exists());
+        assert_eq!(budget.snapshot(), (0, 0));
+
+        let logged = warnings.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(logged.len(), 2, "expected 2 warnings, got {logged:?}");
+        assert!(logged[0].contains("HDR"), "unexpected HDR warning: {:?}", logged[0]);
+        assert!(
+            logged[1].contains("8-bit"),
+            "unexpected format warning: {:?}",
+            logged[1]
+        );
+    }
+
+    #[test]
+    fn sdr_8bit_screenshot_writes_full_resolution_png_off_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-photo-sdr-save-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("Grand Theft Auto VI").join("2026-12-18_12-34-56.png");
+        let pixels = sample_bgra(5, 3, 32);
+        let budget = WriterBudget::new(2, 1024 * 1024);
+
+        let mut queued_job = None;
+        let dispatched = save_screenshot_with(
+            out_path.clone(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            false,
+            5,
+            3,
+            32,
+            &pixels,
+            &budget,
+            |job| {
+                queued_job = Some(job);
+                Ok(())
+            },
+        );
+        assert!(dispatched);
+        // Before the background job runs, nothing has been written yet and
+        // the budget holds the reserved permit.
+        assert!(!out_path.exists());
+        assert_eq!(budget.snapshot().0, 1);
+
+        queued_job.expect("writer job queued")();
+        assert_eq!(budget.snapshot(), (0, 0));
+
+        let bytes = std::fs::read(&out_path).expect("PNG written to disk");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR starts at byte 8: 4-byte length (13), "IHDR", 4-byte width, 4-byte height, bit depth, color type.
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 5);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 3);
+        assert_eq!(bytes[24], 8);
+        assert_eq!(bytes[25], 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

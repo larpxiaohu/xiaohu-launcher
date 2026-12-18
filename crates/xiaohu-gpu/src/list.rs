@@ -2548,6 +2548,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            crate::barriers::drop_covered::opaque(list);
         }
     }
     0
@@ -2675,6 +2676,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
+            crate::barriers::drop_covered::work(list);
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -2682,9 +2684,11 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::copy_buffer_between(list, &from.buffer);
+            crate::barriers::drop_covered::work(list);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
+            crate::barriers::drop_covered::work(list);
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
@@ -2966,6 +2970,7 @@ fn stage_same_subresource_copy(
     };
     list.leave_mesh();
     uses(list, resource, COPY_SOURCE);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: open list and live resources; `scratch` starts and ends in COMMON.
     unsafe {
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -2988,6 +2993,7 @@ fn stage_same_subresource_copy(
     }
     uses(list, resource, COPY_DEST);
     crate::texture::host_written(resource);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: open list and live resources.
     unsafe {
         list.list.CopyTextureRegion(&sub_loc, x, y, z, &buf_loc, None);
@@ -3063,6 +3069,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures of identical layout.
+            crate::barriers::drop_covered::work(list);
             unsafe { list.list.CopyResource(to, from) };
             return;
         }
@@ -3127,6 +3134,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
                         };
                         // SAFETY: open list, live textures, matching extents.
+                        crate::barriers::drop_covered::work(list);
                         unsafe {
                             list.list
                                 .CopyTextureRegion(&loc(to, sub_to), 0, 0, 0, &loc(from, sub_from), None);
@@ -3388,6 +3396,7 @@ extern "system" fn copy_texture_region(
         assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
     };
     list.leave_mesh();
+    crate::barriers::drop_covered::work(list);
     if let Some(src_sub) = same_host_legacy_src {
         let to_src = subresource_transition(to, src_sub, COPY_DEST, COPY_SOURCE);
         let to_dst = subresource_transition(to, src_sub, COPY_SOURCE, COPY_DEST);
@@ -3453,6 +3462,7 @@ fn owned_footprint_source(
     };
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -3531,6 +3541,7 @@ fn read_back(
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::copy_buffers_before(list, &[], &[&buffer]);
+        crate::barriers::drop_covered::work(list);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3565,6 +3576,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     list.leave_mesh();
+    crate::barriers::drop_covered::work(list);
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -3665,6 +3677,7 @@ pub(crate) fn copy_into_block(
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -3828,6 +3841,7 @@ extern "system" fn resolve(
         };
         // SAFETY: the open list holds both textures. resolve_dispatch checked
         // the subresources and bounded any region by both selected mips.
+        crate::barriers::drop_covered::work(list);
         unsafe {
             match dispatch {
                 ResolveDispatch::Full => list
@@ -3940,6 +3954,7 @@ fn clear_rtv_with(
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     list.leave_mesh();
+    crate::barriers::drop_covered::work(list);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -4025,6 +4040,7 @@ fn clear_dsv_with(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    crate::barriers::drop_covered::work(list);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list

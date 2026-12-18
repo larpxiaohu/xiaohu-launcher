@@ -2598,6 +2598,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        crate::barriers::drop_covered::opaque(l);
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -3465,6 +3466,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         clear_refusals(jobs);
         return false;
     };
+    crate::barriers::drop_covered::opaque(l);
     let update_fast = rt_update_fast();
     place_transforms(l, jobs);
     // Defer decoding when a compatible source kept its indices (opt-in via
@@ -4294,6 +4296,7 @@ fn copy_view(address: u64) -> (u64, u32) {
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     static RT_COPY_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
     l.used_pipeline(RT_COPY_NAME.get_or_init(|| std::sync::Arc::from("[layer: position copies]")));
+    crate::barriers::drop_covered::work(l);
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     for (k, range) in writes {

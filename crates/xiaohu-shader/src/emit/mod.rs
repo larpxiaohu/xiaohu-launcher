@@ -415,6 +415,124 @@ pub fn sun_tile_pack() -> bool {
     })
 }
 
+/// Parser for translator switches that are on by default: only an explicit
+/// `0`/`off`/`false`/`no` (case-insensitive, trimmed; primary wins when
+/// non-blank) turns one off.
+pub fn parse_default_on_flag(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|v| !v.is_empty()));
+    !raw.is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Pure parser for opt-in boolean translator switches (`1`/`on`/`true`/`yes`,
+/// case-insensitive, trimmed; primary wins when non-blank; default off).
+pub fn parse_opt_in_flag(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|v| !v.is_empty()));
+    raw.is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_T252_ONCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHIFT_MAX: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_NATIVE_BFE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether `t252` view-table descriptor reads, handles, shifts, and table
+/// constant bases are hoisted once at the descriptor load's dominating block
+/// instead of emitted per use block (on by default since 3.3.6;
+/// `XIAOHU_T252_ONCE=0` / `VICTORY_T252_ONCE=0` turns it off). Folded into the
+/// shader cache key.
+pub fn t252_once() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_T252_ONCE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_T252_ONCE").ok();
+        let alias = std::env::var("VICTORY_T252_ONCE").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether shifted raw-view wrap guards (`off + shift` clamped back to `off`
+/// on 32-bit unsigned overflow) lower to a single DXIL `UMax(off + shift, off)`
+/// instead of `icmp ult` + `select` (on by default since 3.3.6;
+/// `XIAOHU_SHIFT_MAX=0` / `VICTORY_SHIFT_MAX=0` turns it off). Folded into the
+/// shader cache key.
+pub fn shift_max() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHIFT_MAX.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHIFT_MAX").ok();
+        let alias = std::env::var("VICTORY_SHIFT_MAX").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether console bitfield-extract instructions (`s_bfe_u32`/`s_bfe_i32` and
+/// `v_bfe_u32`/`v_bfe_i32`) lower using native DXIL `Ubfe`/`Ibfe` intrinsics
+/// (on by default since 3.3.6; `XIAOHU_NATIVE_BFE=0` / `VICTORY_NATIVE_BFE=0`
+/// turns it off). Folded into the shader cache key.
+pub fn native_bfe() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NATIVE_BFE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_NATIVE_BFE").ok();
+        let alias = std::env::var("VICTORY_NATIVE_BFE").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn with_t252_once<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_T252_ONCE.replace(Some(on));
+    let out = f();
+    TEST_T252_ONCE.set(prev);
+    out
+}
+
+#[cfg(test)]
+pub(super) fn with_shift_max<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_SHIFT_MAX.replace(Some(on));
+    let out = f();
+    TEST_SHIFT_MAX.set(prev);
+    out
+}
+
+#[cfg(test)]
+pub(super) fn with_native_bfe<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_NATIVE_BFE.replace(Some(on));
+    let out = f();
+    TEST_NATIVE_BFE.set(prev);
+    out
+}
+
 /// Pure parser for `XIAOHU_DXIL_OPT` / `VICTORY_DXIL_OPT` (default off).
 /// Primary wins when non-blank. Accepts a case-insensitive comma-separated list
 /// of pass names (`barriers`, `mul`, `quad`, `wave`, `regs`) or `all`;

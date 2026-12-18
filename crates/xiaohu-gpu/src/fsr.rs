@@ -628,6 +628,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut result = None;
         if missing.is_empty() {
             list.leave_mesh();
+            crate::barriers::drop_covered::opaque(list);
             let mut d = title;
             if force_reset {
                 d.reset = 1;

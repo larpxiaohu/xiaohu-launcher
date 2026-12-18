@@ -50,16 +50,25 @@ impl Scopes {
     }
 
     pub(super) fn execute<T>(&self, lists: &[T], base: usize, mut call: impl FnMut(&[T])) {
+        self.execute_ranges(lists, base, |_, slice| call(slice));
+    }
+
+    pub(super) fn execute_ranges<T>(
+        &self,
+        lists: &[T],
+        base: usize,
+        mut call: impl FnMut(std::ops::Range<usize>, &[T]),
+    ) {
         let mut from = 0;
         for &cut in &self.cuts {
             let at = cut.saturating_sub(base).min(lists.len());
             if at > from {
-                call(&lists[from..at]);
+                call(base + from..base + at, &lists[from..at]);
                 from = at;
             }
         }
         if from < lists.len() {
-            call(&lists[from..]);
+            call(base + from..base + lists.len(), &lists[from..]);
         }
     }
 }
@@ -279,6 +288,64 @@ mod tests {
         assert_eq!(
             submit(&scopes, &["synced_A", "synced_B"], &[]),
             (vec![Execute(vec!["synced_A", "synced_B"]), Signal(41)], vec![], 41)
+        );
+    }
+
+    #[test]
+    fn execute_ranges_respects_fence_groups_and_scope_cuts_for_barrier_dropping() {
+        use crate::barriers::drop_covered::{BarrierRun, ListKind, plan_execute_group};
+        use crate::barriers::{
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Global, SYNC_COMPUTE_SHADING,
+        };
+
+        let mut uav = BarrierRun::empty();
+        uav.push(Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        });
+
+        // 5 lists across 2 fence groups (`ends = &[2]`) and 1 scope cut at index 4:
+        // Group 0 (0..2): [Work(tail=FULL), Barriers(UAV)] -> Barriers(UAV) dropped (same ExecuteCommandLists)
+        // Group 1 (2..5) split by cut at 4:
+        //   Slice (2..4): [Barriers(UAV), Work(tail=FULL)] -> Barriers(UAV) NOT covered by group 0's FULL!
+        //   Slice (4..5): [Barriers(UAV)] -> NOT covered across scope cut at 4!
+        let names = ["w0_full_tail", "b1_uav", "b2_uav", "w3_full_tail", "b4_uav"];
+        let kinds = [
+            ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::full() },
+            ListKind::Barriers { run: uav, is_sync: false },
+            ListKind::Barriers { run: uav, is_sync: false },
+            ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::full() },
+            ListKind::Barriers { run: uav, is_sync: false },
+        ];
+        let mut scopes = Scopes::default();
+        scopes.cut(4);
+
+        let mut executed: Vec<Vec<&'static str>> = Vec::new();
+        let mut decisions = Vec::new();
+        fence_groups(&names, &[2], |group, base, _last| {
+            scopes.execute_ranges(group, base, |range, call| {
+                plan_execute_group(&kinds[range], &mut decisions);
+                let kept: Vec<&'static str> = call
+                    .iter()
+                    .zip(decisions.iter())
+                    .filter(|(_, d)| !d.is_dropped())
+                    .map(|(&name, _)| name)
+                    .collect();
+                if !kept.is_empty() {
+                    executed.push(kept);
+                }
+            });
+            Ok::<_, std::convert::Infallible>(0u64)
+        })
+        .unwrap();
+
+        assert_eq!(
+            executed,
+            vec![
+                vec!["w0_full_tail"],
+                vec!["b2_uav", "w3_full_tail"],
+                vec!["b4_uav"],
+            ]
         );
     }
 }

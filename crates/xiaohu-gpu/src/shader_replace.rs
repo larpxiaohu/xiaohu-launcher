@@ -202,7 +202,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(switched_off()), u8::from(replace_candidates_enabled())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -220,16 +220,21 @@ pub(crate) fn identity() -> [u8; 32] {
 }
 
 /// The folder's path and its files and those of its variant folders
-/// (`heap-2097152`, `nvidia-od`), each by its path in the folder and its bytes,
-/// in sorted order; a file that does not read counts by its error's kind.
+/// (`heap-2097152`, `nvidia-od`, and `candidates` when opt-in candidates are
+/// enabled), each by its path in the folder and its bytes, in sorted order; a
+/// file that does not read counts by its error's kind.
 fn folder_identity(dir: &Path) -> [u8; 32] {
+    folder_identity_with(dir, replace_candidates_enabled())
+}
+
+fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in [
+    let mut subdirs: Vec<&str> = vec![
         "",
         "heap-2097152",
         "nvidia-od",
@@ -238,7 +243,12 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "heap-2097152/rt-counters",
         "intel",
         "intel/heap-2097152",
-    ] {
+    ];
+    if include_candidates {
+        subdirs.push("candidates");
+        subdirs.push("candidates/heap-2097152");
+    }
+    for sub in subdirs {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -335,6 +345,38 @@ const NVIDIA_STRUCTURED_SUBDIR: &str = "nvidia-structured";
 
 /// Subfolder under `shader-replace/` holding the diagnostic RT-counters sidecar DXIL.
 const RT_COUNTERS_SUBDIR: &str = "rt-counters";
+
+/// Subfolder under `shader-replace/` holding opt-in candidate replacements
+/// compiled from `shaders/replace-candidates/` (`XIAOHU_REPLACE_CANDIDATES=1`, default off).
+const CANDIDATES_SUBDIR: &str = "candidates";
+
+/// Parses `XIAOHU_REPLACE_CANDIDATES` / `VICTORY_REPLACE_CANDIDATES`.
+/// Default OFF (`None`, empty, `0`, `off`, `false`, `no`); `1`/`on`/`true`/`yes` enables.
+fn parse_replace_candidates_switch(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        None => false,
+        Some(s) => !["0", "off", "false", "no"]
+            .iter()
+            .any(|off| s.eq_ignore_ascii_case(off)),
+    }
+}
+
+/// Whether opt-in candidate replacements under `shader-replace/candidates/` are overlaid
+/// (`XIAOHU_REPLACE_CANDIDATES`, alias `VICTORY_REPLACE_CANDIDATES`). Default OFF.
+pub fn replace_candidates_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = ["XIAOHU_REPLACE_CANDIDATES", "VICTORY_REPLACE_CANDIDATES"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        parse_replace_candidates_switch(raw.as_deref())
+    })
+}
 
 /// Default OFF again since 3.1.7 (owner, 9 Dec 2026): the leaner 3.1.5 variants
 /// (about 6 % more frames with ray tracing on) are back; 3.1.6 had the counter
@@ -1038,6 +1080,13 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+    read_with_candidates(dir, replace_candidates_enabled())
+}
+
+fn read_with_candidates(
+    dir: &Path,
+    include_candidates: bool,
+) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -1387,6 +1436,33 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // Optional opt-in candidate overlay from `candidates/` (and `candidates/heap-2097152/`),
+    // enabled only when `XIAOHU_REPLACE_CANDIDATES=1` (default off).
+    let mut candidates_loaded = 0usize;
+    if include_candidates {
+        let cand_dir = dir.join(CANDIDATES_SUBDIR);
+        if cand_dir.is_dir() {
+            match read_with_candidates(&cand_dir, false) {
+                Ok(cand_files) => {
+                    candidates_loaded = cand_files.len();
+                    for (k, v) in cand_files {
+                        files.insert(k, v);
+                    }
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        folder = %cand_dir.display(),
+                        "XIAOHU_REPLACE_CANDIDATES=1: could not read candidates folder: {why}"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                folder = %cand_dir.display(),
+                "XIAOHU_REPLACE_CANDIDATES=1 requested, but no candidates subfolder exists"
+            );
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     let with_rt_counters = files.values().filter(|f| f.rt_counters.is_some()).count();
     let rt_counters_on = rt_counters_enabled();
@@ -1401,6 +1477,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_rt_counters,
         rt_counters = rt_counters_on,
         with_wide = files.values().filter(|f| f.wide.is_some()).count(),
+        candidates = include_candidates,
+        candidates_loaded,
         hw_rt = xiaohu_shader::emit::hw_rt(),
         refused,
         "shader replacements: folder read"
@@ -2470,7 +2548,7 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 87, "expected all 87 compiled replacement shaders");
+        assert_eq!(loaded.len(), 101, "expected all 101 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
         assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 6);
         for ((hash, stage), f) in &loaded {
@@ -3034,5 +3112,124 @@ mod env_tests {
             }
         }
         assert!(checked >= 300, "expected >= 300 RayQuery declarations, saw {checked}");
+    }
+
+    #[test]
+    fn replace_candidates_switch_and_overlay() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert!(
+                !super::parse_replace_candidates_switch(off),
+                "{off:?} must keep candidates off"
+            );
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes")] {
+            assert!(
+                super::parse_replace_candidates_switch(on),
+                "{on:?} must enable candidates"
+            );
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-shader-candidates-{}-{unique}",
+            std::process::id()
+        ));
+        let cand_dir = dir.join(super::CANDIDATES_SUBDIR);
+        let cand_wide = cand_dir.join("heap-2097152");
+        std::fs::create_dir_all(&cand_wide).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _fixture = Fixture(dir.clone());
+
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-candidates");
+        if !sources.join("adc5c689b0552cc2.mesh.hlsl").is_file() {
+            // No candidate sources in this tree (a release ships none): nothing to compile and load.
+            return;
+        }
+        let dxc = std::env::var_os("DXC")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let kits = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+                std::fs::read_dir(kits)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path().join("x64/dxc.exe"))
+                    .filter(|exe| exe.is_file())
+                    .max()
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("dxc"));
+
+        let id_off_empty = super::folder_identity_with(&dir, false);
+        let id_on_empty = super::folder_identity_with(&dir, true);
+
+        let expected_names = ["adc5c689b0552cc2.mesh", "89a622617919c92a.mesh"];
+        for name in expected_names {
+            let src = sources.join(format!("{name}.hlsl"));
+            for (out_dir, heap) in [(&cand_dir, "1000000u"), (&cand_wide, "2097152u")] {
+                let out_path = out_dir.join(format!("{name}.dxil"));
+                let output = std::process::Command::new(&dxc)
+                    .args([
+                        "-nologo",
+                        "-T",
+                        "ms_6_6",
+                        "-E",
+                        "main",
+                        "-HV",
+                        "2021",
+                        "-O3",
+                        "-Qstrip_reflect",
+                        "-Qstrip_debug",
+                        &format!("-DXIAOHU_VIEW_HEAP_SIZE={heap}"),
+                    ])
+                    .arg(&src)
+                    .arg("-Fo")
+                    .arg(&out_path)
+                    .output()
+                    .expect("start dxc for candidate fixture");
+                assert!(
+                    output.status.success(),
+                    "{}: {}",
+                    src.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        // Default off: folder identity ignores candidates/ and read_with_candidates(false) skips them.
+        assert_eq!(super::folder_identity_with(&dir, false), id_off_empty);
+        assert_ne!(super::folder_identity_with(&dir, true), id_on_empty);
+        let off_loaded = super::read_with_candidates(&dir, false).expect("read off");
+        assert!(off_loaded.is_empty(), "candidates must stay off by default");
+
+        // Opt-in on: both mesh candidates and their 2M-heap wide variants load with 0 refusals.
+        let before_refused = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let on_loaded = super::read_with_candidates(&dir, true).expect("read on");
+        let added_refused = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed) - before_refused;
+        assert_eq!(added_refused, 0, "expected 0 refused candidate shaders");
+        assert_eq!(on_loaded.len(), 2);
+        for hash in ["adc5c689b0552cc2", "89a622617919c92a"] {
+            let f = on_loaded
+                .get(&(hash.to_owned(), "mesh"))
+                .unwrap_or_else(|| panic!("missing candidate {hash}.mesh"));
+            assert!(!f.is_rt());
+            assert!(f.wide.is_some(), "{hash}.mesh must have 2M-heap wide variant");
+        }
     }
 }

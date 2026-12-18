@@ -59,6 +59,24 @@ fn replacement_sources_do_not_use_noinline() {
     }
 }
 
+#[test]
+fn candidate_replacement_sources_do_not_use_noinline() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-candidates");
+    if !dir.is_dir() {
+        return;
+    }
+    let sources: Vec<_> = shader_sources::source_files(&dir)
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli"))
+        .collect();
+    assert!(!sources.is_empty());
+    for path in sources {
+        let source = normalized(&std::fs::read_to_string(&path).unwrap());
+        assert!(!source.contains("noinline"), "{}", path.display());
+    }
+}
+
 const SHADOWS: [(&str, &str, &str); 3] = [
     (
         "1250dc0656b3c091",

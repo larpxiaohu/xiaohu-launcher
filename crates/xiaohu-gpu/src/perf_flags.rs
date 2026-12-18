@@ -540,6 +540,31 @@ pub fn scoped_barriers() -> bool {
     SCOPED_BARRIERS.get().copied().unwrap_or(false)
 }
 
+static BARRIER_DROP_COVERED: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_BARRIER_DROP_COVERED` (alias `VICTORY_BARRIER_DROP_COVERED`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, omits completely empty title command lists and barrier-only
+/// command lists (enhanced global barriers alone, or resubmitted title sync
+/// lists) whose global barriers are already covered by an adjacent kept list's
+/// trailing or leading barriers in the same `ExecuteCommandLists` submission
+/// group on the same queue. Lists with any GPU work, texture/legacy/scoped
+/// barriers, fence signals, or layer passes are never dropped.
+pub fn init_barrier_drop_covered() {
+    env_bool_default_off_with_alias(
+        &BARRIER_DROP_COVERED,
+        "XIAOHU_BARRIER_DROP_COVERED",
+        "VICTORY_BARRIER_DROP_COVERED",
+        "drop empty and covered barrier-only command lists within ExecuteCommandLists groups",
+    );
+}
+
+#[inline]
+pub fn barrier_drop_covered() -> bool {
+    BARRIER_DROP_COVERED.get().copied().unwrap_or(false)
+}
+
 static THIN_POOL_SPLIT_INIT: OnceLock<bool> = OnceLock::new();
 static THIN_POOL_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1526,6 +1551,53 @@ fn scoped_barriers_victory_alias() {
     assert!(!std::thread::spawn(scoped_barriers).join().unwrap());
     init_scoped_barriers();
     assert_eq!(std::thread::spawn(scoped_barriers).join().unwrap(), expect);
+}
+
+#[test]
+fn barrier_drop_covered_startup_thread() {
+    startup_test::check(
+        "XIAOHU_BARRIER_DROP_COVERED",
+        init_barrier_drop_covered,
+        barrier_drop_covered,
+    );
+}
+
+#[test]
+fn barrier_drop_covered_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_BARRIER_DROP_COVERED_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_BARRIER_DROP_COVERED_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_BARRIER_DROP_COVERED")
+                .env_remove("VICTORY_BARRIER_DROP_COVERED");
+            if let Some(v) = primary {
+                child.env("XIAOHU_BARRIER_DROP_COVERED", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_BARRIER_DROP_COVERED", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(barrier_drop_covered).join().unwrap());
+    init_barrier_drop_covered();
+    assert_eq!(std::thread::spawn(barrier_drop_covered).join().unwrap(), expect);
 }
 
 #[test]

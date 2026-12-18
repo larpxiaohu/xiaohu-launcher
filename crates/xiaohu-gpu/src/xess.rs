@@ -1226,6 +1226,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             });
 
             list.leave_mesh();
+            crate::barriers::drop_covered::opaque(list);
             crate::cardzones::own(list, CARD_UPSCALING);
             let api = generation.api;
             let ctx_raw = generation.ctx;

@@ -96,6 +96,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod drop_covered;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1910,7 +1912,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.leave_mesh();
-    record(&list.list7, &[wait.global()], &[]);
+    let global = wait.global();
+    record(&list.list7, &[global], &[]);
+    drop_covered::barrier(list, &[global], &[]);
     // A wait of ours that orders execute-indirect after it (after a copy
     // on the card: anything) ends the batch clamp's open stretch; the
     // clamp's own wait does not (`crate::indirect_batch`).
@@ -2063,6 +2067,7 @@ pub(crate) fn copy_buffers_before(list: &HostList, sources: &[&ID3D12Resource], 
     }
     list.leave_mesh();
     record_groups(&list.list7, &[], &buffers, &[]);
+    drop_covered::opaque(list);
 }
 
 /// Orders a same-buffer bounce copy's read from `buffer` ahead of its write
@@ -2089,6 +2094,7 @@ pub(crate) fn copy_buffer_between(list: &HostList, buffer: &ID3D12Resource) {
     list.leave_mesh();
     let barrier = plan_copy_buffer_between(buffer.as_raw());
     record_groups(&list.list7, &[], &[barrier], &[]);
+    drop_covered::opaque(list);
 }
 
 /// Orders a layer buffer copy's reads of `sources` and writes to `dests` ahead
@@ -2116,6 +2122,7 @@ pub(crate) fn copy_buffers_after(list: &HostList, sources: &[&ID3D12Resource], d
     }
     list.leave_mesh();
     record_groups(&list.list7, &[], &buffers, &[]);
+    drop_covered::opaque(list);
     if crate::indirect_batch::light_on() {
         crate::indirect_batch::ordered_write(list);
     } else {
@@ -2157,6 +2164,7 @@ pub(crate) fn copy_texture_same_layout(
     list.leave_mesh();
     let barrier = plan_copy_texture_same_layout(texture.as_raw(), sub, layout, copy_access, before);
     record_groups(&list.list7, &[], &[], &[barrier]);
+    drop_covered::opaque(list);
 }
 
 /// Orders the two halves of a same-subresource texture copy when the texture's
@@ -2191,6 +2199,7 @@ pub(crate) fn copy_texture_between(
     list.leave_mesh();
     let barrier = plan_copy_texture_between(texture.as_raw(), sub, layout);
     record_groups(&list.list7, &[], &[], &[barrier]);
+    drop_covered::opaque(list);
 }
 
 /// Orders a clamp compute pass's writes to its scratch buffer `dst` ahead of
@@ -2218,6 +2227,7 @@ pub(crate) fn clamp_after_scoped(list: &HostList, dst: &ID3D12Resource) {
     list.leave_mesh();
     let barrier = plan_clamp_after_buffer(dst.as_raw());
     record_groups(&list.list7, &[], &[barrier], &[]);
+    drop_covered::opaque(list);
 }
 
 /// Records a targeted `D3D12_BUFFER_BARRIER` on `dst` alone after a light batch
@@ -2235,6 +2245,7 @@ pub(crate) fn clamp_after_buffer(list: &HostList, dst: &ID3D12Resource) {
     crate::passes::by(stats::SITE_CLAMP_AFTER);
     list.leave_mesh();
     clamp_after_buffers_on(&list.list7, &[dst]);
+    drop_covered::opaque(list);
 }
 
 /// Records one `Barrier` call containing one `D3D12_BUFFER_BARRIER` per unique
@@ -2277,6 +2288,7 @@ pub(crate) fn uav_wait_buffers(list: &HostList, buffers: &[&ID3D12Resource]) {
     list.noted_barrier();
     list.leave_mesh();
     record_groups(&list.list7, &[], &planned, &[]);
+    drop_covered::opaque(list);
 }
 
 /// Whether host layout `layout` is legal for UAV access on an enhanced-barrier
@@ -2322,6 +2334,7 @@ pub(crate) fn uav_wait_texture_and_buffers(
     list.noted_barrier();
     list.leave_mesh();
     record_groups(&list.list7, &[], &bufs, &[tex]);
+    drop_covered::opaque(list);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -2402,6 +2415,7 @@ fn exposure_flush(list: &HostList, hash: &str) {
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before an exposure dispatch (XIAOHU_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+    drop_covered::barrier(list, &[EXPOSURE_FLUSH], &[]);
 }
 
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
@@ -2429,6 +2443,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before the exposure histograms' sums (XIAOHU_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    drop_covered::barrier(list, &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -2906,7 +2921,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
             list.leave_mesh();
             if read.zeroed.is_empty() && read.copied.is_empty() {
                 record(&list.list7, &read.kept, &read.textures);
+                drop_covered::barrier(list, &read.kept, &read.textures);
             } else {
+                drop_covered::work(list);
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
@@ -2930,6 +2947,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                 // SAFETY: open list; all twin textures are held on `list` via
                 // `holds_twin` and rest in legacy `UNORDERED_ACCESS` state.
                 unsafe { list.list.ResourceBarrier(&uav_barriers) };
+                drop_covered::opaque(list);
             }
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
@@ -3720,6 +3738,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.leave_mesh();
     record(&list.list7, &[FULL], &[]);
+    drop_covered::barrier(list, &[FULL], &[]);
     if crate::indirect_batch::light_on() {
         crate::indirect_batch::ordered_write(list);
     }
@@ -3733,8 +3752,10 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// reads or writes without emitting legacy `ResourceBarrier` calls on
 /// enhanced-barrier title textures.
 pub(crate) fn uav_wait(list: &HostList) {
+    list.noted_barrier();
     list.leave_mesh();
     record(&list.list7, &[UAV_WAIT], &[]);
+    drop_covered::barrier(list, &[UAV_WAIT], &[]);
 }
 
 const UAV_WAIT: Global = Global {

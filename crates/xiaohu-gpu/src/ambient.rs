@@ -2242,6 +2242,7 @@ pub(crate) fn neutral_after(
     let l = &list.list;
     crate::cardzones::own(list, "layer: ambient neutral");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: the title just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -2408,6 +2409,7 @@ pub(crate) fn without_depth_with(list: &HostList, views: &Views, seed: bool) -> 
     let l = &list.list;
     crate::cardzones::own(list, "layer: ambient reflections");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: an open list with the heap of the view set; buffers the list keeps.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -2463,6 +2465,7 @@ pub(crate) fn clamp_reflect_after(list: &HostList, views: &Views, packed: bool) 
     let l = &list.list;
     crate::cardzones::own(list, "layer: ambient reflect clamp");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: an open list with the program's view heap set; the title's
     // program just wrote `views.image` with matching format/dimension.
     unsafe {
@@ -2565,11 +2568,13 @@ pub(crate) fn after_with(
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
+            crate::barriers::drop_covered::work(list);
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             crate::barriers::uav_wait(list);
         };
         let run_bufs = |pso: &ID3D12PipelineState, x, y, z, bufs: &[&ID3D12Resource]| {
+            crate::barriers::drop_covered::work(list);
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             crate::barriers::uav_wait_buffers(list, bufs);

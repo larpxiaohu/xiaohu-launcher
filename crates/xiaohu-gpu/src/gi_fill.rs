@@ -32,8 +32,23 @@ use windows::core::s;
 use crate::host::{HostList, host};
 
 /// The gather programs whose image is filled after them.
+///
+/// The translucent tile pass `940c2635dc1312f4` runs right after the opaque
+/// gather each frame and writes the same image, so filling once after it
+/// leaves the same final image as filling after both and halves the cost
+/// (17 Dec 2026: both fills ran twice a frame, 0.30 ms at 1120 x 624).
+/// `XIAOHU_GI_FILL_EVERY_GATHER=1` fills after both again.
 pub(crate) fn is_gather(hash: &str) -> bool {
-    matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4")
+    match hash {
+        "940c2635dc1312f4" => true,
+        "2dc364df5d3278b8" => every_gather(),
+        _ => false,
+    }
+}
+
+fn every_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_u32("XIAOHU_GI_FILL_EVERY_GATHER", "VICTORY_GI_FILL_EVERY_GATHER").unwrap_or(0) != 0)
 }
 
 /// The gather's diffuse light: table 1, dword 96 (a UAV).
@@ -430,6 +445,7 @@ pub(crate) fn despeckle(
     let l = &list.list;
     crate::cardzones::own(list, "layer: GI speck removal");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: the title's filter just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -534,6 +550,7 @@ pub(crate) fn after_packed(
     let l = &list.list;
     crate::cardzones::own(list, "layer: GI specular fill");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: the title's gather just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -578,6 +595,7 @@ pub(crate) fn after(
     let l = &list.list;
     crate::cardzones::own(list, "layer: GI hole fill");
     crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
     // SAFETY: the title's gather just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -611,8 +629,8 @@ mod tests {
 
     #[test]
     fn gathers() {
-        assert!(is_gather("2dc364df5d3278b8"));
         assert!(is_gather("940c2635dc1312f4"));
+        assert_eq!(is_gather("2dc364df5d3278b8"), every_gather());
         assert!(!is_gather("34fb51b8a0312e82"));
     }
 

@@ -34,6 +34,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("fence", "host/title GPU fence wait and signal tracking"),
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
+    ("gi_fill", "own compute passes (hole fill, speck removal) recorded after the title's GI programs; its pipelines are its own, no title PSO, root signature or blob name changes"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
     ("hitch", "runtime frame-time hitch diagnostics"),

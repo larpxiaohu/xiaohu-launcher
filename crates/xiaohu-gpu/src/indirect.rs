@@ -733,6 +733,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
@@ -777,6 +778,7 @@ fn clamp_into_at(
     list.note_own("layer: indirect record clamp (compute)");
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        crate::barriers::drop_covered::work(list);
         crate::barriers::clamp_after_scoped(list, dst);
     }
     recorded

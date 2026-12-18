@@ -2237,6 +2237,12 @@ struct Lower<'a> {
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
     user_zero_loading: bool,
+    /// Immediate dominator per IR block (`usize::MAX` if unreachable), used by
+    /// `XIAOHU_T252_ONCE` to verify dominance before hoisting table loads.
+    idom: Vec<usize>,
+    /// Trunk DXIL block at which each scalar descriptor load site was lowered
+    /// (outside any `gone` span), for `XIAOHU_T252_ONCE`.
+    load_dxil: FxMap<Site, usize>,
 }
 
 /// Whether MODE.IEEE is known at compilation, defined by the running program,
@@ -6634,6 +6640,8 @@ impl<'a> Lower<'a> {
             legacy_mul_guard_checks: 0,
             user_zero: None,
             user_zero_loading: false,
+            idom: Vec::new(),
+            load_dxil: FxMap::default(),
         }
     }
 
@@ -7184,6 +7192,9 @@ impl<'a> Lower<'a> {
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
+        }
+        if super::t252_once() {
+            self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
         }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
@@ -9271,6 +9282,82 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
+    }
+
+    /// Native DXIL `Ubfe`/`Ibfe` lowering of bitfield extract (`XIAOHU_NATIVE_BFE=1`),
+    /// bit-identical to [`Self::bfe`] for all 32-bit inputs.
+    ///
+    /// When `width_mod32` is true (`v_bfe_*`), the console takes `width & 31`
+    /// (`0..=31`). When false (`s_bfe_*`), `width` is in `0..=127` and widths
+    /// `>= 32` extract all remaining bits (`a >> (off & 31)`), whereas DXIL
+    /// `Ubfe`/`Ibfe` take `width & 31`.
+    fn bfe_native(&mut self, a: V, off: V, width: V, width_mod32: bool, signed: bool) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let op = if signed { 51 } else { 52 };
+        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        let const_off = self.s.m.int_value(off).map(|k| (k as u32) & 31);
+        let const_w = self.s.m.int_value(width).map(|k| {
+            let w = k as u32;
+            if width_mod32 { w & 31 } else { w }
+        });
+
+        if const_w == Some(0) {
+            return self.s.m.i32(0);
+        }
+
+        if let Some(w) = const_w {
+            if w >= 32 {
+                return match const_off {
+                    Some(0) => a,
+                    Some(o) => {
+                        let ko = self.s.m.i32(o);
+                        self.s.m.bin(c, shift, a, ko)
+                    }
+                    None => {
+                        let k31 = self.s.m.i32(31);
+                        let o = self.s.m.bin(c, Bin::And, off, k31);
+                        self.s.m.bin(c, shift, a, o)
+                    }
+                };
+            }
+            if let Some(o) = const_off {
+                if o + w >= 32 {
+                    return if o == 0 {
+                        a
+                    } else {
+                        let ko = self.s.m.i32(o);
+                        self.s.m.bin(c, shift, a, ko)
+                    };
+                }
+                if !signed && o == 0 {
+                    let mask = self.s.m.i32((1u32 << w) - 1);
+                    return self.s.m.bin(c, Bin::And, a, mask);
+                }
+                let kw = self.s.m.i32(w);
+                let ko = self.s.m.i32(o);
+                return self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[kw, ko, a]);
+            }
+            let kw = self.s.m.i32(w);
+            let k31 = self.s.m.i32(31);
+            let o = self.s.m.bin(c, Bin::And, off, k31);
+            return self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[kw, o, a]);
+        }
+
+        let k31 = self.s.m.i32(31);
+        let o = match const_off {
+            Some(o) => self.s.m.i32(o),
+            None => self.s.m.bin(c, Bin::And, off, k31),
+        };
+        let w5 = self.s.m.bin(c, Bin::And, width, k31);
+        let bfe = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[w5, o, a]);
+        if width_mod32 {
+            return bfe;
+        }
+        let k32 = self.s.m.i32(32);
+        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
+        let wide = self.s.m.bin(c, shift, a, o);
+        self.s.m.select(c, full, wide, bfe)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -11952,6 +12039,9 @@ impl<'a> Lower<'a> {
         {
             self.memory_fence();
         }
+        if super::t252_once() && self.span.is_none() && self.scalar.contains_key(&(b, i)) {
+            self.load_dxil.insert((b, i), self.cur);
+        }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
@@ -12650,10 +12740,26 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                let signed = name == "s_bfe_i32";
+                if super::native_bfe() {
+                    let r = if let Some(k) = self.s.m.int_value(b) {
+                        let k = k as u32;
+                        let off = self.s.m.i32(k & 31);
+                        let w = self.s.m.i32((k >> 16) & 0x7F);
+                        self.bfe_native(a, off, w, false, signed)
+                    } else {
+                        let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                        let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                        let w = self.s.m.bin(c, Bin::And, w, k127);
+                        self.bfe_native(a, b, w, false, signed)
+                    };
+                    (r, None)
+                } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
+                    (self.bfe(a, b, w, signed), None)
+                }
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -13688,6 +13794,69 @@ impl<'a> Lower<'a> {
         Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
+    /// Whether IR block `a` dominates IR block `b` (using `self.idom`).
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if a >= self.idom.len() || b >= self.idom.len() {
+            return false;
+        }
+        while b != a {
+            let d = self.idom[b];
+            if d == b || d == usize::MAX {
+                return false;
+            }
+            b = d;
+        }
+        true
+    }
+
+    /// Dominating DXIL block at which a `t252` view-table descriptor load `load`
+    /// may emit its table read, slot unpack, handle, shift, or constant base
+    /// once for all dominated uses (`XIAOHU_T252_ONCE=1`). Excludes samplers,
+    /// non-table loads, waterfall loads, and non-dominating loads (e.g.
+    /// `lane_copies` picked from a sibling branch).
+    fn t252_home(&self, load: Site, sampler: bool) -> Option<usize> {
+        if sampler || !super::t252_once() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let is_table = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table);
+        if !is_table {
+            return None;
+        }
+        let cur_ir = self.in_inst_block?;
+        if !self.dominates(load.0, cur_ir) {
+            return None;
+        }
+        if load.0 == cur_ir {
+            self.load_dxil.get(&load).copied()
+        } else {
+            self.load_dxil.get(&load).copied().or(self.tail[load.0])
+        }
+    }
+
+    /// Temporarily switches emission into DXIL block `block` (representing IR
+    /// block `ir_block`) without any downstream lane guard or free-scalar mode,
+    /// restoring all state unconditionally on return.
+    fn in_block<T>(&mut self, block: usize, ir_block: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_cur = std::mem::replace(&mut self.cur, block);
+        let saved_ir = std::mem::replace(&mut self.cur_ir, ir_block);
+        let saved_in = std::mem::replace(&mut self.in_inst_block, Some(ir_block));
+        let saved_guard = self.cur_guard_bool.take();
+        let saved_free = std::mem::replace(&mut self.free_on, false);
+        let saved_unguarded = std::mem::replace(&mut self.unguarded, false);
+        let out = f(self);
+        self.cur = saved_cur;
+        self.cur_ir = saved_ir;
+        self.in_inst_block = saved_in;
+        self.cur_guard_bool = saved_guard;
+        self.free_on = saved_free;
+        self.unguarded = saved_unguarded;
+        out
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -13703,18 +13872,26 @@ impl<'a> Lower<'a> {
                         .s
                         .promoted_srv_handle(srv.reg, srv.dxil_kind, srv.elem_type));
                 }
-                let key = (self.cur, *load, *first, sampler, props);
+                let home = self.t252_home(*load, sampler);
+                let blk = home.unwrap_or(self.cur);
+                let key = (blk, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let build = |this: &mut Self| -> Result<V, Why> {
+                    let index = this.heap_index(*load, *first, sampler)?;
+                    let index = this.listed(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = this.x.res.waterfall.loads.contains(load);
+                    Ok(this
+                        .s
+                        .heap_handle(this.cur, index, sampler, per_lane, props))
+                };
+                let h = match home {
+                    Some(h_blk) => self.in_block(h_blk, load.0, build)?,
+                    None => build(self)?,
+                };
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -14167,14 +14344,30 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let home = self.t252_home(*load, false);
+                let blk = home.unwrap_or(self.cur);
+                let key = (blk, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
                 }
-                let entry = self.heap_index(*load, *first, false)?;
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                let build = |this: &mut Self| -> Result<(V, V), Why> {
+                    let entry = this.heap_index(*load, *first, false)?;
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = this.x.res.waterfall.loads.contains(load);
+                    let c = this.cur;
+                    let zero = this.s.m.i32(0);
+                    let (in_heap, slot, offset) = this.in_heap(entry);
+                    let at = this.s.m.select(c, in_heap, offset, zero);
+                    let h = this.s.heap_handle(c, slot, false, per_lane, (11, 0));
+                    Ok((h, at))
+                };
+                let found = match home {
+                    Some(h_blk) => self.in_block(h_blk, load.0, build)?,
+                    None => build(self)?,
+                };
+                self.constants.insert(key, found);
+                return Ok(Some(found));
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src);
@@ -14194,9 +14387,6 @@ impl<'a> Lower<'a> {
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
-        if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
-        }
         Ok(Some((h, at)))
     }
 
@@ -14526,12 +14716,20 @@ impl<'a> Lower<'a> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, allow_in_heap);
+                let home = self.t252_home(*load, false);
+                let blk = home.unwrap_or(self.cur);
+                let key = (blk, *load, *first, allow_in_heap);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index, allow_in_heap);
+                let build = |this: &mut Self| -> Result<V, Why> {
+                    let index = this.heap_index(*load, *first, false)?;
+                    Ok(this.listed_shift(src, index, allow_in_heap))
+                };
+                let v = match home {
+                    Some(h_blk) => self.in_block(h_blk, load.0, build)?,
+                    None => build(self)?,
+                };
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -14616,6 +14814,17 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        if super::shift_max() {
+            if self.s.m.int_value(shift) == Some(0) {
+                return off;
+            }
+            let biased = self.s.m.bin(c, Bin::Add, off, shift);
+            let i32t = self.s.t.i32;
+            // For all 32-bit unsigned (off, shift):
+            // - if off + shift < 2^32: biased >= off, so UMax(biased, off) == biased
+            // - if off + shift >= 2^32: biased = off + shift - 2^32 < off, so UMax(biased, off) == off
+            return self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off]);
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
@@ -16865,8 +17074,12 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                if super::native_bfe() {
+                    self.bfe_native(a, off, w, true, name == "v_bfe_i32")
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);

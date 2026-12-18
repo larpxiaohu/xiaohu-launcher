@@ -1036,6 +1036,7 @@ fn open_stretch_light(list: &HostList, src: &ID3D12Resource) -> Option<(usize, I
     let constants = [LIGHT_CAPACITY, LIGHT_THREADS, 0, 0, 0, 0];
     // SAFETY: an open list; our light root signature and pipeline; the fed heap,
     // upload table, indirect scratch, and device-wide shared notes UAV are live.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
@@ -1121,6 +1122,7 @@ fn open_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12R
     // the table (upload memory), the scratch place and the budget words are
     // live. The fed heap is read through the title's widened barrier, the
     // scratch written where nothing of this recording reads before.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);

@@ -3244,6 +3244,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         list.leave_mesh();
+        crate::barriers::drop_covered::opaque(list);
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         // With no exposure texture the feature finds the exposure (unless

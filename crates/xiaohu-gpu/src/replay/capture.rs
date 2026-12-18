@@ -491,6 +491,7 @@ fn record_buffer_copy(
     }
     let (dst, chunk, dst_offset) = alloc_readback(len, BUFFER_ALIGN)?;
     // SAFETY: live resources, validated ranges, open command list.
+    crate::barriers::drop_covered::work(list);
     unsafe {
         list.list.CopyBufferRegion(&dst, dst_offset, src, src_offset, len);
     }
@@ -640,6 +641,7 @@ fn record_texture_subresources(
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
+            crate::barriers::drop_covered::work(list);
             list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         }
         captured.push(CapturedSubresource {

@@ -511,6 +511,7 @@ impl FastPass {
             let cpu = self.bind_cpu_uav(device, tex, format, mip_slice);
             // SAFETY: open list, tex in UNORDERED_ACCESS layout, `gpu` resides
             // in the title's already-bound shader-visible view heap, `cpu` in `_cpu_heap`.
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 list.list.ClearUnorderedAccessViewFloat(gpu, cpu, tex, &clear, &[]);
             }
@@ -519,6 +520,7 @@ impl FastPass {
         } else {
             let (cpu, gpu) = self.bind_uav(device, tex, format, mip_slice);
             // SAFETY: open list, tex in UNORDERED_ACCESS layout, `gpu` in bound `gpu_heap`.
+            crate::barriers::drop_covered::work(list);
             unsafe {
                 list.list.SetDescriptorHeaps(&[Some(self.gpu_heap.clone())]);
                 list.list.ClearUnorderedAccessViewFloat(gpu, cpu, tex, &clear, &[]);
@@ -578,6 +580,7 @@ impl FastPass {
         let words = [scale.to_bits(), size[0], size[1], 1u32];
         let pso = if env { &cp.env_clear } else { &cp.room_clear };
         // SAFETY: an open list, tex in UNORDERED_ACCESS layout, cells UAV buffer.
+        crate::barriers::drop_covered::work(list);
         unsafe {
             list.list.SetComputeRootSignature(&cp.root);
             list.list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
@@ -640,6 +643,7 @@ impl FastPass {
             &[cells],
         );
         // SAFETY: an open list, tex in UNORDERED_ACCESS layout, cells UAV buffer.
+        crate::barriers::drop_covered::work(list);
         unsafe {
             list.list.SetComputeRootSignature(&cp.root);
             list.list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);

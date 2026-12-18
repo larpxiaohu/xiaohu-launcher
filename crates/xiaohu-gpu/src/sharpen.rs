@@ -536,6 +536,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: NIS sharpening (copy, then compute)");
     let l = &list.list;
+    crate::barriers::drop_covered::opaque(list);
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.

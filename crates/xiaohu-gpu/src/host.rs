@@ -5961,6 +5961,8 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Per-list barrier edges for `XIAOHU_BARRIER_DROP_COVERED`.
+    pub(crate) barrier_edges: crate::barriers::drop_covered::OnList,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -12104,6 +12106,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                barrier_edges: crate::barriers::drop_covered::OnList::default(),
             })
         }
     }
@@ -12194,8 +12197,9 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64, compute: bool) -> Option<ID3D12CommandList> {
+    fn sync_list(&self, number: u64, compute: bool) -> Option<(ID3D12CommandList, usize)> {
         let (lease, list) = self.small_list_of(compute)?;
+        let raw = list.as_raw() as usize;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
         // (A list not sent is not closed for the card's times: they are
@@ -12206,7 +12210,7 @@ impl Host {
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { submit_command_list(&list).ok() } else { None };
+        let out = if recorded && closed { submit_command_list(&list).ok().map(|cmd| (cmd, raw)) } else { None };
         keep_small_of(compute, number, (lease, list), Vec::new());
         out
     }
@@ -15015,7 +15019,17 @@ impl Host {
     /// Sends closed lists in execution scopes, without a signal between cuts.
     /// Where the Intel single-submit guard is on (world entry / warm-up), every
     /// list goes in a call of its own, which also ends every scope.
-    fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+    /// When `drop_plan` is `Some` (`XIAOHU_BARRIER_DROP_COVERED=1`), omits
+    /// empty and covered barrier-only lists strictly inside each single
+    /// `ExecuteCommandLists` slice.
+    fn execute_scoped(
+        &self,
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        scopes: &scopes::Scopes,
+        base: usize,
+        drop_plan: Option<(&[DropSlot], &[&HostList])>,
+    ) {
         let now_ms = now_us() / 1000;
         if crate::intelgen::single_submit_active(lists.len(), now_ms) {
             let t0 = std::time::Instant::now();
@@ -15026,9 +15040,52 @@ impl Host {
             crate::intelgen::note_submit_elapsed_ms(t0.elapsed().as_millis() as u64, now_ms);
             return;
         }
-        scopes.execute(lists, base, |call| {
-            // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+        let Some((slots, runs)) = drop_plan else {
+            scopes.execute(lists, base, |call| {
+                // SAFETY: closed lists and our queue.
+                self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+            });
+            return;
+        };
+        thread_local! {
+            static DROP_SCRATCH: std::cell::RefCell<DropScratch> = std::cell::RefCell::new(DropScratch::default());
+        }
+        DROP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let DropScratch { kinds, decisions, filtered } = &mut *scratch;
+            scopes.execute_ranges(lists, base, |range, call| {
+                let slice_slots = &slots[range];
+                kinds.clear();
+                kinds.extend(slice_slots.iter().map(|s| s.kind));
+                let any_dropped = crate::barriers::drop_covered::plan_execute_group(
+                    kinds,
+                    decisions,
+                );
+                crate::barriers::drop_covered::record_plan(kinds, decisions);
+                if !any_dropped {
+                    // SAFETY: closed lists and our queue.
+                    self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+                    return;
+                }
+                filtered.clear();
+                for ((cmd, slot), &decision) in call.iter().zip(slice_slots.iter()).zip(decisions.iter()) {
+                    if decision.is_dropped() {
+                        if let Some(run_idx) = slot.run_idx {
+                            crate::cardzones::discard(runs[run_idx]);
+                        }
+                        if slot.sync_raw != 0 {
+                            crate::cardzones::discard_layer(slot.sync_raw);
+                        }
+                    } else {
+                        filtered.push(cmd.clone());
+                    }
+                }
+                if !filtered.is_empty() {
+                    // SAFETY: closed lists and our queue.
+                    self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(filtered) });
+                    filtered.clear();
+                }
+            });
         });
     }
 
@@ -15043,13 +15100,14 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         scopes: &scopes::Scopes,
         base: usize,
+        drop_plan: Option<(&[DropSlot], &[&HostList])>,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::ExecuteCommandLists);
-            self.execute_scoped(queue, lists, scopes, base);
+            self.execute_scoped(queue, lists, scopes, base, drop_plan);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -15079,13 +15137,14 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
         scopes: &scopes::Scopes,
+        drop_plan: Option<(&[DropSlot], &[&HostList])>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         scopes::fence_groups(lists, ends, |group, base, last| {
             if last {
-                return self.send_lists(submitted, queue, group, scopes, base);
+                return self.send_lists(submitted, queue, group, scopes, base, drop_plan);
             }
             crate::cardzones::sending(self, queue);
-            self.execute_scoped(queue, group, scopes, base);
+            self.execute_scoped(queue, group, scopes, base, drop_plan);
             let mark = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
             Ok(mark)
@@ -15864,7 +15923,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[submit_command_list(&list.list).ok()], &scopes::Scopes::default(), 0)
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[submit_command_list(&list.list).ok()], &scopes::Scopes::default(), 0, None)
         });
         let fence = match fence {
             Ok(fence) => fence,
@@ -16277,6 +16336,17 @@ impl Host {
         let mut scopes = scopes::Scopes::default();
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let timed = false;
+        let drop_active = crate::perf_flags::barrier_drop_covered()
+            && !own
+            && !crate::pix::capturing()
+            && !timed;
+        let mut drop_slots: Vec<DropSlot> = if drop_active {
+            Vec::with_capacity(2 * runs.len())
+        } else {
+            Vec::new()
+        };
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         let batch_light = crate::indirect_batch::light_on();
         if batch_light {
@@ -16332,6 +16402,9 @@ impl Host {
                     pool_init_deferred,
                 ) {
                     scopes.cut(lists.len());
+                    if drop_active {
+                        drop_slots.push(DropSlot::opaque());
+                    }
                     lists.push(Some(init_cmd));
                     // Cut again after `init_cmd` so it runs in its own
                     // `ExecuteCommandLists` scope and never collides with a
@@ -16342,8 +16415,15 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission, list.is_compute())
+                && let Some((sync, sync_raw)) = self.sync_list(this_submission, list.is_compute())
             {
+                if drop_active {
+                    if list.ends_at_write() {
+                        drop_slots.push(DropSlot::opaque());
+                    } else {
+                        drop_slots.push(DropSlot::sync(sync_raw));
+                    }
+                }
                 lists.push(Some(sync));
             }
             let prelude = if batch_light && i >= batch_prelude_until && !list.released() {
@@ -16374,6 +16454,9 @@ impl Host {
                 list.prelude(&mut noted)
             };
             if let Some(prelude) = prelude {
+                if drop_active {
+                    drop_slots.push(DropSlot::opaque());
+                }
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -16405,6 +16488,9 @@ impl Host {
                     scopes.title(first, named.iter().map(|(&key, n)| (key, n.none, n._copy.pool_span())));
                 }
                 list.layouts_submitted();
+                if drop_active {
+                    drop_slots.push(classify_title_list(list, i, late));
+                }
                 lists.push(submit_command_list(&list.list).ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -16423,6 +16509,9 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            if drop_active {
+                drop_slots.push(DropSlot::opaque());
+            }
             scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -16540,8 +16629,15 @@ impl Host {
             .then(|| card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len()))
             .flatten();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            if drop_active {
+                drop_slots.push(DropSlot::opaque());
+            }
             lists.push(Some(check));
         }
+        let drop_plan = drop_active.then(|| {
+            debug_assert_eq!(drop_slots.len(), lists.len());
+            (drop_slots.as_slice(), runs)
+        });
         self.sends_signal(&mut submitted, late);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -16618,7 +16714,7 @@ impl Host {
                 // copies.
                 self.behind_copies(queue);
                 let exec_t0 = subphase.then(std::time::Instant::now);
-                let res = self.send_groups(&mut submitted, queue, &lists, &ends, &scopes);
+                let res = self.send_groups(&mut submitted, queue, &lists, &ends, &scopes, drop_plan);
                 if let Some(t0) = exec_t0 {
                     crate::hitch_subphase::add_submit_phase(crate::hitch_subphase::SubmitPhase::Exec, t0.elapsed());
                 }
@@ -16721,7 +16817,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let exec_t0 = subphase.then(std::time::Instant::now);
-                let signal = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base);
+                let signal = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base, drop_plan);
                 if let Some(t0) = exec_t0 {
                     crate::hitch_subphase::add_submit_phase(crate::hitch_subphase::SubmitPhase::Exec, t0.elapsed());
                 }
@@ -17198,6 +17294,86 @@ impl Host {
     }
 }
 
+/// Per-list metadata parallel to `Host::submit`'s `lists` vector when
+/// `XIAOHU_BARRIER_DROP_COVERED` is enabled.
+#[derive(Clone, Copy)]
+struct DropSlot {
+    kind: crate::barriers::drop_covered::ListKind,
+    /// Index into `runs` for title-owned lists so `cardzones::discard` can be
+    /// called if the list is omitted.
+    run_idx: Option<usize>,
+    /// Raw `ID3D12GraphicsCommandList` address of a resubmitted `sync_list` so
+    /// `cardzones::discard_layer` can drop its pending layer zone if omitted.
+    sync_raw: usize,
+}
+
+impl DropSlot {
+    const fn opaque() -> Self {
+        Self {
+            kind: crate::barriers::drop_covered::ListKind::Opaque,
+            run_idx: None,
+            sync_raw: 0,
+        }
+    }
+
+    const fn sync(sync_raw: usize) -> Self {
+        Self {
+            kind: crate::barriers::drop_covered::ListKind::Barriers {
+                run: crate::barriers::drop_covered::BarrierRun::full(),
+                is_sync: true,
+            },
+            run_idx: None,
+            sync_raw,
+        }
+    }
+}
+
+/// Thread-local scratch reused by `Host::execute_scoped` so dropping covered
+/// barrier-only lists allocates nothing in steady state.
+#[derive(Default)]
+struct DropScratch {
+    kinds: Vec<crate::barriers::drop_covered::ListKind>,
+    decisions: Vec<crate::barriers::drop_covered::DropReason>,
+    filtered: Vec<Option<ID3D12CommandList>>,
+}
+
+/// Classifies a submitted title `HostList` for `XIAOHU_BARRIER_DROP_COVERED`,
+/// combining the recording-time edge snapshot with `HostList`'s structural
+/// backstop (`HostList::barrier_drop_eligible`).
+fn classify_title_list(list: &HostList, run_idx: usize, late: bool) -> DropSlot {
+    use crate::barriers::drop_covered::ListKind;
+    let snap = list.barrier_edges.snapshot();
+    if snap.opaque {
+        return DropSlot::opaque();
+    }
+    let eligible = !(late && list.ends_at_write()) && list.barrier_drop_eligible();
+    if snap.works > 0 || snap.has_textures {
+        return DropSlot {
+            kind: ListKind::Work { head: snap.head, tail: snap.tail },
+            run_idx: Some(run_idx),
+            sync_raw: 0,
+        };
+    }
+    if !eligible {
+        return DropSlot::opaque();
+    }
+    if snap.head.is_empty() {
+        if list.has_barrier.load(Ordering::Relaxed) {
+            return DropSlot::opaque();
+        }
+        return DropSlot {
+            kind: ListKind::Empty,
+            run_idx: Some(run_idx),
+            sync_raw: 0,
+        };
+    }
+    DropSlot {
+        kind: ListKind::Barriers { run: snap.head, is_sync: false },
+        run_idx: Some(run_idx),
+        sync_raw: 0,
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -17464,6 +17640,7 @@ impl HostList {
             self.has_away.store(false, Ordering::Relaxed);
         }
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.barrier_edges.reset();
         self.fed_dirty.store(false, Ordering::Relaxed);
         self.heap_pass_at.store(0, Ordering::Relaxed);
         self.heap_pass_made.store(0, Ordering::Relaxed);
@@ -17968,6 +18145,7 @@ impl HostList {
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+        crate::barriers::drop_covered::opaque(self);
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -17987,6 +18165,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
+            crate::barriers::drop_covered::opaque(self);
         }
     }
 
@@ -18122,6 +18301,7 @@ impl HostList {
         }
         self.twin_on_compute();
         if self.twin_copy(depth, twin, sub, true) {
+            crate::barriers::drop_covered::work(self);
             if crate::perf_flags::full_view_clear() {
                 self.mark_twin_synced(depth_ptr, twin_ptr, sub);
             }
@@ -18156,6 +18336,7 @@ impl HostList {
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
+        crate::barriers::drop_covered::work(self);
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         if let Some(plane) = &twin.plane {
@@ -18206,6 +18387,7 @@ impl HostList {
             return;
         }
         if crate::mesh_rest::record(&self.list) {
+            crate::barriers::drop_covered::work(self);
             self.rests.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -18478,6 +18660,7 @@ impl HostList {
                 );
             }
         });
+        crate::barriers::drop_covered::work(self);
         if let Some(mut notes) = notes {
             self.mark_clear(CLEAR_NOTES);
             notes.push((text.into_owned(), None));
@@ -18496,6 +18679,7 @@ impl HostList {
                 );
             }
         });
+        crate::barriers::drop_covered::work(self);
         self.pix_depth.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -18508,6 +18692,7 @@ impl HostList {
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
             unsafe { self.list.EndEvent() };
+            crate::barriers::drop_covered::work(self);
         }
     }
 
@@ -18604,6 +18789,40 @@ impl HostList {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Structural backstop for `XIAOHU_BARRIER_DROP_COVERED`: verifies that
+    /// this list carries no queries, raytracing, hudless copy, layer-owned
+    /// texture transitions, fed-heap dirty writes, PIX events, texture names
+    /// or layout entries, depth twins, card constant reads, bottom-of-pipe
+    /// writes, copy-backs, close-time fills, or bound pipelines.
+    fn barrier_drop_eligible(&self) -> bool {
+        if !self.title
+            || self.queries.has_work()
+            || self.rt_read.load(Ordering::Relaxed)
+            || self.rt_write.load(Ordering::Relaxed)
+            || self.hudless.load(Ordering::Relaxed) != 0
+            || self.has_away.load(Ordering::Relaxed)
+            || self.fed_dirty.load(Ordering::Relaxed)
+            || self.pix_depth.load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        {
+            let deferred = self.deferred();
+            if deferred.ends_at_write
+                || !deferred.writes.is_empty()
+                || !deferred.backs.is_empty()
+                || !deferred.at_close.is_empty()
+                || !deferred.pipelines.is_empty()
+            {
+                return false;
+            }
+        }
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Notes a pipeline the list binds (pointer-fast dedup with zero heap
@@ -18723,6 +18942,7 @@ impl HostList {
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         self.leave_mesh();
+        crate::barriers::drop_covered::work(self);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -19124,6 +19344,7 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
+        crate::barriers::drop_covered::work(self);
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
@@ -19131,6 +19352,7 @@ impl HostList {
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
+        crate::barriers::drop_covered::work(self);
         self.deferred().ends_at_write = true;
     }
 
@@ -19325,6 +19547,7 @@ impl HostList {
         // Words 10..12 only with the batch clamp on: off, the calls as before.
         let zeros = &zeros[..budget_words_used()];
         self.leave_mesh();
+        crate::barriers::drop_covered::work(self);
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
         // buffer is the list's own and in the common state at the start of
         // every recording.
@@ -19357,6 +19580,7 @@ impl HostList {
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
+        crate::barriers::drop_covered::work(self);
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -23233,6 +23457,7 @@ impl Meter {
                 );
             }
             late_line(frames);
+            crate::barriers::drop_covered::report_second(frames);
             #[cfg(feature = "diagnostics")]
             {
                 let t = |i: usize| SCRATCH_TWIN[i].load(Ordering::Relaxed);
@@ -26757,7 +26982,17 @@ impl Host {
         if WINDOW_CLOSING.load(Ordering::Acquire) {
             return None;
         }
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let shot = crate::capture::take_pending_screenshot().filter(|path| {
+            match crate::capture::check_screenshot_supported(format, crate::hdr::hdr_active()) {
+                Ok(()) => true,
+                Err(skip) => {
+                    crate::capture::log_screenshot_skip(path, skip);
+                    false
+                }
+            }
+        });
+        let read_now =
+            shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let capped_interval = self.fg_real_frame_cap.interval();
         let fg_interval = capped_interval.filter(|_| {
             !read_now && !crate::slfg::live() && !crate::antilag2::paces_frames()
@@ -27070,8 +27305,9 @@ impl Host {
             if let Some(source) = &clean {
                 list.ResourceBarrier(&[transition(source, picture_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
+            let frame_wanted = crate::capture::wanted(frame);
             let capture_after_overlay = crate::capture::with_overlay();
-            let mut capture = (!capture_after_overlay && crate::capture::wanted(frame))
+            let pre_overlay_capture = (shot.is_some() || (!capture_after_overlay && frame_wanted))
                 .then(|| {
                     if drawn || clean.is_some() || warped.is_some() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -27116,13 +27352,15 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, back, format, width, height) } else { None };
-            let captured_after_overlay = capture_after_overlay && crate::capture::wanted(frame);
-            if captured_after_overlay {
+            let captured_after_overlay = capture_after_overlay && frame_wanted;
+            let post_overlay_capture = if captured_after_overlay {
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 }
-                capture = crate::capture::read_back(&self.device, list, back);
-            }
+                crate::capture::read_back(&self.device, list, back)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -27165,7 +27403,15 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            if let Some((buffer, footprint)) = capture {
+            if let Some((buffer, footprint)) = pre_overlay_capture {
+                if let Some(path) = shot {
+                    crate::capture::save_screenshot_read_back(path, &buffer, &footprint);
+                }
+                if !capture_after_overlay && frame_wanted {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+            }
+            if let Some((buffer, footprint)) = post_overlay_capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
@@ -32908,6 +33154,7 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
+            barrier_edges: crate::barriers::drop_covered::OnList::default(),
         };
         (host_list, MockListLog { ops, failures })
     }
@@ -32979,6 +33226,77 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn classify_title_list_enforces_structural_guards() {
+        use crate::barriers::drop_covered::{BarrierRun, ListKind};
+        use crate::barriers::{
+            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, SYNC_COMPUTE_SHADING,
+        };
+
+        let uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut uav_run = BarrierRun::empty();
+        uav_run.push(uav);
+
+        // Non-title (internal layer) list is ALWAYS Opaque, never droppable.
+        let (mut host_list, _log) = mock_host_list();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+
+        // Clean title list -> Empty.
+        host_list.mark_title();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Empty);
+
+        // Untracked noted_barrier() alone -> Opaque (never dropped as Empty).
+        host_list.noted_barrier();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+
+        // Tracked global barrier alone -> Barriers.
+        host_list.clear();
+        host_list.noted_barrier();
+        host_list.barrier_edges.note_barrier(&[uav], &[]);
+        assert_eq!(
+            classify_title_list(&host_list, 0, true).kind,
+            ListKind::Barriers { run: uav_run, is_sync: false }
+        );
+
+        // ends_at_write / fence signal -> NEVER droppable (Opaque).
+        host_list.end_at_write();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+        host_list.clear();
+
+        // RT write -> NEVER droppable (Opaque).
+        host_list.noted_barrier();
+        host_list.barrier_edges.note_barrier(&[uav], &[]);
+        host_list.note_rt_write();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+        host_list.clear();
+
+        // Occlusion query -> NEVER droppable (Opaque).
+        host_list.noted_barrier();
+        host_list.barrier_edges.note_barrier(&[uav], &[]);
+        host_list.queries().mark_touched_for_test();
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+        host_list.clear();
+
+        // PIX event -> NEVER droppable (Opaque).
+        host_list.noted_barrier();
+        host_list.barrier_edges.note_barrier(&[uav], &[]);
+        host_list.pix_begin_event("Pass");
+        assert_eq!(classify_title_list(&host_list, 0, true).kind, ListKind::Opaque);
+        host_list.clear();
+
+        // Work + head/tail barriers -> Work { head, tail } (kept, covers neighbors).
+        host_list.barrier_edges.note_barrier(&[uav], &[]);
+        host_list.barrier_edges.note_work();
+        host_list.barrier_edges.note_barrier(&[FULL], &[]);
+        assert_eq!(
+            classify_title_list(&host_list, 0, true).kind,
+            ListKind::Work { head: uav_run, tail: BarrierRun::full() }
+        );
     }
 
     #[repr(C)]
