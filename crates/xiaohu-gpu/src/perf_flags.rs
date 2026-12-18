@@ -6490,6 +6490,16 @@ fn resolve_tex_obj_ahead<'a>(
 
 /// Initializes `XIAOHU_TEX_OBJ_AHEAD` (alias `VICTORY_TEX_OBJ_AHEAD`, default
 /// off) on the startup thread and logs its state once.
+/// Set at device creation on cards other than NVIDIA when the switch is not set
+/// (19 Dec 2026 AMD hotfix): texture objects ahead then stays off.
+static TEX_OBJ_AHEAD_VENDOR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns texture objects ahead off for this run (not NVIDIA, switch not set).
+pub(crate) fn tex_obj_ahead_vendor_off() {
+    TEX_OBJ_AHEAD_VENDOR_OFF.store(true, std::sync::atomic::Ordering::Release);
+    TEX_OBJ_AHEAD.store(TexObjAheadMode::Off as u8, std::sync::atomic::Ordering::Release);
+}
+
 pub fn init_tex_obj_ahead() {
     let mode = *TEX_OBJ_AHEAD_INIT.get_or_init(|| {
         let primary = std::env::var("XIAOHU_TEX_OBJ_AHEAD").ok();
@@ -6508,6 +6518,7 @@ pub fn init_tex_obj_ahead() {
         );
         mode
     });
+    let mode = if TEX_OBJ_AHEAD_VENDOR_OFF.load(std::sync::atomic::Ordering::Acquire) { TexObjAheadMode::Off } else { mode };
     TEX_OBJ_AHEAD.store(mode as u8, std::sync::atomic::Ordering::Release);
 }
 

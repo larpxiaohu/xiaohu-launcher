@@ -5685,6 +5685,33 @@ fn create() -> windows::core::Result<Host> {
                 )
             });
         let is_amd = vendor_id == crate::antilag2::PCI_VENDOR_AMD;
+        // 19 Dec 2026 hotfix: an AMD RX 9060 XT hung mid-play on 3.3.8. On cards other than
+        // NVIDIA, the two loading speed-ups new in 3.3.8 start off (both were proven on NVIDIA
+        // only; the heap pass pre-resolve worker is the first suspect). The pre-resolve switch is
+        // read after this point; texture objects ahead gets an explicit override. Neither is part
+        // of a cache key. Setting either switch yourself wins.
+        if vendor_id != 0x10DE && !is_software {
+            let mut off: Vec<&str> = Vec::new();
+            for (var, alias) in [
+                ("XIAOHU_HEAP_PASS_PRERESOLVE", "VICTORY_HEAP_PASS_PRERESOLVE"),
+                ("XIAOHU_TEX_OBJ_AHEAD", "VICTORY_TEX_OBJ_AHEAD"),
+            ] {
+                if std::env::var_os(var).is_none() && std::env::var_os(alias).is_none() {
+                    // SAFETY: set once at device creation, before anything reads these two
+                    // switches (the first heap pass and the post-device init both come later).
+                    unsafe { std::env::set_var(var, "0") };
+                    if var == "XIAOHU_TEX_OBJ_AHEAD" {
+                        crate::perf_flags::tex_obj_ahead_vendor_off();
+                    }
+                    off.push(var);
+                }
+            }
+            tracing::info!(
+                vendor = %format!("0x{vendor_id:04x}"),
+                off = ?off,
+                "host device: not an NVIDIA card, so the 3.3.8 loading speed-ups proven on NVIDIA only start off (set them to 1 to turn them on)"
+            );
+        }
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
