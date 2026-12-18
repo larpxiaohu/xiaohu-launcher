@@ -10307,6 +10307,8 @@ impl State {
                     && p.first_mesh_bind_pending.load(Ordering::Relaxed)
                     && p.first_mesh_bind_pending.swap(false, Ordering::Relaxed);
                 if first_mesh_bind {
+                    let _hitch = crate::hitch::Kind::Pipeline.enter();
+                    let _hitch_detail = crate::pipeline::hitch_detail::enter_first_mesh_bind();
                     let t0 = std::time::Instant::now();
                     // SAFETY: an open list and a live pipeline.
                     unsafe { list.list.SetPipelineState(pso) };

@@ -54,6 +54,65 @@ fn every_gather() -> bool {
 /// The gather's diffuse light: table 1, dword 96 (a UAV).
 pub(crate) const LIGHT: (u8, u32) = (1, 96);
 
+/// The three passes, built once: on first use, or ahead by [`prewarm`].
+static FILL_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+static PACKED_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+static DESPECKLE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn build_fill(device: &ID3D12Device) -> Option<Pass> {
+    make(device).inspect_err(|error| tracing::warn!(%error, "GI hole fill unavailable")).ok()
+}
+
+fn build_packed(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, SMOOTH_PACKED_SOURCE, s!("smooth"))
+        .inspect_err(|error| tracing::warn!(%error, "GI fill of the specular light unavailable"))
+        .ok()
+}
+
+fn build_despeckle(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, DESPECKLE_SOURCE, s!("despeckle"))
+        .inspect_err(|error| tracing::warn!(%error, "GI speck removal unavailable"))
+        .ok()
+}
+
+/// Builds the passes that are on, on a background thread, as soon as the
+/// device exists (`XIAOHU_GI_PREWARM`, default on; `0` builds them on first
+/// use as before). 18 Dec 2026: compiling them on first use cost 188-226 ms on
+/// the title's thread inside the first 3D frame after loading. A pass the
+/// title reaches while this thread still builds it waits for that build only.
+pub(crate) fn prewarm(device: &ID3D12Device) {
+    let off = std::env::var("XIAOHU_GI_PREWARM")
+        .or_else(|_| std::env::var("VICTORY_GI_PREWARM"))
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if off || (!on() && !despeckle_on()) {
+        return;
+    }
+    struct Device(ID3D12Device);
+    // SAFETY: D3D12 devices are free-threaded.
+    unsafe impl Send for Device {}
+    let device = Device(device.clone());
+    let spawned = std::thread::Builder::new().name("xiaohu-gi-prewarm".into()).spawn(move || {
+        let device = device;
+        let start = std::time::Instant::now();
+        if on() {
+            FILL_PASS.get_or_init(|| build_fill(&device.0));
+            if specular_on() {
+                PACKED_PASS.get_or_init(|| build_packed(&device.0));
+            }
+        }
+        if despeckle_on() {
+            DESPECKLE_PASS.get_or_init(|| build_despeckle(&device.0));
+        }
+        tracing::info!(
+            ms = start.elapsed().as_millis() as u64,
+            "GI fill and speck removal built ahead (XIAOHU_GI_PREWARM=0 builds them on first use)"
+        );
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "GI prewarm thread not started; the passes are built on first use");
+    }
+}
+
 /// Whether the fill is on (`XIAOHU_GI_HOLE_FILL`, default on).
 pub(crate) fn on() -> bool {
     mode() != 0
@@ -432,12 +491,7 @@ pub(crate) fn despeckle(
     image: D3D12_GPU_DESCRIPTOR_HANDLE,
     depth: D3D12_GPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    let Some(pass) = PASS.get_or_init(|| {
-        make_from(&host()?.device, DESPECKLE_SOURCE, s!("despeckle"))
-            .inspect_err(|error| tracing::warn!(%error, "GI speck removal unavailable"))
-            .ok()
-    }) else {
+    let Some(pass) = DESPECKLE_PASS.get_or_init(|| build_despeckle(&host()?.device)) else {
         return false;
     };
     let (w, h) = (desc.Width as u32, desc.Height);
@@ -537,12 +591,7 @@ pub(crate) fn after_packed(
     image: D3D12_GPU_DESCRIPTOR_HANDLE,
     depth: D3D12_GPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    let Some(pass) = PASS.get_or_init(|| {
-        make_from(&host()?.device, SMOOTH_PACKED_SOURCE, s!("smooth"))
-            .inspect_err(|error| tracing::warn!(%error, "GI fill of the specular light unavailable"))
-            .ok()
-    }) else {
+    let Some(pass) = PACKED_PASS.get_or_init(|| build_packed(&host()?.device)) else {
         return false;
     };
     let (w, h) = (desc.Width as u32, desc.Height);
@@ -582,12 +631,7 @@ pub(crate) fn after(
         SAID.call_once(|| tracing::warn!("GI fill mode 2: no depth of the image's size in the gather's tables; nothing recorded"));
         return false;
     }
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    let Some(pass) = PASS.get_or_init(|| {
-        make(&host()?.device)
-            .inspect_err(|error| tracing::warn!(%error, "GI hole fill unavailable"))
-            .ok()
-    }) else {
+    let Some(pass) = FILL_PASS.get_or_init(|| build_fill(&host()?.device)) else {
         return false;
     };
     let (w, h) = (desc.Width as u32, desc.Height);

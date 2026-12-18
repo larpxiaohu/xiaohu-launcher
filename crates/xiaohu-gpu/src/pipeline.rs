@@ -1859,6 +1859,7 @@ pub fn save_pipeline_cache() {
     make::mesh_warm_summary_line(true);
     make::warm_siblings_summary_line(true);
     crate::mips::tex_ahead_summary_line(true);
+    crate::alloc_bg::tex_obj_ahead_status_line(true);
     crate::texevents::refill_dedup_summary_line(true);
     blobs::end();
     blobs::save_created();

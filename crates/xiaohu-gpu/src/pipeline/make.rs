@@ -1570,8 +1570,31 @@ impl Pending {
                 let on_worker = is_pipeline_worker();
                 let holding = warming_up();
                 let offline = preload_env_enabled();
-                if host_pso.mesh && !holding && !offline {
-                    if on_worker {
+                if !holding && on_worker {
+                    release_hold_warm_list();
+                }
+                if host_pso.mesh && !offline {
+                    if holding {
+                        let hold_warm_on = crate::perf_flags::mesh_warm_hold();
+                        if should_mark_first_mesh_bind_hold(
+                            host_pso.mesh,
+                            holding,
+                            offline,
+                            crate::hitch::enabled(),
+                            hold_warm_on,
+                        ) {
+                            host_pso.mark_first_mesh_bind_pending();
+                        }
+                        if should_warm_mesh_hold(
+                            hold_warm_on,
+                            host_pso.mesh,
+                            on_worker,
+                            holding,
+                            offline,
+                        ) {
+                            warm_mesh_hold(host_pso);
+                        }
+                    } else if on_worker {
                         WORKER_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
                         host_pso.mark_first_mesh_pending();
                         if should_warm_mesh(
@@ -1585,6 +1608,9 @@ impl Pending {
                         }
                     } else {
                         TITLE_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
+                        if crate::hitch::enabled() {
+                            host_pso.mark_first_mesh_bind_pending();
+                        }
                     }
                 }
             }
@@ -6229,6 +6255,9 @@ fn progress() {
                     );
                     log_residency_summary("hold_end");
                     last_residency_log = Instant::now();
+                    if crate::perf_flags::mesh_warm_hold() {
+                        log_hold_mesh_warm_summary();
+                    }
                     if !preload_env_enabled() {
                         let _ = super::evict_dxil();
                     }
@@ -7693,6 +7722,47 @@ fn should_warm_mesh(
     switch_on && is_mesh && on_worker && !holding && !offline_preload
 }
 
+/// Whether a preload worker should record a dummy mesh dispatch before
+/// publishing a startup-loaded (`holding`) mesh pipeline
+/// (`XIAOHU_MESH_WARM_HOLD` / `VICTORY_MESH_WARM_HOLD`, default OFF):
+/// strictly during the loading hold on pipeline workers, never in play and
+/// never during offline preload.
+fn should_warm_mesh_hold(
+    switch_on: bool,
+    is_mesh: bool,
+    on_worker: bool,
+    holding: bool,
+    offline_preload: bool,
+) -> bool {
+    switch_on && is_mesh && on_worker && holding && !offline_preload
+}
+
+/// Whether a startup-loaded (`holding`) mesh pipeline should arm
+/// `first_mesh_bind_pending` so its first real `SetPipelineState` is timed
+/// for `XIAOHU_HITCH_EXPLAIN` (`hitch::Kind::Pipeline`) and first-bind stats.
+/// Leaves `first_mesh_draw_pending` unset (no draw-path timer overhead) and
+/// costs zero when both observers are off.
+fn should_mark_first_mesh_bind_hold(
+    is_mesh: bool,
+    holding: bool,
+    offline_preload: bool,
+    hitch_on: bool,
+    hold_warm_on: bool,
+) -> bool {
+    is_mesh && holding && !offline_preload && (hitch_on || hold_warm_on)
+}
+
+/// Per-worker cumulative time budget for startup-hold mesh pipeline warm-ups
+/// (`XIAOHU_MESH_WARM_HOLD`), keeping added loading-hold makespan bounded to
+/// ~1 s whether workers execute in parallel or contend on a driver lock.
+const HOLD_MESH_WARM_BUDGET_MS: u64 = 1_000;
+const HOLD_MESH_WARM_BUDGET_NS: u64 = HOLD_MESH_WARM_BUDGET_MS * 1_000_000;
+
+#[inline]
+fn hold_warm_within_budget(worker_spent_ns: u64, budget_ns: u64) -> bool {
+    worker_spent_ns < budget_ns
+}
+
 /// Worker-local reusable direct command list (and CommandList6 interface)
 /// used by [`warm_mesh`]; allocators are reused per worker thread via
 /// `crate::allocators::open`.
@@ -7701,13 +7771,34 @@ struct MeshWarmList {
     list6: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
 }
 
+/// Worker-local private direct command allocator + closed list used strictly
+/// by [`warm_mesh_hold`] during startup hold. Reset before every dummy record
+/// (safe without GPU fencing because the list is never submitted), never
+/// touches `crate::allocators` live pools or `hitch::Kind::CmdAlloc`, and
+/// dropped once the hold ends.
+struct HoldWarmList {
+    allocator: windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    list6: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
+}
+
 thread_local! {
     /// True on background pipeline worker threads (`xiaohu-pipelines-*` and
     /// `xiaohu-pipelines-urgent-*`); false on title threads and preload helpers.
     static IS_PIPELINE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Per-worker closed direct command list reused across mesh warm-ups.
+    /// Per-worker closed direct command list reused across in-play mesh warm-ups.
     static MESH_WARM_LIST: std::cell::RefCell<Option<MeshWarmList>> =
         const { std::cell::RefCell::new(None) };
+    /// Per-worker private command allocator + closed direct list used only for
+    /// startup-hold mesh warm-ups (`XIAOHU_MESH_WARM_HOLD`).
+    static HOLD_MESH_WARM_LIST: std::cell::RefCell<Option<HoldWarmList>> =
+        const { std::cell::RefCell::new(None) };
+    /// Fast flag so steady-state workers drop `HOLD_MESH_WARM_LIST` after hold
+    /// without borrowing the `RefCell` on later pipelines.
+    static HAS_HOLD_MESH_WARM_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Cumulative nanoseconds this preload worker has spent inside
+    /// `warm_mesh_hold` during startup hold.
+    static HOLD_MESH_WARM_SPENT_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn is_pipeline_worker() -> bool {
@@ -7720,6 +7811,122 @@ static FIRST_MESH_BIND_STATS: crate::latency::LatencyStats = crate::latency::Lat
 static FIRST_MESH_DRAW_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static WORKER_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
 static TITLE_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
+static HOLD_MESH_WARM_COUNT: AtomicU64 = AtomicU64::new(0);
+static HOLD_MESH_WARM_BUDGET_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HOLD_MESH_WARM_ERR_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HOLD_MESH_WARM_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_MESH_WARM_MAX_WORKER_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Drops this worker's private startup-hold warming list/allocator once the
+/// startup hold has ended so no hold D3D12 objects linger during gameplay.
+#[inline]
+fn release_hold_warm_list() {
+    if HAS_HOLD_MESH_WARM_LIST.try_with(std::cell::Cell::get).unwrap_or(false) {
+        let _ = HOLD_MESH_WARM_LIST.try_with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let _ = HAS_HOLD_MESH_WARM_LIST.try_with(|c| c.set(false));
+    }
+}
+
+/// Records one dummy `DispatchMesh(1, 1, 1)` for a startup-loaded (`holding`)
+/// mesh pipeline on this preload worker's private command allocator and list,
+/// closes the list, and never executes it. Bounded per worker to
+/// [`HOLD_MESH_WARM_BUDGET_NS`] (~1 s) so loading is not lengthened past ~1 s.
+fn warm_mesh_hold(host_pso: &HostPipeline) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList6,
+    };
+    use windows::core::Interface;
+
+    let spent_before = HOLD_MESH_WARM_SPENT_NS.try_with(std::cell::Cell::get).unwrap_or(0);
+    if !hold_warm_within_budget(spent_before, HOLD_MESH_WARM_BUDGET_NS) {
+        HOLD_MESH_WARM_BUDGET_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let _zone = xiaohu_tracy::zone!("pipeline: hold mesh warm-up");
+    let Some(host) = crate::host::host() else {
+        HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let began = Instant::now();
+    let ok = HOLD_MESH_WARM_LIST
+        .try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                // SAFETY: plain D3D12 direct command allocator creation on the live host device.
+                let Ok(allocator): windows::core::Result<ID3D12CommandAllocator> =
+                    (unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) })
+                else {
+                    return false;
+                };
+                let Ok(list) = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device)
+                else {
+                    return false;
+                };
+                let Ok(list6) = list.cast::<ID3D12GraphicsCommandList6>() else {
+                    return false;
+                };
+                *slot = Some(HoldWarmList { allocator, list, list6 });
+                let _ = HAS_HOLD_MESH_WARM_LIST.try_with(|c| c.set(true));
+            }
+            let warm = slot.as_ref().expect("populated above");
+            // SAFETY: `warm.list` is closed and never submitted to any queue, so
+            // `warm.allocator` has no in-flight GPU work and may be reset immediately.
+            // `host_pso.root` and `host_pso.pso` stay alive through `Close()`.
+            let recorded = unsafe {
+                warm.allocator.Reset().is_ok()
+                    && warm.list.Reset(&warm.allocator, None).is_ok()
+                    && {
+                        warm.list.SetGraphicsRootSignature(&host_pso.root);
+                        warm.list.SetPipelineState(&host_pso.pso);
+                        warm.list6.DispatchMesh(1, 1, 1);
+                        warm.list.Close().is_ok()
+                    }
+            };
+            if !recorded {
+                *slot = None;
+                let _ = HAS_HOLD_MESH_WARM_LIST.try_with(|c| c.set(false));
+                return false;
+            }
+            true
+        })
+        .unwrap_or(false);
+    let elapsed_ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let spent_after = spent_before.saturating_add(elapsed_ns);
+    let _ = HOLD_MESH_WARM_SPENT_NS.try_with(|c| c.set(spent_after));
+    HOLD_MESH_WARM_TOTAL_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    HOLD_MESH_WARM_MAX_WORKER_NS.fetch_max(spent_after, Ordering::Relaxed);
+    if ok {
+        HOLD_MESH_WARM_COUNT.fetch_add(1, Ordering::Relaxed);
+        MESH_WARM_STATS.record_ns(elapsed_ns);
+    } else {
+        HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Logs one INFO line at the end of startup hold summarizing
+/// `XIAOHU_MESH_WARM_HOLD` warming count and wall-clock ms added.
+fn log_hold_mesh_warm_summary() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let warmed = HOLD_MESH_WARM_COUNT.load(Ordering::Relaxed);
+        let skipped_budget = HOLD_MESH_WARM_BUDGET_SKIPPED.load(Ordering::Relaxed);
+        let skipped_err = HOLD_MESH_WARM_ERR_SKIPPED.load(Ordering::Relaxed);
+        let ms = HOLD_MESH_WARM_MAX_WORKER_NS.load(Ordering::Relaxed) / 1_000_000;
+        let total_worker_ms = HOLD_MESH_WARM_TOTAL_NS.load(Ordering::Relaxed) / 1_000_000;
+        tracing::info!(
+            warmed,
+            skipped_budget,
+            skipped_err,
+            ms,
+            total_worker_ms,
+            budget_ms = HOLD_MESH_WARM_BUDGET_MS,
+            "pipelines (XIAOHU_MESH_WARM_HOLD): startup hold mesh pipeline warm-up complete"
+        );
+    });
+}
 
 /// Records the first real `SetPipelineState` duration on a recording thread
 /// for a worker-made in-play mesh pipeline.
@@ -7791,17 +7998,29 @@ fn warm_mesh(host_pso: &HostPipeline) {
     }
 }
 
-/// Logs one summary line for `XIAOHU_MESH_WARM` warm-ups and first real mesh
-/// draws on recording threads. Cheap to call on the 5-second periodic tick
-/// (skipped unless enabled or in-play mesh pipelines have been observed).
+/// Logs one summary line for `XIAOHU_MESH_WARM` / `XIAOHU_MESH_WARM_HOLD`
+/// warm-ups and first real mesh binds/draws on recording threads. Cheap to
+/// call on the 5-second periodic tick (skipped unless in-play warming, hitch
+/// explainer, or in-play mesh pipeline creation is active).
 pub(crate) fn mesh_warm_summary_line(at_exit: bool) {
     let on = crate::perf_flags::mesh_warm();
+    let hold_on = crate::perf_flags::mesh_warm_hold();
+    let hitch_on = crate::hitch::enabled();
     let worker_mesh = WORKER_IN_PLAY_MESH.load(Ordering::Relaxed);
     let title_mesh = TITLE_IN_PLAY_MESH.load(Ordering::Relaxed);
     let skipped = MESH_WARM_SKIPPED.load(Ordering::Relaxed);
-    if !at_exit && !on && worker_mesh == 0 && title_mesh == 0 && skipped == 0 {
+    if !at_exit
+        && !on
+        && !hitch_on
+        && worker_mesh == 0
+        && title_mesh == 0
+        && skipped == 0
+    {
         return;
     }
+    let hold_warmed = HOLD_MESH_WARM_COUNT.load(Ordering::Relaxed);
+    let hold_budget_skipped = HOLD_MESH_WARM_BUDGET_SKIPPED.load(Ordering::Relaxed);
+    let hold_err_skipped = HOLD_MESH_WARM_ERR_SKIPPED.load(Ordering::Relaxed);
     let warm = MESH_WARM_STATS.snapshot();
     let bind = FIRST_MESH_BIND_STATS.snapshot();
     let draw = FIRST_MESH_DRAW_STATS.snapshot();
@@ -7809,6 +8028,10 @@ pub(crate) fn mesh_warm_summary_line(at_exit: bool) {
     tracing::info!(
         when = tag,
         enabled = on,
+        hold_enabled = hold_on,
+        hold_warmed,
+        hold_budget_skipped,
+        hold_err_skipped,
         worker_in_play_mesh = worker_mesh,
         title_in_play_mesh = title_mesh,
         warmed = warm.count,
@@ -12641,6 +12864,48 @@ quad short
         assert!(!should_warm_mesh(true, true, false, false, false));
         assert!(!should_warm_mesh(true, true, true, true, false));
         assert!(!should_warm_mesh(true, true, true, false, true));
+    }
+
+    #[test]
+    fn should_warm_mesh_hold_requires_switch_mesh_worker_holding_and_online() {
+        use super::should_warm_mesh_hold;
+        assert!(should_warm_mesh_hold(true, true, true, true, false));
+        assert!(!should_warm_mesh_hold(false, true, true, true, false));
+        assert!(!should_warm_mesh_hold(true, false, true, true, false));
+        assert!(!should_warm_mesh_hold(true, true, false, true, false));
+        assert!(!should_warm_mesh_hold(true, true, true, false, false));
+        assert!(!should_warm_mesh_hold(true, true, true, true, true));
+    }
+
+    #[test]
+    fn should_mark_first_mesh_bind_hold_requires_mesh_holding_online_and_observer() {
+        use super::should_mark_first_mesh_bind_hold;
+        assert!(should_mark_first_mesh_bind_hold(true, true, false, true, false));
+        assert!(should_mark_first_mesh_bind_hold(true, true, false, false, true));
+        assert!(should_mark_first_mesh_bind_hold(true, true, false, true, true));
+        assert!(!should_mark_first_mesh_bind_hold(true, true, false, false, false));
+        assert!(!should_mark_first_mesh_bind_hold(false, true, false, true, true));
+        assert!(!should_mark_first_mesh_bind_hold(true, false, false, true, true));
+        assert!(!should_mark_first_mesh_bind_hold(true, true, true, true, true));
+    }
+
+    #[test]
+    fn hold_warm_within_budget_enforces_strict_upper_bound() {
+        use super::{HOLD_MESH_WARM_BUDGET_NS, hold_warm_within_budget};
+        assert_eq!(HOLD_MESH_WARM_BUDGET_NS, 1_000_000_000);
+        assert!(hold_warm_within_budget(0, HOLD_MESH_WARM_BUDGET_NS));
+        assert!(hold_warm_within_budget(
+            HOLD_MESH_WARM_BUDGET_NS - 1,
+            HOLD_MESH_WARM_BUDGET_NS
+        ));
+        assert!(!hold_warm_within_budget(
+            HOLD_MESH_WARM_BUDGET_NS,
+            HOLD_MESH_WARM_BUDGET_NS
+        ));
+        assert!(!hold_warm_within_budget(
+            HOLD_MESH_WARM_BUDGET_NS + 50_000_000,
+            HOLD_MESH_WARM_BUDGET_NS
+        ));
     }
 
     #[test]

@@ -3217,6 +3217,9 @@ struct Pictures {
     /// Depth + camera batch for opt-in Frame Warp (`crate::framewarp`), populated
     /// only when Frame Warp is asked for.
     warp: Mutex<Option<crate::framewarp::FgWarpBatch>>,
+    /// Pending asynchronous screenshot/frame capture recorded when `Shown::Kept`
+    /// is shown, so frame generation does not step aside or reset history.
+    capture: Mutex<Option<crate::capture::PendingFgCapture>>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -4613,6 +4616,13 @@ impl Presenting {
         // A mod's present hook may read the buffer from the graphics queue.
         let shows_only = !crate::presentq::list_waits_for_graphics(true, MODS && shown == Shown::Kept);
         let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
+        let mut pending_capture = if shown == Shown::Kept {
+            held(&pictures.capture).take()
+        } else {
+            None
+        };
+        let mut async_pre = None;
+        let mut async_post = None;
         let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -4635,6 +4645,7 @@ impl Presenting {
                     fg_shown,
                 )
             });
+            let was_warped = warped.is_some();
             let (show_res, show_fmt) = match &warped {
                 Some(w) => (&w.resource, w.format),
                 None => (source, DXGI_FORMAT(pictures.made_for.2)),
@@ -4658,9 +4669,34 @@ impl Presenting {
                     crate::framewarp::finish_fg_show(list, &w);
                     warped_keep = Some(w.keep);
                 }
+                if let Some(cap) = pending_capture.as_mut() {
+                    let pre_targets = crate::capture::AsyncCaptureTargets {
+                        screenshot: cap.shot.take(),
+                        frame: (!cap.after_overlay).then(|| cap.frame.take()).flatten(),
+                    };
+                    if let Some(res) = crate::capture::try_reserve_async(pre_targets) {
+                        if !whole || !pictures.over.is_empty() || was_warped {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            async_pre = res.record(&host.device, list, &back);
+                        } else {
+                            async_pre = res.record(&host.device, list, source);
+                        }
+                    }
+                }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                }
+                if let Some(cap) = pending_capture.as_mut()
+                    && cap.after_overlay
+                    && let Some(cap_frame) = cap.frame.take()
+                    && let Some(res) = crate::capture::try_reserve_async(crate::capture::AsyncCaptureTargets {
+                        screenshot: None,
+                        frame: Some(cap_frame),
+                    })
+                {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    async_post = res.record(&host.device, list, &back);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
                 if MODS && shown == Shown::Kept { notification = host.mod_present(frame, &back, list, index, chain); }
@@ -4671,6 +4707,12 @@ impl Presenting {
             host.mod_submitted(ticket, frame, &self.fence, self.sent, ran);
         }
         if ran {
+            if let Some(rb) = async_pre {
+                rb.submit(&self.fence, self.sent);
+            }
+            if let Some(rb) = async_post {
+                rb.submit(&self.fence, self.sent);
+            }
             self.retire(Box::new(pictures.clone()));
             if let Some(keep) = warped_keep {
                 self.retire(keep);
@@ -4907,6 +4949,7 @@ impl Presenting {
             made_for: key,
             over_for,
             warp: Mutex::new(None),
+            capture: Mutex::new(None),
         });
         let max_slots = if even_pace { 2 } else { 1 };
         while self.pictures_pool.len() >= max_slots {
@@ -5629,6 +5672,7 @@ fn step_aside<const MODS: bool>(
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn present<const MODS: bool>(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -5642,6 +5686,7 @@ pub(crate) fn present<const MODS: bool>(
     title_frame: u64,
     hudless: Option<ID3D12Resource>,
     reflex: &mut Presentation<'_>,
+    pending_capture: &mut Option<crate::capture::PendingFgCapture>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -6090,6 +6135,7 @@ pub(crate) fn present<const MODS: bool>(
         );
         return step_aside::<MODS>(presenting, host, swap_chain, failed);
     }
+    *held(&pictures.capture) = pending_capture.take();
     let eval_ok = feature.is_some() && failure.is_none();
     if !eval_ok {
         failed.fetch_add(1, Relaxed);

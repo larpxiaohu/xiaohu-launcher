@@ -602,6 +602,7 @@ pub(crate) fn present(frame: u64) {
                 cold_compile_us = detail.cold_compile_us,
                 draw_wait_us = detail.draw_wait_us,
                 translate_us = detail.translate_us,
+                first_mesh_bind_us = detail.first_mesh_bind_us,
                 "hitch explainer: pipeline breakdown"
             );
         }

@@ -1814,6 +1814,10 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+    /// Set while `alloc_bg` is actively pre-creating this texture's host copy
+    /// (`XIAOHU_TEX_OBJ_AHEAD`), so a foreground first use blocking on `made`
+    /// counts as waiting on an in-flight background creation.
+    ahead_in_flight: std::sync::atomic::AtomicBool,
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -2144,15 +2148,41 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    hosted_with(this, make, true).0
+}
+
+/// Shared implementation of [`hosted`] and [`precreate_host_texture`].
+/// Returns `(made, created_now)` where `created_now` is `true` iff this call
+/// created and stored the host copy.
+fn hosted_with(this: This, make: bool, track_wait: bool) -> (Option<Made>, bool) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
-        return None;
+        return (None, false);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = if track_wait && make && crate::perf_flags::tex_obj_ahead().is_enabled() {
+        match r.host.made.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let bg_busy = r.host.ahead_in_flight.load(Acquire);
+                let wait_start = bg_busy.then(std::time::Instant::now);
+                let guard = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(start) = wait_start {
+                    crate::alloc_bg::note_tex_obj_waited_in_flight(
+                        start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                    );
+                }
+                guard
+            }
+        }
+    } else {
+        r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let mut created_now = false;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
-            return None;
+            return (None, false);
         }
         let clear = r
             .host
@@ -2173,7 +2203,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
         else {
             r.host.refused.store(true, Relaxed);
-            return None;
+            return (None, false);
         };
         // Over the name `host_texture` gave it: the title's object, and the
         // name the title gave that, for a report of a fault on the card.
@@ -2236,11 +2266,200 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let _ = r.host.made_once.set((host.clone(), twin.clone()));
         *made = Some((host, twin));
+        created_now = true;
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    made.clone()
+    (made.clone(), created_now)
+}
+
+/// Result of one background [`precreate_host_texture`] attempt (`XIAOHU_TEX_OBJ_AHEAD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrecreateOutcome {
+    CreatedPool,
+    CreatedViewed,
+    AlreadyMade,
+    Gone,
+    Ineligible,
+}
+
+/// Pure eligibility plan for off-frame title texture host-object creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecreatePlan {
+    /// Proceed without committing extra VRAM (placed inside an existing alias-pool heap).
+    CreateZeroVram,
+    /// Proceed only if DXGI/cardmem VRAM headroom allows `need_bytes`.
+    CreateCommitted { need_bytes: u64 },
+    /// Skip without touching D3D12.
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+struct PrecreatePolicyInput {
+    mode: crate::perf_flags::TexObjAheadMode,
+    origin: crate::alloc_bg::TexObjOrigin,
+    pool_status: crate::poolheap::PoolStatus,
+    is_buffer: bool,
+    is_title_filled: bool,
+    evented: bool,
+    locked: bool,
+    placed_for_views: bool,
+    refused: bool,
+    depth_and_unordered: bool,
+    lazy_depth_twins: bool,
+    footprint_bytes: u64,
+}
+
+fn decide_precreate(input: PrecreatePolicyInput) -> PrecreatePlan {
+    use crate::alloc_bg::TexObjOrigin;
+    use crate::poolheap::PoolStatus;
+
+    if !input.mode.is_enabled()
+        || input.is_buffer
+        || input.is_title_filled
+        || input.evented
+        || input.locked
+        || input.placed_for_views
+        || input.refused
+    {
+        return PrecreatePlan::Skip;
+    }
+    match input.pool_status {
+        PoolStatus::Placed => {
+            // When `XIAOHU_LAZY_DEPTH_TWINS` is off, `hosted` allocates a committed
+            // colour twin for depth+UAV textures. Keep `PoolOnly` strictly 0-VRAM
+            // and headroom-gate committed twins under `PoolAndViewed`.
+            if input.depth_and_unordered && !input.lazy_depth_twins {
+                if input.mode.includes_viewed() && input.footprint_bytes > 0 {
+                    PrecreatePlan::CreateCommitted {
+                        need_bytes: input.footprint_bytes,
+                    }
+                } else {
+                    PrecreatePlan::Skip
+                }
+            } else {
+                PrecreatePlan::CreateZeroVram
+            }
+        }
+        PoolStatus::PoolIneligible => PrecreatePlan::Skip,
+        PoolStatus::OutsidePool => {
+            if !input.mode.includes_viewed()
+                || input.origin != TexObjOrigin::Viewed
+                || input.footprint_bytes == 0
+            {
+                return PrecreatePlan::Skip;
+            }
+            let need_bytes = if input.depth_and_unordered && !input.lazy_depth_twins {
+                input.footprint_bytes.saturating_mul(2)
+            } else {
+                input.footprint_bytes
+            };
+            PrecreatePlan::CreateCommitted { need_bytes }
+        }
+    }
+}
+
+struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Creates the D3D12 host texture for title texture `addr` off-frame on an
+/// `alloc_bg` worker (`XIAOHU_TEX_OBJ_AHEAD`). Returns `(outcome, elapsed_us)`
+/// where `elapsed_us` is non-zero only when this call created the host object.
+pub(crate) fn precreate_host_texture(
+    addr: usize,
+    origin: crate::alloc_bg::TexObjOrigin,
+) -> (PrecreateOutcome, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mode = crate::perf_flags::tex_obj_ahead();
+    if !mode.is_enabled() {
+        return (PrecreateOutcome::Ineligible, 0);
+    }
+    let Some(held) = held_texture(addr) else {
+        return (PrecreateOutcome::Gone, 0);
+    };
+    let this = held.get();
+    let r = resource(this);
+    if r.host.made_once.get().is_some() {
+        return (PrecreateOutcome::AlreadyMade, 0);
+    }
+    if matches!(r.backing, Backing::Handle(_)) {
+        return (PrecreateOutcome::Ineligible, 0);
+    }
+    let placed_for_views = r.host.placed.load(Relaxed);
+    let at = match r.backing {
+        Backing::Address(at) if !placed_for_views => at as usize,
+        _ => 0,
+    };
+    let pool_status = if at != 0 {
+        let pool_d = clearable_desc(host_desc(&r.desc));
+        // SAFETY: `ResourceDesc` matches `D3D12_RESOURCE_DESC` layout (as in `host_texture`).
+        let pool_plain = unsafe {
+            std::ptr::from_ref(&pool_d)
+                .cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>()
+                .read()
+        };
+        crate::poolheap::texture_status(at, &pool_plain)
+    } else {
+        crate::poolheap::PoolStatus::OutsidePool
+    };
+    let footprint_bytes = footprint(&r.desc).map_or(0, |f| f.size);
+    let plan = decide_precreate(PrecreatePolicyInput {
+        mode,
+        origin,
+        pool_status,
+        is_buffer: r.desc.dimension == BUFFER,
+        is_title_filled: fills(&r.desc),
+        evented: r.host.evented.load(Relaxed),
+        locked: r.host.locked.load(Relaxed),
+        placed_for_views,
+        refused: r.host.refused.load(Relaxed),
+        depth_and_unordered: depth_and_unordered_desc(&r.desc),
+        lazy_depth_twins: crate::perf_flags::lazy_depth_twins(),
+        footprint_bytes,
+    });
+    match plan {
+        PrecreatePlan::Skip => return (PrecreateOutcome::Ineligible, 0),
+        PrecreatePlan::CreateZeroVram => {}
+        PrecreatePlan::CreateCommitted { need_bytes } => {
+            if crate::cardmem::low_reserve()
+                || !crate::cardmem::may_grow(need_bytes)
+                || !crate::alloc_bg::vram_headroom_allows(need_bytes)
+            {
+                return (PrecreateOutcome::Ineligible, 0);
+            }
+        }
+    }
+    let _in_flight = InFlightGuard::enter(&r.host.ahead_in_flight);
+    let _desc_init = (origin == crate::alloc_bg::TexObjOrigin::Viewed)
+        .then(crate::poolheap::descriptor_init_scope);
+    let start = std::time::Instant::now();
+    let (made, created_now) = hosted_with(this, true, false);
+    let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    match (made, created_now) {
+        (Some((host, _)), true) => {
+            if host.pool_span.is_some() {
+                (PrecreateOutcome::CreatedPool, elapsed_us)
+            } else {
+                (PrecreateOutcome::CreatedViewed, elapsed_us)
+            }
+        }
+        (Some(_), false) => (PrecreateOutcome::AlreadyMade, 0),
+        (None, _) => (PrecreateOutcome::Ineligible, 0),
+    }
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -3509,6 +3728,7 @@ fn new_resource(
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
+            ahead_in_flight: std::sync::atomic::AtomicBool::new(false),
         },
     })
 }
@@ -6368,5 +6588,118 @@ mod clearable_desc_tests {
         none("depth", ResourceDesc { format: 40, ..desc(DEPTH) });
         none("typeless", ResourceDesc { format: 27, ..desc(TARGET | UNORDERED) });
         none("several samples", ResourceDesc { sample_count: 4, ..desc(TARGET) });
+    }
+}
+
+#[cfg(test)]
+mod tex_obj_ahead_tests {
+    use super::{PrecreatePlan, PrecreatePolicyInput, decide_precreate};
+    use crate::alloc_bg::TexObjOrigin;
+    use crate::perf_flags::TexObjAheadMode;
+    use crate::poolheap::PoolStatus;
+
+    fn base_pool_input() -> PrecreatePolicyInput {
+        PrecreatePolicyInput {
+            mode: TexObjAheadMode::PoolOnly,
+            origin: TexObjOrigin::Pool,
+            pool_status: PoolStatus::Placed,
+            is_buffer: false,
+            is_title_filled: false,
+            evented: false,
+            locked: false,
+            placed_for_views: false,
+            refused: false,
+            depth_and_unordered: false,
+            lazy_depth_twins: false,
+            footprint_bytes: 4 << 20,
+        }
+    }
+
+    #[test]
+    fn off_mode_and_ineligible_flags_always_skip() {
+        let mut inp = base_pool_input();
+        inp.mode = TexObjAheadMode::Off;
+        assert_eq!(decide_precreate(inp), PrecreatePlan::Skip);
+
+        for mutate in [
+            |x: &mut PrecreatePolicyInput| x.is_buffer = true,
+            |x: &mut PrecreatePolicyInput| x.is_title_filled = true,
+            |x: &mut PrecreatePolicyInput| x.evented = true,
+            |x: &mut PrecreatePolicyInput| x.locked = true,
+            |x: &mut PrecreatePolicyInput| x.placed_for_views = true,
+            |x: &mut PrecreatePolicyInput| x.refused = true,
+        ] {
+            let mut case = base_pool_input();
+            case.mode = TexObjAheadMode::PoolAndViewed;
+            mutate(&mut case);
+            assert_eq!(decide_precreate(case), PrecreatePlan::Skip);
+        }
+    }
+
+    #[test]
+    fn placed_pool_textures_use_zero_vram_and_excluded_compositing_always_skips() {
+        let placed = base_pool_input();
+        assert_eq!(decide_precreate(placed), PrecreatePlan::CreateZeroVram);
+
+        let mut placed_both = base_pool_input();
+        placed_both.mode = TexObjAheadMode::PoolAndViewed;
+        assert_eq!(decide_precreate(placed_both), PrecreatePlan::CreateZeroVram);
+
+        // Excluded persistent compositing textures or unlaid-out pool members must never precreate.
+        for mode in [TexObjAheadMode::PoolOnly, TexObjAheadMode::PoolAndViewed] {
+            for origin in [TexObjOrigin::Pool, TexObjOrigin::Viewed] {
+                let mut excluded = base_pool_input();
+                excluded.mode = mode;
+                excluded.origin = origin;
+                excluded.pool_status = PoolStatus::PoolIneligible;
+                assert_eq!(decide_precreate(excluded), PrecreatePlan::Skip);
+            }
+        }
+    }
+
+    #[test]
+    fn depth_uav_twin_policy_keeps_pool_only_strictly_zero_vram() {
+        let mut depth_uav = base_pool_input();
+        depth_uav.depth_and_unordered = true;
+        depth_uav.lazy_depth_twins = false;
+        assert_eq!(decide_precreate(depth_uav), PrecreatePlan::Skip);
+
+        depth_uav.lazy_depth_twins = true;
+        assert_eq!(decide_precreate(depth_uav), PrecreatePlan::CreateZeroVram);
+
+        depth_uav.lazy_depth_twins = false;
+        depth_uav.mode = TexObjAheadMode::PoolAndViewed;
+        assert_eq!(
+            decide_precreate(depth_uav),
+            PrecreatePlan::CreateCommitted { need_bytes: 4 << 20 }
+        );
+    }
+
+    #[test]
+    fn outside_pool_committed_textures_only_precreate_when_viewed_in_pool_and_viewed_mode() {
+        let mut outside = base_pool_input();
+        outside.pool_status = PoolStatus::OutsidePool;
+        outside.origin = TexObjOrigin::Viewed;
+        // PoolOnly never allocates committed VRAM.
+        assert_eq!(decide_precreate(outside), PrecreatePlan::Skip);
+
+        // Pool origin outside an active layout never falls back to committed VRAM.
+        outside.mode = TexObjAheadMode::PoolAndViewed;
+        outside.origin = TexObjOrigin::Pool;
+        assert_eq!(decide_precreate(outside), PrecreatePlan::Skip);
+
+        // Viewed committed texture outside pool in PoolAndViewed mode is headroom-gated.
+        outside.origin = TexObjOrigin::Viewed;
+        assert_eq!(
+            decide_precreate(outside),
+            PrecreatePlan::CreateCommitted { need_bytes: 4 << 20 }
+        );
+
+        // Depth+UAV outside pool with eager twins reserves 2x footprint in headroom check.
+        outside.depth_and_unordered = true;
+        assert_eq!(
+            decide_precreate(outside),
+            PrecreatePlan::CreateCommitted { need_bytes: 8 << 20 }
+        );
     }
 }

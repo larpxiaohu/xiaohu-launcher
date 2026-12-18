@@ -2072,6 +2072,11 @@ pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
         count += 1;
         bytes = bytes.saturating_add(default_spare_bytes);
     }
+    let (cardmap_n, cardmap_bytes) = crate::cardmap_pool::release_all_spares();
+    if cardmap_n > 0 {
+        count += cardmap_n;
+        bytes = bytes.saturating_add(cardmap_bytes);
+    }
     if bytes > 0 {
         crate::cardmem::note_watermark_saved(crate::cardmem::WatermarkConsumer::Heaps, bytes);
     }
@@ -2128,6 +2133,11 @@ pub(crate) fn release_empty_spares() -> (usize, u64) {
     if default_spare_bytes > 0 {
         count += 1;
         bytes = bytes.saturating_add(default_spare_bytes);
+    }
+    let (cardmap_n, cardmap_bytes) = crate::cardmap_pool::release_all_spares();
+    if cardmap_n > 0 {
+        count += cardmap_n;
+        bytes = bytes.saturating_add(cardmap_bytes);
     }
     (count, bytes)
 }

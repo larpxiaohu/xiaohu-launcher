@@ -2325,6 +2325,8 @@ fn wait_for(resource: usize, handle: u64) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
+    } else if crate::perf_flags::tex_obj_ahead().includes_viewed() {
+        crate::alloc_bg::enqueue_tex_obj_viewed(resource);
     }
 }
 

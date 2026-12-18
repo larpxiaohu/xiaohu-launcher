@@ -1178,6 +1178,11 @@ impl HostPipeline {
         self.first_mesh_draw_pending.store(true, Relaxed);
     }
 
+    pub(crate) fn mark_first_mesh_bind_pending(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.first_mesh_bind_pending.store(true, Relaxed);
+    }
+
     pub(crate) fn state_str(&self) -> &str {
         let Some(info) = self.state_info else {
             return "";

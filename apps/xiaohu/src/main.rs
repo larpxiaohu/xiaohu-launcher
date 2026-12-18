@@ -1215,12 +1215,15 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_compute_spec();
     xiaohu_gpu::init_keep_empty_tex_heaps();
     xiaohu_gpu::init_capture_full();
+    xiaohu_gpu::init_capture_async();
     xiaohu_gpu::init_direct_bindings_fast();
     xiaohu_gpu::init_hitch_subphase();
     xiaohu_gpu::init_shared_buf_pool();
+    xiaohu_gpu::init_cardmap_buf_pool();
     xiaohu_gpu::init_hitch_waits();
     xiaohu_gpu::init_submit_sweep_budget();
     xiaohu_gpu::init_cmd_alloc_spare();
+    xiaohu_gpu::init_tex_obj_ahead();
     xiaohu_gpu::init_rt_post_scoped_barriers();
     xiaohu_gpu::init_card_staging_32mb();
     xiaohu_gpu::init_scratch_on_card();
@@ -1349,6 +1352,9 @@ fn run_cli() -> Result<()> {
             };
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+                let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
+            }));
             let effective_console = resolve_run_console(console);
             run::run(
                 &exe,
@@ -1403,6 +1409,9 @@ fn run_cli() -> Result<()> {
             mods::load_all(host);
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+                let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
+            }));
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
             run::run(

@@ -6,6 +6,7 @@
 //! - `cold_compile_us`: `Create*PipelineState(None)` (driver cache miss: absent/damaged/refused blob)
 //! - `draw_wait_us`: title thread waiting for a pipeline in `wait_for`/`wait`/`wait_lasting`/`wait_budgeted`
 //! - `translate_us`: cold shader translation (`pipeline::timed` on `OnceLock` miss)
+//! - `first_mesh_bind_us`: first real `SetPipelineState` of a mesh pipeline on a recording thread
 //!
 //! Inactive when `XIAOHU_HITCH_EXPLAIN` is off (single relaxed atomic check).
 use std::sync::Mutex;
@@ -20,9 +21,10 @@ enum SubKind {
     ColdCompile = 2,
     DrawWait = 3,
     Translate = 4,
+    FirstMeshBind = 5,
 }
 
-const SUB_KINDS: usize = SubKind::Translate as usize + 1;
+const SUB_KINDS: usize = SubKind::FirstMeshBind as usize + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Breakdown {
@@ -31,6 +33,7 @@ pub(crate) struct Breakdown {
     pub(crate) cold_compile_us: u64,
     pub(crate) draw_wait_us: u64,
     pub(crate) translate_us: u64,
+    pub(crate) first_mesh_bind_us: u64,
 }
 
 impl Breakdown {
@@ -40,7 +43,8 @@ impl Breakdown {
             | self.frame_pso_us
             | self.cold_compile_us
             | self.draw_wait_us
-            | self.translate_us)
+            | self.translate_us
+            | self.first_mesh_bind_us)
             != 0
     }
 }
@@ -79,6 +83,7 @@ impl DetailWindow {
             cold_compile_us: us[SubKind::ColdCompile as usize],
             draw_wait_us: us[SubKind::DrawWait as usize],
             translate_us: us[SubKind::Translate as usize],
+            first_mesh_bind_us: us[SubKind::FirstMeshBind as usize],
         }
     }
 }
@@ -144,6 +149,11 @@ pub(crate) fn enter_translate() -> Option<SubGuard> {
     enter_pair(SubKind::Translate, None)
 }
 
+#[inline]
+pub(crate) fn enter_first_mesh_bind() -> Option<SubGuard> {
+    enter_pair(SubKind::FirstMeshBind, None)
+}
+
 pub(crate) fn finish(now: Instant) -> Breakdown {
     let mut w = DETAIL.lock().unwrap_or_else(|e| e.into_inner());
     w.finish(now)
@@ -192,5 +202,24 @@ mod tests {
         // Idle frame reports all zeroes.
         let b3 = w.finish(at(160));
         assert!(!b3.any_nonzero());
+    }
+
+    #[test]
+    fn first_mesh_bind_hitch_detail_tracks_across_present() {
+        let mut w = DetailWindow::new();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        w.enter(SubKind::FirstMeshBind, at(12));
+        w.leave(SubKind::FirstMeshBind, at(29));
+        let b1 = w.finish(at(50));
+        assert_eq!(b1.first_mesh_bind_us, 17_000);
+        assert_eq!(b1.worker_pso_us, 0);
+        assert_eq!(b1.frame_pso_us, 0);
+        assert!(b1.any_nonzero());
+
+        let b2 = w.finish(at(80));
+        assert_eq!(b2.first_mesh_bind_us, 0);
+        assert!(!b2.any_nonzero());
     }
 }

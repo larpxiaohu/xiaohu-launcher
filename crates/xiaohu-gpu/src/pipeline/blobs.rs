@@ -3762,6 +3762,8 @@ pub(super) mod tests {
             "XIAOHU_SKIP_INTRO",
             "XIAOHU_SKIP_BINK",
             "XIAOHU_PAGER_WARM_POOL",
+            "XIAOHU_MESH_WARM_HOLD",
+            "VICTORY_MESH_WARM_HOLD",
         ] {
             assert!(!affects_warm_manifest(key), "{key} must keep the warm manifest");
             assert!(!fp_body.contains(key), "warm_map_fingerprint must not read {key}");

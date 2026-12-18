@@ -1045,6 +1045,30 @@ pub fn init_capture_full() {
 pub fn capture_full() -> bool {
     CAPTURE_FULL.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static CAPTURE_ASYNC: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_CAPTURE_ASYNC` (alias `VICTORY_CAPTURE_ASYNC`) on the
+/// startup thread (default off until it shows a measured gain; `1` turns it on).
+///
+/// When on, presented-frame captures (`XIAOHU_CAPTURE=<folder>`) and Photo
+/// Mode screenshots record their readback copy on the frame being shown,
+/// signal a fence, and wait/map/convert/encode/write on a background worker
+/// thread so the present/relay thread never drains the GPU or stalls on PNG
+/// encoding. Set `0` to restore the previous synchronous readback path.
+pub fn init_capture_async() {
+    env_bool_default_off_with_alias(
+        &CAPTURE_ASYNC,
+        "XIAOHU_CAPTURE_ASYNC",
+        "VICTORY_CAPTURE_ASYNC",
+        "asynchronous presented-frame and Photo Mode screenshot readback",
+    );
+}
+
+#[inline]
+pub fn capture_async() -> bool {
+    CAPTURE_ASYNC.get().copied().unwrap_or(false)
+}
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
 mod startup_test;
@@ -2390,6 +2414,46 @@ fn capture_full_victory_alias() {
     init_capture_full();
     assert_eq!(std::thread::spawn(capture_full).join().unwrap(), expect);
 }
+
+#[test]
+fn capture_async_startup_thread_and_alias() {
+    const CHILD: &str = "TEST_CAPTURE_ASYNC_CHILD";
+    const EXPECT: &str = "TEST_CAPTURE_ASYNC_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 5] = [
+            (None, None, false),
+            (Some("0"), None, false),
+            (Some("1"), None, true),
+            (None, Some("0"), false),
+            (Some("1"), Some("0"), true),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_CAPTURE_ASYNC")
+                .env_remove("VICTORY_CAPTURE_ASYNC");
+            if let Some(v) = primary {
+                child.env("XIAOHU_CAPTURE_ASYNC", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_CAPTURE_ASYNC", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "capture_async case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(capture_async).join().unwrap());
+    init_capture_async();
+    assert_eq!(std::thread::spawn(capture_async).join().unwrap(), expect);
+}
 /// Where a tri-state CPU fast-path switch got its effective value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuSwitchSource {
@@ -2919,7 +2983,7 @@ pub(crate) fn heap_pass_sources() -> bool {
 #[inline]
 pub fn heap_pass_preresolve() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool(
         &ON,
         "XIAOHU_HEAP_PASS_PRERESOLVE",
         "pre-resolve heap buffer views ahead on a background worker and batch freed-slot cleanup",
@@ -4564,6 +4628,29 @@ pub(crate) fn mesh_warm() -> bool {
     })
 }
 
+/// Worker-side first-use warm-up for startup-loaded (`holding`) mesh-shader
+/// pipelines on preload workers during the loading hold, bounded per worker
+/// to ~1 s so loading is not lengthened past ~1 s (`XIAOHU_MESH_WARM_HOLD` /
+/// `VICTORY_MESH_WARM_HOLD`, default OFF: on 18 Dec it cost ~0.3 ms GPU / ~1 % fps for little freeze gain; `1` turns it on). Never warms during
+/// live gameplay.
+#[inline]
+pub(crate) fn mesh_warm_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_MESH_WARM_HOLD").ok();
+        let v = std::env::var("VICTORY_MESH_WARM_HOLD").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_MESH_WARM_HOLD",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
 /// Skip the allocator budget query when its result cannot affect mip eviction.
 pub(crate) fn trim_budget_on_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4976,8 +5063,9 @@ pub(crate) fn log_warm_switches() {
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(
-            "warm switches: XIAOHU_MESH_WARM={} XIAOHU_TEX_AHEAD={}",
+            "warm switches: XIAOHU_MESH_WARM={} XIAOHU_MESH_WARM_HOLD={} XIAOHU_TEX_AHEAD={}",
             if mesh_warm() { "on" } else { "off" },
+            if mesh_warm_hold() { "on" } else { "off" },
             if tex_ahead() { "on" } else { "off" },
         );
     });
@@ -5331,6 +5419,7 @@ mod tests {
         assert_eq!(parse_default_off_bool(Some(""), Some("1")), (true, None));
         assert_eq!(parse_default_off_bool(Some("1"), Some("0")), (true, None));
         assert_eq!(parse_default_off_bool(Some("bogus"), None), (false, Some("bogus")));
+        assert!(!super::mesh_warm_hold());
     }
 
     #[test]
@@ -6196,4 +6285,320 @@ fn opt_draw_bind_flag_defaults_off_and_parses_opt_in() {
     for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
         assert!(opt_draw_bind_value(Some(OsStr::new(on))), "{on:?} should opt in");
     }
+}
+
+// ============================================================================
+// XIAOHU_CARDMAP_BUF_POOL (default off; >= 10 GB dedicated VRAM gated)
+// ============================================================================
+
+/// Reason the effective `XIAOHU_CARDMAP_BUF_POOL` setting was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardmapBufPoolReason {
+    /// Disabled by default (unset / empty / unrecognized).
+    DefaultOff,
+    /// Explicitly disabled via `XIAOHU_CARDMAP_BUF_POOL` / `VICTORY_CARDMAP_BUF_POOL`.
+    ForcedOff,
+    /// Enabled on a card with >= 10 GB dedicated VRAM (`>= ALLOC_OFF_FRAME_MIN_VRAM_MB`).
+    EnabledVramAtLeast10Gb,
+    /// Requested on, but gated off because the card has < 10 GB dedicated VRAM.
+    GatedOffUnder10Gb,
+    /// Requested on, but gated off because dedicated VRAM size is unknown.
+    GatedOffVramUnknown,
+}
+
+impl CardmapBufPoolReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultOff => "default off",
+            Self::ForcedOff => "forced off",
+            Self::EnabledVramAtLeast10Gb => "on (>= 10 GB dedicated VRAM)",
+            Self::GatedOffUnder10Gb => "gated off (< 10 GB dedicated VRAM)",
+            Self::GatedOffVramUnknown => "gated off (dedicated VRAM unknown)",
+        }
+    }
+}
+
+/// Pure decision table for `XIAOHU_CARDMAP_BUF_POOL`:
+/// - `None` (unset / blank / unrecognized) stays OFF by default on all cards.
+/// - `Some(false)` (`0`/`off`/`false`/`no`) stays OFF on all cards.
+/// - `Some(true)` (`1`/`on`/`true`/`yes`) enables the narrow `GPU_UPLOAD` spare
+///   buffer pool ONLY on cards with >= 10 GB dedicated VRAM
+///   (`>= ALLOC_OFF_FRAME_MIN_VRAM_MB`, `9,216 MiB`, respecting
+///   `XIAOHU_SIMULATE_VRAM_MB`); cards below 10 GB or with unknown VRAM keep
+///   0 MiB held ahead.
+pub const fn decide_cardmap_buf_pool(
+    env_asked: Option<bool>,
+    dedicated_vram_mb: Option<u64>,
+) -> (bool, CardmapBufPoolReason) {
+    match env_asked {
+        None => (false, CardmapBufPoolReason::DefaultOff),
+        Some(false) => (false, CardmapBufPoolReason::ForcedOff),
+        Some(true) => match dedicated_vram_mb {
+            Some(mb) if mb >= ALLOC_OFF_FRAME_MIN_VRAM_MB => {
+                (true, CardmapBufPoolReason::EnabledVramAtLeast10Gb)
+            }
+            Some(mb) if mb > 0 => (false, CardmapBufPoolReason::GatedOffUnder10Gb),
+            _ => (false, CardmapBufPoolReason::GatedOffVramUnknown),
+        },
+    }
+}
+
+fn parse_cardmap_buf_pool_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Option<bool> {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_CARDMAP_BUF_POOL",
+        primary,
+        "VICTORY_CARDMAP_BUF_POOL",
+        alias,
+    )
+}
+
+fn read_cardmap_buf_pool_env() -> Option<bool> {
+    parse_cardmap_buf_pool_env(
+        std::env::var_os("XIAOHU_CARDMAP_BUF_POOL").as_deref(),
+        std::env::var_os("VICTORY_CARDMAP_BUF_POOL").as_deref(),
+    )
+}
+
+static CARDMAP_BUF_POOL_ENV: OnceLock<Option<bool>> = OnceLock::new();
+static CARDMAP_BUF_POOL_RESOLVED: OnceLock<bool> = OnceLock::new();
+static CARDMAP_BUF_POOL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Reads and latches `XIAOHU_CARDMAP_BUF_POOL` (alias `VICTORY_CARDMAP_BUF_POOL`,
+/// default off) on the startup thread so worker threads never touch the process
+/// environment. The final VRAM-gated decision and once-per-run `INFO` log run in
+/// [`resolve_cardmap_buf_pool`] once the host adapter exists.
+pub fn init_cardmap_buf_pool() {
+    let _ = CARDMAP_BUF_POOL_ENV.get_or_init(read_cardmap_buf_pool_env);
+}
+
+/// Latches and logs once per run the effective `XIAOHU_CARDMAP_BUF_POOL` setting
+/// using the adapter's dedicated VRAM size (honouring `XIAOHU_SIMULATE_VRAM_MB`).
+pub fn resolve_cardmap_buf_pool(dedicated_vram_mb: Option<u64>) -> bool {
+    let on = *CARDMAP_BUF_POOL_RESOLVED.get_or_init(|| {
+        let env_asked = *CARDMAP_BUF_POOL_ENV.get_or_init(read_cardmap_buf_pool_env);
+        let (on, reason) = decide_cardmap_buf_pool(env_asked, dedicated_vram_mb);
+        tracing::info!(
+            on,
+            reason = reason.as_str(),
+            card_vram_mb = dedicated_vram_mb.unwrap_or(0),
+            min_vram_mb = ALLOC_OFF_FRAME_MIN_VRAM_MB,
+            spare_mb = crate::cardmap_pool::SPARE_SIZE_BYTES >> 20,
+            max_spares = crate::cardmap_pool::MAX_SPARES,
+            "perf: narrow GPU_UPLOAD spare buffer pool (XIAOHU_CARDMAP_BUF_POOL)"
+        );
+        on
+    });
+    CARDMAP_BUF_POOL.store(on, std::sync::atomic::Ordering::Release);
+    on
+}
+
+/// Whether the narrow `GPU_UPLOAD` spare buffer pool (`XIAOHU_CARDMAP_BUF_POOL`,
+/// default off) is enabled for this run.
+#[inline(always)]
+pub fn cardmap_buf_pool() -> bool {
+    CARDMAP_BUF_POOL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ============================================================================
+// XIAOHU_TEX_OBJ_AHEAD (default off)
+// ============================================================================
+
+/// Mode for off-frame title texture host-object pre-creation
+/// (`XIAOHU_TEX_OBJ_AHEAD` / `VICTORY_TEX_OBJ_AHEAD`, default `Off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TexObjAheadMode {
+    /// Disabled (default): title texture host objects are created lazily on first use.
+    Off = 0,
+    /// Pre-create laid-out alias-pool textures only (strictly `0` MiB extra VRAM).
+    PoolOnly = 1,
+    /// Pre-create laid-out alias-pool textures plus viewed non-pool GPU-written textures.
+    PoolAndViewed = 2,
+}
+
+impl TexObjAheadMode {
+    #[inline(always)]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline(always)]
+    pub const fn includes_viewed(self) -> bool {
+        matches!(self, Self::PoolAndViewed)
+    }
+
+    #[inline(always)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::PoolOnly => "pool-only",
+            Self::PoolAndViewed => "pool",
+        }
+    }
+
+    #[inline(always)]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PoolOnly,
+            2 => Self::PoolAndViewed,
+            _ => Self::Off,
+        }
+    }
+}
+
+static TEX_OBJ_AHEAD_INIT: OnceLock<TexObjAheadMode> = OnceLock::new();
+static TEX_OBJ_AHEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn resolve_tex_obj_ahead<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (TexObjAheadMode, Option<&'a str>) {
+    let pick = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = pick else {
+        return (TexObjAheadMode::PoolAndViewed, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return (TexObjAheadMode::Off, None);
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("pool")
+    {
+        return (TexObjAheadMode::PoolAndViewed, None);
+    }
+    if raw.eq_ignore_ascii_case("pool-only")
+        || raw.eq_ignore_ascii_case("pool_only")
+        || raw.eq_ignore_ascii_case("poolonly")
+    {
+        return (TexObjAheadMode::PoolOnly, None);
+    }
+    (TexObjAheadMode::Off, Some(raw))
+}
+
+/// Initializes `XIAOHU_TEX_OBJ_AHEAD` (alias `VICTORY_TEX_OBJ_AHEAD`, default
+/// off) on the startup thread and logs its state once.
+pub fn init_tex_obj_ahead() {
+    let mode = *TEX_OBJ_AHEAD_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_TEX_OBJ_AHEAD").ok();
+        let alias = std::env::var("VICTORY_TEX_OBJ_AHEAD").ok();
+        let (mode, bad) = resolve_tex_obj_ahead(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_TEX_OBJ_AHEAD: unrecognized value (defaulting to off)"
+            );
+        }
+        tracing::info!(
+            on = mode.is_enabled(),
+            mode = mode.as_str(),
+            "perf: off-frame title texture host-object creation (XIAOHU_TEX_OBJ_AHEAD)"
+        );
+        mode
+    });
+    TEX_OBJ_AHEAD.store(mode as u8, std::sync::atomic::Ordering::Release);
+}
+
+/// Configured off-frame title texture host-object pre-creation mode (`Off` by default).
+#[inline(always)]
+pub fn tex_obj_ahead() -> TexObjAheadMode {
+    TexObjAheadMode::from_u8(TEX_OBJ_AHEAD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn cardmap_buf_pool_defaults_off_and_gates_on_10gb_vram() {
+    use std::ffi::OsStr;
+    use CardmapBufPoolReason as R;
+
+    assert!(!cardmap_buf_pool());
+
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_cardmap_buf_pool_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+
+    // Unset / blank / invalid -> None -> default off on every card size.
+    assert_eq!(parse(None, None), None);
+    assert_eq!(parse(Some(""), Some("")), None);
+    assert_eq!(parse(Some("  "), Some("  ")), None);
+    assert_eq!(parse(Some("bogus"), Some("1")), None);
+    assert_eq!(decide_cardmap_buf_pool(None, Some(12_288)), (false, R::DefaultOff));
+    assert_eq!(decide_cardmap_buf_pool(None, Some(24_576)), (false, R::DefaultOff));
+    assert_eq!(decide_cardmap_buf_pool(None, Some(8_192)), (false, R::DefaultOff));
+    assert_eq!(decide_cardmap_buf_pool(None, None), (false, R::DefaultOff));
+
+    // Explicit off via primary or alias -> ForcedOff even on 24 GB cards.
+    for off in ["0", "off", "OFF", "false", " no ", " 0 "] {
+        assert_eq!(parse(Some(off), None), Some(false), "primary {off:?}");
+        assert_eq!(parse(None, Some(off)), Some(false), "alias {off:?}");
+    }
+    assert_eq!(parse(Some("0"), Some("1")), Some(false));
+    assert_eq!(decide_cardmap_buf_pool(Some(false), Some(24_576)), (false, R::ForcedOff));
+
+    // Explicit on via primary or alias -> enabled ONLY for >= 10 GB VRAM.
+    for on in ["1", "on", " ON ", "true", "yes"] {
+        assert_eq!(parse(Some(on), None), Some(true), "primary {on:?}");
+        assert_eq!(parse(None, Some(on)), Some(true), "alias {on:?}");
+    }
+    assert_eq!(parse(Some("1"), Some("0")), Some(true));
+
+    for mb in [512, 4_096, 6_144, 7_968, 8_192, ALLOC_OFF_FRAME_MIN_VRAM_MB - 1] {
+        assert_eq!(
+            decide_cardmap_buf_pool(Some(true), Some(mb)),
+            (false, R::GatedOffUnder10Gb),
+            "under-10GB card ({mb} MiB) must stay gated off"
+        );
+    }
+    assert_eq!(
+        decide_cardmap_buf_pool(Some(true), Some(0)),
+        (false, R::GatedOffVramUnknown)
+    );
+    assert_eq!(
+        decide_cardmap_buf_pool(Some(true), None),
+        (false, R::GatedOffVramUnknown)
+    );
+    for mb in [ALLOC_OFF_FRAME_MIN_VRAM_MB, 10_067, 10_240, 12_010, 12_288, 16_384, 24_576] {
+        assert_eq!(
+            decide_cardmap_buf_pool(Some(true), Some(mb)),
+            (true, R::EnabledVramAtLeast10Gb),
+            ">= 10 GB card ({mb} MiB) must enable when asked"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tex_obj_ahead_defaults_on_and_parses_modes_and_alias() {
+    use TexObjAheadMode as M;
+
+    assert_eq!(resolve_tex_obj_ahead(None, None), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some(""), Some("")), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("0"), Some("1")), (M::Off, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("off"), None), (M::Off, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("false"), None), (M::Off, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("no"), None), (M::Off, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("bogus"), Some("1")), (M::Off, Some("bogus")));
+    assert_eq!(resolve_tex_obj_ahead(Some("1"), None), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some(" ON "), None), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("true"), None), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(None, Some("yes")), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("pool"), None), (M::PoolAndViewed, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("pool-only"), None), (M::PoolOnly, None));
+    assert_eq!(resolve_tex_obj_ahead(None, Some("POOL_ONLY")), (M::PoolOnly, None));
+    assert_eq!(resolve_tex_obj_ahead(Some("poolonly"), None), (M::PoolOnly, None));
+    assert!(!M::Off.is_enabled() && !M::Off.includes_viewed());
+    assert!(M::PoolOnly.is_enabled() && !M::PoolOnly.includes_viewed());
+    assert!(M::PoolAndViewed.is_enabled() && M::PoolAndViewed.includes_viewed());
 }

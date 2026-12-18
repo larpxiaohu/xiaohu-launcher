@@ -276,6 +276,11 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool>(
         // `state` are disjoint fields of `List`.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.as_deref() else { return };
+        // As `host_list_for` does on the locked path: a command recorded here
+        // ends the adjacency to the last full barrier, so a later BarrierX must
+        // not be skipped as covered by it (18 Dec 2026: this path left the flag
+        // set, so buffer read barriers after draws could be dropped).
+        host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
         if !DRAW {
             crate::drawpairs::interrupt(host);
         }

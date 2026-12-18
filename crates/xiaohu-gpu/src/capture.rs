@@ -1556,6 +1556,907 @@ pub(crate) fn save_read_back(
     }
 }
 
+/// Whether asynchronous presented-frame and Photo Mode screenshot readback is
+/// enabled (`XIAOHU_CAPTURE_ASYNC`, default off; `1` turns it on, off uses the
+/// synchronous path).
+#[inline]
+pub(crate) fn async_enabled() -> bool {
+    crate::perf_flags::capture_async()
+}
+
+/// Maximum number of asynchronous GPU readback + PNG encode captures kept in
+/// flight simultaneously (also caps the pooled readback buffers). Extra
+/// capture requests beyond this bound are dropped with a warning log so the
+/// present/relay thread never blocks or accumulates unbounded memory.
+const MAX_ASYNC_IN_FLIGHT: usize = 4;
+
+/// Safety timeout per fence wait on the background capture worker thread so a
+/// hung/TDR GPU cannot strand the worker permanently.
+const ASYNC_FENCE_WAIT_TIMEOUT_MS: u32 = 10_000;
+
+/// What outputs an asynchronous readback of one presented frame writes.
+#[derive(Clone, Debug)]
+pub(crate) struct AsyncCaptureTargets {
+    /// Photo Mode screenshot destination path (full resolution, pre-overlay).
+    pub(crate) screenshot: Option<PathBuf>,
+    /// Bench / auto frame capture number (`frame-<n>.png` in `XIAOHU_CAPTURE`).
+    pub(crate) frame: Option<u64>,
+}
+
+impl AsyncCaptureTargets {
+    fn is_empty(&self) -> bool {
+        self.screenshot.is_none() && self.frame.is_none()
+    }
+}
+
+/// Pending capture request handed from `Host::present` into `dlssfg::present`
+/// so frame generation can record the readback on `Shown::Kept` without
+/// stepping aside or resetting history.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingFgCapture {
+    pub(crate) shot: Option<PathBuf>,
+    pub(crate) frame: Option<u64>,
+    pub(crate) after_overlay: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CaptureSnapshot {
+    hdr_active: bool,
+    paper_white: f32,
+    full_size: bool,
+    hdr_raw: bool,
+    folder: Option<PathBuf>,
+}
+
+impl CaptureSnapshot {
+    fn live() -> Self {
+        Self {
+            hdr_active: crate::hdr::hdr_active(),
+            paper_white: crate::hdr::paper_white(),
+            full_size: full_size() || with_overlay(),
+            hdr_raw: hdr_raw_wanted(),
+            folder: folder().cloned(),
+        }
+    }
+}
+
+struct PreparedScreenshot {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    raw: Vec<u8>,
+}
+
+fn prepare_screenshot_png(
+    path: PathBuf,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+) -> Option<PreparedScreenshot> {
+    let encoding = match classify_screenshot_format(format, hdr_active) {
+        Ok(encoding) => encoding,
+        Err(skip) => {
+            log_screenshot_skip(&path, skip);
+            return None;
+        }
+    };
+    let bpp = encoding.bpp();
+    if saved_size(width, height, true).is_none() || raw_byte_len(width, height).is_none() {
+        tracing::warn!(
+            width,
+            height,
+            path = %path.display(),
+            "screenshot: not saved; invalid frame dimensions"
+        );
+        return None;
+    }
+    let Some(copy_len) = screenshot_copy_len(width, height, pitch, bpp) else {
+        tracing::warn!(
+            width,
+            height,
+            pitch,
+            path = %path.display(),
+            "screenshot: not saved; frame size overflow"
+        );
+        return None;
+    };
+    if !rows_cover_capture_bpp(width, height, pitch, width, height, 1, bpp, rows.len())
+        || rows.len() < copy_len
+    {
+        tracing::warn!(
+            width,
+            height,
+            pitch,
+            rows_len = rows.len(),
+            path = %path.display(),
+            "screenshot: not saved; frame rows truncated"
+        );
+        return None;
+    }
+    let Some((w, h, raw)) =
+        png_rows_encoded(width, height, pitch, encoding, &rows[..copy_len], true)
+    else {
+        tracing::warn!(
+            path = %path.display(),
+            "screenshot: not saved; could not pack PNG scanlines"
+        );
+        return None;
+    };
+    Some(PreparedScreenshot {
+        path,
+        width: w,
+        height: h,
+        raw,
+    })
+}
+
+fn write_screenshot_png(prepared: PreparedScreenshot) {
+    let PreparedScreenshot {
+        path,
+        width,
+        height,
+        raw,
+    } = prepared;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "screenshot: not saved; could not create folder"
+        );
+        return;
+    }
+    match std::fs::write(&path, png_bytes(width, height, 8, None, &raw)) {
+        Ok(()) => tracing::info!(
+            path = %path.display(),
+            width,
+            height,
+            "screenshot: saved"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "screenshot: not saved"
+        ),
+    }
+}
+
+enum PreparedFrame {
+    Sdr {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        raw: Vec<u8>,
+    },
+    Hdr10 {
+        path: PathBuf,
+        raw_path: Option<PathBuf>,
+        width: u32,
+        height: u32,
+        hdr: bool,
+        paper_white: f32,
+        words: Vec<u32>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_frame_pngs(
+    folder: &std::path::Path,
+    frame: u64,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+    snapshot: &CaptureSnapshot,
+) -> Option<PreparedFrame> {
+    let Some(encoding) = PixelEncoding::from_dxgi(format, snapshot.hdr_active) else {
+        tracing::warn!(
+            format = format.0,
+            "capture: picture not saved; unsupported colour format"
+        );
+        return None;
+    };
+    let name = format!("frame-{frame}");
+    let plan = resolve_capture_plan(
+        width,
+        height,
+        snapshot.full_size,
+        MAX_FULL_RAW_BYTES,
+        WRITER_BUDGET.max_bytes,
+    )?;
+    let covered = match encoding {
+        PixelEncoding::Rgba8 | PixelEncoding::Bgra8 => rows_cover_capture(
+            width,
+            height,
+            pitch,
+            plan.width,
+            plan.height,
+            plan.step,
+            rows.len(),
+        ),
+        PixelEncoding::Rgb10A2Pq | PixelEncoding::Rgb10A2Sdr => rows_cover_capture_pixels(
+            width,
+            height,
+            pitch,
+            plan.width,
+            plan.height,
+            plan.step,
+            4,
+            rows.len(),
+        ),
+        PixelEncoding::Rgba16F => rows_cover_capture_bpp(
+            width,
+            height,
+            pitch,
+            plan.width,
+            plan.height,
+            plan.step,
+            encoding.bpp(),
+            rows.len(),
+        ),
+    };
+    if !covered {
+        warn_once!(
+            name,
+            width,
+            height,
+            pitch,
+            rows_len = rows.len(),
+            "capture: picture rows truncated; skipping capture (said once)"
+        );
+        return None;
+    }
+    let path = folder.join(format!("{name}.png"));
+    match encoding {
+        PixelEncoding::Rgb10A2Pq | PixelEncoding::Rgb10A2Sdr => {
+            let (w, h, step) = (plan.width, plan.height, plan.step);
+            let pixel_count = usize::try_from(w)
+                .ok()
+                .and_then(|w| usize::try_from(h).ok()?.checked_mul(w))?;
+            let mut words = Vec::with_capacity(pixel_count);
+            for y in 0..h as usize {
+                let row = &rows[step.saturating_mul(y).min(height as usize - 1) * pitch..];
+                for x in 0..w as usize {
+                    let p = &row[step.saturating_mul(x).min(width as usize - 1) * 4..][..4];
+                    words.push(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                }
+            }
+            let raw_path = (snapshot.hdr_active && snapshot.hdr_raw)
+                .then(|| folder.join(format!("{name}-hdr.png")));
+            Some(PreparedFrame::Hdr10 {
+                path,
+                raw_path,
+                width: w,
+                height: h,
+                hdr: snapshot.hdr_active,
+                paper_white: snapshot.paper_white,
+                words,
+            })
+        }
+        PixelEncoding::Rgba8 | PixelEncoding::Bgra8 | PixelEncoding::Rgba16F => {
+            let (w, h, raw) = png_rows_encoded(width, height, pitch, encoding, rows, plan.full)?;
+            Some(PreparedFrame::Sdr {
+                path,
+                width: w,
+                height: h,
+                raw,
+            })
+        }
+    }
+}
+
+fn write_frame_pngs(prepared: PreparedFrame) {
+    match prepared {
+        PreparedFrame::Sdr {
+            path,
+            width,
+            height,
+            raw,
+        } => {
+            write_png(&path, width, height, 8, None, &raw);
+        }
+        PreparedFrame::Hdr10 {
+            path,
+            raw_path,
+            width,
+            height,
+            hdr,
+            paper_white,
+            words,
+        } => {
+            let tonemap = hdr.then(|| crate::hdrshot::Tonemap::new(paper_white));
+            write_png(
+                &path,
+                width,
+                height,
+                8,
+                None,
+                &rows_1010102(&words, width as usize, tonemap.as_ref()),
+            );
+            if let Some(raw_path) = raw_path {
+                write_png(
+                    &raw_path,
+                    width,
+                    height,
+                    16,
+                    Some(CICP_HDR10),
+                    &rows_1010102_deep(&words, width as usize),
+                );
+            }
+        }
+    }
+}
+
+struct PooledReadback {
+    device_raw: usize,
+    size: u64,
+    buffer: ID3D12Resource,
+}
+
+// SAFETY: D3D12 committed readback resources are free-threaded COM objects.
+unsafe impl Send for PooledReadback {}
+
+/// Bounded pool of reusable `D3D12_HEAP_TYPE_READBACK` buffers so steady-state
+/// captures avoid repeated `CreateCommittedResource` calls on the present
+/// thread.
+struct ReadbackPool {
+    max_cached: usize,
+    buffers: std::sync::Mutex<Vec<PooledReadback>>,
+}
+
+impl ReadbackPool {
+    fn new(max_cached: usize) -> Self {
+        Self {
+            max_cached,
+            buffers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn acquire(&self, device: &ID3D12Device, needed: u64) -> Option<(ID3D12Resource, u64)> {
+        use windows::core::Interface;
+        if needed == 0 {
+            return None;
+        }
+        let device_raw = device.as_raw() as usize;
+        let max_acceptable = needed.saturating_mul(2);
+        {
+            let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((idx, _)) = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.device_raw == device_raw && e.size >= needed && e.size <= max_acceptable
+                })
+                .min_by_key(|(_, e)| e.size)
+            {
+                let entry = pool.swap_remove(idx);
+                return Some((entry.buffer, entry.size));
+            }
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: needed,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation on a live device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+            let buffer = buffer?;
+            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+            Some((buffer, needed))
+        }
+    }
+
+    fn release(&self, device_raw: usize, buffer: ID3D12Resource, size: u64) {
+        if self.max_cached == 0 {
+            return;
+        }
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < self.max_cached {
+            pool.push(PooledReadback {
+                device_raw,
+                size,
+                buffer,
+            });
+        } else if let Some(stale) = pool
+            .iter_mut()
+            .find(|e| e.device_raw != device_raw || e.size != size)
+        {
+            *stale = PooledReadback {
+                device_raw,
+                size,
+                buffer,
+            };
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+struct AsyncInFlight {
+    max: usize,
+    count: std::sync::Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+impl AsyncInFlight {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            count: std::sync::Mutex::new(0),
+            idle: std::sync::Condvar::new(),
+        }
+    }
+
+    fn try_reserve(self: &std::sync::Arc<Self>) -> Result<AsyncPermit, usize> {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *count >= self.max {
+            return Err(*count);
+        }
+        *count += 1;
+        Ok(AsyncPermit {
+            tracker: std::sync::Arc::clone(self),
+        })
+    }
+
+    fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .idle
+                .wait_timeout(count, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct AsyncPermit {
+    tracker: std::sync::Arc<AsyncInFlight>,
+}
+
+impl Drop for AsyncPermit {
+    fn drop(&mut self) {
+        let mut count = self.tracker.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.idle.notify_all();
+        }
+    }
+}
+
+struct AsyncCaptureJob {
+    _permit: AsyncPermit,
+    device_raw: usize,
+    buffer: ID3D12Resource,
+    buffer_size: u64,
+    copy_total: u64,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    targets: AsyncCaptureTargets,
+    snapshot: CaptureSnapshot,
+    pool: std::sync::Arc<ReadbackPool>,
+    fence: ID3D12Fence,
+    fence_value: u64,
+}
+
+// SAFETY: ID3D12Resource and ID3D12Fence are free-threaded D3D12 COM objects.
+unsafe impl Send for AsyncCaptureJob {}
+
+struct AsyncCaptureQueue {
+    in_flight: std::sync::Arc<AsyncInFlight>,
+    pool: std::sync::Arc<ReadbackPool>,
+    worker: std::sync::OnceLock<Option<std::sync::mpsc::Sender<AsyncCaptureJob>>>,
+}
+
+impl AsyncCaptureQueue {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            in_flight: std::sync::Arc::new(AsyncInFlight::new(max_in_flight)),
+            pool: std::sync::Arc::new(ReadbackPool::new(max_in_flight)),
+            worker: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn sender(&self) -> Option<&std::sync::mpsc::Sender<AsyncCaptureJob>> {
+        self.worker
+            .get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<AsyncCaptureJob>();
+                match std::thread::Builder::new()
+                    .name("xiaohu-capture-async".into())
+                    .spawn(move || async_capture_worker(rx))
+                {
+                    Ok(_) => Some(tx),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "capture: could not start async capture worker thread"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn try_reserve(
+        &self,
+        targets: AsyncCaptureTargets,
+        snapshot: CaptureSnapshot,
+    ) -> Option<AsyncCaptureReservation<'_>> {
+        if targets.is_empty() {
+            return None;
+        }
+        match self.in_flight.try_reserve() {
+            Ok(permit) => Some(AsyncCaptureReservation {
+                queue: self,
+                permit,
+                targets,
+                snapshot,
+            }),
+            Err(in_flight) => {
+                tracing::warn!(
+                    in_flight,
+                    limit = self.in_flight.max,
+                    frame = targets.frame,
+                    screenshot = ?targets.screenshot.as_ref().map(|p| p.display().to_string()),
+                    "capture: async queue full; dropping capture request"
+                );
+                None
+            }
+        }
+    }
+
+    fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        self.in_flight.wait_idle(timeout)
+    }
+}
+
+/// Reserved slot in the bounded async capture queue. Drop without calling
+/// [`record`] to release the slot cleanly.
+pub(crate) struct AsyncCaptureReservation<'a> {
+    queue: &'a AsyncCaptureQueue,
+    permit: AsyncPermit,
+    targets: AsyncCaptureTargets,
+    snapshot: CaptureSnapshot,
+}
+
+impl<'a> AsyncCaptureReservation<'a> {
+    /// Acquires a pooled (or new) readback buffer and records `CopyTextureRegion`
+    /// from `texture` (which must be in `COPY_SOURCE`) onto `list`.
+    pub(crate) fn record(
+        self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        texture: &ID3D12Resource,
+    ) -> Option<AsyncReadback<'a>> {
+        use windows::core::Interface;
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: live texture; outputs for subresource 0.
+        unsafe {
+            let desc = texture.GetDesc();
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
+        }
+        let (buffer, buffer_size) = self.queue.pool.acquire(device, total)?;
+        // SAFETY: open command list; live resources; readback buffer stays in COPY_DEST.
+        unsafe {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        Some(AsyncReadback {
+            queue: self.queue,
+            permit: self.permit,
+            device_raw: device.as_raw() as usize,
+            buffer,
+            buffer_size,
+            copy_total: total,
+            footprint,
+            targets: self.targets,
+            snapshot: self.snapshot,
+        })
+    }
+}
+
+/// Recorded asynchronous GPU readback waiting for its command list to be
+/// submitted and paired with `(fence, fence_value)`. Dropping without calling
+/// [`submit`] releases the in-flight permit cleanly.
+pub(crate) struct AsyncReadback<'a> {
+    queue: &'a AsyncCaptureQueue,
+    permit: AsyncPermit,
+    device_raw: usize,
+    buffer: ID3D12Resource,
+    buffer_size: u64,
+    copy_total: u64,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    targets: AsyncCaptureTargets,
+    snapshot: CaptureSnapshot,
+}
+
+impl AsyncReadback<'_> {
+    /// Hands this recorded readback to the background capture worker to wait on
+    /// `fence >= fence_value`, map, convert/tonemap, encode, and write to disk.
+    /// Never blocks the caller.
+    pub(crate) fn submit(self, fence: &ID3D12Fence, fence_value: u64) {
+        let Some(tx) = self.queue.sender() else {
+            return;
+        };
+        let job = AsyncCaptureJob {
+            _permit: self.permit,
+            device_raw: self.device_raw,
+            buffer: self.buffer,
+            buffer_size: self.buffer_size,
+            copy_total: self.copy_total,
+            footprint: self.footprint,
+            targets: self.targets,
+            snapshot: self.snapshot,
+            pool: std::sync::Arc::clone(&self.queue.pool),
+            fence: fence.clone(),
+            fence_value,
+        };
+        if tx.send(job).is_err() {
+            tracing::warn!("capture: async capture worker unavailable; dropping capture");
+        }
+    }
+}
+
+fn wait_for_capture_fence(
+    fence: &ID3D12Fence,
+    target: u64,
+    event: windows::Win32::Foundation::HANDLE,
+    timeout_ms: u32,
+) -> bool {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+
+    // SAFETY: live D3D12 fence and worker-owned manual-reset Win32 event.
+    unsafe {
+        let completed = fence.GetCompletedValue();
+        if completed == u64::MAX {
+            tracing::warn!(
+                target,
+                "capture: async readback skipped; GPU device removed"
+            );
+            return false;
+        }
+        if completed >= target {
+            return true;
+        }
+        if ResetEvent(event).is_err() {
+            tracing::warn!(target, "capture: async readback could not reset fence event");
+            return false;
+        }
+        if let Err(e) = fence.SetEventOnCompletion(target, event) {
+            tracing::warn!(
+                error = %e,
+                target,
+                "capture: async readback could not register fence completion event"
+            );
+            return false;
+        }
+        let waited = WaitForSingleObject(event, timeout_ms);
+        let after = fence.GetCompletedValue();
+        if after == u64::MAX {
+            tracing::warn!(
+                target,
+                "capture: async readback skipped; GPU device removed during wait"
+            );
+            return false;
+        }
+        if waited != WAIT_OBJECT_0 || after < target {
+            tracing::warn!(
+                target,
+                completed = after,
+                wait_status = waited.0,
+                "capture: async readback timed out waiting for GPU fence"
+            );
+            return false;
+        }
+        true
+    }
+}
+
+fn async_capture_worker(rx: std::sync::mpsc::Receiver<AsyncCaptureJob>) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::CreateEventW;
+
+    // SAFETY: unnamed manual-reset Win32 event owned exclusively by this worker.
+    let event = match unsafe { CreateEventW(None, true, false, None) } {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "capture: async worker could not create fence event; exiting"
+            );
+            return;
+        }
+    };
+
+    for job in rx {
+        if !wait_for_capture_fence(&job.fence, job.fence_value, event, ASYNC_FENCE_WAIT_TIMEOUT_MS)
+        {
+            // Do not recycle `job.buffer` when the fence wait failed or timed
+            // out: the GPU may still be accessing it or the device was removed.
+            continue;
+        }
+        let AsyncCaptureJob {
+            _permit,
+            device_raw,
+            buffer,
+            buffer_size,
+            copy_total,
+            footprint,
+            targets,
+            snapshot,
+            pool,
+            ..
+        } = job;
+
+        let f = footprint.Footprint;
+        let offset = footprint.Offset as usize;
+        let mapped_limit = (copy_total as usize).min(buffer_size as usize);
+        if offset > mapped_limit {
+            tracing::warn!(
+                offset,
+                mapped_limit,
+                "capture: async readback footprint offset out of bounds"
+            );
+            pool.release(device_raw, buffer, buffer_size);
+            continue;
+        }
+
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `wait_for_capture_fence` verified the GPU finished writing
+        // `buffer`; `mapped_limit - offset` lies within the committed buffer.
+        let (prepared_shot, prepared_frame) = unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                tracing::warn!(
+                    frame = targets.frame,
+                    screenshot = ?targets.screenshot.as_ref().map(|p| p.display().to_string()),
+                    "capture: async readback could not map buffer"
+                );
+                continue;
+            }
+            let rows = std::slice::from_raw_parts(
+                data.cast::<u8>().add(offset),
+                mapped_limit - offset,
+            );
+            let shot = targets.screenshot.and_then(|path| {
+                prepare_screenshot_png(
+                    path,
+                    f.Format,
+                    snapshot.hdr_active,
+                    f.Width,
+                    f.Height,
+                    f.RowPitch as usize,
+                    rows,
+                )
+            });
+            let frame_png = targets.frame.and_then(|frame| {
+                let folder = snapshot.folder.as_deref()?;
+                prepare_frame_pngs(
+                    folder,
+                    frame,
+                    f.Format,
+                    f.Width,
+                    f.Height,
+                    f.RowPitch as usize,
+                    rows,
+                    &snapshot,
+                )
+            });
+            // Written range is empty: readback was read-only.
+            let empty = D3D12_RANGE { Begin: 0, End: 0 };
+            buffer.Unmap(0, Some(&empty));
+            (shot, frame_png)
+        };
+
+        // Recycle the readback buffer immediately before PNG deflate and disk
+        // I/O so the next capture can reuse it without allocating.
+        pool.release(device_raw, buffer, buffer_size);
+
+        if let Some(shot) = prepared_shot {
+            write_screenshot_png(shot);
+        }
+        if let Some(frame_png) = prepared_frame {
+            write_frame_pngs(frame_png);
+        }
+    }
+
+    // SAFETY: worker owns `event`.
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+}
+
+static ASYNC_CAPTURE_QUEUE: std::sync::OnceLock<AsyncCaptureQueue> = std::sync::OnceLock::new();
+
+fn global_async_queue() -> &'static AsyncCaptureQueue {
+    ASYNC_CAPTURE_QUEUE.get_or_init(|| AsyncCaptureQueue::new(MAX_ASYNC_IN_FLIGHT))
+}
+
+/// Reserves a slot in the bounded asynchronous capture pipeline before any
+/// command-list barrier or copy is recorded. Returns `None` (with a warning
+/// log) if `MAX_ASYNC_IN_FLIGHT` captures are already in flight.
+pub(crate) fn try_reserve_async(
+    targets: AsyncCaptureTargets,
+) -> Option<AsyncCaptureReservation<'static>> {
+    global_async_queue().try_reserve(targets, CaptureSnapshot::live())
+}
+
+/// Waits up to `timeout` for any in-flight asynchronous captures to finish
+/// writing to disk (called on orderly shutdown). Returns `true` if all
+/// in-flight captures drained before `timeout`.
+pub fn flush_async(timeout: std::time::Duration) -> bool {
+    match ASYNC_CAPTURE_QUEUE.get() {
+        Some(queue) => queue.wait_idle(timeout),
+        None => true,
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 /// Title textures a dumped frame ([`dumped`]) renders to or writes, in
 /// first-use order, saved
@@ -3814,5 +4715,685 @@ mod hdr_tests {
         let sdr_white = linear_to_srgb([f16_to_f32(0x3c00); 3]);
         assert!(sdr_white[0] > 180 && sdr_white[0] <= 240, "1.0 linear should ACES-tonemap cleanly, got {sdr_white:?}");
         assert_eq!(linear_to_srgb([f16_to_f32(0x7e00), f16_to_f32(0xbc00), 0.0]), [0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod async_capture_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct WarnCollector(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnCollector {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().level() != &tracing::Level::WARN {
+                return;
+            }
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut msg = Msg(String::new());
+            event.record(&mut msg);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(msg.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn sample_rgba_or_bgra(width: u32, height: u32, pitch: usize) -> Vec<u8> {
+        let mut buf = vec![0xCDu8; pitch * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * pitch + x * 4;
+                buf[off] = ((x * 29 + y * 13) & 0xff) as u8;
+                buf[off + 1] = ((x * 7 + y * 41) & 0xff) as u8;
+                buf[off + 2] = ((x * 53 + y * 19) & 0xff) as u8;
+                buf[off + 3] = 0xFF;
+            }
+        }
+        buf
+    }
+
+    fn sample_1010102(width: u32, height: u32, pitch: usize) -> Vec<u8> {
+        let mut buf = vec![0xABu8; pitch * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let r = ((x * 137 + y * 61) & 0x3ff) as u32;
+                let g = ((x * 89 + y * 173) & 0x3ff) as u32;
+                let b = ((x * 43 + y * 211) & 0x3ff) as u32;
+                let word = r | (g << 10) | (b << 20) | (3 << 30);
+                let off = y * pitch + x * 4;
+                buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    fn sample_rgba16f(width: u32, height: u32, pitch: usize) -> Vec<u8> {
+        let mut buf = vec![0x5Au8; pitch * height as usize];
+        let vals: [u16; 4] = [0x3800, 0x3c00, 0x4000, 0x3c00]; // 0.5, 1.0, 2.0, 1.0
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * pitch + x * 8;
+                for c in 0..4 {
+                    let bits = vals[(x + y + c) % vals.len()];
+                    buf[off + c * 2..off + c * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn async_prepare_matches_sync_png_bytes_for_all_formats() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-async-parity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let budget = WriterBudget::new(4, 16 * 1024 * 1024);
+
+        // 1. Photo Mode screenshot parity across all 5 pixel encodings.
+        let cases: [(&str, DXGI_FORMAT, bool, u32, u32, usize, Vec<u8>); 5] = [
+            ("rgba8", DXGI_FORMAT_R8G8B8A8_UNORM, false, 6, 4, 256, sample_rgba_or_bgra(6, 4, 256)),
+            ("bgra8", DXGI_FORMAT_B8G8R8A8_UNORM, false, 6, 4, 256, sample_rgba_or_bgra(6, 4, 256)),
+            ("10bit_sdr", DXGI_FORMAT_R10G10B10A2_UNORM, false, 6, 4, 256, sample_1010102(6, 4, 256)),
+            ("10bit_hdr", DXGI_FORMAT_R10G10B10A2_UNORM, true, 6, 4, 256, sample_1010102(6, 4, 256)),
+            ("scrgb_f16", DXGI_FORMAT_R16G16B16A16_FLOAT, true, 6, 4, 256, sample_rgba16f(6, 4, 256)),
+        ];
+
+        for (label, format, hdr_active, w, h, pitch, rows) in &cases {
+            let sync_path = dir.join(format!("sync-{label}.png"));
+            let async_path = dir.join(format!("async-{label}.png"));
+            let mut sync_job = None;
+            assert!(
+                save_screenshot_with(
+                    sync_path.clone(),
+                    *format,
+                    *hdr_active,
+                    *w,
+                    *h,
+                    *pitch,
+                    rows,
+                    &budget,
+                    |j| {
+                        sync_job = Some(j);
+                        Ok(())
+                    },
+                ),
+                "{label}: sync screenshot should dispatch"
+            );
+            sync_job.expect("sync job")();
+
+            let prepared =
+                prepare_screenshot_png(async_path.clone(), *format, *hdr_active, *w, *h, *pitch, rows)
+                    .unwrap_or_else(|| panic!("{label}: async screenshot should prepare"));
+            write_screenshot_png(prepared);
+
+            let sync_bytes = std::fs::read(&sync_path).expect("read sync png");
+            let async_bytes = std::fs::read(&async_path).expect("read async png");
+            assert_eq!(sync_bytes, async_bytes, "{label}: Photo Mode PNG bytes must match identically");
+        }
+
+        // 2. Bench / auto frame capture parity (both half-size and full-size, plus HDR10 -hdr.png).
+        for full in [false, true] {
+            for (idx, (label, format, hdr_active, w, h, pitch, rows)) in cases.iter().enumerate() {
+                let frame = 100 + idx as u64 + if full { 50 } else { 0 };
+                let sync_dir = dir.join(format!("frame-sync-{label}-{full}"));
+                let async_dir = dir.join(format!("frame-async-{label}-{full}"));
+                std::fs::create_dir_all(&sync_dir).expect("sync frame dir");
+                std::fs::create_dir_all(&async_dir).expect("async frame dir");
+
+                let paper_white = 200.0f32;
+                let snapshot = CaptureSnapshot {
+                    hdr_active: *hdr_active,
+                    paper_white,
+                    full_size: full,
+                    hdr_raw: *hdr_active,
+                    folder: Some(async_dir.clone()),
+                };
+                let prepared = prepare_frame_pngs(
+                    &async_dir,
+                    frame,
+                    *format,
+                    *w,
+                    *h,
+                    *pitch,
+                    rows,
+                    &snapshot,
+                )
+                .unwrap_or_else(|| panic!("{label} full={full}: async frame should prepare"));
+                write_frame_pngs(prepared);
+
+                let encoding = PixelEncoding::from_dxgi(*format, *hdr_active).unwrap();
+                match encoding {
+                    PixelEncoding::Rgba8 | PixelEncoding::Bgra8 => {
+                        let mut sync_job = None;
+                        assert!(save_as_with(
+                            &sync_dir,
+                            &format!("frame-{frame}"),
+                            CaptureFrame {
+                                width: *w,
+                                height: *h,
+                                pitch: *pitch,
+                                bgra: encoding == PixelEncoding::Bgra8,
+                                rows,
+                            },
+                            CapturePolicy {
+                                full,
+                                max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                                budget: &budget,
+                            },
+                            png_rows,
+                            |j| {
+                                sync_job = Some(j);
+                                Ok(())
+                            },
+                        ));
+                        sync_job.expect("sync frame job")();
+                    }
+                    PixelEncoding::Rgba16F => {
+                        let mut sync_job = None;
+                        assert!(save_as_with_bpp(
+                            &sync_dir,
+                            &format!("frame-{frame}"),
+                            CaptureFrame {
+                                width: *w,
+                                height: *h,
+                                pitch: *pitch,
+                                bgra: false,
+                                rows,
+                            },
+                            encoding.bpp(),
+                            CapturePolicy {
+                                full,
+                                max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                                budget: &budget,
+                            },
+                            |w, h, p, _, r, f| png_rows_encoded(w, h, p, encoding, r, f),
+                            |j| {
+                                sync_job = Some(j);
+                                Ok(())
+                            },
+                        ));
+                        sync_job.expect("sync f16 frame job")();
+                    }
+                    PixelEncoding::Rgb10A2Pq | PixelEncoding::Rgb10A2Sdr => {
+                        let plan = resolve_capture_plan(
+                            *w,
+                            *h,
+                            full,
+                            MAX_FULL_RAW_BYTES,
+                            WRITER_BUDGET.max_bytes,
+                        )
+                        .unwrap();
+                        let mut words = Vec::with_capacity((plan.width * plan.height) as usize);
+                        for y in 0..plan.height as usize {
+                            let row =
+                                &rows[plan.step.saturating_mul(y).min(*h as usize - 1) * *pitch..];
+                            for x in 0..plan.width as usize {
+                                let p =
+                                    &row[plan.step.saturating_mul(x).min(*w as usize - 1) * 4..][..4];
+                                words.push(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                            }
+                        }
+                        let tonemap = hdr_active.then(|| crate::hdrshot::Tonemap::new(paper_white));
+                        write_png(
+                            &sync_dir.join(format!("frame-{frame}.png")),
+                            plan.width,
+                            plan.height,
+                            8,
+                            None,
+                            &rows_1010102(&words, plan.width as usize, tonemap.as_ref()),
+                        );
+                        if *hdr_active {
+                            write_png(
+                                &sync_dir.join(format!("frame-{frame}-hdr.png")),
+                                plan.width,
+                                plan.height,
+                                16,
+                                Some(CICP_HDR10),
+                                &rows_1010102_deep(&words, plan.width as usize),
+                            );
+                        }
+                    }
+                }
+
+                let sync_png =
+                    std::fs::read(sync_dir.join(format!("frame-{frame}.png"))).expect("sync frame");
+                let async_png =
+                    std::fs::read(async_dir.join(format!("frame-{frame}.png"))).expect("async frame");
+                assert_eq!(
+                    sync_png, async_png,
+                    "{label} full={full}: frame-{frame}.png must match sync identically"
+                );
+                if matches!(encoding, PixelEncoding::Rgb10A2Pq) {
+                    let sync_hdr = std::fs::read(sync_dir.join(format!("frame-{frame}-hdr.png")))
+                        .expect("sync hdr frame");
+                    let async_hdr = std::fs::read(async_dir.join(format!("frame-{frame}-hdr.png")))
+                        .expect("async hdr frame");
+                    assert_eq!(
+                        sync_hdr, async_hdr,
+                        "{label} full={full}: frame-{frame}-hdr.png must match sync identically"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn warp_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain WARP D3D12 device creation for unit tests.
+        unsafe {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        }
+        device
+    }
+
+    #[test]
+    fn async_capture_warp_gpu_non_blocking_bounded_and_pixel_exact() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(device) = warp_device() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-async-warp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bench_dir = dir.join("shots");
+        let photo_dir = dir.join("Pictures").join("Grand Theft Auto VI");
+        std::fs::create_dir_all(&bench_dir).expect("create bench dir");
+
+        let (width, height) = (16u32, 8u32);
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: valid device and texture desc.
+        unsafe {
+            device.GetCopyableFootprints(
+                &tex_desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
+        }
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let expected_pixels = sample_rgba_or_bgra(width, height, pitch);
+
+        let make_res = |heap_type, desc: D3D12_RESOURCE_DESC, state| -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: heap_type,
+                ..Default::default()
+            };
+            let mut out = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .expect("CreateCommittedResource");
+            }
+            out.expect("resource")
+        };
+
+        let texture = make_res(D3D12_HEAP_TYPE_DEFAULT, tex_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+        let upload_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let upload = make_res(
+            D3D12_HEAP_TYPE_UPLOAD,
+            upload_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+            let copy_n = (total as usize).min(expected_pixels.len());
+            std::ptr::copy_nonoverlapping(expected_pixels.as_ptr(), ptr.cast::<u8>(), copy_n);
+            upload.Unmap(0, None);
+        }
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let cmd_queue: ID3D12CommandQueue =
+            unsafe { device.CreateCommandQueue(&queue_desc) }.expect("CreateCommandQueue");
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("CreateCommandAllocator");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        }
+        .expect("CreateCommandList");
+
+        // Upload pixels into `texture` and transition it to COPY_SOURCE.
+        unsafe {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+
+        // Bounded queue with capacity 2.
+        let async_queue = AsyncCaptureQueue::new(2);
+        let snap_full = CaptureSnapshot {
+            hdr_active: false,
+            paper_white: 200.0,
+            full_size: true,
+            hdr_raw: false,
+            folder: Some(bench_dir.clone()),
+        };
+
+        let photo_path = photo_dir.join("2026-12-18_14-00-00.png");
+        let res1 = async_queue
+            .try_reserve(
+                AsyncCaptureTargets {
+                    screenshot: Some(photo_path.clone()),
+                    frame: None,
+                },
+                snap_full.clone(),
+            )
+            .expect("slot 1");
+        let rb1 = res1.record(&device, &list, &texture).expect("record 1");
+
+        let res2 = async_queue
+            .try_reserve(
+                AsyncCaptureTargets {
+                    screenshot: None,
+                    frame: Some(1024),
+                },
+                snap_full.clone(),
+            )
+            .expect("slot 2");
+        let rb2 = res2.record(&device, &list, &texture).expect("record 2");
+
+        // Also record a sync readback on the same list for pixel-exact reference.
+        let (sync_buf, sync_fp) = read_back(&device, &list, &texture).expect("sync read_back");
+
+        // 3rd request while 2 are reserved must drop immediately and emit a warning.
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(WarnCollector(Arc::clone(&warnings)), || {
+            let dropped = async_queue.try_reserve(
+                AsyncCaptureTargets {
+                    screenshot: None,
+                    frame: Some(2048),
+                },
+                snap_full.clone(),
+            );
+            assert!(dropped.is_none(), "3rd concurrent capture must be dropped");
+        });
+        {
+            let logged = warnings.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                logged.iter().any(|m| m.contains("async queue full")),
+                "expected queue-full warning, got {logged:?}"
+            );
+        }
+
+        // Execute the GPU copies and wait on an internal fence so the GPU data
+        // is ready, while gating the async worker on a separate unsignalled fence.
+        unsafe {
+            list.Close().expect("Close");
+            cmd_queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
+        }
+        let copy_done: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("copy_done fence");
+        let gate_fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("gate_fence");
+        unsafe {
+            cmd_queue.Signal(&copy_done, 1).expect("Signal copy_done");
+            let ev = CreateEventW(None, false, false, None).expect("CreateEventW");
+            copy_done.SetEventOnCompletion(1, ev).expect("SetEventOnCompletion");
+            assert_eq!(WaitForSingleObject(ev, 5_000), WAIT_OBJECT_0);
+            let _ = CloseHandle(ev);
+        }
+
+        // Submit both async readbacks behind `gate_fence == 1` (still at 0).
+        // Caller must return immediately without blocking, and neither PNG exists yet.
+        let t0 = std::time::Instant::now();
+        rb1.submit(&gate_fence, 1);
+        rb2.submit(&gate_fence, 1);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "submit must never block waiting on the GPU fence"
+        );
+        assert_eq!(async_queue.in_flight.count(), 2);
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!photo_path.exists(), "worker must wait for fence before writing screenshot");
+        assert!(
+            !bench_dir.join("frame-1024.png").exists(),
+            "worker must wait for fence before writing frame PNG"
+        );
+
+        // Release the fence; worker finishes both jobs and recycles the buffers.
+        unsafe {
+            gate_fence.Signal(1).expect("Signal gate_fence");
+        }
+        assert!(
+            async_queue.wait_idle(Duration::from_secs(5)),
+            "async worker should drain within 5s after fence signal"
+        );
+        assert_eq!(async_queue.in_flight.count(), 0);
+        assert_eq!(async_queue.pool.len(), 2, "both readback buffers should return to pool");
+
+        // Build exact sync reference PNGs from `sync_buf` and compare byte-for-byte.
+        let sync_shot_path = dir.join("sync-shot.png");
+        let sync_bench_dir = dir.join("sync-shots");
+        std::fs::create_dir_all(&sync_bench_dir).expect("sync shots dir");
+        let budget = WriterBudget::new(4, 16 * 1024 * 1024);
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            sync_buf.Map(0, None, Some(&mut ptr)).expect("map sync_buf");
+            let rows = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
+            let mut j1 = None;
+            assert!(save_screenshot_with(
+                sync_shot_path.clone(),
+                sync_fp.Footprint.Format,
+                false,
+                sync_fp.Footprint.Width,
+                sync_fp.Footprint.Height,
+                sync_fp.Footprint.RowPitch as usize,
+                rows,
+                &budget,
+                |j| {
+                    j1 = Some(j);
+                    Ok(())
+                },
+            ));
+            j1.expect("sync shot job")();
+            let mut j2 = None;
+            assert!(save_as_with(
+                &sync_bench_dir,
+                "frame-1024",
+                CaptureFrame {
+                    width: sync_fp.Footprint.Width,
+                    height: sync_fp.Footprint.Height,
+                    pitch: sync_fp.Footprint.RowPitch as usize,
+                    bgra: true,
+                    rows,
+                },
+                CapturePolicy {
+                    full: true,
+                    max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                    budget: &budget,
+                },
+                png_rows,
+                |j| {
+                    j2 = Some(j);
+                    Ok(())
+                },
+            ));
+            j2.expect("sync bench job")();
+            sync_buf.Unmap(0, None);
+        }
+
+        assert_eq!(
+            std::fs::read(&photo_path).expect("async photo png"),
+            std::fs::read(&sync_shot_path).expect("sync photo png"),
+            "GPU async Photo Mode screenshot must match sync byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(bench_dir.join("frame-1024.png")).expect("async bench png"),
+            std::fs::read(sync_bench_dir.join("frame-1024.png")).expect("sync bench png"),
+            "GPU async bench capture must match sync byte-for-byte"
+        );
+
+        // Reuse check + dual-target single copy + aborted drop permit release.
+        unsafe {
+            alloc.Reset().expect("Reset alloc");
+            list.Reset(&alloc, None).expect("Reset list");
+        }
+        let dual_photo = photo_dir.join("dual.png");
+        let snap_half = CaptureSnapshot {
+            hdr_active: false,
+            paper_white: 200.0,
+            full_size: false,
+            hdr_raw: false,
+            folder: Some(bench_dir.clone()),
+        };
+        let res_dual = async_queue
+            .try_reserve(
+                AsyncCaptureTargets {
+                    screenshot: Some(dual_photo.clone()),
+                    frame: Some(4096),
+                },
+                snap_half,
+            )
+            .expect("dual slot");
+        let rb_dual = res_dual.record(&device, &list, &texture).expect("record dual");
+        assert_eq!(async_queue.pool.len(), 1, "pooled buffer should be reused without allocating");
+
+        unsafe {
+            list.Close().expect("Close dual list");
+            cmd_queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
+            cmd_queue.Signal(&gate_fence, 2).expect("Signal gate_fence 2");
+        }
+        rb_dual.submit(&gate_fence, 2);
+        assert!(async_queue.wait_idle(Duration::from_secs(5)));
+        assert_eq!(async_queue.in_flight.count(), 0);
+        assert!(dual_photo.exists(), "dual screenshot written");
+        assert!(bench_dir.join("frame-4096.png").exists(), "dual bench frame written");
+        assert_eq!(
+            std::fs::read(&dual_photo).unwrap(),
+            std::fs::read(&sync_shot_path).unwrap(),
+            "dual Photo Mode output matches full-res sync PNG"
+        );
+        let half_png = std::fs::read(bench_dir.join("frame-4096.png")).unwrap();
+        assert_eq!(u32::from_be_bytes(half_png[16..20].try_into().unwrap()), width / 2);
+        assert_eq!(u32::from_be_bytes(half_png[20..24].try_into().unwrap()), height / 2);
+
+        // Aborted reservation and unsubmitted readback (on a list never executed)
+        // must both release their permits cleanly.
+        {
+            let _res_only = async_queue
+                .try_reserve(
+                    AsyncCaptureTargets {
+                        screenshot: None,
+                        frame: Some(9998),
+                    },
+                    snap_full.clone(),
+                )
+                .expect("abort reservation");
+            assert_eq!(async_queue.in_flight.count(), 1);
+        }
+        assert_eq!(async_queue.in_flight.count(), 0, "dropped reservation must release permit");
+        unsafe {
+            alloc.Reset().expect("Reset alloc for abort");
+            list.Reset(&alloc, None).expect("Reset list for abort");
+        }
+        {
+            let res_abort = async_queue
+                .try_reserve(
+                    AsyncCaptureTargets {
+                        screenshot: None,
+                        frame: Some(9999),
+                    },
+                    snap_full,
+                )
+                .expect("abort slot");
+            let _rb_abort = res_abort.record(&device, &list, &texture).expect("record abort");
+            assert_eq!(async_queue.in_flight.count(), 1);
+        }
+        assert_eq!(async_queue.in_flight.count(), 0, "dropped unsubmitted readback must release permit");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

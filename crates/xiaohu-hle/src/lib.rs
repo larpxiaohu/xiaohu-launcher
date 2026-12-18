@@ -241,7 +241,7 @@ mod hitch_all_switches_tests {
         // Fresh process:
         // - XIAOHU_FILE_READ_FAST (3.2.3), XIAOHU_ASYNC_PAGING (3.2.4), and XIAOHU_SHARED_BUF_POOL are ON by default.
         // - XIAOHU_ALLOC_OFF_FRAME defaults to auto: OFF before adapter resolution or at <= 8 GB, ON at >= 10 GB (>= 9,216 MiB).
-        // - XIAOHU_HEAP_PASS_PRERESOLVE, XIAOHU_FENCE_WAKE_DIRECT, and XIAOHU_PIPELINE_AHEAD stay OFF by default.
+        // - XIAOHU_HEAP_PASS_PRERESOLVE is ON by default since 3.3.8; XIAOHU_FENCE_WAKE_DIRECT and XIAOHU_PIPELINE_AHEAD stay OFF.
         assert!(
             !xiaohu_gpu::alloc_off_frame(),
             "XIAOHU_ALLOC_OFF_FRAME must stay off before adapter VRAM resolution"
@@ -276,8 +276,8 @@ mod hitch_all_switches_tests {
             "XIAOHU_SHARED_BUF_POOL must resolve ON by default on all cards"
         );
         assert!(
-            !xiaohu_gpu::heap_pass_preresolve(),
-            "XIAOHU_HEAP_PASS_PRERESOLVE must resolve off by default"
+            xiaohu_gpu::heap_pass_preresolve(),
+            "XIAOHU_HEAP_PASS_PRERESOLVE must resolve ON by default (3.3.8)"
         );
         assert!(
             crate::modules::files::init_file_read_fast(),

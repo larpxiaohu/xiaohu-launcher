@@ -16,7 +16,7 @@
 //! block the caller on enqueue: if queues fill or VRAM/RAM headroom tightens,
 //! callers seamlessly fall back to the existing on-demand creation path.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, Weak};
 
@@ -40,11 +40,225 @@ pub(crate) const DEFAULT_HEAP_SPARE_MAX: u64 = 16 << 20;
 const WORKER_COUNT: usize = 2;
 const MAX_TEXTURE_QUEUE: usize = 16_384;
 const MAX_BUFOBJ_QUEUE: usize = 8_192;
+const MAX_TEX_OBJ_QUEUE: usize = 4_096;
 
 static TEX_PREPPED: AtomicU64 = AtomicU64::new(0);
 static BUFOBJ_PREPPED: AtomicU64 = AtomicU64::new(0);
 static HEAP_REFILLED: AtomicU64 = AtomicU64::new(0);
 static TEX_POOL_PREGROWN: AtomicU64 = AtomicU64::new(0);
+
+/// Why a title texture was queued for off-frame host-object creation
+/// (`XIAOHU_TEX_OBJ_AHEAD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexObjOrigin {
+    /// Placed member of an already laid-out alias-pool heap (`0` MiB extra VRAM).
+    Pool,
+    /// Texture with a waiting descriptor view (`descriptor::wait_for`, `PoolAndViewed` mode).
+    Viewed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TexObjJob {
+    pub(crate) addr: usize,
+    pub(crate) origin: TexObjOrigin,
+}
+
+static TEX_OBJ_PRECREATED_POOL: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_PRECREATED_VIEWED: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_SKIPPED_ALREADY: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_SKIPPED_GONE: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_SKIPPED_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_BG_US: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_WAITED_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+static TEX_OBJ_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TexObjAheadStats {
+    pub(crate) precreated_pool: u64,
+    pub(crate) precreated_viewed: u64,
+    pub(crate) skipped_already: u64,
+    pub(crate) skipped_gone: u64,
+    pub(crate) skipped_ineligible: u64,
+    pub(crate) bg_us: u64,
+    pub(crate) waited_in_flight: u64,
+    pub(crate) wait_us: u64,
+}
+
+impl TexObjAheadStats {
+    #[inline]
+    pub(crate) const fn made_ahead(self) -> u64 {
+        self.precreated_pool.saturating_add(self.precreated_viewed)
+    }
+
+    #[inline]
+    pub(crate) const fn first_use_waited(self) -> u64 {
+        self.waited_in_flight.saturating_add(self.skipped_already)
+    }
+}
+
+#[inline]
+pub(crate) fn note_tex_obj_waited_in_flight(wait_us: u64) {
+    TEX_OBJ_WAITED_IN_FLIGHT.fetch_add(1, Relaxed);
+    TEX_OBJ_WAIT_US.fetch_add(wait_us, Relaxed);
+}
+
+pub(crate) fn tex_obj_ahead_stats() -> TexObjAheadStats {
+    TexObjAheadStats {
+        precreated_pool: TEX_OBJ_PRECREATED_POOL.load(Relaxed),
+        precreated_viewed: TEX_OBJ_PRECREATED_VIEWED.load(Relaxed),
+        skipped_already: TEX_OBJ_SKIPPED_ALREADY.load(Relaxed),
+        skipped_gone: TEX_OBJ_SKIPPED_GONE.load(Relaxed),
+        skipped_ineligible: TEX_OBJ_SKIPPED_INELIGIBLE.load(Relaxed),
+        bg_us: TEX_OBJ_BG_US.load(Relaxed),
+        waited_in_flight: TEX_OBJ_WAITED_IN_FLIGHT.load(Relaxed),
+        wait_us: TEX_OBJ_WAIT_US.load(Relaxed),
+    }
+}
+
+fn format_tex_obj_ahead_status_line(
+    mode: crate::perf_flags::TexObjAheadMode,
+    stats: TexObjAheadStats,
+) -> String {
+    format!(
+        "  tex_obj_ahead (XIAOHU_TEX_OBJ_AHEAD={}): made_ahead={} (pool={} viewed={}) in {:.1} ms; \
+         first_use_waited={} (in_flight={} wait_ms={:.1} fg_first={}); skipped_gone={} skipped_ineligible={}",
+        mode.as_str(),
+        stats.made_ahead(),
+        stats.precreated_pool,
+        stats.precreated_viewed,
+        stats.bg_us as f64 / 1000.0,
+        stats.first_use_waited(),
+        stats.waited_in_flight,
+        stats.wait_us as f64 / 1000.0,
+        stats.skipped_already,
+        stats.skipped_gone,
+        stats.skipped_ineligible,
+    )
+}
+
+static VIEWED_ENQUEUE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static FIRST_VIEWED_WAVE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TexObjWaveReport {
+    enqueued_pool: u64,
+    enqueued_viewed: u64,
+    created_pool: u64,
+    created_viewed: u64,
+    skipped_already: u64,
+    skipped_gone: u64,
+    skipped_ineligible: u64,
+    wall_us: u64,
+    worker_us: u64,
+}
+
+impl TexObjWaveReport {
+    #[inline]
+    const fn enqueued(self) -> u64 {
+        self.enqueued_pool.saturating_add(self.enqueued_viewed)
+    }
+
+    #[inline]
+    const fn created(self) -> u64 {
+        self.created_pool.saturating_add(self.created_viewed)
+    }
+}
+
+struct TexObjWave {
+    started_at: Option<std::time::Instant>,
+    in_flight: usize,
+    enqueued_pool: u64,
+    enqueued_viewed: u64,
+    created_pool: u64,
+    created_viewed: u64,
+    skipped_already: u64,
+    skipped_gone: u64,
+    skipped_ineligible: u64,
+    worker_us: u64,
+}
+
+impl TexObjWave {
+    const fn new() -> Self {
+        Self {
+            started_at: None,
+            in_flight: 0,
+            enqueued_pool: 0,
+            enqueued_viewed: 0,
+            created_pool: 0,
+            created_viewed: 0,
+            skipped_already: 0,
+            skipped_gone: 0,
+            skipped_ineligible: 0,
+            worker_us: 0,
+        }
+    }
+}
+
+fn format_tex_obj_wave_finished(
+    mode: crate::perf_flags::TexObjAheadMode,
+    report: TexObjWaveReport,
+) -> String {
+    format!(
+        "tex_obj_ahead: lane finished {} queued title textures (pool={} viewed={}) in {:.1} ms wall \
+         ({:.1} ms worker): created={} (pool={} viewed={}) fg_first={} gone={} ineligible={} mode={}",
+        report.enqueued(),
+        report.enqueued_pool,
+        report.enqueued_viewed,
+        report.wall_us as f64 / 1000.0,
+        report.worker_us as f64 / 1000.0,
+        report.created(),
+        report.created_pool,
+        report.created_viewed,
+        report.skipped_already,
+        report.skipped_gone,
+        report.skipped_ineligible,
+        mode.as_str(),
+    )
+}
+
+fn log_tex_obj_wave_finished(report: TexObjWaveReport) {
+    let mode = crate::perf_flags::tex_obj_ahead();
+    if !mode.is_enabled() || report.enqueued() == 0 {
+        return;
+    }
+    let should_log = report.enqueued_pool > 0
+        || report.enqueued_viewed >= 4
+        || report.wall_us >= 5_000
+        || !FIRST_VIEWED_WAVE_LOGGED.swap(true, Relaxed);
+    if should_log {
+        tracing::info!("{}", format_tex_obj_wave_finished(mode, report));
+    }
+}
+
+/// Emits one INFO summary line whenever `XIAOHU_TEX_OBJ_AHEAD` is enabled and
+/// ahead-creation or first-use wait counts changed since the last report (or at
+/// shutdown if not yet reported for the final counts). Silent when the switch
+/// is off.
+pub(crate) fn tex_obj_ahead_status_line(at_exit: bool) {
+    let mode = crate::perf_flags::tex_obj_ahead();
+    if !mode.is_enabled() {
+        return;
+    }
+    let stats = tex_obj_ahead_stats();
+    let key = (
+        stats.made_ahead(),
+        stats.waited_in_flight,
+        stats.skipped_already,
+        stats.skipped_gone,
+        stats.skipped_ineligible,
+    );
+    static LAST_REPORTED: Mutex<Option<(u64, u64, u64, u64, u64)>> = Mutex::new(None);
+    let mut last = LAST_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let has_activity = key.0 > 0 || key.1 > 0 || key.2 > 0 || key.3 > 0 || key.4 > 0;
+    if (!has_activity && !at_exit) || *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
+    drop(last);
+    tracing::info!("{}", format_tex_obj_ahead_status_line(mode, stats));
+}
 
 /// Every heap-creation site tracked for background-refill / foreground-fallback
 /// telemetry under `XIAOHU_ALLOC_OFF_FRAME`.
@@ -379,11 +593,13 @@ enum Job<D, T, B> {
     HeapRefill(D, usize),
     OwnedSlabRefill,
     DefaultHeapRefill(D, u64),
+    CardMapBufRefill(D),
     CmdAllocRefill(D, usize),
     SharedScrub(D),
     TexPregrow(usize),
     Texture(T),
     BufObj(B),
+    TexObj(TexObjJob),
 }
 
 struct Queue<D, T, B> {
@@ -391,6 +607,7 @@ struct Queue<D, T, B> {
     heap_queued: [bool; 5],
     ownedslab_queued: bool,
     default_heap_refill: Option<(D, u64)>,
+    cardmap_buf_refill: Option<D>,
     cmd_alloc_refills: VecDeque<(D, usize)>,
     cmd_alloc_queued: [bool; 3],
     shared_scrub: Option<D>,
@@ -398,7 +615,10 @@ struct Queue<D, T, B> {
     tex_pool_queued: [bool; 3],
     textures: VecDeque<T>,
     bufobjs: VecDeque<B>,
-    prefer_tex: bool,
+    tex_objs: VecDeque<TexObjJob>,
+    tex_obj_queued: BTreeSet<usize>,
+    tex_obj_wave: TexObjWave,
+    lane2_cursor: u8,
 }
 
 impl<D, T, B> Queue<D, T, B> {
@@ -408,6 +628,7 @@ impl<D, T, B> Queue<D, T, B> {
             heap_queued: [false; 5],
             ownedslab_queued: false,
             default_heap_refill: None,
+            cardmap_buf_refill: None,
             cmd_alloc_refills: VecDeque::new(),
             cmd_alloc_queued: [false; 3],
             shared_scrub: None,
@@ -415,7 +636,10 @@ impl<D, T, B> Queue<D, T, B> {
             tex_pool_queued: [false; 3],
             textures: VecDeque::new(),
             bufobjs: VecDeque::new(),
-            prefer_tex: true,
+            tex_objs: VecDeque::new(),
+            tex_obj_queued: BTreeSet::new(),
+            tex_obj_wave: TexObjWave::new(),
+            lane2_cursor: 0,
         }
     }
 
@@ -423,11 +647,13 @@ impl<D, T, B> Queue<D, T, B> {
         self.heap_refills.is_empty()
             && !self.ownedslab_queued
             && self.default_heap_refill.is_none()
+            && self.cardmap_buf_refill.is_none()
             && self.cmd_alloc_refills.is_empty()
             && self.shared_scrub.is_none()
             && self.tex_pregrows.is_empty()
             && self.textures.is_empty()
             && self.bufobjs.is_empty()
+            && self.tex_objs.is_empty()
     }
 
     fn push_heap_refill(&mut self, device: D, kind: usize) -> bool {
@@ -452,6 +678,14 @@ impl<D, T, B> Queue<D, T, B> {
             return false;
         }
         self.default_heap_refill = Some((device, bytes));
+        true
+    }
+
+    fn push_cardmap_buf_refill(&mut self, device: D) -> bool {
+        if self.cardmap_buf_refill.is_some() {
+            return false;
+        }
+        self.cardmap_buf_refill = Some(device);
         true
     }
 
@@ -497,12 +731,83 @@ impl<D, T, B> Queue<D, T, B> {
         true
     }
 
+    fn push_tex_obj(&mut self, job: TexObjJob, max_len: usize) -> bool {
+        if job.addr == 0
+            || self.tex_objs.len() >= max_len
+            || !self.tex_obj_queued.insert(job.addr)
+        {
+            return false;
+        }
+        if self.tex_obj_wave.started_at.is_none() {
+            self.tex_obj_wave.started_at = Some(std::time::Instant::now());
+        }
+        match job.origin {
+            TexObjOrigin::Pool => {
+                self.tex_obj_wave.enqueued_pool = self.tex_obj_wave.enqueued_pool.saturating_add(1);
+            }
+            TexObjOrigin::Viewed => {
+                self.tex_obj_wave.enqueued_viewed =
+                    self.tex_obj_wave.enqueued_viewed.saturating_add(1);
+            }
+        }
+        self.tex_objs.push_back(job);
+        true
+    }
+
+    fn finish_tex_obj(
+        &mut self,
+        outcome: crate::resource::PrecreateOutcome,
+        elapsed_us: u64,
+    ) -> Option<TexObjWaveReport> {
+        let w = &mut self.tex_obj_wave;
+        w.in_flight = w.in_flight.saturating_sub(1);
+        match outcome {
+            crate::resource::PrecreateOutcome::CreatedPool => {
+                w.created_pool = w.created_pool.saturating_add(1);
+                w.worker_us = w.worker_us.saturating_add(elapsed_us);
+            }
+            crate::resource::PrecreateOutcome::CreatedViewed => {
+                w.created_viewed = w.created_viewed.saturating_add(1);
+                w.worker_us = w.worker_us.saturating_add(elapsed_us);
+            }
+            crate::resource::PrecreateOutcome::AlreadyMade => {
+                w.skipped_already = w.skipped_already.saturating_add(1);
+            }
+            crate::resource::PrecreateOutcome::Gone => {
+                w.skipped_gone = w.skipped_gone.saturating_add(1);
+            }
+            crate::resource::PrecreateOutcome::Ineligible => {
+                w.skipped_ineligible = w.skipped_ineligible.saturating_add(1);
+            }
+        }
+        if w.in_flight == 0 && self.tex_objs.is_empty() {
+            let wall_us = w
+                .started_at
+                .map_or(0, |t| t.elapsed().as_micros().min(u64::MAX as u128) as u64);
+            let report = TexObjWaveReport {
+                enqueued_pool: w.enqueued_pool,
+                enqueued_viewed: w.enqueued_viewed,
+                created_pool: w.created_pool,
+                created_viewed: w.created_viewed,
+                skipped_already: w.skipped_already,
+                skipped_gone: w.skipped_gone,
+                skipped_ineligible: w.skipped_ineligible,
+                wall_us,
+                worker_us: w.worker_us,
+            };
+            *w = TexObjWave::new();
+            Some(report)
+        } else {
+            None
+        }
+    }
+
     /// Pops the next job with strict priority:
     /// 1. Buffer-heap refills (`heaps.rs`)
     /// 2. Owned-slab and default-heap spare refills (`ownedslab.rs`, `Host::buffer_heap`/`uav_buffer_in_heap`)
     /// 3. Off-frame zeroing of returned `Kind::Shared` slices (`heaps.rs`)
     /// 4. Texture-pool pregrows (`texheap.rs`)
-    /// 5. Interleaved loaded textures and buffer objects so neither starves.
+    /// 5. Round-robin across loaded textures, buffer objects, and title texture host objects so none starves.
     fn pop(&mut self) -> Option<Job<D, T, B>> {
         if let Some((device, kind)) = self.heap_refills.pop_front() {
             self.heap_queued[kind] = false;
@@ -515,6 +820,9 @@ impl<D, T, B> Queue<D, T, B> {
         if let Some((device, bytes)) = self.default_heap_refill.take() {
             return Some(Job::DefaultHeapRefill(device, bytes));
         }
+        if let Some(device) = self.cardmap_buf_refill.take() {
+            return Some(Job::CardMapBufRefill(device));
+        }
         if let Some((device, kind)) = self.cmd_alloc_refills.pop_front() {
             self.cmd_alloc_queued[kind] = false;
             return Some(Job::CmdAllocRefill(device, kind));
@@ -526,22 +834,32 @@ impl<D, T, B> Queue<D, T, B> {
             self.tex_pool_queued[pool] = false;
             return Some(Job::TexPregrow(pool));
         }
-        let has_tex = !self.textures.is_empty();
-        let has_buf = !self.bufobjs.is_empty();
-        match (has_tex, has_buf) {
-            (true, true) => {
-                let take_tex = self.prefer_tex;
-                self.prefer_tex = !self.prefer_tex;
-                if take_tex {
-                    self.textures.pop_front().map(Job::Texture)
-                } else {
-                    self.bufobjs.pop_front().map(Job::BufObj)
+        for offset in 0..3u8 {
+            let slot = (self.lane2_cursor + offset) % 3;
+            match slot {
+                0 => {
+                    if let Some(tex) = self.textures.pop_front() {
+                        self.lane2_cursor = (slot + 1) % 3;
+                        return Some(Job::Texture(tex));
+                    }
+                }
+                1 => {
+                    if let Some(obj) = self.bufobjs.pop_front() {
+                        self.lane2_cursor = (slot + 1) % 3;
+                        return Some(Job::BufObj(obj));
+                    }
+                }
+                _ => {
+                    if let Some(job) = self.tex_objs.pop_front() {
+                        self.tex_obj_queued.remove(&job.addr);
+                        self.tex_obj_wave.in_flight += 1;
+                        self.lane2_cursor = (slot + 1) % 3;
+                        return Some(Job::TexObj(job));
+                    }
                 }
             }
-            (true, false) => self.textures.pop_front().map(Job::Texture),
-            (false, true) => self.bufobjs.pop_front().map(Job::BufObj),
-            (false, false) => None,
         }
+        None
     }
 }
 
@@ -581,7 +899,9 @@ fn ensure_workers() -> bool {
                 alloc_off_frame = crate::perf_flags::alloc_off_frame(),
                 buf_commit_pool = crate::perf_flags::buf_commit_pool(),
                 shared_buf_pool = crate::perf_flags::shared_buf_pool(),
+                cardmap_buf_pool = crate::perf_flags::cardmap_buf_pool(),
                 cmd_alloc_spare = crate::perf_flags::cmd_alloc_spare(),
+                tex_obj_ahead = crate::perf_flags::tex_obj_ahead().as_str(),
                 "alloc_bg: background allocation workers started"
             );
             true
@@ -631,6 +951,9 @@ fn worker_loop() {
                     HEAP_REFILLED.fetch_add(1, Relaxed);
                 }
             }
+            Some(Job::CardMapBufRefill(device)) => {
+                let _ = crate::cardmap_pool::refill_from_bg(&device);
+            }
             Some(Job::CmdAllocRefill(device, kind)) => {
                 let _ = crate::allocators::refill_spare_from_bg(&device, kind);
             }
@@ -663,6 +986,36 @@ fn worker_loop() {
                 bufobj_ops = bufobj_ops.wrapping_add(1);
                 if bufobj_ops & 63 == 0 {
                     crate::shadow::sweep_dead_prepared();
+                }
+            }
+            Some(Job::TexObj(job)) => {
+                let (outcome, elapsed_us) =
+                    crate::resource::precreate_host_texture(job.addr, job.origin);
+                match outcome {
+                    crate::resource::PrecreateOutcome::CreatedPool => {
+                        TEX_OBJ_PRECREATED_POOL.fetch_add(1, Relaxed);
+                        TEX_OBJ_BG_US.fetch_add(elapsed_us, Relaxed);
+                    }
+                    crate::resource::PrecreateOutcome::CreatedViewed => {
+                        TEX_OBJ_PRECREATED_VIEWED.fetch_add(1, Relaxed);
+                        TEX_OBJ_BG_US.fetch_add(elapsed_us, Relaxed);
+                    }
+                    crate::resource::PrecreateOutcome::AlreadyMade => {
+                        TEX_OBJ_SKIPPED_ALREADY.fetch_add(1, Relaxed);
+                    }
+                    crate::resource::PrecreateOutcome::Gone => {
+                        TEX_OBJ_SKIPPED_GONE.fetch_add(1, Relaxed);
+                    }
+                    crate::resource::PrecreateOutcome::Ineligible => {
+                        TEX_OBJ_SKIPPED_INELIGIBLE.fetch_add(1, Relaxed);
+                    }
+                }
+                let finished = {
+                    let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    q.finish_tex_obj(outcome, elapsed_us)
+                };
+                if let Some(report) = finished {
+                    log_tex_obj_wave_finished(report);
                 }
             }
             None => {}
@@ -736,6 +1089,23 @@ pub(crate) fn enqueue_default_heap_refill(device: ID3D12Device, bytes: u64) -> b
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .refill_in_flight = false;
+    }
+    queued
+}
+
+/// Enqueues a background `GPU_UPLOAD` spare buffer refill for `cardmap_pool`
+/// when `XIAOHU_CARDMAP_BUF_POOL` is active.
+/// Returns `true` if queued; `false` if inactive, already queued, or workers unavailable.
+pub(crate) fn enqueue_cardmap_buf_refill(device: ID3D12Device) -> bool {
+    if !crate::cardmap_pool::is_active() || !ensure_workers() {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_cardmap_buf_refill(device)
+    };
+    if queued {
+        QUEUE.1.notify_one();
     }
     queued
 }
@@ -816,6 +1186,79 @@ pub(crate) fn enqueue_bufobj(key: (u64, usize), object: Weak<crate::bufobj::Obje
     };
     if queued {
         QUEUE.1.notify_one();
+    }
+    queued
+}
+
+/// Enqueues laid-out alias-pool title textures for off-frame host-object
+/// creation (`XIAOHU_TEX_OBJ_AHEAD`, `PoolOnly` or `PoolAndViewed`).
+/// Non-blocking; deduplicates by resource address and drops excess if full.
+pub(crate) fn enqueue_tex_objs_pool(addrs: &[usize]) -> usize {
+    let mode = crate::perf_flags::tex_obj_ahead();
+    if addrs.is_empty() || !mode.is_enabled() || !ensure_workers() {
+        return 0;
+    }
+    let (queued, queue_len) = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        for &addr in addrs {
+            if q.push_tex_obj(
+                TexObjJob {
+                    addr,
+                    origin: TexObjOrigin::Pool,
+                },
+                MAX_TEX_OBJ_QUEUE,
+            ) {
+                count += 1;
+            }
+        }
+        (count, q.tex_objs.len())
+    };
+    if queued > 1 {
+        QUEUE.1.notify_all();
+    } else if queued == 1 {
+        QUEUE.1.notify_one();
+    }
+    tracing::info!(
+        mode = mode.as_str(),
+        origin = "pool",
+        enqueued = queued,
+        requested = addrs.len(),
+        queue_len,
+        "tex_obj_ahead: enqueued title textures for off-frame creation"
+    );
+    queued
+}
+
+/// Enqueues a single viewed title texture for off-frame host-object creation
+/// (`XIAOHU_TEX_OBJ_AHEAD=1` / `pool`). Non-blocking; deduplicates by address.
+pub(crate) fn enqueue_tex_obj_viewed(addr: usize) -> bool {
+    let mode = crate::perf_flags::tex_obj_ahead();
+    if addr == 0 || !mode.includes_viewed() || !ensure_workers() {
+        return false;
+    }
+    let (queued, queue_len) = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = q.push_tex_obj(
+            TexObjJob {
+                addr,
+                origin: TexObjOrigin::Viewed,
+            },
+            MAX_TEX_OBJ_QUEUE,
+        );
+        (ok, q.tex_objs.len())
+    };
+    if queued {
+        QUEUE.1.notify_one();
+        if !VIEWED_ENQUEUE_LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                mode = mode.as_str(),
+                origin = "viewed",
+                enqueued = 1usize,
+                queue_len,
+                "tex_obj_ahead: first viewed title texture enqueued for off-frame creation"
+            );
+        }
     }
     queued
 }
@@ -1016,5 +1459,138 @@ mod tests {
         // Re-enqueueing after pop is allowed.
         assert!(q.push_cmd_alloc_refill(8, 0));
         assert_eq!(q.pop(), Some(Job::CmdAllocRefill(8, 0)));
+    }
+
+    #[test]
+    fn queue_deduplicates_cardmap_buf_refill_and_prioritizes_ahead_of_textures() {
+        let mut q = Queue::<u32, u32, u32>::new();
+        assert!(q.push_texture(99, 8));
+        assert!(q.push_cardmap_buf_refill(42));
+        assert!(!q.push_cardmap_buf_refill(43), "duplicate cardmap refill ignored while queued");
+        assert!(q.push_heap_refill(5, 0));
+
+        assert_eq!(q.pop(), Some(Job::HeapRefill(5, 0)));
+        assert_eq!(q.pop(), Some(Job::CardMapBufRefill(42)));
+        assert_eq!(q.pop(), Some(Job::Texture(99)));
+        assert!(q.is_empty());
+
+        // Re-enqueueing after pop is allowed.
+        assert!(q.push_cardmap_buf_refill(44));
+        assert_eq!(q.pop(), Some(Job::CardMapBufRefill(44)));
+    }
+
+    #[test]
+    fn queue_deduplicates_bounds_and_interleaves_tex_objs() {
+        let mut q = Queue::<u32, u32, u32>::new();
+        let pool_a = TexObjJob { addr: 0x1000, origin: TexObjOrigin::Pool };
+        let pool_b = TexObjJob { addr: 0x2000, origin: TexObjOrigin::Pool };
+        let viewed_a = TexObjJob { addr: 0x1000, origin: TexObjOrigin::Viewed };
+        let viewed_c = TexObjJob { addr: 0x3000, origin: TexObjOrigin::Viewed };
+        let zero = TexObjJob { addr: 0, origin: TexObjOrigin::Pool };
+
+        assert!(!q.push_tex_obj(zero, 2), "null resource address rejected");
+        assert!(q.push_tex_obj(pool_a, 2));
+        assert!(!q.push_tex_obj(viewed_a, 2), "same address deduplicated across origins");
+        assert!(q.push_tex_obj(pool_b, 2));
+        assert!(!q.push_tex_obj(viewed_c, 2), "max_len bound enforced");
+
+        assert!(q.push_texture(10, 4));
+        assert!(q.push_bufobj(20, 4));
+        assert!(q.push_heap_refill(99, 0));
+
+        // Lane 1 heap refill always runs before Lane 2 jobs.
+        assert_eq!(q.pop(), Some(Job::HeapRefill(99, 0)));
+        // Lane 2 round-robins across Texture, BufObj, and TexObj.
+        assert_eq!(q.pop(), Some(Job::Texture(10)));
+        assert_eq!(q.pop(), Some(Job::BufObj(20)));
+        assert_eq!(q.pop(), Some(Job::TexObj(pool_a)));
+        assert_eq!(q.pop(), Some(Job::TexObj(pool_b)));
+        assert!(q.is_empty());
+
+        // Once popped, the same address may be re-queued.
+        assert!(q.push_tex_obj(viewed_a, 2));
+        assert_eq!(q.pop(), Some(Job::TexObj(viewed_a)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn tex_obj_ahead_status_line_formats_counts_time_and_waits() {
+        let line = format_tex_obj_ahead_status_line(
+            crate::perf_flags::TexObjAheadMode::PoolAndViewed,
+            TexObjAheadStats {
+                precreated_pool: 505,
+                precreated_viewed: 12,
+                skipped_already: 2,
+                skipped_gone: 1,
+                skipped_ineligible: 10,
+                bg_us: 241_300,
+                waited_in_flight: 1,
+                wait_us: 600,
+            },
+        );
+        assert!(line.contains("XIAOHU_TEX_OBJ_AHEAD=pool"));
+        assert!(line.contains("made_ahead=517 (pool=505 viewed=12) in 241.3 ms"));
+        assert!(line.contains("first_use_waited=3 (in_flight=1 wait_ms=0.6 fg_first=2)"));
+        assert!(line.contains("skipped_gone=1 skipped_ineligible=10"));
+    }
+
+    #[test]
+    fn tex_obj_wave_reports_only_after_last_in_flight_job_and_resets() {
+        use crate::resource::PrecreateOutcome;
+
+        let mut q = Queue::<u32, u32, u32>::new();
+        let p1 = TexObjJob { addr: 0x1000, origin: TexObjOrigin::Pool };
+        let p2 = TexObjJob { addr: 0x2000, origin: TexObjOrigin::Pool };
+        let v1 = TexObjJob { addr: 0x3000, origin: TexObjOrigin::Viewed };
+
+        assert!(q.push_tex_obj(p1, 8));
+        assert!(q.push_tex_obj(p2, 8));
+        assert!(q.push_tex_obj(v1, 8));
+
+        // Two workers pop concurrently; one job remains queued.
+        assert_eq!(q.pop(), Some(Job::TexObj(p1)));
+        assert_eq!(q.pop(), Some(Job::TexObj(p2)));
+        assert_eq!(q.finish_tex_obj(PrecreateOutcome::CreatedPool, 400), None);
+
+        // Worker pops the final job while the other worker is still in flight.
+        assert_eq!(q.pop(), Some(Job::TexObj(v1)));
+        assert!(q.tex_objs.is_empty());
+        // Finishing v1 first must not close the wave while p2 is still in flight.
+        assert_eq!(q.finish_tex_obj(PrecreateOutcome::Ineligible, 0), None);
+
+        // Finishing the last in-flight job emits the complete wave report.
+        let report = q
+            .finish_tex_obj(PrecreateOutcome::CreatedPool, 600)
+            .expect("wave should finish once queue and in-flight are both empty");
+        assert_eq!(report.enqueued(), 3);
+        assert_eq!(report.enqueued_pool, 2);
+        assert_eq!(report.enqueued_viewed, 1);
+        assert_eq!(report.created(), 2);
+        assert_eq!(report.created_pool, 2);
+        assert_eq!(report.created_viewed, 0);
+        assert_eq!(report.skipped_already, 0);
+        assert_eq!(report.skipped_gone, 0);
+        assert_eq!(report.skipped_ineligible, 1);
+        assert_eq!(report.worker_us, 1_000);
+
+        let line = format_tex_obj_wave_finished(
+            crate::perf_flags::TexObjAheadMode::PoolOnly,
+            report,
+        );
+        assert!(line.contains("lane finished 3 queued title textures (pool=2 viewed=1)"));
+        assert!(line.contains("(1.0 ms worker): created=2 (pool=2 viewed=0)"));
+        assert!(line.contains("fg_first=0 gone=0 ineligible=1 mode=pool-only"));
+
+        // Next wave starts cleanly from zero.
+        let p3 = TexObjJob { addr: 0x4000, origin: TexObjOrigin::Pool };
+        assert!(q.push_tex_obj(p3, 8));
+        assert_eq!(q.pop(), Some(Job::TexObj(p3)));
+        let wave2 = q
+            .finish_tex_obj(PrecreateOutcome::AlreadyMade, 0)
+            .expect("second wave should report independently");
+        assert_eq!(wave2.enqueued(), 1);
+        assert_eq!(wave2.created(), 0);
+        assert_eq!(wave2.skipped_already, 1);
+        assert_eq!(wave2.worker_us, 0);
     }
 }

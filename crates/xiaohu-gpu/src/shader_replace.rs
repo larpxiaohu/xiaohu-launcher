@@ -755,10 +755,68 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
     dir.join(NVIDIA_STRUCTURED_SUBDIR).join(fname)
 }
 
+/// The hand-written replacements added in 3.3.6. Each was proven bit-exact
+/// against its translation on NVIDIA's 32-lane waves only, and several rely on
+/// 32-lane masks and quad reads. On an AMD RX 9060 XT (18 Dec 2026) the
+/// G-buffer pixel shader 19acd330 hung the card (device hung at its first
+/// ExecuteIndirect). Off NVIDIA the translation is used instead, as before 3.3.6;
+/// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` loads them on any card (for testing).
+const NVIDIA_ONLY: [&str; 14] = [
+    "915ed81ea580a276",
+    "5a51983c7d66607b",
+    "8bbcbda6008eaa37",
+    "2af15279e972b948",
+    "a53a7977fe762268",
+    "be6ce5d849d51127",
+    "2bf91065944bcff4",
+    "2fe078146e7045ff",
+    "d4f7cbbbf181e452",
+    "19acd330dacc8f32",
+    "94d281151ca58b4f",
+    "c5d4ff74b695d1f2",
+    "1cd9bc634417a981",
+    "55679a0547649d0b",
+];
+
+/// Whether `hash` is an NVIDIA-only replacement to leave out on a card of
+/// `vendor_id` (`None`: no adapter known, which counts as not NVIDIA).
+fn nvidia_only_left_out(hash: &str, vendor_id: Option<u32>, any_card: bool) -> bool {
+    !any_card && NVIDIA_ONLY.contains(&hash) && vendor_id != Some(NVIDIA_VENDOR_ID)
+}
+
+fn nvidia_only_skipped(hash: &str) -> bool {
+    if !NVIDIA_ONLY.contains(&hash) {
+        return false;
+    }
+    static ANY: OnceLock<bool> = OnceLock::new();
+    let any = *ANY.get_or_init(|| {
+        std::env::var("XIAOHU_REPLACE_NVIDIA_ONLY_ANY")
+            .or_else(|_| std::env::var("VICTORY_REPLACE_NVIDIA_ONLY_ANY"))
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    });
+    let vendor_id = native_adapter_info().map(|a| a.vendor_id);
+    let skip = nvidia_only_left_out(hash, vendor_id, any);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let vendor = vendor_id.map_or_else(|| "none".to_owned(), |v| format!("0x{v:04x}"));
+        tracing::info!(
+            vendor = %vendor,
+            left_out = skip,
+            count = NVIDIA_ONLY.len(),
+            "shader replacements proven on NVIDIA only: {} on this card (XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1 loads them anywhere)",
+            if skip { "the translations are used" } else { "loaded" }
+        );
+    });
+    skip
+}
+
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
 /// policy, logging the decision once when `log_decision` is `true`.
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+    if nvidia_only_skipped(hash) {
+        return None;
+    }
     if rt_counters_enabled()
         && let Some(diag) = base.rt_counters.as_deref()
     {
@@ -2515,6 +2573,21 @@ mod tests {
             .find(|u| u.root == RootType::Other(USER_RTAS))
             .expect("k=0 user data");
         assert_eq!((k0.slot, k0.dword), (1, 24));
+    }
+
+    #[test]
+    fn nvidia_only_replacements_are_left_out_off_nvidia() {
+        let amd = Some(0x1002);
+        let intel = Some(0x8086);
+        let nvidia = Some(NVIDIA_VENDOR_ID);
+        for hash in NVIDIA_ONLY {
+            assert!(nvidia_only_left_out(hash, amd, false), "{hash} on AMD");
+            assert!(nvidia_only_left_out(hash, intel, false), "{hash} on Intel");
+            assert!(nvidia_only_left_out(hash, None, false), "{hash} with no adapter");
+            assert!(!nvidia_only_left_out(hash, nvidia, false), "{hash} on NVIDIA");
+            assert!(!nvidia_only_left_out(hash, amd, true), "{hash} forced on any card");
+        }
+        assert!(!nvidia_only_left_out("191ecaed66eea3b1", amd, false), "older replacements stay on every card");
     }
 
     #[test]

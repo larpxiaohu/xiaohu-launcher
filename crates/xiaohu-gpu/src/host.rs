@@ -1708,6 +1708,9 @@ fn run_host_maint_step(step: u8, now: u64) {
             if crate::perf_flags::cmd_alloc_spare() > 0 {
                 crate::allocators::trim_spares(now, pressure);
             }
+            if crate::cardmap_pool::is_active() {
+                let _ = crate::cardmap_pool::trim_spares(now, pressure);
+            }
         }
         _ => {}
     }
@@ -1804,6 +1807,9 @@ fn sweep() {
     }
     if crate::perf_flags::cmd_alloc_spare() > 0 {
         crate::allocators::trim_spares(now, pressure);
+    }
+    if crate::cardmap_pool::is_active() {
+        let _ = crate::cardmap_pool::trim_spares(now, pressure);
     }
 }
 
@@ -4553,6 +4559,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 check_shader_caps(&host.device);
                 warn_ray_queries(&host.device);
                 crate::drivercache::start();
+                crate::gi_fill::prewarm(&host.device);
                 match note_native_16bit(&host) {
                     Ok(()) => Some(host),
                     Err(text) => {
@@ -4588,6 +4595,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             crate::perf_flags::resolve_alias_share_strict(host.dedicated_vram_mb());
             crate::perf_flags::resolve_alloc_off_frame(host.dedicated_vram_mb());
             crate::perf_flags::init_shared_buf_pool();
+            crate::perf_flags::resolve_cardmap_buf_pool(host.dedicated_vram_mb());
+            crate::perf_flags::init_tex_obj_ahead();
             crate::poolheap::log_pool_retire_setting();
             if xiaohu_shader::emit::direct_bindings().phase_a()
                 && crate::perf_flags::direct_bindings_fast()
@@ -4596,6 +4605,9 @@ pub(crate) fn host() -> Option<&'static Host> {
             }
             if crate::heaps::shared_buf_pool_active() {
                 crate::heaps::prewarm_shared_buf_pool_once(&host.device);
+            }
+            if crate::cardmap_pool::is_active() && host.gpu_upload_supported() {
+                crate::cardmap_pool::prewarm_once(&host.device);
             }
             if crate::perf_flags::cmd_alloc_spare() > 0 {
                 crate::allocators::prewarm_spares_once(&host.device);
@@ -25584,7 +25596,9 @@ impl Meter {
                 crate::mips::tex_ahead_summary_line(false);
                 crate::texevents::refill_dedup_summary_line(false);
                 crate::heaps::shared_buf_pool_line();
+                crate::cardmap_pool::status_line();
                 crate::alloc_bg::heap_grow_status_line();
+                crate::alloc_bg::tex_obj_ahead_status_line(false);
                 crate::descriptor::stage::submit_sweep_budget_status_line();
                 crate::allocators::spare_status_line();
                 if let Some(report) = ON_EVERY_REPORT.get() {
@@ -29440,11 +29454,14 @@ impl Host {
                 }
             }
         });
-        let read_now =
-            shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let frame_wanted = crate::capture::wanted(frame);
+        let frame_listed = crate::capture::listed(frame);
+        let async_capture = crate::capture::async_enabled();
+        let sync_read_now =
+            !async_capture && (shot.is_some() || frame_wanted || frame_listed);
         let capped_interval = self.fg_real_frame_cap.interval();
         let fg_interval = capped_interval.filter(|_| {
-            !read_now && !crate::slfg::live() && !crate::antilag2::paces_frames()
+            !sync_read_now && !crate::slfg::live() && !crate::antilag2::paces_frames()
         });
         let target = std::cell::Cell::new(None);
         let (mut state, passed_gate) = lock_for_fg_batch(
@@ -29701,8 +29718,19 @@ impl Host {
         // With `XIAOHU_SL_PRESENT_QUEUE`, the queue the swap chain presents on,
         // where frame generation's work for a present runs.
         let own_queue = if streamline { crate::slfg::present_queue() } else { None };
+        let capture_after_overlay = crate::capture::with_overlay();
+        let mut shot = shot;
+        let mut fg_capture = if async_capture && !hide_ui && (shot.is_some() || frame_wanted) {
+            Some(crate::capture::PendingFgCapture {
+                shot: shot.take(),
+                frame: frame_wanted.then_some(frame),
+                after_overlay: capture_after_overlay,
+            })
+        } else {
+            None
+        };
         if !streamline
-            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now || hide_ui, target.get(), frame, hudless, &mut reflex)
+            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, sync_read_now || hide_ui, target.get(), frame, hudless, &mut reflex, &mut fg_capture)
         {
             // Both FG pacing modes have published before present() returns.
             if fg_interval.is_some() {
@@ -29710,6 +29738,9 @@ impl Host {
             }
             p.meter.frame(p.hwnd);
             return Some(false);
+        }
+        if let Some(cap) = fg_capture.take() {
+            shot = cap.shot;
         }
         // SAFETY: our swap chain, list, present queue, host fences and a live source texture.
         unsafe {
@@ -29747,11 +29778,11 @@ impl Host {
                     "the graphics queue could not be told to wait for the present queue",
                 );
             }
-            // Sent ahead ([`late`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
+            // Sent ahead ([`late`]) unless synchronous readback is requested
+            // (`XIAOHU_CAPTURE_ASYNC=0`): then a list of its own, one whose
+            // last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let slot = if late() && !sync_read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -29779,7 +29810,7 @@ impl Host {
                     shown,
                     [own.0, own.1],
                     whole,
-                    read_now || hide_ui,
+                    sync_read_now || hide_ui,
                     warp_inputs,
                 )
             } else {
@@ -29829,18 +29860,31 @@ impl Host {
             if let Some(source) = &clean {
                 list.ResourceBarrier(&[transition(source, picture_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            let frame_wanted = crate::capture::wanted(frame);
-            let capture_after_overlay = crate::capture::with_overlay();
-            let pre_overlay_capture = (shot.is_some() || (!capture_after_overlay && frame_wanted))
-                .then(|| {
-                    if drawn || clean.is_some() || warped.is_some() {
+            let mut pre_overlay_sync = None;
+            let mut pre_overlay_async = None;
+            if shot.is_some() || (!capture_after_overlay && frame_wanted) {
+                if async_capture {
+                    let targets = crate::capture::AsyncCaptureTargets {
+                        screenshot: shot.take(),
+                        frame: (!capture_after_overlay && frame_wanted).then_some(frame),
+                    };
+                    if let Some(res) = crate::capture::try_reserve_async(targets) {
+                        if drawn || clean.is_some() || warped.is_some() {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            pre_overlay_async = res.record(&self.device, list, back);
+                        } else {
+                            pre_overlay_async = res.record(&self.device, list, texture);
+                        }
+                    }
+                } else {
+                    pre_overlay_sync = if drawn || clean.is_some() || warped.is_some() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
-                    }
-                })
-                .flatten();
+                    };
+                }
+            }
             let overlay_shown = crate::overlay::shown();
             // Streamline's DLSS-G generates from this back buffer: with one of
             // our panels about to be drawn over it, the picture without the
@@ -29876,22 +29920,37 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, back, format, width, height) } else { None };
-            let captured_after_overlay = capture_after_overlay && frame_wanted;
-            let post_overlay_capture = if captured_after_overlay {
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let mut post_overlay_sync = None;
+            let mut post_overlay_async = None;
+            let mut post_overlay_transitioned = false;
+            if capture_after_overlay && frame_wanted {
+                if async_capture {
+                    let targets = crate::capture::AsyncCaptureTargets {
+                        screenshot: None,
+                        frame: Some(frame),
+                    };
+                    if let Some(res) = crate::capture::try_reserve_async(targets) {
+                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
+                        post_overlay_transitioned = true;
+                        post_overlay_async = res.record(&self.device, list, back);
+                    }
+                } else {
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    }
+                    post_overlay_transitioned = true;
+                    post_overlay_sync = crate::capture::read_back(&self.device, list, back);
                 }
-                crate::capture::read_back(&self.device, list, back)
-            } else {
-                None
-            };
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            if captured_after_overlay {
+            if post_overlay_transitioned {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             } else if let Some((before, after)) = to_present {
                 debug_assert_eq!(before, state);
@@ -29932,7 +29991,15 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            if let Some((buffer, footprint)) = pre_overlay_capture {
+            if slot.is_none() || copied != 0 {
+                if let Some(rb) = pre_overlay_async {
+                    rb.submit(&self.fences[crate::queues::GRAPHICS], copied);
+                }
+                if let Some(rb) = post_overlay_async {
+                    rb.submit(&self.fences[crate::queues::GRAPHICS], copied);
+                }
+            }
+            if let Some((buffer, footprint)) = pre_overlay_sync {
                 if let Some(path) = shot {
                     crate::capture::save_screenshot_read_back(path, &buffer, &footprint);
                 }
@@ -29940,7 +30007,7 @@ impl Host {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
                 }
             }
-            if let Some((buffer, footprint)) = post_overlay_capture {
+            if let Some((buffer, footprint)) = post_overlay_sync {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
@@ -32632,6 +32699,22 @@ impl Host {
                     return Some((buffer, data.cast()));
                 }
             }
+        }
+        if crate::cardmap_pool::is_active()
+            && matches!(kind, CardMappedKind::GpuUpload)
+            && let Some((buffer, data, spare_bytes)) =
+                crate::cardmap_pool::take(&self.device, size, uav)
+        {
+            drop(reservation);
+            if pool != Pool::Upload {
+                let reported_heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    ..Default::default()
+                };
+                crate::hostmem::committed(pool, &reported_heap, &buffer);
+            }
+            note_buffer("mapped in the card's memory", &buffer, spare_bytes);
+            return Some((buffer, data));
         }
         let reservation = match reservation {
             Some(r) => {

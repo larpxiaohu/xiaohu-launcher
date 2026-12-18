@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("affinity", "runtime CPU placement of background pipeline workers"),
+    ("alloc_bg", "background allocation lane (heap refills, ahead-made texture objects, spare upload buffers): runtime work, no PSO, root signature or blob name"),
     ("allocators", "D3D12 command allocator pool and reset offloading"),
     ("ambient", "ambient stand-in texture runtime tracking"),
     ("amdgen", "AMD GPU generation lookup helper"),

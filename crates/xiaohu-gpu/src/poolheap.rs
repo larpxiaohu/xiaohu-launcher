@@ -1149,6 +1149,86 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
     found
 }
 
+/// Alias-pool placement status of a texture address for off-frame pre-creation
+/// (`XIAOHU_TEX_OBJ_AHEAD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolStatus {
+    /// Address lies outside any alias-pool reservation.
+    OutsidePool,
+    /// Address has an exact placed slot in an active alias-pool layout matching `desc`
+    /// (`0` MiB extra VRAM).
+    Placed,
+    /// Address lies inside an alias-pool reservation, but is excluded (persistent
+    /// compositing texture), not yet laid out, or not placed in the active layout.
+    PoolIneligible,
+}
+
+fn classify_layout_member(
+    layout: &Layout,
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+) -> PoolStatus {
+    if layout.excluded.contains(&address) {
+        return PoolStatus::PoolIneligible;
+    }
+    match layout.places.get(&address) {
+        Some(place) if same(&place.desc, desc) => PoolStatus::Placed,
+        _ => PoolStatus::PoolIneligible,
+    }
+}
+
+/// Read-only alias-pool placement check for `(address, desc)`: never lays out
+/// a pool and never mutates `COUNT` telemetry.
+pub(crate) fn texture_status(address: usize, desc: &D3D12_RESOURCE_DESC) -> PoolStatus {
+    if address == 0 {
+        return PoolStatus::OutsidePool;
+    }
+    let Some(range) = crate::regions::pool_range_of(address) else {
+        return PoolStatus::OutsidePool;
+    };
+    let placement = crate::regions::pool_placements();
+    let g = state();
+    let Some(s) = g.as_ref() else {
+        return PoolStatus::PoolIneligible;
+    };
+    let Some(layout) = s
+        .layouts
+        .iter()
+        .find(|l| l.range == range && l.placement == placement)
+    else {
+        return PoolStatus::PoolIneligible;
+    };
+    classify_layout_member(layout, address, desc)
+}
+
+/// Collects the resource object addresses of every texture actually placed in
+/// `layout.places` (excluding buffers, `trigger_address`, `layout.excluded`
+/// persistent/compositing textures, and unbacked members) in deterministic
+/// address order.
+fn collect_placed_texture_objects(
+    layout: &Layout,
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    trigger_address: usize,
+) -> Vec<usize> {
+    let mut objects = Vec::new();
+    for (&member_addr, member) in members.range(range.0..range.1) {
+        if member_addr == trigger_address
+            || member.object == 0
+            || member.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || layout.excluded.contains(&member_addr)
+        {
+            continue;
+        }
+        if let Some(place) = layout.places.get(&member_addr)
+            && place.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        {
+            objects.push(member.object);
+        }
+    }
+    objects
+}
+
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
@@ -1932,6 +2012,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     let placement = crate::regions::pool_placements();
     let mut dropped_ids: Vec<u64> = Vec::new();
     let mut due: Vec<Heaps> = Vec::new();
+    let mut precreate_pool: Vec<usize> = Vec::new();
     let result = {
         let mut g = state();
         let Some(s) = g.as_mut() else {
@@ -1951,6 +2032,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
             } else {
                 match lay_out(&s.members, range, placement) {
                     Ok(layout) => {
+                        if crate::perf_flags::tex_obj_ahead().is_enabled() {
+                            precreate_pool =
+                                collect_placed_texture_objects(&layout, &s.members, range, address);
+                        }
                         s.layouts.push(layout);
                         s.publish();
                         s.layouts
@@ -1980,6 +2065,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
         enqueue_retire(id);
     }
     retire(due);
+    if !precreate_pool.is_empty() {
+        crate::alloc_bg::enqueue_tex_objs_pool(&precreate_pool);
+    }
     result
 }
 
@@ -4846,5 +4934,104 @@ mod kind_tests {
         assert!(lookup_place(&layout, 0x2b783_0000, &desc).is_none());
         assert_eq!(COUNT[LATE].load(Relaxed), late_before);
         assert_eq!(COUNT[UNLIKE].load(Relaxed), unlike_before);
+    }
+
+    #[test]
+    fn collect_placed_texture_objects_keeps_only_placed_textures_and_skips_excluded_and_buffers() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let other_desc = D3D12_RESOURCE_DESC { Width: 512, ..tex_desc };
+        let buf_d = buffer_desc(65536);
+
+        let range = (0x2000_0000usize, 0x3000_0000usize);
+        let addr_trigger = 0x2001_0000;
+        let addr_placed_a = 0x2002_0000;
+        let addr_buf = 0x2003_0000;
+        let addr_excluded_comp = 0x2004_0000;
+        let addr_unbacked = 0x2005_0000;
+        let addr_placed_b = 0x2006_0000;
+
+        let mut places = HashMap::new();
+        for (addr, d) in [
+            (addr_trigger, tex_desc),
+            (addr_placed_a, tex_desc),
+            (addr_buf, buf_d),
+            (addr_placed_b, tex_desc),
+        ] {
+            places.insert(
+                addr,
+                Place {
+                    heap: 0,
+                    offset: 0,
+                    size: 65536,
+                    has_overlap: false,
+                    desc: d,
+                },
+            );
+        }
+        let mut excluded = HashSet::new();
+        excluded.insert(addr_excluded_comp);
+
+        let layout = Layout {
+            id: 1,
+            range,
+            placement: 1,
+            heaps: Vec::new(),
+            places,
+            excluded,
+        };
+
+        let mut members = BTreeMap::new();
+        for (addr, obj, d) in [
+            (addr_trigger, 0x101, tex_desc),
+            (addr_placed_a, 0x102, tex_desc),
+            (addr_buf, 0x103, buf_d),
+            (addr_excluded_comp, 0x104, tex_desc),
+            (addr_unbacked, 0x105, tex_desc),
+            (addr_placed_b, 0x106, tex_desc),
+        ] {
+            members.insert(
+                addr,
+                Member {
+                    object: obj,
+                    end: addr + 65536,
+                    desc: d,
+                    casts: Box::default(),
+                    initial_layout: crate::barriers::LAYOUT_UNDEFINED,
+                },
+            );
+        }
+
+        let collected = collect_placed_texture_objects(&layout, &members, range, addr_trigger);
+        assert_eq!(collected, vec![0x102, 0x106]);
+
+        assert_eq!(classify_layout_member(&layout, addr_placed_a, &tex_desc), PoolStatus::Placed);
+        assert_eq!(
+            classify_layout_member(&layout, addr_placed_a, &other_desc),
+            PoolStatus::PoolIneligible,
+            "mismatched desc must not be reported as Placed"
+        );
+        assert_eq!(
+            classify_layout_member(&layout, addr_excluded_comp, &tex_desc),
+            PoolStatus::PoolIneligible,
+            "excluded compositing texture must stay PoolIneligible"
+        );
+        assert_eq!(
+            classify_layout_member(&layout, addr_unbacked, &tex_desc),
+            PoolStatus::PoolIneligible,
+            "unbacked pool member must stay PoolIneligible"
+        );
     }
 }
