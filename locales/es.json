@@ -5,11 +5,15 @@
     "es-ES"
   ],
   "messages": {
+    "advisor.commit_low": "[asesor] La memoria comprometida de Windows va justa: {0} MiB en uso de un límite de {1} MiB, {2} MiB libres contando el crecimiento del archivo de paginación; una partida necesita unos {3} GiB, así que el juego puede cerrarse si Windows se queda sin ella.",
+    "advisor.commit_low_fix": "[asesor] Para hacer sitio, deja que Windows administre el tamaño del archivo de paginación o sube su máximo al menos {0} GiB (configuración de memoria virtual de Windows), y cierra las aplicaciones que consumen mucha memoria antes de empezar.",
+    "advisor.commit_low_fix_disk": "[asesor] Liberar espacio en la unidad {0}: deja crecer el archivo de paginación y sube el límite; mientras tanto, cierra las aplicaciones que consumen mucha memoria antes de empezar.",
     "advisor.nv_heap_existing_profile": "[asesor] Este ejecutable está en el perfil de NVIDIA de otro programa, \"{0}\" (le puede pasar a un victory.exe renombrado), donde victory nv-profile no cambia nada salvo que se le pida.",
     "advisor.nv_heap_fix": "[advisor] Corrígelo una vez desde una PowerShell de administrador: {0}",
     "advisor.nv_heap_fix_existing": "[asesor] O súbelo en el propio \"{0}\", para todos los programas de ese perfil (`victory nv-profile --remove` no lo deshará), una vez desde un PowerShell de administrador: {1}",
     "advisor.nv_heap_fix_reassign": "[asesor] O bien saca este ejecutable de ese perfil en NVIDIA Profile Inspector y luego ejecuta una vez desde un PowerShell de administrador: {0}",
     "advisor.nv_heap_warn": "[advisor] El shader heap de NVIDIA está en los 512 MiB por defecto (puede provocar cierres Device Lost 0x887A0005).",
+    "advisor.page_file_disk_low": "[asesor] La unidad {0}: solo tiene {1} MiB libres (menos de {2} GiB), así que puede que Windows no pueda ampliar ahí el archivo de paginación; libera espacio en esa unidad.",
     "advisor.ram_below_rated": "[advisor] La RAM del equipo va a {0} MT/s (nominal {1} MT/s — XMP/EXPO parece desactivado en la BIOS).",
     "controls.about.enabled": "Activa la entrada de ratón y teclado del PC (los mandos siguen funcionando; XIAOHU_CONTROLS=pad lo bloquea).",
     "controls.about.invert_wheel": "Invierte la rueda para cambiar de arma/radio.",

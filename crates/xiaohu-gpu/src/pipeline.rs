@@ -112,7 +112,9 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code in memory. Containers and
+/// translations are never let go; the host code is by [`evict_dxil`], and
+/// counted in again when [`Shader::dxil`] makes it again.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -189,12 +191,181 @@ pub(crate) struct NativeMeta {
 
 /// A translated shader and its cached host-binding metadata.
 pub(crate) struct Translated {
+    /// What draws read of the translation. Its `dxil` is always empty: the
+    /// code is in [`Translated::code`], read through [`Shader::dxil`].
     pub(crate) host: xiaohu_shader::emit::HostShader,
+    /// The host code (DXIL), which [`evict_dxil`] may let go.
+    pub(crate) code: Code,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
     /// Cached `Plan` built lazily on first live `HostPipeline` construction
     /// (zero allocations during preload or warm blob skips).
     plan: OnceLock<Arc<host::Plan>>,
+}
+
+/// A translation's host code (DXIL), kept apart from the rest of its
+/// [`Translated`] so that it can be let go: draws read only the rest, and
+/// the code is read only to make a host pipeline (`host.rs`) or a quad mask
+/// stage ([`quad_mask_stage`]). [`evict_dxil`] drops the bytes; the next
+/// reader translates again (a shader cache hit) and takes the bytes only if
+/// their BLAKE3 is the one taken here, so a pipeline's code and the name of
+/// its blob on disk are the same after an eviction as before.
+pub(crate) struct Code {
+    /// BLAKE3 of the code, computed lazily right before eviction so new
+    /// translations (and replaced shaders, which are never evicted) pay no
+    /// upfront hashing cost.
+    digest: OnceLock<[u8; 32]>,
+    len: usize,
+    /// A leaf lock: no other lock is taken, nothing is translated and
+    /// nothing is freed while it is held.
+    bytes: Mutex<Option<Arc<[u8]>>>,
+}
+
+impl Code {
+    /// Moves `host`'s code out, leaving its `dxil` empty.
+    pub(crate) fn take(host: &mut xiaohu_shader::emit::HostShader) -> Self {
+        Self::from_bytes(std::mem::take(&mut host.dxil))
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        Self {
+            digest: OnceLock::new(),
+            len: bytes.len(),
+            bytes: Mutex::new(Some(bytes)),
+        }
+    }
+
+    /// The code's length in bytes, kept in memory or not.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The code if it is in memory.
+    pub(crate) fn resident(&self) -> Option<Arc<[u8]>> {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Takes the code out of memory; the caller frees it with no lock held.
+    /// Records the BLAKE3 digest outside the leaf lock before dropping the
+    /// bytes so [`Code::get_or_reload`] can verify any future reload.
+    fn evict(&self) -> Option<Arc<[u8]>> {
+        if self.digest.get().is_none() {
+            let bytes = self.resident()?;
+            let _ = self.digest.get_or_init(|| *blake3::hash(&bytes).as_bytes());
+        }
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The code, from memory, or else from `again` (a new translation of the
+    /// same program) if its digest is this one's; kept in memory again
+    /// then. The lock is not held while `again` runs: two readers can both
+    /// translate, and the second keeps the first one's bytes.
+    fn get_or_reload(&self, again: impl FnOnce() -> Result<Code, String>) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
+        }
+        let again = again()?;
+        let bytes = again.resident().expect("a new translation's code is in memory");
+        let expected = self.digest.get().expect("digest recorded before eviction");
+        if blake3::hash(&bytes).as_bytes() != expected {
+            return Err(format!(
+                "translated again it differs from the first translation ({} bytes then, {} bytes now)",
+                self.len, again.len
+            ));
+        }
+        let mut kept = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = kept.as_ref() {
+            return Ok(Arc::clone(first));
+        }
+        *kept = Some(Arc::clone(&bytes));
+        drop(kept);
+        KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
+
+/// Translations whose code [`Shader::dxil`] made again after
+/// [`evict_dxil`], and those it could not: for the eviction line.
+static RELOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Opt-in default-off parser: releasing shader DXIL can cause disk reloads on
+/// late pipelines, so keep translated DXIL resident unless opted in.
+fn parse_release_shader_code(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
+/// Whether translated host shader code (DXIL) is released from memory after
+/// startup warmup and on commit-guard pauses (`XIAOHU_RELEASE_SHADER_CODE=1`,
+/// default off).
+pub(crate) fn release_shader_code() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_release_shader_code(xiaohu_core::switch::asked_either(
+            "XIAOHU_RELEASE_SHADER_CODE",
+            "VICTORY_RELEASE_SHADER_CODE",
+        ));
+        if on {
+            tracing::info!("shaders: host code of translations released after warmup/under commit pressure (XIAOHU_RELEASE_SHADER_CODE=1)");
+        }
+        on
+    })
+}
+
+/// Lets go of the host code (DXIL) of every translation in the shader table
+/// when [`release_shader_code`] is enabled. Replaced shaders stay resident.
+pub(crate) fn evict_dxil() -> (usize, usize) {
+    if !release_shader_code() {
+        return (0, 0);
+    }
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |shaders| shaders.values().cloned().collect());
+    let (slots, bytes) = evict_from(&shaders);
+    if slots > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(
+            translations = slots,
+            freed_mib = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
+            translated_again_since_start = RELOADS[0].load(Relaxed),
+            failed_since_start = RELOADS[1].load(Relaxed),
+            "shaders: host code of translations let go from memory; a pipeline that needs one translates it again \
+             from the shader cache"
+        );
+    }
+    (slots, bytes)
+}
+
+/// [`evict_dxil`] for `shaders`: every translation, quad mask variant,
+/// unreplaced fallback, and lean fallback they keep, replacements aside.
+fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
+    let (mut slots, mut bytes) = (0, 0);
+    for shader in shaders {
+        for cell in [
+            &shader.translated,
+            &shader.quad,
+            &shader.unreplaced,
+            &shader.unreplaced_quad,
+            &shader.lean[0],
+            &shader.lean[1],
+        ] {
+            let Some(Some(t)) = cell.get() else { continue };
+            if t.replaced {
+                continue;
+            }
+            if let Some(code) = t.code.evict() {
+                slots += 1;
+                bytes += code.len();
+                drop(code);
+            }
+        }
+    }
+    let _ = KEPT[3].fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |kept| {
+        Some(kept.saturating_sub(bytes as u64))
+    });
+    (slots, bytes)
 }
 
 impl Translated {
@@ -271,8 +442,10 @@ impl Shader {
                     let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(code) = t.code.resident()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &code[..]);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -282,6 +455,9 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if t.replaced {
+                            t.code = Code::take(&mut t.host);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -307,7 +483,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -388,7 +564,7 @@ impl Shader {
             match done {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     Some(t)
                 }
                 Err(error) => {
@@ -425,7 +601,7 @@ impl Shader {
             match done {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     Some(t)
                 }
                 Err(error) => {
@@ -440,6 +616,57 @@ impl Shader {
                 }
             }
         })
+    }
+
+    /// The host code (DXIL) of `t`, one of this shader's translations (`quad`:
+    /// quad mask variant; `lean`: unpromoted direct-bindings-off variant).
+    /// Made again from the shader cache if [`evict_dxil`] let it go.
+    pub(crate) fn dxil(&self, t: &Translated, quad: bool, lean: bool) -> Result<Arc<[u8]>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut again = false;
+        let done = t.code.get_or_reload(|| {
+            again = true;
+            self.translate_again(quad, lean)
+        });
+        match &done {
+            Ok(_) if again => {
+                RELOADS[0].fetch_add(1, Relaxed);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let failed = RELOADS[1].fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    lean,
+                    failed_since_start = failed,
+                    %error,
+                    "shaders: the host code let go from memory could not be made again, the pipeline is refused"
+                );
+            }
+        }
+        done
+    }
+
+    fn translate_again(&self, quad: bool, lean: bool) -> Result<Code, String> {
+        if self.container.is_empty() {
+            return Err("a made stage has no console program to translate again".to_owned());
+        }
+        let zone = xiaohu_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
+        let done = catch_translation(self.stage, &self.hash, quad, || {
+            if lean {
+                xiaohu_shader::emit::with_direct_bindings(
+                    xiaohu_shader::emit::DirectBindings::Off,
+                    || translate(&self.container, quad),
+                )
+            } else {
+                translate(&self.container, quad)
+            }
+        });
+        drop(zone);
+        let _ = xiaohu_shader::emit::live_quads_fell_back();
+        done.map(|t| t.code)
     }
 
     #[cfg(test)]
@@ -570,6 +797,8 @@ impl Shader {
                             #[cfg(feature = "diagnostics")]
                             crate::draw::quad_variant_translated(first, stores);
                         }
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         Some(t)
                     }
                     Err(e) => {
@@ -655,7 +884,14 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
     let cell = if fallback { &first.quad_mask_ps_fallback } else { &first.quad_mask_ps };
     cell.get_or_init(|| {
         let source = quad_mask_source(first, fallback)?;
-        let host = match xiaohu_shader::emit::quad_mask_ps(&source.host.dxil) {
+        let first_code = match first.dxil(source, false, false) {
+            Ok(code) => code,
+            Err(e) => {
+                tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+                return None;
+            }
+        };
+        let mut host = match xiaohu_shader::emit::quad_mask_ps(&first_code) {
             Ok(host) => host,
             Err(e) => {
                 tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -664,6 +900,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         };
         let translated = OnceLock::new();
         let _ = translated.set(Some(Translated {
+            code: Code::take(&mut host),
             host,
             replaced: false,
             plan: OnceLock::new(),
@@ -706,8 +943,9 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     let programs = xiaohu_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     use xiaohu_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
-    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    let mut host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(Translated {
+        code: Code::take(&mut host),
         host,
         replaced: false,
         plan: OnceLock::new(),
@@ -739,12 +977,13 @@ fn catch_translation<T>(
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let host = if quad_masked {
+    let mut host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
     Ok(Translated {
+        code: Code::take(&mut host),
         host,
         replaced: false,
         plan: OnceLock::new(),
@@ -1766,8 +2005,7 @@ mod stream_tests {
         use xiaohu_shader::emit::{HostShader, USER_ZERO, UserData};
         use xiaohu_shader::{HwStage, RootType};
 
-        let translated = Translated {
-            host: HostShader {
+        let mut host = HostShader {
                 stage: HwStage::Ps,
                 dxil: Vec::new(),
                 user_data: vec![
@@ -1788,7 +2026,10 @@ mod stream_tests {
                 packed_shifts: false,
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
-            },
+            };
+        let translated = Translated {
+            code: super::Code::take(&mut host),
+            host,
             replaced: false,
             plan: OnceLock::new(),
         };
@@ -1834,4 +2075,123 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
     });
     assert!(second.is_none());
     assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[cfg(test)]
+mod dxil_eviction_tests {
+    use super::*;
+
+    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
+        let mut host = xiaohu_shader::emit::HostShader {
+            stage: xiaohu_shader::HwStage::Ps,
+            dxil,
+            user_data: (0..3)
+                .map(|i| xiaohu_shader::emit::UserData {
+                    index: i,
+                    root: xiaohu_shader::RootType::Table,
+                    slot: 0,
+                    dword: i,
+                })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![7],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            packed_shifts: false,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+        };
+        Translated {
+            code: Code::take(&mut host),
+            host,
+            replaced,
+            plan: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn release_shader_code_switch_defaults_off_and_honors_explicit_words() {
+        assert!(!parse_release_shader_code(None));
+        assert!(parse_release_shader_code(Some(true)));
+        assert!(!parse_release_shader_code(Some(false)));
+    }
+
+    #[test]
+    fn eviction_lets_go_of_kept_code_and_keeps_what_draws_read() {
+        let a = Shader::for_test(
+            "pixel",
+            "0000000000000001",
+            translated(vec![1; 100], false),
+            Some(translated(vec![2; 40], false)),
+        );
+        let b = Shader::for_test(
+            "pixel",
+            "0000000000000002",
+            translated(vec![3; 30], true),
+            None,
+        );
+        assert_eq!(evict_from(&[a.clone(), b.clone()]), (2, 140));
+
+        let t = a.translated().expect("translation set by for_test");
+        assert!(t.code.resident().is_none());
+        assert!(a.translate_unreplaced(false).expect("set by for_test").code.resident().is_none());
+        assert_eq!(t.code.len(), 100);
+        assert_eq!(t.host.user_data.len(), 3);
+        assert_eq!(t.host.root_srvs, [7]);
+        assert!(t.host.dxil.is_empty());
+        assert_eq!(&b.translated().expect("set by for_test").code.resident().expect("kept")[..], &[3; 30][..]);
+        assert_eq!(evict_from(&[a, b]), (0, 0));
+    }
+
+    #[test]
+    fn code_let_go_is_made_again_once_when_its_digest_matches() {
+        let code = Code::from_bytes(vec![7; 64]);
+        assert!(code.digest.get().is_none());
+        assert!(code.evict().is_some());
+        assert!(code.digest.get().is_some());
+        let mut calls = 0;
+        let first = code
+            .get_or_reload(|| {
+                calls += 1;
+                Ok(Code::from_bytes(vec![7; 64]))
+            })
+            .expect("same digest");
+        assert_eq!(calls, 1);
+        assert_eq!(&first[..], &[7; 64][..]);
+        let second = code
+            .get_or_reload(|| unreachable!("the code is in memory again"))
+            .expect("kept");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn code_made_again_with_another_digest_is_refused_and_not_kept() {
+        let code = Code::from_bytes(vec![7; 64]);
+        assert!(code.evict().is_some());
+        assert!(code.get_or_reload(|| Ok(Code::from_bytes(vec![8; 64]))).is_err());
+        assert!(code.resident().is_none(), "other bytes must never be kept");
+        assert!(code.get_or_reload(|| Err("does not translate".to_owned())).is_err());
+        assert!(code.resident().is_none());
+        assert_eq!(
+            &code.get_or_reload(|| Ok(Code::from_bytes(vec![7; 64]))).expect("same digest")[..],
+            &[7; 64][..]
+        );
+    }
+
+    #[test]
+    fn shader_dxil_reads_memory_and_refuses_a_made_stage_let_go() {
+        let s = Shader::for_test("pixel", "0000000000000003", translated(vec![5; 16], false), None);
+        let t = s.translated().expect("set by for_test");
+        assert_eq!(&s.dxil(t, false, false).expect("in memory")[..], &[5; 16][..]);
+        assert_eq!(evict_from(&[s.clone()]), (1, 16));
+        assert!(s.dxil(t, false, false).is_err());
+        assert!(t.code.resident().is_none());
+    }
 }

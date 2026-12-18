@@ -739,11 +739,27 @@ fn allocate_staging<T, R>(
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<(T, Placement)> {
+    struct ReleaseOnDrop<R, F: FnOnce(R)> {
+        state: Option<(R, F)>,
+    }
+
+    impl<R, F: FnOnce(R)> Drop for ReleaseOnDrop<R, F> {
+        fn drop(&mut self) {
+            if let Some((reservation, release)) = self.state.take() {
+                release(reservation);
+            }
+        }
+    }
+
     if let Some(reservation) = reserve_budget() {
+        let mut guard = ReleaseOnDrop {
+            state: Some((reservation, release_budget)),
+        };
         if let Some(buf) = try_card() {
+            guard.state = None;
             Some((buf, Placement::CardMapped))
         } else {
-            release_budget(reservation);
+            drop(guard);
             try_upload().map(|buf| (buf, Placement::UploadFallback))
         }
     } else {
@@ -758,10 +774,20 @@ impl Want {
         let host = host()?;
         let bytes = self.bytes();
         let (buffer, data) = if self.card_32mb {
+            let slot = std::cell::RefCell::new(None);
             let ((buffer, data), placement) = allocate_staging(
-                || crate::cardmem::reserve_place(bytes),
-                crate::cardmem::release_place,
-                || host.card_mapped_unpooled(crate::hostmem::Pool::Upload, bytes),
+                || {
+                    let res = crate::cardmem::reserve_committed_card(bytes)?;
+                    *slot.borrow_mut() = Some(res);
+                    Some(())
+                },
+                |()| {
+                    slot.borrow_mut().take();
+                },
+                || {
+                    let res = slot.borrow_mut().take()?;
+                    host.card_mapped_unpooled_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
+                },
                 || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
             )?;
             record_placement(&PLACEMENTS, placement);
@@ -853,6 +879,21 @@ mod tests {
         let _ = staging.cut_with(piece_most, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn allocate_staging_releases_reservation_on_try_card_panic_unwind() {
+        let mut released = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = allocate_staging(
+                || Some(55u32),
+                |token| released = Some(token),
+                || -> Option<&str> { panic!("simulated panic in card allocation") },
+                || Some("upload"),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(released, Some(55));
     }
 
     #[test]

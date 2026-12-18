@@ -130,9 +130,8 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// (geometry mappings run on the copy queue, behind active graphics/compute
+/// work on unmaps), small against what a buffer holds.
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
@@ -1105,6 +1104,10 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    #[cfg(test)]
+    if matches!(reader, Reader::Fill) {
+        test_support::FILL_READS.set(test_support::FILL_READS.get() + 1);
+    }
     readable_piece(at, len, reader).0
 }
 
@@ -1113,6 +1116,7 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
 pub(crate) struct PieceRead {
     base: u64,
     id: u64,
+    reader: Reader,
 }
 
 impl PieceRead {
@@ -1126,6 +1130,10 @@ impl PieceRead {
         if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
             return None;
         }
+        // A shader write declared since lookup makes the card authoritative.
+        if matches!(self.reader, Reader::Constants) && p.written {
+            return None;
+        }
         let result = copy();
         drop(g);
         result
@@ -1133,6 +1141,7 @@ impl PieceRead {
 }
 
 /// Like [`readable`], also recording the piece identity in the same lookup.
+/// Constant views need an unwritten piece covering the entire system read.
 pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
         return (at, None);
@@ -1142,30 +1151,22 @@ pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<
         add(READ_NO_PIECE, 1);
         return (at, None);
     };
+    let offset = at - a;
+    if matches!(reader, Reader::Constants) {
+        if p.written {
+            crate::host::CARD_CONSTANTS[10].fetch_add(1, Relaxed);
+            return (at, None);
+        }
+        if offset.checked_add(len).is_none_or(|end| end > p.used as u64) {
+            return (at, None);
+        }
+    }
+    let Some(from) = (p.system as u64).checked_add(offset) else { return (at, None) };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
-}
-
-/// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
-pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
-    if !holds(at, len) {
-        return Some(at);
-    }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        add(READ_NO_PIECE, 1);
-        return Some(at);
-    };
-    if p.written {
-        return None;
-    }
-    add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    (from, Some(PieceRead { base: *a, id: p.id, reader }))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1338,9 +1339,8 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    pub(super) const COPY_WAITS: usize = 54;
-    pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const RECTS_GONE: usize = 54;
+    pub(super) const COUNTS: usize = 55;
 }
 use at::*;
 
@@ -1352,12 +1352,6 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
-}
-
-/// The copy queue was told to wait for tile mappings of the pieces'
-/// buffers before a submission's copies (`Host::copies_behind_tiles`).
-pub(crate) fn copies_waited() {
-    add(COPY_WAITS, 1);
 }
 
 /// The rectangle expansion found a piece's system copy gone at submission
@@ -1598,7 +1592,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1608,7 +1602,6 @@ pub(crate) fn report(frames: f64) {
         n.mapped,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
-        per(COPY_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),
@@ -1697,8 +1690,11 @@ pub(crate) mod test_support {
 
     pub(crate) const ADDRESS: u64 = 1 << 46;
     static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        pub(super) static FILL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
-    /// A single piece address with real release indexing, without a GPU upload.
+    /// Piece addresses with real release indexing, without a GPU upload.
     pub(crate) struct PieceRange {
         _lock: std::sync::MutexGuard<'static, ()>,
         #[cfg(feature = "diagnostics")]
@@ -1710,6 +1706,7 @@ pub(crate) mod test_support {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(RANGE[1].load(Relaxed), 0);
             assert!(state().is_none());
+            FILL_READS.set(0);
             RANGE[0].store(ADDRESS, Relaxed);
             RANGE[1].store(UNIT, Relaxed);
             Self {
@@ -1720,12 +1717,40 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn place(&self, bytes: &[u8]) {
+            self.place_at(ADDRESS, bytes);
+        }
+
+        /// Install the first slot's backing buffer in a private test process.
+        pub(crate) fn back_on_card(&self, size: u64) {
+            open(ADDRESS as usize, LARGE as usize);
+            let mut backing = State::default();
+            assert_eq!(backing.new_buffer(1, size, false), Some(0));
+            assert!(state().replace(backing).is_none());
+        }
+
+        /// Both table and root fills resolve their source on the recording
+        /// thread in HostList::defer_fill, even for ordinary memory.
+        pub(crate) fn fill_reads(&self) -> usize {
+            FILL_READS.get()
+        }
+
+        /// Place another non-overlapping piece for release contention tests.
+        pub(crate) fn place_at(&self, address: u64, bytes: &[u8]) {
             assert!(!bytes.is_empty());
             let len = (bytes.len() as u64).next_multiple_of(UNIT);
-            RANGE[1].store(len, Relaxed);
+            let end = address - ADDRESS + len;
+            if end > RANGE[1].load(Relaxed) {
+                RANGE[1].store(end, Relaxed);
+            }
             let system = bytes.as_ptr() as usize;
             let mut g = state();
             let s = g.get_or_insert_with(State::default);
+            // Mock placements never submit uploads. Reuse the queue's storage
+            // instead of retaining one entry per release for the entire run.
+            const SETTLE_BATCH: usize = 1024;
+            if s.resting.len() >= SETTLE_BATCH {
+                assert!(s.settle().is_empty() && s.resting.is_empty());
+            }
             s.next_id += 1;
             let piece = Piece {
                 id: s.next_id,
@@ -1742,9 +1767,9 @@ pub(crate) mod test_support {
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             };
-            assert!(s.pieces.insert(ADDRESS, piece).is_none());
+            assert!(s.pieces.insert(address, piece).is_none());
             for part in system / REACH..=(system + bytes.len() - 1) / REACH {
-                s.by_system.entry(part).or_default().push(ADDRESS);
+                s.by_system.entry(part).or_default().push(address);
             }
         }
 
@@ -1758,13 +1783,64 @@ pub(crate) mod test_support {
         fn drop(&mut self) {
             RANGE[1].store(0, Relaxed);
             RANGE[0].store(0, Relaxed);
-            // Drop the test's D3D12 buffers outside STATE.
-            let old = state().take();
+            // Drop the card buffer, queued uploads, and shadow outside both locks.
+            let backing = state().take();
+            if backing.as_ref().is_some_and(|s| !s.buffers.is_empty()) {
+                let _shadows = std::mem::take(&mut *SHADOWS.write().unwrap_or_else(|e| e.into_inner()));
+            }
             // Release pairs with take's Acquire loads of the queue mirrors.
             HAS_COPIES.store(false, Release);
             NEXT_REST.store(u64::MAX, Release);
-            drop(old);
+            drop(backing);
         }
+    }
+
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+
+    use windows::Win32::Foundation::E_NOINTERFACE;
+    use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
+
+    /// A resource for tests that only hold references to one and let them
+    /// go. Never freed, so a reference too few is no use after free.
+    #[repr(C)]
+    struct Inert {
+        calls: &'static IUnknown_Vtbl,
+        references: AtomicU32,
+    }
+
+    static INERT: IUnknown_Vtbl = IUnknown_Vtbl {
+        QueryInterface: no_interface,
+        AddRef: add_reference,
+        Release: release_reference,
+    };
+
+    unsafe extern "system" fn no_interface(_: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: the caller's place for the answer.
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_reference(this: *mut c_void) -> u32 {
+        // SAFETY: called through `INERT`, so on an `Inert`, which is never freed.
+        let this = unsafe { &*this.cast::<Inert>() };
+        this.references.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release_reference(this: *mut c_void) -> u32 {
+        // SAFETY: as in `add_reference`.
+        let this = unsafe { &*this.cast::<Inert>() };
+        this.references.fetch_sub(1, Relaxed) - 1
+    }
+
+    /// An inert resource and its live reference count. Only clone and drop it.
+    pub(crate) fn counted_resource() -> (ID3D12Resource, &'static AtomicU32) {
+        let inert: &'static Inert = Box::leak(Box::new(Inert { calls: &INERT, references: AtomicU32::new(1) }));
+        // SAFETY: an object whose first word is its table of calls, and whose
+        // one reference goes to the result. These tests only clone and drop
+        // it, which takes no call past `IUnknown`'s.
+        let resource = unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(inert).cast_mut().cast()) };
+        (resource, &inert.references)
     }
 }
 

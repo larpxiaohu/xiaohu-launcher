@@ -583,7 +583,7 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        crate::host::retire_com_batch(resources);
+        crate::host::retire_references(resources);
     }
 }
 

@@ -61,7 +61,10 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod admission;
 pub mod cardmem;
+mod commit_pressure;
+mod drivercache;
 mod hostmem;
 mod poolheap;
 mod placedrt;
@@ -209,6 +212,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+pub mod nvheap;
 pub mod tdr;
 mod texture;
 mod titleviews;
@@ -231,16 +235,18 @@ pub use perf_flags::{
     format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
 };
 pub use host::{
-    WindowMessageHandler, alt_enter, apply_window_icon, card_mapped_path,
+    WindowMessageHandler, alt_enter, apply_host_native16, apply_window_icon, card_mapped_path,
     dispatch_presenter_message, dxgi_budget_mb, erase_background, forget_title_window,
-    is_borderless, is_noted_title_window, is_title_window, note_title_window, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    on_window_close, presentation_hwnd, raytracing_tier_current, raytracing_tier_text, report_removed_device,
-    set_borderless, set_startup_borderless, window_destroyed,
+    is_borderless, is_noted_title_window, is_title_window, native16_env_override,
+    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_window_close, presentation_hwnd, probe_device_native16,
+    raytracing_tier_current, raytracing_tier_text, report_removed_device, set_borderless,
+    set_startup_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;
 pub use hostmem::title_wc_heap;
+pub use drivercache::shutdown as shutdown_driver_cache_trim;
 pub use titleviews::title_memory_view;
 
 #[doc(hidden)]

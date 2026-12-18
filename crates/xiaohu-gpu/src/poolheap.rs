@@ -78,7 +78,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -862,21 +863,22 @@ fn enqueue_retire(pool_id: u64) {
 fn retire_stale_layouts() {
     let placement = crate::regions::pool_placements();
     let live = crate::regions::pool_ranges();
-    let dropped_ids: Vec<u64> = {
+    let (dropped_ids, due) = {
         let mut g = state();
         let Some(s) = g.as_mut() else {
             LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
             return;
         };
-        let gone = s.replace(placement, &live);
+        let (gone, due) = s.replace(placement, &live);
         s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        gone
+        (gone, due)
     };
     LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
     for id in dropped_ids {
         enqueue_retire(id);
     }
+    retire(due);
 }
 
 /// Called from `Host::texture_send` on the submitter thread before the new
@@ -930,18 +932,29 @@ pub(crate) fn sweep_retired() {
     );
 }
 
+/// Share the layout's one COM reference with retirement so that [`left`]
+/// does not count the retirement itself as a placed resource.
+type Heaps = Arc<[ID3D12Heap]>;
+
 /// A layout the title replaced: it placed the pool again, or freed the
 /// reservation. Nothing is placed in its heaps any more.
 struct Replaced {
     placement: u64,
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
-    heaps: Vec<ID3D12Heap>,
+    heaps: Heaps,
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
     looks: u64,
     due: u64,
+}
+
+/// An old title object can survive both address reuse and the last look
+/// for stale slots. Its release, not the slot scan, permits eviction.
+struct Waiting {
+    heaps: Heaps,
+    owners: HashSet<usize>,
 }
 
 /// A replaced layout's end here ([`State::ended`], [`State::looked`]).
@@ -960,8 +973,12 @@ const LOOK_AGAIN_MS: u64 = 1000;
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// Unlike `members`, retain every object at an address until its own
+    /// release, with the placement in which it was registered.
+    objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
+    waiting: Vec<Waiting>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -972,20 +989,55 @@ unsafe impl Send for State {}
 impl State {
     /// The layouts of placements before `placement`, and of reservations
     /// not in `live`, are replaced. Returns their pool ids for retired-pool
-    /// cleanup.
-    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> Vec<u64> {
+    /// cleanup alongside heaps ready for immediate retirement.
+    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> (Vec<u64>, Vec<Heaps>) {
         let mut dropped_ids = Vec::new();
+        let mut due = Vec::new();
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
             dropped_ids.push(l.id);
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
+            let owners: HashSet<_> = self
+                .objects
+                .iter()
+                .filter_map(|(&object, &(address, since))| {
+                    (since <= l.placement && l.places.contains_key(&address)).then_some(object)
+                })
+                .collect();
+            let heaps: Heaps = l.heaps.into();
+            if owners.is_empty() {
+                due.push(heaps.clone());
+            } else {
+                self.waiting.push(Waiting { heaps: heaps.clone(), owners });
+            }
+            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
         }
-        dropped_ids
+        (dropped_ids, due)
+    }
+
+    fn gone(&mut self, object: usize, address: usize) -> Vec<Heaps> {
+        if self.members.get(&address).is_some_and(|m| m.object == object) {
+            self.members.remove(&address);
+        }
+        if self.objects.remove(&object).is_none() {
+            return Vec::new();
+        }
+        self.waiting
+            .extract_if(.., |w| w.owners.remove(&object) && w.owners.is_empty())
+            .map(|w| w.heaps)
+            .collect()
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
     /// (`left`: how many resources are).
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
-        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+        self.replaced
+            .extract_if(.., |r| left(r) == 0)
+            .map(|layout| {
+                // A member need not have made a host copy. Do not retain
+                // empty heaps on its behalf.
+                self.waiting.retain(|w| !Arc::ptr_eq(&w.heaps, &layout.heaps));
+                Ended { layout, left: 0 }
+            })
+            .collect()
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
@@ -1047,7 +1099,9 @@ const INITIALISED: usize = 8;
 /// Placed alias-pool textures whose synthetic discard-init was skipped to avoid
 /// clobbering an overlapping live member (`XIAOHU_ALIAS_INIT`).
 const INIT_SKIPPED: usize = 9;
-const COUNTS: usize = 10;
+const EVICTED: usize = 10;
+const NOT_EVICTED: usize = 11;
+const COUNTS: usize = 12;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -1069,19 +1123,19 @@ pub(crate) fn member(
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state()
-        .get_or_insert_with(State::default)
-        .members
-        .insert(address, Member { object, end, desc, casts, initial_layout });
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.objects.insert(object, (address, crate::regions::pool_placements()));
+    s.members.insert(address, Member { object, end, desc, casts, initial_layout });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
-    }
+    let due = s.gone(object, address);
+    drop(g);
+    retire(due);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -1113,31 +1167,70 @@ pub(crate) fn refused() {
 /// The private data under which a placed resource holds its heap ([`hold`]).
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+const HEAP_PTR_SIZE: u32 = size_of::<*mut std::ffi::c_void>() as u32;
 
 /// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
 /// its memory is other members' too, so what it held before the title took
 /// it into use again is not what it was left with.
 pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
-    let mut size = 0u32;
-    // SAFETY: a plain query on a live object; no data is asked for, only its size.
-    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
-    held(&asked, size)
+    pooled_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object; `data` is either `None`
+            // for a size-only probe or points to a `HEAP_PTR_SIZE`-byte slot
+            // matching `*size`.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        |raw| {
+            // SAFETY: `heap_of_with` only invokes `release` when `GetPrivateData`
+            // succeeded with `size == HEAP_PTR_SIZE` and a non-null interface
+            // pointer from `hold`, so the host added a reference that ends here.
+            drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+        },
+    )
 }
 
 /// The address of the heap `resource` was made to hold ([`hold`]), if any:
 /// to compare with heaps held meanwhile ([`replaced_due`]).
 pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    heap_of_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object, into a place of the size
+            // given for the one pointer `hold` keeps there.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        |raw| {
+            // SAFETY: `heap_of_with` only invokes `release` when `GetPrivateData`
+            // succeeded with `size == HEAP_PTR_SIZE` and a non-null interface
+            // pointer from `hold`, so the host added a reference that ends here.
+            drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+        },
+    )
+}
+
+fn pooled_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> bool {
+    let mut size = 0u32;
+    let asked = query(&mut size, None);
+    match size_probe(&asked, size) {
+        SizeProbe::Found => true,
+        SizeProbe::Missing => false,
+        SizeProbe::RetryBuffered => heap_of_with(query, release).is_some(),
+    }
+}
+
+fn heap_of_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> Option<usize> {
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut size = size_of_val(&raw) as u32;
-    // SAFETY: a plain query on a live object, into a place of the size given
-    // for the one pointer `hold` keeps there.
-    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
-    if raw.is_null() {
+    let mut size = HEAP_PTR_SIZE;
+    query(&mut size, Some((&raw mut raw).cast())).ok()?;
+    if size != HEAP_PTR_SIZE || raw.is_null() {
         return None;
     }
-    // SAFETY: the host took a reference for the caller with the pointer it
-    // gave; it ends here.
-    drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+    release(raw);
     Some(raw as usize)
 }
 
@@ -1152,14 +1245,15 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
         return None;
     }
-    let (dropped_ids, ended, heaps) = {
+    let (dropped_ids, due, ended, heaps) = {
         let mut g = state();
         let s = g.as_mut()?;
-        let dropped_ids = s.replace(placement, &crate::regions::pool_ranges());
+        let (dropped_ids, due) = s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
         (
             dropped_ids,
+            due,
             ended,
             s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>(),
         )
@@ -1167,6 +1261,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     for id in dropped_ids {
         enqueue_retire(id);
     }
+    retire(due);
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
 }
@@ -1194,6 +1289,61 @@ fn raw(heap: &ID3D12Heap) -> usize {
     windows::core::Interface::as_raw(heap) as usize
 }
 
+fn retire(due: Vec<Heaps>) {
+    for heaps in due {
+        crate::host::retire(Evicted(heaps));
+    }
+}
+
+/// Dropped after the last submission that could use these heaps. An idle
+/// retire can drop inline under a texture lock, and synchronous completion
+/// under the submission lock. Only the worker makes the driver call.
+struct Evicted(Heaps);
+
+impl Drop for Evicted {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        static WORKER: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Heaps>>>> = OnceLock::new();
+        let worker = WORKER.get_or_init(|| {
+            crate::work_queue::spawn_pool("xiaohu-pool-evict", 1, None, 0, |_| {}, |heaps: Heaps| {
+                let Some(host) = crate::host::host_if_initialized() else { return };
+                if evict(&heaps, |heaps| {
+                    let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
+                    // SAFETY: the host created these heaps, held through the call.
+                    // The layout is retired, its title objects are gone and
+                    // host::retire has waited out all outstanding submissions.
+                    unsafe { host.device.Evict(&pageables) }
+                }) {
+                    COUNT[EVICTED].fetch_add(1, Relaxed);
+                }
+            })
+        });
+        if !worker.as_ref().is_some_and(|q| q.push(self.0.clone())) {
+            COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn evict<T>(heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>) -> bool {
+    if heaps.is_empty() {
+        return false;
+    }
+    if let Err(e) = driver(heaps) {
+        COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %e,
+                "alias pool: Evict failed, leaving the heaps to their last resource (said once)"
+            );
+        });
+        return false;
+    }
+    true
+}
+
 /// How many resources are placed in the heaps of `layout`: each holds its
 /// heap once ([`hold`]), beside the reference the layout has. (A heap
 /// [`place`] gave for a resource not made yet counts as one too.)
@@ -1219,19 +1369,52 @@ impl Ended {
     }
 }
 
-/// Whether a size query of private data ([`pooled`]) found some: the runtime
-/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
-/// contract of a buffer too small) with a size is taken as found too, so the
-/// answer does not hang on which of the two a runtime gives.
-fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+/// Outcome of a null-buffer `GetPrivateData` size query in [`pooled`]:
+/// runtimes may answer with `S_OK` or `DXGI_ERROR_MORE_DATA` and the pointer
+/// size; runtimes that reject a null `pData` with `E_INVALIDARG` or return
+/// `DXGI_ERROR_MORE_DATA` without writing a size are retried with a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeProbe {
+    /// Entry exists with a pointer-sized payload (`S_OK` or `DXGI_ERROR_MORE_DATA`).
+    Found,
+    /// No pooled heap entry (`DXGI_ERROR_NOT_FOUND`, zero/mismatched size, or other error).
+    Missing,
+    /// The runtime rejected the null-buffer probe (`E_INVALIDARG`) or reported
+    /// `DXGI_ERROR_MORE_DATA` without writing the required size; confirm with a
+    /// pointer-sized buffer via [`heap_of_with`].
+    RetryBuffered,
+}
+
+fn size_probe(asked: &windows::core::Result<()>, size: u32) -> SizeProbe {
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
-    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+    match asked {
+        Ok(()) if size == HEAP_PTR_SIZE => SizeProbe::Found,
+        Ok(()) => SizeProbe::Missing,
+        Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
+            if size == HEAP_PTR_SIZE {
+                SizeProbe::Found
+            } else if size == 0 {
+                SizeProbe::RetryBuffered
+            } else {
+                SizeProbe::Missing
+            }
+        }
+        Err(e) if e.code() == E_INVALIDARG => SizeProbe::RetryBuffered,
+        Err(_) => SizeProbe::Missing,
+    }
 }
 
 #[cfg(test)]
 mod held_tests {
-    use super::held;
+    use super::{HEAP_PTR_SIZE, heap_of_with, pooled_with};
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+        matches!(super::size_probe(asked, size), super::SizeProbe::Found)
+    }
 
     /// A size query that found data says so by either answer, with a size; none
     /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
@@ -1243,6 +1426,251 @@ mod held_tests {
         assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
         assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
         assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+        assert!(!held(&Err(E_INVALIDARG.into()), 0));
+        assert!(!held(&Ok(()), 4));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 16));
+    }
+
+    #[test]
+    fn pooled_falls_back_to_buffered_query_on_e_invalidarg() {
+        let fake_ptr = std::ptr::without_provenance_mut::<c_void>(0x1234_5678);
+
+        // Pooled case: null-buffer probe rejected with E_INVALIDARG, buffered retry succeeds.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => Err(E_INVALIDARG.into()),
+                    Some(ptr) => {
+                        assert!(*size >= HEAP_PTR_SIZE);
+                        *size = HEAP_PTR_SIZE;
+                        // SAFETY: caller provides a slot of at least `HEAP_PTR_SIZE` bytes matching `*size`.
+                        unsafe { ptr.cast::<*mut c_void>().write(fake_ptr) };
+                        Ok(())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(is_pooled);
+        assert_eq!(calls, 2);
+        assert_eq!(released, vec![fake_ptr]);
+
+        // Unpooled case: null-buffer probe rejected with E_INVALIDARG, buffered retry returns NOT_FOUND.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => Err(E_INVALIDARG.into()),
+                    Some(_) => {
+                        *size = 0;
+                        Err(DXGI_ERROR_NOT_FOUND.into())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+
+        // Always-invalid case: E_INVALIDARG on both null and buffered calls.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |_size, _data| {
+                calls += 1;
+                Err(E_INVALIDARG.into())
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn pooled_falls_back_when_more_data_omits_required_size() {
+        let fake_ptr = std::ptr::without_provenance_mut::<c_void>(0x8765_4321);
+
+        // Pooled case: null-buffer probe returns DXGI_ERROR_MORE_DATA without writing *size.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => {
+                        *size = 0;
+                        Err(DXGI_ERROR_MORE_DATA.into())
+                    }
+                    Some(ptr) => {
+                        assert!(*size >= HEAP_PTR_SIZE);
+                        *size = HEAP_PTR_SIZE;
+                        // SAFETY: caller provides a slot of at least `HEAP_PTR_SIZE` bytes matching `*size`.
+                        unsafe { ptr.cast::<*mut c_void>().write(fake_ptr) };
+                        Ok(())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(is_pooled);
+        assert_eq!(calls, 2);
+        assert_eq!(released, vec![fake_ptr]);
+
+        // Negative control: null-buffer probe returns DXGI_ERROR_MORE_DATA with size 0, retry returns NOT_FOUND.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => {
+                        *size = 0;
+                        Err(DXGI_ERROR_MORE_DATA.into())
+                    }
+                    Some(_) => Err(DXGI_ERROR_NOT_FOUND.into()),
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn pooled_skips_buffered_retry_on_direct_answers() {
+        for (res, out_size, expected) in [
+            (Ok(()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_NOT_FOUND.into()), 0, false),
+            (Ok(()), 0, false),
+            (Ok(()), HEAP_PTR_SIZE / 2, false),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE * 2, false),
+        ] {
+            let mut calls = 0usize;
+            let mut released = Vec::new();
+            let got = pooled_with(
+                |size, data| {
+                    calls += 1;
+                    assert!(data.is_none(), "unexpected buffered retry");
+                    *size = out_size;
+                    res.clone()
+                },
+                |raw| released.push(raw),
+            );
+            assert_eq!(got, expected);
+            assert_eq!(calls, 1);
+            assert!(released.is_empty());
+        }
+    }
+
+    #[test]
+    fn heap_of_rejects_mismatched_and_zero_sizes_without_releasing() {
+        let valid_ptr = std::ptr::without_provenance_mut::<c_void>(0x0000_0010_0000_1000);
+        let sentinel_ptr = std::ptr::without_provenance_mut::<c_void>(0xDEAD_BEEF_CAFE_BABE);
+
+        // Positive control: Ok(()) with exact HEAP_PTR_SIZE and non-null pointer.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                assert_eq!(*size, HEAP_PTR_SIZE);
+                let ptr = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(valid_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, Some(valid_ptr as usize));
+        assert_eq!(released, vec![valid_ptr]);
+
+        // Truncated Ok(()): writes 4 bytes making raw non-null, reports size = HEAP_PTR_SIZE / 2.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                assert!(*size >= HEAP_PTR_SIZE / 2);
+                *size = HEAP_PTR_SIZE / 2;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot; writing 4 bytes fits.
+                unsafe { ptr.cast::<u32>().write(0x1234_5678) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Zero-byte Ok(()): leaves non-null sentinel written while reporting size = 0.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                *size = 0;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Oversized Ok(()): reports size = HEAP_PTR_SIZE * 2 with non-null sentinel.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE * 2;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Null pointer with Ok(()) and exact size.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let _ = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE;
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Error results (DXGI_ERROR_MORE_DATA, E_INVALIDARG, DXGI_ERROR_NOT_FOUND), even if buffer dirtied.
+        for (err, out_size) in [
+            (DXGI_ERROR_MORE_DATA, HEAP_PTR_SIZE * 2),
+            (E_INVALIDARG, 0),
+            (DXGI_ERROR_NOT_FOUND, 0),
+        ] {
+            let mut released = Vec::new();
+            let got = heap_of_with(
+                |size, data| {
+                    let ptr = data.expect("buffered query expected");
+                    *size = out_size;
+                    // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                    unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                    Err(err.into())
+                },
+                |raw| released.push(raw),
+            );
+            assert_eq!(got, None);
+            assert!(released.is_empty());
+        }
     }
 }
 
@@ -1268,6 +1696,78 @@ mod replaced_tests {
 
     fn placements(s: &State) -> (Vec<u64>, Vec<u64>) {
         (s.layouts.iter().map(|l| l.placement).collect(), s.replaced.iter().map(|r| r.placement).collect())
+    }
+
+    fn with_owner() -> State {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.layouts[0].places.insert(
+            POOL.0,
+            Place { heap: 0, offset: 0, size: 1, has_overlap: false, desc: buffer_desc(1) },
+        );
+        s.objects.insert(10, (POOL.0, 1));
+        s
+    }
+
+    #[test]
+    fn only_freed_and_older_layouts_are_scheduled_once() {
+        let mut s = laid_out(&[(POOL, 1), (ELSEWHERE, 2), (POOL, 2), (POOL, 3)]);
+        let (_, due) = s.replace(2, &[POOL]);
+        assert_eq!(placements(&s), (vec![2, 3], vec![1, 2]));
+        assert_eq!(due.len(), 2);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(Arc::ptr_eq(&due[1], &s.replaced[1].heaps));
+        assert!(s.replace(2, &[POOL]).1.is_empty());
+    }
+
+    #[test]
+    fn a_live_object_keeps_its_old_heap_resident_across_address_reuse() {
+        let mut s = with_owner();
+        s.layouts.extend(laid_out(&[(POOL, 2)]).layouts);
+        s.objects.insert(11, (POOL.0, 1));
+        s.objects.insert(12, (POOL.0, 2));
+        assert!(s.replace(2, &[POOL]).1.is_empty());
+        assert!(s.gone(10, POOL.0).is_empty());
+        let due = s.gone(11, POOL.0);
+        assert_eq!(due.len(), 1);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(s.gone(12, POOL.0).is_empty());
+        assert_eq!(placements(&s), (vec![2], vec![1]));
+    }
+
+    #[test]
+    fn a_member_without_a_host_copy_does_not_pin_unused_heaps() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).1.is_empty());
+        assert_eq!(s.waiting.len(), 1);
+        assert_eq!(s.ended(|_| 0).len(), 1);
+        assert!(s.waiting.is_empty());
+        assert!(s.gone(10, POOL.0).is_empty());
+    }
+
+    #[test]
+    fn eviction_still_follows_the_last_release_after_slot_checks_stop() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).1.is_empty());
+        for _ in 0..LOOKS {
+            let now = s.replaced[0].due;
+            s.looked(now, |_| Some(0), |_| 1);
+        }
+        assert!(s.replaced.is_empty());
+        assert_eq!(s.gone(10, POOL.0).len(), 1);
+    }
+
+    #[test]
+    fn eviction_skips_empty_batches_and_tolerates_driver_failure() {
+        use windows::Win32::Foundation::E_NOTIMPL;
+        let mut calls = Vec::new();
+        let mut driver = |heaps: &[u32]| {
+            calls.push(heaps.to_vec());
+            if heaps == [1, 2] { Err(E_NOTIMPL.into()) } else { Ok(()) }
+        };
+        assert!(!evict(&[], &mut driver));
+        assert!(!evict(&[1, 2], &mut driver));
+        assert!(evict(&[3], &mut driver));
+        assert_eq!(calls, [vec![1, 2], vec![3]]);
     }
 
     /// The same range placed again replaces the layout it had; a thread
@@ -1423,11 +1923,15 @@ fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> 
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
+    if !crate::cardmem::share_pool()
+        && !crate::cardmem::may_share_by_need()
+        && !crate::cardmem::may_share_by_commit()
+    {
         return None;
     }
     let placement = crate::regions::pool_placements();
     let mut dropped_ids: Vec<u64> = Vec::new();
+    let mut due: Vec<Heaps> = Vec::new();
     let result = {
         let mut g = state();
         let Some(s) = g.as_mut() else {
@@ -1438,7 +1942,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
             // title freed, are replaced: a submission has their heaps let go and
             // retired-pool descriptor cleanup clears stale slots.
             let live = crate::regions::pool_ranges();
-            dropped_ids = s.replace(placement, &live);
+            (dropped_ids, due) = s.replace(placement, &live);
             s.publish();
             s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
             LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
@@ -1475,6 +1979,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     for id in dropped_ids {
         enqueue_retire(id);
     }
+    retire(due);
     result
 }
 
@@ -1611,8 +2116,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let budget = crate::cardmem::figures().map(|f| f.budget);
     let Some(why) = crate::cardmem::share_pool_of(own_each, budget) else {
         tracing::info!(
-            "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB): not \
-             shared, the card has room for it",
+            "alias pool: {} members, {} MiB with separate allocations ({}% of the card's budget of {} MiB): not \
+             shared, neither card budget nor live commit headroom triggered sharing",
             ones.len() + excluded_persistent,
             own_each >> 20,
             (u128::from(own_each) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
@@ -2909,7 +3414,8 @@ pub(crate) fn report() {
          layouts made {}, the last of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies \
          placed in a heap since the start: {} textures ({} discard-initialised, {} init-skipped), {} buffers; made with memory of their \
          own: {} not in the layout (made after it), {} of another description than laid out, {} whose placement the host \
-         refused (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}",
+         refused (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}, \
+         replaced layouts evicted {}, evictions skipped or failed {}",
         u8::from(crate::cardmem::share_pool()),
         u8::from(crate::perf_flags::alias_share_strict()),
         u8::from(crate::perf_flags::alias_share_narrow()),
@@ -2927,6 +3433,8 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[EVICTED],
+        c[NOT_EVICTED],
     );
 }
 

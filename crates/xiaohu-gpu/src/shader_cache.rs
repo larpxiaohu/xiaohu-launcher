@@ -24,7 +24,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use xiaohu_pipeline::{Cache, CacheKey};
+use xiaohu_pipeline::{Cache, CacheKey, ReadResult};
 use xiaohu_shader::emit::{HostShader, PromotedCbv, PromotedSrv, StaticSampler, UserData};
 use xiaohu_shader::resource::RootIndexedView;
 use xiaohu_shader::{HwStage, RootType};
@@ -41,6 +41,7 @@ struct WriteJob {
     cache: Cache,
     key: CacheKey,
     bytes: Vec<u8>,
+    replace: bool,
 }
 
 /// Scales the per-shard translated shader writer channel bound by host
@@ -66,12 +67,21 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
                 .name(format!("xiaohu-shader-cache-{shard}"))
                 .spawn(move || {
                     for job in rx {
-                        if crate::cache_space::allow_write(
+                        if !crate::cache_space::allow_write(
                             job.cache.root(),
                             job.bytes.len() as u64,
-                        ) && let Err(e) = job.cache.write_bytes(&job.key, &job.bytes)
-                        {
-                            tracing::debug!(error = %e, "shader cache: background write failed");
+                        ) {
+                            job.cache.note_dropped_write("cache drive low on free space", job.bytes.len());
+                        } else {
+                            let res = if job.replace {
+                                job.cache.write_bytes_replace(&job.key, &job.bytes)
+                            } else {
+                                job.cache.write_bytes(&job.key, &job.bytes)
+                            };
+                            if let Err(e) = res {
+                                job.cache.note_dropped_write("background write failed", job.bytes.len());
+                                tracing::debug!(error = %e, "shader cache: background write failed");
+                            }
                         }
                         PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -87,13 +97,15 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
     })
 }
 
-fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
+fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>, replace: bool) {
     if !crate::cache_space::allow_enqueue(cache.root()) {
+        cache.note_dropped_write("cache drive low on free space", bytes.len());
         return;
     }
     let hex_first = key.to_hex().as_bytes().first().copied().unwrap_or(0) as usize;
     let shard = hex_first % SHADER_WRITER_SHARDS;
     if let Some(sender) = &shader_writers()[shard] {
+        let len = bytes.len();
         PENDING_WRITES.fetch_add(1, Ordering::Relaxed);
         let sent = sender
             .lock()
@@ -102,16 +114,26 @@ fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
                 cache: cache.clone(),
                 key,
                 bytes,
+                replace,
             })
             .is_ok();
         if sent {
             return;
         }
         PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
-    } else if crate::cache_space::allow_write(cache.root(), bytes.len() as u64)
-        && let Err(e) = cache.write_bytes(&key, &bytes)
-    {
-        tracing::debug!(error = %e, "shader cache: direct write failed");
+        cache.note_dropped_write("background writer channel disconnected", len);
+    } else if !crate::cache_space::allow_write(cache.root(), bytes.len() as u64) {
+        cache.note_dropped_write("cache drive low on free space", bytes.len());
+    } else {
+        let res = if replace {
+            cache.write_bytes_replace(&key, &bytes)
+        } else {
+            cache.write_bytes(&key, &bytes)
+        };
+        if let Err(e) = res {
+            cache.note_dropped_write("direct write failed", bytes.len());
+            tracing::debug!(error = %e, "shader cache: direct write failed");
+        }
     }
 }
 
@@ -119,6 +141,17 @@ fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
 pub(crate) fn flush_writer() {
     while PENDING_WRITES.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(cache) = CACHE.get() {
+        let dropped = cache.dropped_writes();
+        let corrupt = cache.corrupt_reads();
+        if dropped > 0 || corrupt > 0 {
+            tracing::warn!(
+                dropped,
+                corrupt,
+                "shader cache: {dropped} entries dropped this run (expected 0), {corrupt} corrupt reads healed"
+            );
+        }
     }
 }
 
@@ -196,9 +229,12 @@ struct SettingsKeyInputs<'a> {
     intel_forms: u8,
     table_atomics_scope: Option<&'a str>,
     shader_opt: u32,
+    shader_d2: bool,
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether 16-bit float code is native `half` code (`xiaohu_shader::emit::native_f16`).
+    native_f16: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
     early_depth_recover: bool,
@@ -246,6 +282,8 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 const NORMALIZED_SWITCHES: &[&str] = &[
     "XIAOHU_SHADER_LOOP_LIMIT",
     "XIAOHU_SHADER_OPT",
+    "XIAOHU_SHADER_D2",
+    "VICTORY_SHADER_D2",
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_DEFER_DISCARDS",
@@ -290,11 +328,14 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_CFG_SIMPLIFY",
     "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
     "VICTORY_SHADER_FLOAT_BITCAST_OPT",
+    "XIAOHU_HOST_NATIVE16",
 ];
 
 /// Canonicalizes `xiaohu_shader::SWITCHES` from `lookup`:
 /// - Switches represented by typed [`SettingsKeyInputs`] fields are excluded
 ///   from raw string hashing.
+/// - `XIAOHU_WIDE_JOINS_ANY_GROUP` is keyed per program by [`emit::by_hash::rules_for`]
+///   only for the programs it affects.
 /// - Any remaining switch is omitted when unset (`None`), and otherwise
 ///   included by name and raw bytes (including present-empty `Some("")`).
 fn collect_extra_switches<'a>(
@@ -303,7 +344,7 @@ fn collect_extra_switches<'a>(
 ) -> BTreeMap<&'a str, Vec<u8>> {
     let mut extra = BTreeMap::<&'a str, Vec<u8>>::new();
     for &name in names {
-        if NORMALIZED_SWITCHES.contains(&name) {
+        if NORMALIZED_SWITCHES.contains(&name) || name == "XIAOHU_WIDE_JOINS_ANY_GROUP" {
             continue;
         }
         match lookup(name) {
@@ -355,6 +396,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         hash_tagged(hash, b"opt", b"table_atomics_scope", scope.as_bytes());
     }
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
+    if settings.shader_d2 {
+        hash_tagged(hash, b"opt", b"shader_d2", &[1]);
+    }
     if settings.loop_report {
         hash_tagged(hash, b"opt", b"loop_report", &[1]);
     }
@@ -365,6 +409,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
     // Recorded only when on, so the keys of other hosts stay as they were.
+    if settings.native_f16 {
+        hash_tagged(hash, b"opt", b"native_f16", &[1]);
+    }
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
     }
@@ -444,9 +491,11 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         intel_forms: xiaohu_shader::emit::intel_forms(),
         table_atomics_scope: table_atomics_scope.as_deref(),
         shader_opt: xiaohu_shader::emit::shader_opt(),
+        shader_d2: xiaohu_shader::emit::shader_d2(),
         loop_report: xiaohu_shader::emit::loop_report(),
         mesh_edge_flags: xiaohu_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: xiaohu_shader::emit::ps_keep_waterfall_enabled(),
+        native_f16: xiaohu_shader::emit::native_f16(),
         barycentrics_emulated: xiaohu_shader::emit::barycentrics_emulated(),
         early_depth_recover: xiaohu_shader::emit::early_depth_recover(),
         extra_shader_fixes: xiaohu_shader::emit::extra_shader_fixes(),
@@ -580,7 +629,7 @@ fn cached(
     // Single-syscall hit path: read directly without a redundant `is_file()` stat.
     {
         let _zone = xiaohu_tracy::zone!("shader cache: read");
-        if let Some(bytes) = cache.read_bytes(&key) {
+        if let ReadResult::Hit(bytes) = cache.read_bytes_checked(&key) {
             if let Some(shader) = decode(&bytes) {
                 HITS.fetch_add(1, Ordering::Relaxed);
                 tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
@@ -604,21 +653,29 @@ fn cached(
         tracing::trace!(key = %key.to_hex(), "shader cache: coalesced miss");
         return Ok(shader);
     }
-    if let Some(bytes) = cache.read_bytes(&key)
-        && let Some(shader) = decode(&bytes)
-    {
-        *slot = Some(bytes);
-        HITS.fetch_add(1, Ordering::Relaxed);
-        tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
-        return Ok(shader);
-    }
+    let replace = match cache.read_bytes_checked(&key) {
+        ReadResult::Hit(bytes) => {
+            if let Some(shader) = decode(&bytes) {
+                *slot = Some(bytes);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
+                return Ok(shader);
+            }
+            true
+        }
+        ReadResult::Corrupt => {
+            cache.note_corrupt_read(&key);
+            true
+        }
+        ReadResult::Missing => false,
+    };
     let shader = translate(container)?;
     let encoded = {
         let _zone = xiaohu_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
     *slot = Some(encoded.clone());
-    enqueue_write(cache, key, encoded);
+    enqueue_write(cache, key, encoded, replace);
     MISSES.fetch_add(1, Ordering::Relaxed);
     tracing::trace!(key = %key.to_hex(), "shader cache: translated and cached");
     Ok(shader)

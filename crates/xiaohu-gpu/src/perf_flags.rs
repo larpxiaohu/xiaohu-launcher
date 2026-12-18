@@ -6155,3 +6155,45 @@ fn cmd_alloc_spare_defaults_off_and_parses_bool_or_count() {
     assert_eq!(resolve_cmd_alloc_spare(None, Some("3")), (3, None));
     assert_eq!(resolve_cmd_alloc_spare(Some("99"), None), (CMD_ALLOC_SPARE_MAX, None));
 }
+
+/// Enables opt-in draw/descriptor bind fast paths (`XIAOHU_OPT_DRAW_BIND`, default off).
+#[inline]
+pub(crate) fn opt_draw_bind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_draw_bind_value(
+            std::env::var_os("XIAOHU_OPT_DRAW_BIND")
+                .or_else(|| std::env::var_os("VICTORY_OPT_DRAW_BIND"))
+                .as_deref(),
+        );
+        tracing::info!(on, "perf: draw/descriptor bind fast paths (XIAOHU_OPT_DRAW_BIND)");
+        on
+    })
+}
+
+/// Parses `XIAOHU_OPT_DRAW_BIND` through the shared switch parser:
+/// `1`/`on`/`true`/`yes` enables; `0`/`off`/`false`/`no`, unset, empty,
+/// or an unrecognized value (with a warning) keeps it off.
+fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_core::switch::asked_in("XIAOHU_OPT_DRAW_BIND", value).unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn opt_draw_bind_flag_defaults_off_and_parses_opt_in() {
+    use std::ffi::OsStr;
+
+    assert!(!opt_draw_bind_value(None));
+    for off in ["", " ", "\"\"", "0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
+        assert!(!opt_draw_bind_value(Some(OsStr::new(off))), "{off:?} should stay off");
+    }
+    for unknown in ["2", "garbage", "ab"] {
+        assert!(
+            !opt_draw_bind_value(Some(OsStr::new(unknown))),
+            "{unknown:?} should keep default off"
+        );
+    }
+    for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
+        assert!(opt_draw_bind_value(Some(OsStr::new(on))), "{on:?} should opt in");
+    }
+}

@@ -1463,7 +1463,7 @@ impl Pending {
         let compute = self.computes();
         let lru_cap = pipeline_lru_cap();
         let lazy_compute = lazy_compute_pipelines();
-        let keep_compute = compute && !lazy_compute;
+        let keep_compute = compute && !lazy_compute && keep_compute(&self.key);
         let keep_all_graphics = !compute && keep_graphics_pipelines() && lru_cap == 0;
         let cap = if lru_cap > 0 {
             warm_graphics_cap().min((lru_cap / 2) as u64)
@@ -2188,10 +2188,16 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the progress thread reads system commit for `crate::commit_pressure`
+/// when enabled (`XIAOHU_COMMIT_PRESSURE`, off by default under Wine).
+const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard enters pause so the caller runs `super::evict_dxil()`
+/// outside [`GUARD_REFRESH`].
+static DXIL_EVICTION_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -2268,36 +2274,71 @@ fn refresh_drawn_commit_guard() {
     // One refresh at a time, the sample taken under the lock: two callers
     // (workers, the progress thread) could otherwise store readings of
     // different moments out of order, and an older one clear a newer pause.
-    let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(commit) = SystemCommit::sample() else {
-        if pipeline_ram_guard()
-            && host_memory_status()
-                .map(|(_, avail, _)| avail)
-                .is_some_and(|p| p < DRAWN_LOW_PHYS_HEADROOM_BYTES)
-        {
-            DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+    {
+        let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(commit) = SystemCommit::sample() else {
+            if pipeline_ram_guard()
+                && host_memory_status()
+                    .map(|(_, avail, _)| avail)
+                    .is_some_and(|p| p < DRAWN_LOW_PHYS_HEADROOM_BYTES)
+            {
+                DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+            }
+            return;
+        };
+        apply_drawn_commit_guard(&commit, false);
+    }
+    if DXIL_EVICTION_ASKED.swap(false, Ordering::AcqRel) {
+        let _ = super::evict_dxil();
+    }
+}
+
+/// Applies `headroom_bytes` (and optional physical RAM low flag `phys_low`) to
+/// the drawn-pipeline commit guard (`low`), setting `evict_asked` on a rising
+/// pause edge and, when `retry_while_paused` is set (the progress thread's
+/// 30-second sample), also when the guard remains paused. Returns `Some(paused)`
+/// only when the guard state changed.
+fn update_drawn_commit_guard_state(
+    headroom_bytes: u64,
+    phys_low: bool,
+    low: &AtomicBool,
+    evict_asked: &AtomicBool,
+    retry_while_paused: bool,
+) -> Option<bool> {
+    let was = low.load(Ordering::Relaxed);
+    let paused = drawn_commit_paused(was, headroom_bytes) || phys_low;
+    if paused == was {
+        if paused && retry_while_paused {
+            evict_asked.store(true, Ordering::Release);
         }
-        return;
-    };
-    apply_drawn_commit_guard(&commit);
+        return None;
+    }
+    low.store(paused, Ordering::Relaxed);
+    if paused {
+        evict_asked.store(true, Ordering::Release);
+    }
+    Some(paused)
 }
 
 /// The pause or resume [`drawn_commit_paused`] gives for `commit` (and the
 /// optional physical RAM guard), said in the log when it changes. Called
 /// with [`GUARD_REFRESH`] held.
-fn apply_drawn_commit_guard(commit: &SystemCommit) {
+fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
     let phys_guard = pipeline_ram_guard();
     let avail_phys = phys_guard
         .then(host_memory_status)
         .flatten()
         .map(|(_, avail, _)| avail);
-    let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     let phys_low = phys_guard && avail_phys.is_some_and(|p| p < DRAWN_LOW_PHYS_HEADROOM_BYTES);
-    let paused = drawn_commit_paused(was, commit.headroom()) || phys_low;
-    if paused == was {
+    let Some(paused) = update_drawn_commit_guard_state(
+        commit.headroom(),
+        phys_low,
+        &DRAWN_COMMIT_LOW,
+        &DXIL_EVICTION_ASKED,
+        retry_while_paused,
+    ) else {
         return;
-    }
-    DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
+    };
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -2321,6 +2362,18 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
             if paused { "paused again" } else { "resumed" }
         );
     }
+}
+
+/// Moves `crate::commit_pressure`'s level by `commit`. Called from the
+/// progress thread alone, with no lock held: a rise of the level takes the
+/// mip handles' lock (`crate::mips::trim_kept`).
+fn note_commit_pressure(commit: &SystemCommit) {
+    crate::commit_pressure::note(crate::commit_pressure::Reading {
+        used: commit.used,
+        limit: commit.limit,
+        growth: commit.growable(),
+        headroom: commit.headroom(),
+    });
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for
@@ -2404,7 +2457,7 @@ struct SystemCommit {
     used: u64,
     limit: u64,
     /// The commit limit the page files can grow to: the limit and what
-    /// they can still grow ([`page_file_growth`]), read at one moment.
+    /// they can still grow ([`commit_ceiling_cached`]), read at one moment.
     /// Windows extends a page file below its maximum on demand, so part of
     /// it is commit the limit does not show yet (#2446); and as a file
     /// grows, the limit takes what the growth gives up, so the sum stays
@@ -2412,57 +2465,20 @@ struct SystemCommit {
     ceiling: u64,
 }
 
-/// One page file: its size now, the most Windows may grow it to, and the
-/// free space on its volume (all bytes).
-#[derive(Clone, Copy, Debug)]
-struct PageFile {
-    size: u64,
-    most: u64,
-    volume_free: u64,
-}
-
-/// How much `files` can still grow: per file, its maximum less its size
-/// now, never more than its volume's free space (a volume shared by two
-/// files is counted once).
-fn growth_of(files: &[(PageFile, char)]) -> u64 {
-    let mut per_volume: Vec<(char, u64, u64)> = Vec::new();
-    for &(f, volume) in files {
-        let grows = f.most.saturating_sub(f.size);
-        match per_volume.iter_mut().find(|v| v.0 == volume) {
-            Some(v) => v.1 = v.1.saturating_add(grows),
-            None => per_volume.push((volume, grows, f.volume_free)),
-        }
-    }
-    per_volume.iter().fold(0u64, |sum, &(_, grows, free)| {
-        sum.saturating_add(grows.min(free))
-    })
-}
-
-/// The drive letter of a page file named as the system names it
-/// (`\??\C:\pagefile.sys`).
-fn page_file_volume(name: &str) -> Option<char> {
-    let path = name.strip_prefix("\\??\\").unwrap_or(name);
-    let mut chars = path.chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
-            Some(letter.to_ascii_uppercase())
-        }
-        _ => None,
-    }
-}
-
-/// [`SystemCommit::ceiling`], `limit` (read now) and [`page_file_growth`]
-/// added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]: the guard is
-/// refreshed from pipeline workers every [`DRAWN_COMMIT_CHECK_STRIDE`]
-/// pipelines kept, and the page files' query with a free-space query per
-/// volume is not for every one of those. The sum, not the growth, is kept:
-/// a page file that grows after the reading moves commit from the growth
-/// to the limit, and a kept growth added to the fresh limit would count it
-/// twice.
+/// [`SystemCommit::ceiling`], `limit` (read now) and `xiaohu_core::commit::page_file_growth`
+/// added (reserving 2 GiB on page-file drives), read at most once every
+/// [`COMMIT_SAMPLE_INTERVAL`]: the guard is refreshed from pipeline workers
+/// every [`DRAWN_COMMIT_CHECK_STRIDE`] pipelines kept, and the page files'
+/// query with a free-space query per volume is not for every one of those.
+/// The sum, not the growth, is kept: a page file that grows after the reading
+/// moves commit from the growth to the limit, and a kept growth added to the
+/// fresh limit would count it twice.
 fn commit_ceiling_cached(limit: u64) -> u64 {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     cached(&LAST, Instant::now(), COMMIT_SAMPLE_INTERVAL, || {
-        limit.saturating_add(page_file_growth())
+        limit.saturating_add(xiaohu_core::commit::page_file_growth(
+            xiaohu_core::commit::PAGE_FILE_DRIVE_RESERVE,
+        ))
     })
 }
 
@@ -2486,169 +2502,15 @@ fn cached<T: Copy>(
     }
 }
 
-/// How much the system's page files can still grow (`SystemPageFileInformationEx`:
-/// each file's size now and maximum, a system-managed one's included),
-/// capped by its volume's free space. 0 if it cannot be read: the reading
-/// without it, the safe side.
-fn page_file_growth() -> u64 {
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        buffer: *const u16,
-    }
-    #[repr(C)]
-    struct PageFileInformationEx {
-        next_entry_offset: u32,
-        total_size: u32,
-        total_in_use: u32,
-        peak_usage: u32,
-        page_file_name: UnicodeString,
-        minimum_size: u32,
-        maximum_size: u32,
-    }
-    const SYSTEM_PAGE_FILE_INFORMATION_EX: u32 = 144;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(
-            class: u32,
-            info: *mut std::ffi::c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            root: *const u16,
-            free_to_caller: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-    // SAFETY: a plain query into a local.
-    let page = unsafe {
-        let mut info: SYSTEM_INFO = std::mem::zeroed();
-        GetSystemInfo(&mut info);
-        u64::from(info.dwPageSize)
-    };
-    /// `STATUS_INFO_LENGTH_MISMATCH`: the buffer is too small for the list.
-    const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
-    // u64s keep the entries (pointers inside) aligned. 4 KiB holds about a
-    // hundred files; a longer list is asked for again in a buffer its size.
-    let mut buffer = vec![0u64; 512];
-    let mut returned = 0u32;
-    let mut status = 0;
-    for _ in 0..3 {
-        // SAFETY: the buffer and its byte length describe writable memory.
-        status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PAGE_FILE_INFORMATION_EX,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
-                &mut returned,
-            )
-        };
-        if status != LENGTH_MISMATCH {
-            break;
-        }
-        let wanted = (returned as usize).div_ceil(8).max(buffer.len() * 2);
-        buffer = vec![0u64; wanted];
-    }
-    if status < 0 || returned == 0 || page == 0 {
-        tracing::debug!(
-            status = format_args!("{status:#x}"),
-            returned,
-            "pipelines: the page files' sizes are not read; the commit guard counts no growth"
-        );
-        return 0;
-    }
-    let bytes = (returned as usize).min(buffer.len() * 8);
-    let base = buffer.as_ptr().cast::<u8>();
-    let mut files = Vec::new();
-    let entries = entry_offsets(bytes, size_of::<PageFileInformationEx>(), |at| {
-        // SAFETY: inside the buffer: `entry_offsets` asks only where a whole
-        // entry fits; its first field, 8-aligned.
-        unsafe { base.add(at).cast::<u32>().read() }
-    });
-    for at in entries {
-        // SAFETY: an entry the system wrote inside the buffer, 8-aligned.
-        let entry = unsafe { &*base.add(at).cast::<PageFileInformationEx>() };
-        // SAFETY: the name the system points the entry at, `length` bytes.
-        let name = unsafe {
-            String::from_utf16_lossy(std::slice::from_raw_parts(
-                entry.page_file_name.buffer,
-                usize::from(entry.page_file_name.length) / 2,
-            ))
-        };
-        if let Some(volume) = page_file_volume(&name) {
-            let root: Vec<u16> = format!("{volume}:\\").encode_utf16().chain([0]).collect();
-            let mut free = 0u64;
-            // SAFETY: a NUL-terminated root and a local to write.
-            let known = unsafe {
-                GetDiskFreeSpaceExW(
-                    root.as_ptr(),
-                    &mut free,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } != 0;
-            let file = PageFile {
-                size: u64::from(entry.total_size) * page,
-                most: u64::from(entry.maximum_size) * page,
-                volume_free: if known { free } else { 0 },
-            };
-            files.push((file, volume));
-        } else if !UNNAMED_SAID.swap(true, Ordering::Relaxed) {
-            // The system names page files `\??\X:\...`; one named another
-            // way (a volume device path) has its growth not counted.
-            tracing::debug!(name = %name, "pipelines: a page file named without a drive letter; its growth is not counted");
-        }
-    }
-    growth_of(&files)
-}
-
-static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Where the entries of a list the system wrote lie: `bytes` long, entries
-/// of `entry` bytes, each giving (`next`, from its place) how far on the
-/// next one begins (0: the last). Only entries that fit whole are given;
-/// an offset that would not move past the entry (a loop or an overlap)
-/// ends the walk.
-fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at.checked_add(entry).is_some_and(|end| end <= bytes) {
-        out.push(at);
-        let step = next(at) as usize;
-        if step < entry {
-            break;
-        }
-        at += step;
-    }
-    out
-}
-
 impl SystemCommit {
-    /// Reads the system's commit charge and limit via `GlobalMemoryStatusEx`
-    /// rather than `K32GetPerformanceInfo` (which also walks every process,
-    /// thread, and handle — ~4 ms/call on busy machines while pipeline
-    /// creations wait behind `GUARD_REFRESH`).
+    /// Reads the system's commit charge and limit via `xiaohu_core::commit::system_commit`
+    /// (`GlobalMemoryStatusEx`).
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: plain data the call fills in.
-        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        // SAFETY: a sized structure.
-        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPageFile == 0 {
-            return None;
-        }
-        let limit = m.ullTotalPageFile;
+        let c = xiaohu_core::commit::system_commit()?;
         Some(Self {
-            used: limit.saturating_sub(m.ullAvailPageFile),
-            limit,
-            ceiling: commit_ceiling_cached(limit),
+            used: c.used,
+            limit: c.limit,
+            ceiling: commit_ceiling_cached(c.limit),
         })
     }
 
@@ -2788,6 +2650,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             DISTINCT_DRAWN.fetch_add(1, Ordering::Relaxed);
             if !p.computes() {
                 super::created::note_drawn(&p.key);
+            } else {
+                // The next start keeps it resident under `XIAOHU_KEEP_COMPUTE=dispatched` ([`keep_compute`]).
+                super::created::note_dispatched(&p.key);
             }
             if crate::perf_flags::warm_siblings() {
                 if p.sibling
@@ -3235,6 +3100,81 @@ fn pace_worker_compile() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// How compute pipelines are retained after being made (`XIAOHU_KEEP_COMPUTE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepCompute {
+    /// Keep every compute pipeline resident once made (the default).
+    All,
+    /// Keep only compute pipelines dispatched in earlier runs (`created::dispatched`).
+    Dispatched,
+}
+
+/// The words `XIAOHU_KEEP_COMPUTE` takes.
+const KEEP_COMPUTE_WORDS: [&str; 2] = ["all", "dispatched"];
+
+/// Parses `XIAOHU_KEEP_COMPUTE`: `dispatched` selects selective retention;
+/// unset, empty, `all`, or any unknown value (with a warning via
+/// `xiaohu_core::switch::word_in`) keeps every compute pipeline.
+fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
+    match xiaohu_core::switch::word_in("XIAOHU_KEEP_COMPUTE", value, &KEEP_COMPUTE_WORDS) {
+        Some("dispatched") => KeepCompute::Dispatched,
+        _ => KeepCompute::All,
+    }
+}
+
+/// Whether a compute pipeline with `key` is kept resident once made, given the
+/// parsed `XIAOHU_KEEP_COMPUTE` mode, whether dispatches wait in full
+/// ([`waits_for_all`]), and the keys of compute pipelines dispatched in earlier
+/// runs (`listed`).
+///
+/// Falls back to keeping every compute pipeline when `mode` is `All`, when
+/// full waits are disabled, or when `listed` is empty (first run, or missing,
+/// unreadable, or corrupt history).
+fn keep_compute_for(mode: KeepCompute, waits_for_all: bool, listed: &HashSet<String>, key: &str) -> bool {
+    match mode {
+        KeepCompute::All => true,
+        KeepCompute::Dispatched => !waits_for_all || listed.is_empty() || listed.contains(key),
+    }
+}
+
+/// Whether a compute pipeline is kept from its making on. Every one, unless
+/// `XIAOHU_KEEP_COMPUTE=dispatched`: then only the ones dispatches of earlier
+/// runs asked for (`created::dispatched`), every one while none is listed, and
+/// only while a dispatch waits for a pipeline being made ([`waits_for_all`]).
+/// The rest are made for their blob and released, or passed over where the blob
+/// is on disk; a dispatch that asks for one waits while it is made again from
+/// its blob (dispatches are [`Pending::lasting`]) and lists it for the next
+/// start.
+fn keep_compute(key: &str) -> bool {
+    static MODE: OnceLock<KeepCompute> = OnceLock::new();
+    static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let env = std::env::var_os("XIAOHU_KEEP_COMPUTE")
+            .or_else(|| std::env::var_os("VICTORY_KEEP_COMPUTE"));
+        let mode = parse_keep_compute(env.as_deref());
+        if mode == KeepCompute::Dispatched {
+            tracing::info!(
+                waits = waits_for_all(),
+                "pipelines: only compute pipelines dispatched in earlier runs are kept once made, while dispatches wait \
+                 for theirs (XIAOHU_KEEP_COMPUTE=dispatched)"
+            );
+        }
+        mode
+    });
+    if mode == KeepCompute::All || !waits_for_all() {
+        return true;
+    }
+    let listed = LISTED.get_or_init(|| {
+        let listed = super::created::dispatched();
+        tracing::info!(
+            count = listed.len(),
+            "pipelines: compute pipelines dispatched in earlier runs (XIAOHU_KEEP_COMPUTE)"
+        );
+        listed
+    });
+    keep_compute_for(mode, true, listed, key)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -4799,7 +4739,7 @@ fn shader_weight(s: &Shader, quad: bool) -> usize {
     } else {
         s.translated.get().and_then(Option::as_ref)
     };
-    translated.map_or_else(|| s.container_len(), |t| t.host.dxil.len())
+    translated.map_or_else(|| s.container_len(), |t| t.code.len())
 }
 
 fn pipeline_weight(p: &Pending) -> usize {
@@ -6127,6 +6067,7 @@ fn progress() {
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_pressure_sample = Instant::now();
         let mut last_lru_sweep = Instant::now();
         let mut last_residency_log = Instant::now();
         let mut commit_warning_active = false;
@@ -6160,33 +6101,46 @@ fn progress() {
                 },
             );
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-            if commit_sample_wanted(
+            let guard_due = commit_sample_wanted(
                 keep_graphics_pipelines(),
                 keep_drawn_pipelines_enabled() || warm_graphics_cap() > 0,
                 paused,
-            ) && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
-                last_commit_sample = Instant::now();
-                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+            ) && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL;
+            let pressure_due = crate::commit_pressure::enabled()
+                && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
+            if guard_due || pressure_due {
+                let commit = {
+                    let _one = guard_due.then(|| GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner()));
+                    let commit = SystemCommit::sample();
+                    if guard_due {
+                        last_commit_sample = Instant::now();
+                        if let Some(commit) = &commit {
+                            if keep_graphics_pipelines() {
+                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                if low && !commit_warning_active {
+                                    commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                                }
+                                commit_warning_active = low;
+                            }
+                            if keep_drawn_pipelines_enabled()
+                                || warm_graphics_cap() > 0
+                                || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+                            {
+                                apply_drawn_commit_guard(commit, true);
+                            }
                         }
-                        commit_warning_active = low;
                     }
-                    // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446). A paused guard is
-                    // looked at whatever the settings: a quad mask variant's
-                    // worker pauses it with drawn-pipeline retention off.
-                    if keep_drawn_pipelines_enabled()
-                        || warm_graphics_cap() > 0
-                        || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-                    {
-                        apply_drawn_commit_guard(&commit);
+                    commit
+                };
+                if pressure_due {
+                    last_pressure_sample = Instant::now();
+                    if let Some(commit) = &commit {
+                        note_commit_pressure(commit);
                     }
                 }
+            }
+            if DXIL_EVICTION_ASKED.swap(false, Ordering::AcqRel) {
+                let _ = super::evict_dxil();
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
@@ -6275,6 +6229,9 @@ fn progress() {
                     );
                     log_residency_summary("hold_end");
                     last_residency_log = Instant::now();
+                    if !preload_env_enabled() {
+                        let _ = super::evict_dxil();
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -8200,11 +8157,16 @@ mod amd_guard {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    const SLOTS: usize = 64;
+    pub(super) const SLOTS: usize = 64;
     const MAX_CRASHED_WORKERS: usize = 4;
     const STUCK_WATCHDOG_SECS: u64 = 120;
     const EXCEPTION_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const ACCESS_VIOLATION_READ: usize = 0;
+    const ACCESS_VIOLATION_WRITE: usize = 1;
+    const ACCESS_VIOLATION_EXECUTE: usize = 8;
+    const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
+    const GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR: usize = 0x2000_000c;
 
     static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
     static AMDXC_END: AtomicU64 = AtomicU64::new(0);
@@ -8217,6 +8179,7 @@ mod amd_guard {
         in_compile: AtomicBool,
         crashed: AtomicBool,
         urgent: AtomicBool,
+        fault_access: AtomicUsize,
         fault_addr: AtomicU64,
         rip_offset: AtomicU64,
         pending: Mutex<Option<Arc<Pending>>>,
@@ -8228,6 +8191,7 @@ mod amd_guard {
                 in_compile: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 urgent: AtomicBool::new(false),
+                fault_access: AtomicUsize::new(0),
                 fault_addr: AtomicU64::new(0),
                 rip_offset: AtomicU64::new(0),
                 pending: Mutex::new(None),
@@ -8406,6 +8370,47 @@ mod amd_guard {
         file.write_all(format!("{before}{line}\n").as_bytes())
     }
 
+    /// Human-readable label for Windows `EXCEPTION_ACCESS_VIOLATION`
+    /// `ExceptionInformation[0]`.
+    pub(super) fn fault_access_kind(access: usize) -> &'static str {
+        match access {
+            ACCESS_VIOLATION_READ => "read",
+            ACCESS_VIOLATION_WRITE => "write",
+            ACCESS_VIOLATION_EXECUTE => "execute",
+            _ => "unknown",
+        }
+    }
+
+    /// Parking a worker can strand driver locks. Inside `amdxc64.dll` on an active
+    /// guarded worker slot, handle only:
+    /// - near-null low-page reads or writes (`< 0x10000`, `ExceptionInformation[0]`
+    ///   is read `0` or write `1`; execute faults and unknown access kinds pass
+    ///   through), or
+    /// - writes (`ExceptionInformation[0] == 1`) at the documented RDNA2
+    ///   indexed-null-write address (`0x2000000c`).
+    ///
+    /// All other faults continue to the next handler.
+    pub(super) fn is_guarded_fault(
+        record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+        rip: u64,
+        amdxc: (u64, u64),
+        slot: usize,
+    ) -> bool {
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+            || record.NumberParameters < 2
+            || !(amdxc.0..amdxc.1).contains(&rip)
+            || slot >= SLOTS
+        {
+            return false;
+        }
+        let access = record.ExceptionInformation[0];
+        let addr = record.ExceptionInformation[1];
+        let near_null_data_access =
+            addr < GUARD_LOW_PAGE_LIMIT && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE);
+        let rdna2_indexed_null_write = access == ACCESS_VIOLATION_WRITE && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+        near_null_data_access || rdna2_indexed_null_write
+    }
+
     unsafe extern "system" fn handler(
         info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
     ) -> i32 {
@@ -8416,30 +8421,28 @@ mod amd_guard {
         let Some(rec) = (unsafe { info.ExceptionRecord.as_ref() }) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
-        if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let fault_addr = rec.ExceptionInformation[1] as u64;
-        if fault_addr >= 0x1_0000 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         let Some(ctx) = (unsafe { info.ContextRecord.as_ref() }) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        #[cfg(target_arch = "x86_64")]
         let rip = ctx.Rip;
-        let base = AMDXC_BASE.load(Ordering::Relaxed);
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip = 0;
+        // Acquire the range published by start() before reading its base.
         let end = AMDXC_END.load(Ordering::Acquire);
-        if base == 0 || rip < base || rip >= end {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let Some(slot) = WORKER_SLOT.with(|c| c.get()) else {
+        let base = AMDXC_BASE.load(Ordering::Relaxed);
+        let Some(slot) = WORKER_SLOT.try_with(|c| c.get()).ok().flatten() else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        if base == 0 || !is_guarded_fault(rec, rip, (base, end), slot) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let entry = &REGISTRY[slot];
         if !entry.in_compile.swap(false, Ordering::AcqRel) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        entry.fault_addr.store(fault_addr, Ordering::Relaxed);
+        entry.fault_access.store(rec.ExceptionInformation[0], Ordering::Relaxed);
+        entry.fault_addr.store(rec.ExceptionInformation[1] as u64, Ordering::Relaxed);
         entry.rip_offset.store(rip - base, Ordering::Relaxed);
         entry.crashed.store(true, Ordering::Release);
         let ev = EVENT.load(Ordering::Acquire);
@@ -8605,6 +8608,7 @@ mod amd_guard {
                             saw_crash = true;
                             last_progress_at = Instant::now();
                             let urgent = entry.urgent.load(Ordering::Relaxed);
+                            let fault_access = entry.fault_access.load(Ordering::Relaxed);
                             let fault_addr = entry.fault_addr.load(Ordering::Relaxed);
                             let rip_offset = entry.rip_offset.load(Ordering::Relaxed);
                             let pending = entry.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -8618,6 +8622,7 @@ mod amd_guard {
                                 tracing::error!(
                                     pipeline = %p.key,
                                     shaders = %shaders,
+                                    access = format_args!("{} ({fault_access})", fault_access_kind(fault_access)),
                                     amdxc_offset = format_args!("+{rip_offset:#x}"),
                                     fault_addr = format_args!("{fault_addr:#x}"),
                                     "AMD compiler guard: caught amdxc64.dll access violation on pipeline worker; skipping pipeline"
@@ -9821,7 +9826,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             if super::blobs::queued_writes() > 0 {
                 let flush_limit = preload_flush_limit();
                 let drain_began = Instant::now();
-                while !flushed(super::blobs::queued_writes(), drain_began.elapsed(), flush_limit) {
+                while preload_exit_code(super::blobs::queued_writes(), drain_began.elapsed(), flush_limit).is_none() {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 if super::blobs::queued_writes() > 0 {
@@ -10167,29 +10172,45 @@ fn preload_flush_limit() -> Duration {
     Duration::from_secs(flush_limit_s(raw.as_deref()))
 }
 
-/// Whether a preload run may finish: the blob writer has none queued (after a
-/// brief grace window for the last blobs to enter the queue), or `limit` elapsed.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+/// The preload exit code once the writer has drained or the deadline has
+/// passed. Allows a 1 s grace window for the last jobs to enter the queue.
+/// Returns `Some(0)` when drained, `Some(1)` if the deadline elapsed with
+/// writes still pending, or `None` to keep waiting.
+fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i32> {
+    if waited >= limit {
+        return Some(i32::from(queued != 0));
+    }
+    (queued == 0 && waited >= Duration::from_secs(1)).then_some(0)
 }
 
 /// `XIAOHU_PRELOAD=1` / `VICTORY_PRELOAD=1`: after the startup hold empties,
 /// flush creations and wait until all queued blobs are written (up to
-/// `XIAOHU_PRELOAD_FLUSH_S`, default 120 s), then exit cleanly.
+/// `XIAOHU_PRELOAD_FLUSH_S`, default 120 s), exiting with status 0 on full
+/// drain or status 1 if writes remain pending at the deadline.
 fn preload_done(made: u64) -> ! {
     super::blobs::set_preload_priority(true);
     super::blobs::save_created();
     super::blobs::wait_for_writer_idle();
     let limit = preload_flush_limit();
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    loop {
+        let queued = super::blobs::queued_writes();
+        if let Some(code) = preload_exit_code(queued, began.elapsed(), limit) {
+            tracing::info!(
+                made,
+                blobs_not_written = queued,
+                exit_code = code,
+                "pipelines: preload done, leaving"
+            );
+            xiaohu_core::logging::flush_on_termination();
+            std::process::exit(code);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    xiaohu_core::logging::flush_on_termination();
-    std::process::exit(0);
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod window_visibility_test;
 
 #[cfg(test)]
 mod tests {
@@ -10734,14 +10755,15 @@ mod tests {
 
     #[test]
     fn headroom_counts_what_the_page_file_can_still_grow() {
+        use xiaohu_core::commit::{PAGE_FILE_DRIVE_RESERVE, PageFile, usable_growth};
         const GIB: u64 = 1 << 30;
         // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
         let pf = PageFile {
+            drive: Some(b'C'),
             size: 8 * GIB,
             most: 24 * GIB,
-            volume_free: 500 * GIB,
         };
-        let growable = growth_of(&[(pf, 'C')]);
+        let growable = usable_growth(&[pf], |_| Some(500 * GIB), PAGE_FILE_DRIVE_RESERVE);
         assert_eq!(growable, 16 * GIB);
         let commit = SystemCommit {
             used: 37_387 << 20,
@@ -10751,61 +10773,20 @@ mod tests {
         assert!(commit.headroom() > 18 * GIB);
         assert!(!drawn_commit_headroom_low(commit.headroom()));
         assert_eq!(commit.growable(), 16 * GIB);
-
-        // A fixed page file (maximum = size) adds nothing; a full volume caps the growth.
-        assert_eq!(
-            growth_of(&[(
-                PageFile {
-                    most: 8 * GIB,
-                    ..pf
-                },
-                'C'
-            )]),
-            0
-        );
-        assert_eq!(
-            growth_of(&[(
-                PageFile {
-                    volume_free: 3 * GIB,
-                    ..pf
-                },
-                'C'
-            )]),
-            3 * GIB
-        );
-        // Two files on one volume share its free space; another volume adds its own.
-        let d = PageFile {
-            size: GIB,
-            most: 5 * GIB,
-            volume_free: 2 * GIB,
+        assert_eq!(usable_growth(&[pf], |_| Some(25 * GIB), PAGE_FILE_DRIVE_RESERVE), 16 * GIB);
+        let nearly_full = usable_growth(&[pf], |_| Some(5 * GIB), PAGE_FILE_DRIVE_RESERVE);
+        assert_eq!(nearly_full, 3 * GIB);
+        let commit = SystemCommit {
+            ceiling: (40_084 << 20) + nearly_full,
+            ..commit
         };
-        assert_eq!(
-            growth_of(&[
-                (
-                    PageFile {
-                        volume_free: 10 * GIB,
-                        ..pf
-                    },
-                    'C'
-                ),
-                (d, 'C')
-            ]),
-            10 * GIB
-        );
-        assert_eq!(growth_of(&[(pf, 'C'), (d, 'D')]), 18 * GIB);
-        // Nothing read: nothing added.
-        assert_eq!(growth_of(&[]), 0);
-    }
-
-    #[test]
-    fn page_file_names_give_their_drive() {
-        assert_eq!(page_file_volume("\\??\\C:\\pagefile.sys"), Some('C'));
-        assert_eq!(page_file_volume("d:\\pagefile.sys"), Some('D'));
-        assert_eq!(
-            page_file_volume("\\Device\\HarddiskVolume3\\pagefile.sys"),
-            None
-        );
-        assert_eq!(page_file_volume(""), None);
+        assert_eq!(commit.headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        let tighter = SystemCommit {
+            used: 41_000 << 20,
+            ..commit
+        };
+        assert!(drawn_commit_headroom_low(tighter.headroom()));
     }
 
     #[test]
@@ -10831,35 +10812,6 @@ mod tests {
         };
         assert_eq!(raised.headroom(), 10 * GIB);
         assert_eq!(raised.growable(), 0);
-    }
-
-    #[test]
-    fn the_page_file_list_is_walked_only_over_whole_entries() {
-        // Entries of 48 bytes; `next` gives each entry's offset to the next.
-        let chain = |nexts: &'static [(usize, u32)]| {
-            move |at: usize| nexts.iter().find(|n| n.0 == at).map_or(0, |n| n.1)
-        };
-        // Nothing written.
-        assert_eq!(entry_offsets(0, 48, chain(&[])), Vec::<usize>::new());
-        // Less than one entry.
-        assert_eq!(entry_offsets(40, 48, chain(&[])), Vec::<usize>::new());
-        // One entry, the last.
-        assert_eq!(entry_offsets(48, 48, chain(&[(0, 0)])), vec![0]);
-        // Three chained.
-        assert_eq!(entry_offsets(160, 48, chain(&[(0, 56), (56, 56), (112, 0)])), vec![0, 56, 112]);
-        // The second entry is cut off by the end of what was written.
-        assert_eq!(entry_offsets(80, 48, chain(&[(0, 56)])), vec![0]);
-        // An offset that does not move past its entry (a loop, an overlap).
-        assert_eq!(entry_offsets(200, 48, chain(&[(0, 8)])), vec![0]);
-        // An offset far past the end.
-        assert_eq!(entry_offsets(100, 48, chain(&[(0, u32::MAX)])), vec![0]);
-    }
-
-    #[test]
-    fn the_page_file_query_reads_on_this_machine() {
-        // Whatever the setup, the query answers without fault; a system with
-        // a page file below its maximum reports some growth.
-        let _ = page_file_growth();
     }
 
     #[test]
@@ -11616,12 +11568,47 @@ mod tests {
         assert_eq!(parse_hold_priority_normal(None), HOLD_PRIORITY_NORMAL_DEFAULT);
 
         let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
+        assert_eq!(preload_exit_code(5, s(0), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(119), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(120), s(120)), Some(1));
+        // Not in its first second: the last blobs may not be queued yet.
+        assert_eq!(preload_exit_code(0, Duration::from_millis(500), s(120)), None);
+        assert_eq!(preload_exit_code(0, s(1), s(120)), Some(0));
+        assert_eq!(preload_exit_code(0, s(0), s(0)), Some(0));
+        assert_eq!(preload_exit_code(5, s(0), s(0)), Some(1));
+    }
+
+    #[test]
+    fn dxil_eviction_retries_on_sustained_guard_sample_without_spamming_build_refreshes() {
+        const GIB: u64 = 1 << 30;
+        let low = AtomicBool::new(false);
+        let evict_asked = AtomicBool::new(false);
+
+        assert_eq!(update_drawn_commit_guard_state(8 * GIB, false, &low, &evict_asked, true), None);
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, false, &low, &evict_asked, false), Some(true));
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, false, &low, &evict_asked, false), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, false, &low, &evict_asked, true), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        assert_eq!(update_drawn_commit_guard_state(5 * GIB, false, &low, &evict_asked, true), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        assert!(commit_sample_wanted(false, false, low.load(Ordering::Relaxed)));
+
+        assert_eq!(update_drawn_commit_guard_state(6 * GIB, false, &low, &evict_asked, true), Some(false));
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -11632,10 +11619,48 @@ mod tests {
         assert!(!long_in_play(Duration::from_secs(5), true));
     }
 
+    /// The frames a test passes to [`wait_budgeted`], held for as long as it
+    /// calls it ([`budget_frames`]).
+    struct BudgetFrames {
+        first: u64,
+        _held: std::sync::MutexGuard<'static, u64>,
+    }
+
+    impl BudgetFrames {
+        /// How many frames each holder is given.
+        const EACH: u64 = 16;
+
+        /// The holder's frame `n`: a higher `n` is a newer frame.
+        fn nth(&self, n: u64) -> u64 {
+            assert!(n < Self::EACH, "frame {n} of the {} a test is given", Self::EACH);
+            self.first + n
+        }
+    }
+
+    /// Frames for one test's calls of [`wait_budgeted`], newer than any given
+    /// out before, and the lock on that wait until the result is dropped.
+    ///
+    /// `wait_budgeted` keeps one budget for the whole process, the newest
+    /// frame's: a frame older than one it has seen gets nothing and does not
+    /// wait. With a fixed frame number in each test, the one that ran after a
+    /// test with higher numbers found no budget and failed its check that the
+    /// pipeline was waited for. The lock keeps another test's waits from
+    /// falling between this one's, which would take the same budget away.
+    fn budget_frames() -> BudgetFrames {
+        static NEXT: Mutex<u64> = Mutex::new(1 << 62);
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let first = *next;
+        assert!(first < NO_DROPPED_FRAME - BudgetFrames::EACH, "out of frames below NO_DROPPED_FRAME");
+        *next = first + BudgetFrames::EACH;
+        BudgetFrames { first, _held: next }
+    }
+
     #[test]
     fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
-        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
-        let frame = u64::MAX - 7;
+        // Frames no other test uses, newer than any used before:
+        // `wait_budgeted`'s budget is per frame, and the newest frame's.
+        let frames = budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         // The frame's budget is used up: it returns without waiting, so a
         // worker's creation of `p` is not counted in play.
@@ -11644,13 +11669,14 @@ mod tests {
         // A newer frame begins a budget of its own, so a fresh pipeline waits
         // (here until the budget runs out, as nothing makes it): marked.
         let p2 = Pending::new(Vec::new(), None);
-        wait_budgeted(&p2, frame + 1, Duration::from_millis(2));
+        wait_budgeted(&p2, frames.nth(1), Duration::from_millis(2));
         assert!(p2.waited.load(Ordering::Relaxed));
     }
 
     #[test]
     fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
-        let frame = u64::MAX - 20;
+        let frames = budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         let ask = |p: &Pending, frame| {
             run_budgeted_wait(
@@ -12270,6 +12296,74 @@ mod leave_out_tests {
         let parsed = parse_bad_keys(&text, fp);
         assert!(parsed.contains("pipe-a"));
         assert!(!parsed.contains("pipe-b"));
+    }
+
+    #[test]
+    fn amd_guard_matches_low_page_reads_writes_and_rdna2_indexed_null_write() {
+        use super::amd_guard::{SLOTS, fault_access_kind, is_guarded_fault};
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+        const AMDXC: (u64, u64) = (0x7ff0_0000_0000, 0x7ff0_0100_0000);
+        let access_violation = |access: usize, address: usize| {
+            let mut record = EXCEPTION_RECORD {
+                ExceptionCode: EXCEPTION_ACCESS_VIOLATION,
+                NumberParameters: 2,
+                ..Default::default()
+            };
+            record.ExceptionInformation[0] = access;
+            record.ExceptionInformation[1] = address;
+            record
+        };
+        let matches = |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.0 + 0xd5aab0, AMDXC, 0);
+
+        // Near-null low-page reads/writes and documented RDNA2 indexed-null write match.
+        assert!(matches(0, 0), "null read");
+        assert!(matches(0, 8), "near-null read");
+        assert!(matches(0, 0xffff), "last low-page read");
+        assert!(matches(1, 0), "null write");
+        assert!(matches(1, 0xffff), "last low-page write");
+        assert!(matches(1, 0x2000_000c), "documented RDNA2 indexed-null write");
+
+        // Execution faults, unknown access types, non-write at 0x2000000c, and other addresses pass through.
+        assert!(!matches(8, 0), "execution fault at null");
+        assert!(!matches(8, 8), "execution fault in low page");
+        assert!(!matches(8, 0xffff), "execution fault at last low-page byte");
+        assert!(!matches(2, 8), "unknown access type in low page");
+        assert!(!matches(0, 0x1_0000), "first read outside low pages");
+        assert!(!matches(1, 0x1_0000), "first write outside low pages");
+        assert!(!matches(0, 0x2000_000c), "read at RDNA2 address");
+        assert!(!matches(8, 0x2000_000c), "execute at RDNA2 address");
+        assert!(!matches(2, 0x2000_000c), "unknown access at RDNA2 address");
+        assert!(!matches(1, 0x2000_0000), "page base of RDNA2 address");
+        assert!(!matches(1, 0x2000_000b), "byte before RDNA2 address");
+        assert!(!matches(1, 0x2000_000d), "byte after RDNA2 address");
+        assert!(!matches(1, 0x1234_5678), "unrelated heap write");
+        assert!(!matches(0, usize::MAX), "unrelated high read");
+        assert!(!matches(1, usize::MAX), "unrelated high write");
+
+        let rip = AMDXC.1 - 1;
+        for (access, addr) in [(0, 8), (1, 8), (1, 0x2000_000c)] {
+            let mut record = access_violation(access, addr);
+            assert!(is_guarded_fault(&record, AMDXC.0, AMDXC, 0));
+            assert!(is_guarded_fault(&record, rip, AMDXC, SLOTS - 1));
+            assert!(!is_guarded_fault(&record, AMDXC.0 - 1, AMDXC, 0));
+            assert!(!is_guarded_fault(&record, AMDXC.1, AMDXC, 0));
+            assert!(!is_guarded_fault(&record, rip, (0, 0), 0));
+            assert!(!is_guarded_fault(&record, rip, AMDXC, SLOTS));
+            assert!(!is_guarded_fault(&record, rip, AMDXC, usize::MAX));
+            record.ExceptionCode = EXCEPTION_BREAKPOINT;
+            assert!(!is_guarded_fault(&record, rip, AMDXC, 0));
+            record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            record.NumberParameters = 1;
+            assert!(!is_guarded_fault(&record, rip, AMDXC, 0));
+        }
+
+        assert_eq!(fault_access_kind(0), "read");
+        assert_eq!(fault_access_kind(1), "write");
+        assert_eq!(fault_access_kind(8), "execute");
+        assert_eq!(fault_access_kind(2), "unknown");
+        assert_eq!(fault_access_kind(usize::MAX), "unknown");
     }
 
     #[test]
@@ -13522,5 +13616,89 @@ mod lru_tests {
                 "see-through layer temporal resolve skipped while ray tracing is off (XIAOHU_GLASS_RESOLVE_SKIP=1)",
             )
         );
+    }
+
+    #[test]
+    fn keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched() {
+        use std::ffi::OsStr;
+        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
+
+        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
+            assert_eq!(parse(all), KeepCompute::All, "{all:?} must keep all compute pipelines");
+        }
+        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(
+                parse(Some(dispatched)),
+                KeepCompute::Dispatched,
+                "{dispatched:?} must enable selective compute retention"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let non_utf16 = std::ffi::OsString::from_wide(&[0x64, 0xD800]);
+            assert_eq!(parse_keep_compute(Some(&non_utf16)), KeepCompute::All);
+        }
+    }
+
+    #[test]
+    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
+        let empty = HashSet::new();
+        let populated = HashSet::from(["aa11".to_owned()]);
+
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::All, false, &populated, "unseen"));
+
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
+
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "unseen"));
+
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, "aa11"));
+        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, "unseen"));
+    }
+
+    #[test]
+    fn keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand() {
+        let dispatched_pso = Arc::new(Pending::new(vec![super::super::shader("compute", b"compute-dispatched")], None));
+        let unseen_cold = Arc::new(Pending::new(vec![super::super::shader("compute", b"compute-unseen-cold")], None));
+        let unseen_warm = Arc::new(Pending::new(vec![super::super::shader("compute", b"compute-unseen-warm")], None));
+        let history = HashSet::from([dispatched_pso.key().to_owned()]);
+
+        // 1. Previously dispatched compute PSO stays resident.
+        let keep_dispatched = keep_compute_for(KeepCompute::Dispatched, true, &history, dispatched_pso.key());
+        assert!(keep_dispatched);
+        assert!(!dispatched_pso.needs_blob_only(keep_dispatched));
+        dispatched_pso.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!dispatched_pso.release_if_unasked(keep_dispatched));
+
+        // 2. Unseen compute PSO without ask warms for its blob and is released.
+        let keep_cold = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_cold.key());
+        assert!(!keep_cold);
+        assert!(unseen_cold.needs_blob_only(keep_cold));
+        unseen_cold.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(unseen_cold.release_if_unasked(keep_cold), "unseen compute PSO must drop after blob warmup");
+        assert!(unseen_cold.warmed.load(Ordering::Relaxed));
+        assert_eq!(unseen_cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // 3. Runtime dispatch of a released unseen compute PSO re-queues, never drops on budget,
+        //    and stays resident on reload.
+        let keep_warm = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_warm.key());
+        assert!(!keep_warm);
+        unseen_warm.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(unseen_warm.release_if_unasked(keep_warm));
+        unseen_warm.asked.store(42, Ordering::Relaxed);
+        assert!(unseen_warm.lasting(), "compute dispatches are lasting and never dropped on budget");
+        assert_eq!(
+            budgeted_wait(unseen_warm.lasting(), false, NO_DROPPED_FRAME, 42, Some(Duration::from_millis(8)), false),
+            BudgetedWait::DefaultPath
+        );
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&unseen_warm, REQUESTED), Some(true));
+        let (popped, _) = queue.pop(0).expect("requested compute PSO must pop");
+        assert!(Arc::ptr_eq(&popped, &unseen_warm));
+        assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
+        assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
     }
 }

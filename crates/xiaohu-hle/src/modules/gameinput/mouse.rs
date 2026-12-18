@@ -1778,11 +1778,13 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Set (under `SAVE_LOCK`) once the live store has saved its file: from then
 /// on the file is ours and may be replaced.
 static STORE_SAVED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
 fn temp_save_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
@@ -1827,28 +1829,18 @@ fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
 fn save_atomic_as(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()> {
     #[cfg(test)]
     xiaohu_core::test_home::assert_safe_write_path(path, "controls/bindings");
-    use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = temp_save_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    let published = if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) };
-    // (After a rename the temp name is gone; after a hard link or a refused
-    // move it is still there.)
-    let _ = std::fs::remove_file(&tmp);
-    published
+    crate::settings::save_ini_with(path, text, |temp, destination| {
+        if can_replace {
+            std::fs::rename(temp, destination)
+        } else {
+            publish_new(temp, destination)
+        }
+    })
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
@@ -5746,6 +5738,7 @@ pub(crate) fn handle_window_message(
     }
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    super::host::keyboard_message(message, wparam, lparam);
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -6022,12 +6015,12 @@ fn handle_mnk_window_message(
 
     // World map (`crate::mapmouse`): release cursor while map is open and let
     // `mapmouse` drive waypoint clicks, panning, and zoom; re-capture on close.
-    let on_map = if message == wm::WM_INPUT {
-        is_map_open_fast()
+    let map_generation = if message == wm::WM_INPUT && !is_map_open_fast() {
+        None
     } else {
-        crate::mapmouse::is_map_active()
+        crate::mapmouse::active_input_generation()
     };
-    if on_map {
+    if let Some(generation) = map_generation {
         let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) && !pad_active {
@@ -6057,13 +6050,13 @@ fn handle_mnk_window_message(
                 let _ = set_capture(hwnd, false);
                 MAP_RELEASED.store(true, Ordering::Relaxed);
                 if route.to_map {
-                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                    let _ = crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam);
                 }
                 return WindowAction::PassThrough;
             }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+            if crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam) {
                 note_kbm_activity();
                 if pad_active && owns_capture(target) {
                     let _ = set_capture(hwnd, false);

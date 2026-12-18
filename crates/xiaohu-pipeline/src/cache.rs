@@ -1,11 +1,71 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
 use crate::Converter;
+
+/// Marks an entry framed with an integrity trailer:
+/// `[payload][blake3(payload): 32 bytes][INTEGRITY_TRAILER_MAGIC]`.
+const INTEGRITY_TRAILER_MAGIC: &[u8; 8] = b"XHUCHK1\0";
+const INTEGRITY_HASH_LEN: usize = 32;
+const INTEGRITY_TRAILER_LEN: usize = INTEGRITY_HASH_LEN + INTEGRITY_TRAILER_MAGIC.len();
+
+/// What an on-disk entry's integrity trailer says about its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Integrity {
+    /// The trailer matched; it has been cut off and the payload remains.
+    Verified,
+    /// No trailer: an entry from a build that synced each file before
+    /// publishing it. The bytes are the payload as they are.
+    Legacy,
+    /// A trailer whose hash does not match the payload: a torn or damaged write.
+    Corrupt,
+}
+
+/// Checks and strips the integrity trailer in place, without copying the payload.
+fn verify_trailer(bytes: &mut Vec<u8>) -> Integrity {
+    let len = bytes.len();
+    if len < INTEGRITY_TRAILER_LEN || !bytes.ends_with(INTEGRITY_TRAILER_MAGIC) {
+        return Integrity::Legacy;
+    }
+    let payload_len = len - INTEGRITY_TRAILER_LEN;
+    let stored = &bytes[payload_len..payload_len + INTEGRITY_HASH_LEN];
+    if blake3::hash(&bytes[..payload_len]).as_bytes()[..] != *stored {
+        return Integrity::Corrupt;
+    }
+    bytes.truncate(payload_len);
+    Integrity::Verified
+}
+
+fn integrity_trailer(payload: &[u8]) -> [u8; INTEGRITY_TRAILER_LEN] {
+    let mut trailer = [0u8; INTEGRITY_TRAILER_LEN];
+    trailer[..INTEGRITY_HASH_LEN].copy_from_slice(blake3::hash(payload).as_bytes());
+    trailer[INTEGRITY_HASH_LEN..].copy_from_slice(INTEGRITY_TRAILER_MAGIC);
+    trailer
+}
+
+/// Result of reading a framed cache entry from disk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadResult {
+    /// Entry was found and passed integrity verification (or is a legacy untagged file).
+    Hit(Vec<u8>),
+    /// Entry was not found on disk.
+    Missing,
+    /// Entry failed its integrity trailer check (likely torn or damaged write).
+    Corrupt,
+}
+
+#[derive(Debug, Default)]
+struct CacheStats {
+    dropped_writes: AtomicU64,
+    warned_drop: AtomicBool,
+    corrupt_reads: AtomicU64,
+    warned_corrupt: AtomicBool,
+}
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +104,7 @@ impl CacheKey {
 pub struct Cache {
     root: PathBuf,
     shards_ready: std::sync::Arc<OnceLock<()>>,
+    stats: Arc<CacheStats>,
 }
 
 impl Cache {
@@ -55,6 +116,7 @@ impl Cache {
         Ok(Cache {
             root,
             shards_ready: std::sync::Arc::new(OnceLock::new()),
+            stats: Arc::default(),
         })
     }
 
@@ -65,6 +127,45 @@ impl Cache {
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Converted entries this cache never saved to disk. Each one is converted
+    /// again on the next start.
+    pub fn dropped_writes(&self) -> u64 {
+        self.stats.dropped_writes.load(Ordering::Relaxed)
+    }
+
+    /// Disk entries whose integrity trailer did not match their contents.
+    /// Each one was converted again and its file replaced.
+    pub fn corrupt_reads(&self) -> u64 {
+        self.stats.corrupt_reads.load(Ordering::Relaxed)
+    }
+
+    /// Records a converted entry that was not persisted, warning once on the first drop.
+    pub fn note_dropped_write(&self, reason: &str, bytes: usize) {
+        let dropped = self.stats.dropped_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.stats.warned_drop.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "cache: an entry of {bytes} bytes was not saved ({reason}); {dropped} dropped \
+                 so far (expected 0), dropped entries are converted again on the next start \
+                 (said once)"
+            );
+        }
+    }
+
+    /// Records a disk entry whose integrity trailer failed verification, warning once.
+    pub fn note_corrupt_read(&self, key: &CacheKey) {
+        let corrupt = self.stats.corrupt_reads.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.stats.warned_corrupt.swap(true, Ordering::Relaxed) {
+            let path = self.path_for(key);
+            let name = path.strip_prefix(&self.root).unwrap_or(&path);
+            tracing::warn!(
+                entry = %name.display(),
+                "cache: an entry on disk failed its integrity check, likely a write cut short by a \
+                 crash or power loss; {corrupt} so far (expected 0), it is converted again and \
+                 replaced (said once)"
+            );
+        }
     }
 
     /// Pre-creates `00`..`ff` shard directories once so writers never call
@@ -81,17 +182,49 @@ impl Cache {
         });
     }
 
-    /// Reads the cached bytes for `key` directly in a single filesystem call
-    /// (without a separate `is_file()` stat beforehand).
-    pub fn read_bytes(&self, key: &CacheKey) -> Option<Vec<u8>> {
-        std::fs::read(self.path_for(key)).ok()
+    /// Reads the cached bytes for `key` directly in a single filesystem call,
+    /// verifying and stripping the integrity trailer when present (legacy
+    /// untagged files are accepted as-is).
+    pub fn read_bytes_checked(&self, key: &CacheKey) -> ReadResult {
+        match std::fs::read(self.path_for(key)) {
+            Ok(mut bytes) => match verify_trailer(&mut bytes) {
+                Integrity::Verified | Integrity::Legacy => ReadResult::Hit(bytes),
+                Integrity::Corrupt => ReadResult::Corrupt,
+            },
+            Err(_) => ReadResult::Missing,
+        }
     }
 
-    /// Atomically writes `output` for `key` via a unique temporary file and
-    /// rename so concurrent readers never observe partial output. A stale
-    /// `.tmp-*` leftover from a previously crashed process must not poison
-    /// the write: retry with a fresh name on `AlreadyExists`.
+    /// Reads the cached bytes for `key` directly in a single filesystem call
+    /// (without a separate `is_file()` stat beforehand). Returns `None` on
+    /// missing or corrupt entries (recording the corruption once per call).
+    pub fn read_bytes(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        match self.read_bytes_checked(key) {
+            ReadResult::Hit(bytes) => Some(bytes),
+            ReadResult::Corrupt => {
+                self.note_corrupt_read(key);
+                None
+            }
+            ReadResult::Missing => None,
+        }
+    }
+
+    /// Atomically writes `output` framed with a 40-byte BLAKE3 integrity
+    /// trailer (`[payload][blake3(payload): 32][XHUCHK1\0: 8]`) without
+    /// per-file `sync_all()`. Readers via [`Self::read_bytes`] /
+    /// [`Self::read_bytes_checked`] verify and strip the trailer while
+    /// remaining backward-compatible with legacy untagged entries.
     pub fn write_bytes(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
+        self.write_entry(key, output, true, false)
+    }
+
+    /// Atomically writes `output` framed with an integrity trailer, replacing
+    /// any existing destination entry (used when healing a corrupt entry).
+    pub fn write_bytes_replace(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
+        self.write_entry(key, output, true, true)
+    }
+
+    fn write_entry(&self, key: &CacheKey, output: &[u8], framed: bool, replace: bool) -> Result<()> {
         self.ensure_shard_dirs();
         let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
@@ -112,16 +245,26 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        // Sync before publishing so a crash cannot leave a renamed entry
-        // whose contents never reached disk.
-        let written = file.write_all(output).and_then(|()| file.sync_all());
+        let written = if framed {
+            // No per-file `sync_all`: a process crash still leaves written
+            // pages in the OS cache; on OS crash or power loss after rename,
+            // partially flushed data with intact trailer magic is caught by
+            // the BLAKE3 hash while fully zeroed pages lose the magic and
+            // rely on the caller's decoder rejecting invalid payloads.
+            let trailer = integrity_trailer(output);
+            file.write_all(output).and_then(|()| file.write_all(&trailer))
+        } else {
+            // Raw path (`get_or_convert`) hands the caller a file path without
+            // trailer verification, so it keeps the per-file sync.
+            file.write_all(output).and_then(|()| file.sync_all())
+        };
         drop(file);
-        if written.is_ok() && is_empty_file(&path) {
+        if written.is_ok() && (replace || is_empty_file(&path)) {
             let _ = std::fs::remove_file(&path);
         }
         let published = written.and_then(|()| match std::fs::rename(&tmp, &path) {
             Ok(()) => Ok(()),
-            Err(_) if is_usable(&path) => {
+            Err(_) if !replace && is_usable(&path) => {
                 let _ = std::fs::remove_file(&tmp);
                 Ok(())
             }
@@ -140,6 +283,11 @@ impl Cache {
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
+    ///
+    /// Hands the caller a file path rather than verified bytes, so it keeps
+    /// the raw untrailed format and per-file `sync_all()`. Each key domain
+    /// should use either `read_bytes`/`write_bytes` (framed) or
+    /// `get_or_convert` (raw), not mix both on the same key.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = xiaohu_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
@@ -167,7 +315,7 @@ impl Cache {
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = xiaohu_tracy::zone!("cache: write");
-        self.write_bytes(&key, &output)?;
+        self.write_entry(&key, &output, false, false)?;
         Ok(path.clone())
     }
 }
@@ -253,6 +401,7 @@ mod tests {
             Self(Cache {
                 root,
                 shards_ready: Arc::new(OnceLock::new()),
+                stats: Arc::default(),
             })
         }
     }
@@ -442,5 +591,74 @@ mod tests {
         let warm = cache.get_or_convert(&converter, b"torn").unwrap();
         assert_eq!(std::fs::read(&warm).unwrap(), b"nrot");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + INTEGRITY_TRAILER_LEN);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&integrity_trailer(payload));
+        out
+    }
+
+    #[test]
+    fn verify_trailer_classifies_by_magic_and_hash() {
+        let mut ok = framed(b"xyz");
+        assert_eq!(verify_trailer(&mut ok), Integrity::Verified);
+        assert_eq!(ok, b"xyz");
+        let mut empty = framed(b"");
+        assert_eq!(empty.len(), INTEGRITY_TRAILER_LEN);
+        assert_eq!(verify_trailer(&mut empty), Integrity::Verified);
+        assert!(empty.is_empty());
+        let mut short = INTEGRITY_TRAILER_MAGIC.to_vec();
+        assert_eq!(verify_trailer(&mut short), Integrity::Legacy);
+        assert_eq!(short, INTEGRITY_TRAILER_MAGIC);
+        let mut torn = framed(b"xyz");
+        torn[0] = b'X';
+        assert_eq!(verify_trailer(&mut torn), Integrity::Corrupt);
+        assert_eq!(torn.len(), 3 + INTEGRITY_TRAILER_LEN);
+    }
+
+    #[test]
+    fn write_bytes_frames_and_detects_corrupt_entries_and_accepts_legacy() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let key = CacheKey::new(&KeyHelper, b"framed-entry");
+        cache.write_bytes(&key, b"payload-data").unwrap();
+        let raw = std::fs::read(cache.path_for(&key)).unwrap();
+        assert_eq!(raw, framed(b"payload-data"));
+        assert_eq!(cache.read_bytes(&key).as_deref(), Some(b"payload-data".as_slice()));
+        assert_eq!(cache.corrupt_reads(), 0);
+
+        // Corrupt a payload byte and verify detection + counting + replacement.
+        let mut damaged = raw.clone();
+        damaged[2] ^= 0x01;
+        std::fs::write(cache.path_for(&key), &damaged).unwrap();
+        assert_eq!(cache.read_bytes_checked(&key), ReadResult::Corrupt);
+        assert_eq!(cache.read_bytes(&key), None);
+        assert_eq!(cache.corrupt_reads(), 1);
+        cache.write_bytes_replace(&key, b"healed-data").unwrap();
+        assert_eq!(cache.read_bytes(&key).as_deref(), Some(b"healed-data".as_slice()));
+
+        // Legacy untagged entry (both > 40 bytes and < 40 bytes) is accepted as-is.
+        for legacy in [
+            b"a legacy entry well over forty bytes long, no trailer".as_slice(),
+            b"short".as_slice(),
+        ] {
+            let lkey = CacheKey::new(&KeyHelper, legacy);
+            let path = cache.path_for(&lkey);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, legacy).unwrap();
+            assert_eq!(cache.read_bytes(&lkey).as_deref(), Some(legacy));
+            assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        }
+    }
+
+    #[test]
+    fn get_or_convert_keeps_raw_format() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let path = cache.get_or_convert(&converter, b"raw").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"raw");
     }
 }

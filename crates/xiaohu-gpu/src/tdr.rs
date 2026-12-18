@@ -93,11 +93,39 @@ pub const ROOMY_DELAY: u32 = 10;
 /// Windows' own `TdrDdiDelay` when the value is not set, seconds.
 pub const DEFAULT_DDI_DELAY: u32 = 5;
 
-/// Called once when the host device is found removed: with a short
-/// `TdrDelay` (Windows' default is 2 s), says in the log how to give slow
-/// frames room. Reads only; never changes anything.
-pub(crate) fn note_removal() {
+/// `DXGI_ERROR_DEVICE_HUNG`: the reason Windows gives the device whose work
+/// ran past the timeout.
+const DEVICE_HUNG: u32 = 0x887A_0006;
+
+/// `DXGI_ERROR_DEVICE_RESET`: the reason it gives the other devices on a card
+/// it reset.
+const DEVICE_RESET: u32 = 0x887A_0007;
+
+/// Whether a removal with this reason can be a GPU timeout, which a longer
+/// `TdrDelay` gives room: Windows' reset of a card leaves the device hung or
+/// reset, and no other reason. An unknown reason (`None`) may be one.
+fn may_be_timeout(reason: Option<u32>) -> bool {
+    reason.is_none_or(|r| matches!(r, DEVICE_HUNG | DEVICE_RESET))
+}
+
+/// Called once when the host device is found removed, with what
+/// `GetDeviceRemovedReason` gave (`None`: not known): with a short `TdrDelay`
+/// (Windows' default is 2 s) and a reason a timeout leaves, says in the log
+/// how to give slow frames room. With any other reason it says that a longer
+/// `TdrDelay` is not expected to help, so nobody raises it for nothing. Reads only;
+/// never changes anything.
+pub(crate) fn note_removal(reason: Option<u32>) {
     let tdr = Tdr::read();
+    if !may_be_timeout(reason) {
+        tracing::error!(
+            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
+            delay = %shown(tdr.delay),
+            "device removal with a reason a GPU timeout does not leave (that is \
+             {DEVICE_HUNG:#010X} or {DEVICE_RESET:#010X}, with a display driver event 4101 in \
+             Windows' System log): a longer TdrDelay is not expected to help this one"
+        );
+        return;
+    }
     if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
         return;
     }
@@ -197,6 +225,21 @@ mod tests {
     #[test]
     fn a_missing_value_reads_as_the_default() {
         assert_eq!(dword("XiaohuTestNoSuchValue"), None);
+    }
+
+    #[test]
+    fn only_a_hung_or_reset_device_may_be_a_timeout() {
+        assert!(may_be_timeout(Some(DEVICE_HUNG)));
+        assert!(may_be_timeout(Some(DEVICE_RESET)));
+        // Removed, driver internal error, invalid call, out of memory.
+        for other in [0x887A_0005, 0x887A_0020, 0x887A_0001, 0x8007_000E] {
+            assert!(!may_be_timeout(Some(other)), "{other:#010X}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_may_be_a_timeout() {
+        assert!(may_be_timeout(None));
     }
 
     #[test]

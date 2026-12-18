@@ -996,6 +996,26 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaunchState {
+    Ready,
+    Unconfirmed { disabled_zone_trace: bool },
+}
+
+fn prepare_relaunch(
+    is_run: bool,
+    wait_previous: impl FnOnce() -> bool,
+    disable_zone_trace: impl FnOnce() -> bool,
+) -> RelaunchState {
+    if !is_run || wait_previous() {
+        return RelaunchState::Ready;
+    }
+    let disabled_zone_trace = disable_zone_trace();
+    RelaunchState::Unconfirmed {
+        disabled_zone_trace,
+    }
+}
+
 fn main() -> Result<()> {
     let _panic_drain = xiaohu_core::logging::DrainOnPanic;
     let result = run_cli();
@@ -1010,11 +1030,25 @@ fn run_cli() -> Result<()> {
     let settings_report = unsafe { xiaohu_core::config::load_victory_settings_at_startup() };
 
     let cli = Cli::parse();
+    let is_run = matches!(cli.command, Command::Run { .. });
+    // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
+    // startup so the child cannot race on `logs\play.log` or truncate a shared
+    // `XIAOHU_ZONE_TRACE` file; if exit is not confirmed, drop `XIAOHU_ZONE_TRACE`.
+    let relaunch_state = prepare_relaunch(
+        is_run,
+        xiaohu_hle::modules::lifecycle::wait_for_previous,
+        || {
+            let had_trace = std::env::var_os("XIAOHU_ZONE_TRACE").is_some();
+            // SAFETY: single-threaded startup before logging, Tracy, or title threads read the env.
+            unsafe { std::env::remove_var("XIAOHU_ZONE_TRACE") };
+            had_trace
+        },
+    );
 
     // A `run` started directly from a package `bin` folder without a launcher
     // redirect keeps stdout and stderr in `<package>\logs\play.log` from its
     // first line on, before `agility::choose()` and logging startup.
-    if matches!(cli.command, Command::Run { .. }) {
+    if is_run {
         own_log::keep();
     }
 
@@ -1120,6 +1154,27 @@ fn run_cli() -> Result<()> {
 
     agility::choose();
     xiaohu_core::logging::init();
+    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
+        if disabled_zone_trace {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; disabling shared XIAOHU_ZONE_TRACE output for this run"
+            );
+        } else {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let _trace = {
+        struct Flush;
+        impl Drop for Flush {
+            fn drop(&mut self) {
+                xiaohu_tracy::flush();
+            }
+        }
+        Flush
+    };
     xiaohu_gpu::init_simulate_vram();
     xiaohu_core::host_call::init_layout();
     xiaohu_gpu::init_ambient_gather_tile128();
@@ -1292,6 +1347,8 @@ fn run_cli() -> Result<()> {
             } else {
                 (stream_budget, resolve_card_budget(card_budget))
             };
+            #[cfg(feature = "diagnostics")]
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             let effective_console = resolve_run_console(console);
             run::run(
                 &exe,
@@ -1344,6 +1401,8 @@ fn run_cli() -> Result<()> {
                 hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
             );
             mods::load_all(host);
+            #[cfg(feature = "diagnostics")]
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
             run::run(
@@ -2138,8 +2197,59 @@ mod view_limit_tests {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{Cli, parse_budget_mb, resolve_stream_budget_from_env};
+    use super::{
+        Cli, RelaunchState, parse_budget_mb, prepare_relaunch, resolve_stream_budget_from_env,
+    };
     use clap::Parser;
+
+    #[test]
+    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+        let mut waited = false;
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                false,
+                || {
+                    waited = true;
+                    false
+                },
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!waited);
+        assert!(!disabled);
+
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                true,
+                || true,
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!disabled);
+
+        assert_eq!(
+            prepare_relaunch(true, || false, || true),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: true
+            }
+        );
+        assert_eq!(
+            prepare_relaunch(true, || false, || false),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: false
+            }
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {

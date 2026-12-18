@@ -966,7 +966,7 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
     format: u32,
@@ -1623,6 +1623,9 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// The host texture's DXGI format, as made (a description never changes):
+    /// read in place of asking the texture (`GetDesc`) on every texture copy.
+    format: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2711,6 +2714,7 @@ impl HostTexture {
             serial,
             bytes,
             flags: desc.Flags.0 as u32,
+            format: u32::try_from(desc.Format.0).unwrap_or(0),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2848,6 +2852,11 @@ impl HostTexture {
         self.flags
     }
 
+    /// The host texture's DXGI format ([`HostTexture::format`]).
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// Whether its contents come from title memory: the host GPU neither
     /// renders to it nor writes it (no target, depth or unordered access
     /// flag), as `crate::texture::title_written` asks the texture.
@@ -2936,19 +2945,27 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
-/// The host GPU's copy of a title resource, if it has one: made now if
-/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
-/// not count as one asks `host_made`.
-pub(crate) fn host_resource<'a>(
+/// The host GPU's copy of a title texture and its cached DXGI format,
+/// avoiding per-copy `GetDesc()` calls on the common direct copy path.
+pub(crate) fn host_resource_and_format<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.format()))
+}
+
+/// The host GPU's copy of a title resource, if it has one: made now if
+/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
+/// not count as one asks `host_made`.
+pub(crate) fn host_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_and_format(this).map(|(texture, _)| texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -3114,6 +3131,21 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
     clearable_desc_with(d, crate::barriers::clearable)
 }
 
+/// The clear value (format, then colour: [`host_texture`]) of a texture placed
+/// in the alias pool with host description `d`, flags as it is placed with:
+/// the title's own (`title`) where it gave one; else zero in the texture's
+/// format where the layer's clear gives it its zeros
+/// ([`crate::barriers::zeroed_by_clear`]), so that clear is the one the host
+/// made the texture for. None for any other: D3D12 refuses a clear value on a
+/// texture that is no target, and one of a typeless format.
+fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5]> {
+    const TARGET: u32 = 1;
+    title.or_else(|| {
+        crate::barriers::zeroed_by_clear(d.flags & TARGET != 0, d.format, d.sample_count)
+            .then_some([d.format, 0, 0, 0, 0])
+    })
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3224,12 +3256,11 @@ fn host_texture(
     // the pool gives it no place, the copy is made as ever, without the
     // flag, and is given its zeros by a copy; so is one the pool's heap
     // refuses below.
-    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
-    let pool_plain = if flagged {
-        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
-    } else {
-        plain
-    };
+    let pool_d = if at != 0 { clearable_desc(d) } else { d };
+    let pool_plain = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(pool_d.flags as i32), ..plain };
+    // (For the pool's placement alone: the fallbacks below make the texture
+    // without the added flag, where D3D12 refuses a clear value.)
+    let pool_clear = pool_clear_value(clear_value, &pool_d);
     let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
     let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     let make = |casts: &[u32]| {
@@ -3248,7 +3279,7 @@ fn host_texture(
                     span.offset,
                     &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    pool_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
@@ -3343,7 +3374,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice(), span, flagged && span.is_some()))
+            Some((t, casts.into_boxed_slice(), span, pool_d.flags != d.flags && span.is_some()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -4638,6 +4669,7 @@ pub(crate) mod copyback_tests {
             shape: [1; 3],
             bytes: 0,
             flags: 0,
+            format: 0,
             filled: false,
             fed: false.into(),
             #[cfg(feature = "diagnostics")]
@@ -6297,5 +6329,44 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+
+    /// The pool gives a texture the layer clears to zero that clear value in
+    /// the texture's own format, whether the flag was added or the title's.
+    #[test]
+    fn a_pooled_target_with_no_clear_value_is_made_for_the_zero_clear() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let added = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(pool_clear_value(None, &added), Some([26, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, &desc(TARGET)), Some([26, 0, 0, 0, 0]));
+        // The texture's format, not a fixed one.
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 10, ..added }), Some([10, 0, 0, 0, 0]));
+    }
+
+    /// The title's clear value stands, whatever its format and colour.
+    #[test]
+    fn a_clear_value_of_the_titles_is_never_replaced() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        let colour = [26, 1.0f32.to_bits(), 0.5f32.to_bits(), 0, 1.0f32.to_bits()];
+        assert_eq!(pool_clear_value(Some(colour), &desc(TARGET)), Some(colour));
+        let depth = [40, 1.0f32.to_bits(), 0, 0, 0];
+        assert_eq!(pool_clear_value(Some(depth), &ResourceDesc { format: 39, ..desc(DEPTH) }), Some(depth));
+    }
+
+    /// D3D12 refuses a clear value on a texture that is no target and one of
+    /// a typeless format, and no clear of the layer's zeroes these.
+    #[test]
+    fn a_pooled_texture_the_layer_does_not_clear_gets_no_clear_value() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let none = |what: &str, d: ResourceDesc| assert_eq!(pool_clear_value(None, &d), None, "{what}");
+        none("no target", desc(UNORDERED));
+        none("no flags", desc(0));
+        none("depth", ResourceDesc { format: 40, ..desc(DEPTH) });
+        none("typeless", ResourceDesc { format: 27, ..desc(TARGET | UNORDERED) });
+        none("several samples", ResourceDesc { sample_count: 4, ..desc(TARGET) });
     }
 }

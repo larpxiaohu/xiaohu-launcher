@@ -5,11 +5,15 @@
     "pl-PL"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Pamięci zadeklarowanej (commit) Windows jest mało: {0} MiB w użyciu z limitu {1} MiB, {2} MiB wolne wliczając wzrost pliku stronicowania; gra potrzebuje około {3} GiB, więc może ulec awarii, gdy Windows jej zabraknie.",
+    "advisor.commit_low_fix": "[advisor] Aby zrobić miejsce, pozwól Windows zarządzać rozmiarem pliku stronicowania lub zwiększ jego maksimum o co najmniej {0} GiB (ustawienia pamięci wirtualnej Windows) i zamknij programy zużywające dużo pamięci przed uruchomieniem.",
+    "advisor.commit_low_fix_disk": "[advisor] Zwolnienie miejsca na dysku {0}: pozwoli plikowi stronicowania rosnąć i podniesie limit; do tego czasu zamykaj programy zużywające dużo pamięci przed uruchomieniem.",
     "advisor.nv_heap_existing_profile": "[advisor] Ten plik wykonywalny należy do profilu NVIDIA innego programu, „{0}” (tak bywa ze zmienioną nazwą victory.exe), gdzie victory nv-profile niczego nie zmienia bez wyraźnej prośby.",
     "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Albo zwiększ ją w samym „{0}”, dla wszystkich programów tego profilu (`victory nv-profile --remove` tego nie cofnie), jednorazowo w PowerShell uruchomionym jako administrator: {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Albo usuń ten plik z tego profilu w NVIDIA Profile Inspector, a potem uruchom jednorazowo w PowerShell uruchomionym jako administrator: {0}",
     "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować awarie 0x887A0005 Device Lost).",
+    "advisor.page_file_disk_low": "[advisor] Dysk {0}: ma tylko {1} MiB wolnego miejsca (poniżej {2} GiB), więc Windows może nie móc tam powiększyć pliku stronicowania; zwolnij miejsce na tym dysku.",
     "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS-ie wygląda na wyłączone).",
     "controls.about.enabled": "Włącza mysz i klawiaturę PC (pady nadal działają; XIAOHU_CONTROLS=pad blokuje).",
     "controls.about.invert_wheel": "Odwraca kierunek kółka przy zmianie broni/radia.",

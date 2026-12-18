@@ -718,7 +718,7 @@ impl Context {
             Flags: uav,
             ..Default::default()
         };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
+        let keys = make_resource(&keys_desc, D3D12_RESOURCE_STATE_COMMON, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
         let mut s = render;

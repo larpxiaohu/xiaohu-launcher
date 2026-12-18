@@ -30,6 +30,111 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Limit the CPU time a single frame wait may spend spinning.
+const MAX_SPIN_US: u64 = 10_000;
+
+fn parse_spin_margin(raw: Option<&str>) -> (Duration, bool) {
+    let Some(text) = raw.map(xiaohu_core::switch::unquoted).filter(|s| !s.is_empty()) else {
+        return (Duration::ZERO, false);
+    };
+    match text.parse::<u64>() {
+        Ok(us) => (Duration::from_micros(us.min(MAX_SPIN_US)), false),
+        Err(_) => (Duration::ZERO, true),
+    }
+}
+
+fn spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var_os("XIAOHU_FRAME_SPIN_US")
+            .or_else(|| std::env::var_os("VICTORY_FRAME_SPIN_US"));
+        let raw_text = raw.as_ref().and_then(|v| v.to_str());
+        let (margin, invalid) = if raw.is_some() && raw_text.is_none() {
+            (Duration::ZERO, true)
+        } else {
+            parse_spin_margin(raw_text)
+        };
+        if invalid {
+            tracing::warn!(
+                value = ?raw,
+                "XIAOHU_FRAME_SPIN_US: invalid microsecond count, spinning disabled (said once)"
+            );
+        } else if !margin.is_zero() {
+            tracing::info!(
+                spin_us = margin.as_micros() as u64,
+                "frame pacing: XIAOHU_FRAME_SPIN_US set"
+            );
+        }
+        margin
+    })
+}
+
+/// Keep the interval and spin policy together across live interval changes.
+/// Spinning is strictly opt-in (`XIAOHU_FRAME_SPIN_US`), default off.
+#[derive(Clone, Copy)]
+struct Pacing {
+    interval: Duration,
+    margin: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Sleep(Duration),
+    Spin { coarse: Duration, total: Duration },
+}
+
+impl Pacing {
+    fn for_interval(interval: Duration, spin: impl FnOnce() -> Duration) -> Self {
+        let margin = if interval.is_zero() { Duration::ZERO } else { spin() };
+        Self { interval, margin }
+    }
+
+    fn is_poll(self, limit: Duration) -> bool {
+        limit < self.interval
+    }
+
+    fn split_wait(self, wait: Duration, limit: Duration) -> Wait {
+        // Only a blocking wait on a nonzero interval that reaches its tick has a frame deadline.
+        if self.margin.is_zero()
+            || self.interval.is_zero()
+            || wait.is_zero()
+            || self.is_poll(limit)
+            || wait > limit
+        {
+            return Wait::Sleep(wait.min(limit));
+        }
+        Wait::Spin { coarse: wait.saturating_sub(self.margin), total: wait }
+    }
+}
+
+impl Wait {
+    fn slept_us(&self) -> u64 {
+        let (Self::Sleep(coarse) | Self::Spin { coarse, .. }) = self;
+        coarse.as_micros() as u64
+    }
+
+    fn run(self) {
+        match self {
+            // Keep our existing default: skip `thread::sleep` on zero-duration waits.
+            Self::Sleep(duration) => {
+                if !duration.is_zero() {
+                    std::thread::sleep(duration);
+                }
+            }
+            Self::Spin { coarse, total } => {
+                let Some(deadline) = Instant::now().checked_add(total) else {
+                    return;
+                };
+                if !coarse.is_zero() {
+                    std::thread::sleep(coarse);
+                }
+                while Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
 
 /// Parses milliseconds (`0.0..=1000.0`) into a `Duration` (`0` -> `Duration::ZERO`).
 pub fn parse_ms(spec: &str) -> Option<Duration> {
@@ -140,6 +245,7 @@ pub fn prewarm_present() {
     let _ = asked_ms();
     let _ = interval_override_us();
     let _ = fps_cap_interval();
+    let _ = spin_margin();
     skip_missed_cap_wait();
     pace::on();
     fg_telemetry::rescue_switches();
@@ -356,7 +462,7 @@ pub fn set_menu_uncapped(mode: Option<bool>) {
     if guard.is_some() {
         *guard = Some(Clock {
             start: Instant::now(),
-            interval,
+            pacing: Pacing::for_interval(interval, spin_margin),
             first,
         });
     }
@@ -377,7 +483,7 @@ fn effective_interval(asked_by_title: Duration) -> Duration {
 
 struct Clock {
     start: Instant,
-    interval: Duration,
+    pacing: Pacing,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
@@ -424,7 +530,22 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// The interval our frame clock ticks at now (zero: frames wait for nothing
 /// of ours, uncapped), or `None` before the title set one.
 pub fn pace_interval() -> Option<Duration> {
-    clock().as_ref().map(|c| c.interval)
+    clock().as_ref().map(|c| c.pacing.interval)
+}
+
+/// What the title last asked of [`set_interval`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    interval: Duration,
+    period: u32,
+    flags: u32,
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+/// Keeps `now` in `last`; whether it differs from what was there.
+fn asked_anew(last: &mut Option<Asked>, now: Asked) -> bool {
+    last.replace(now) != Some(now)
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -444,13 +565,16 @@ pub(crate) extern "system" fn set_interval(
     };
     LAST_TITLE_INTERVAL_NS.store(asked_by_title.as_nanos() as u64, Ordering::Relaxed);
     let interval = effective_interval(asked_by_title);
-    tracing::info!(
-        ?interval,
-        title = ?asked_by_title,
-        period,
-        flags,
-        "frame interval: asked by the title"
-    );
+    let asked = Asked { interval: asked_by_title, period, flags };
+    if asked_anew(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), asked) {
+        tracing::info!(
+            ?interval,
+            title = ?asked_by_title,
+            period,
+            flags = format_args!("{flags:#x}"),
+            "frame interval: asked by the title (period: the intervals a frame may take to the display)"
+        );
+    }
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -459,7 +583,7 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        pacing: Pacing::for_interval(interval, spin_margin),
         first,
     });
     S_OK
@@ -528,28 +652,28 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Pacing) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: effective_interval(SIXTIETH),
+        pacing: Pacing::for_interval(effective_interval(SIXTIETH), spin_margin),
         first: 0,
     });
-    if c.interval.is_zero() {
+    if c.pacing.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO, Duration::ZERO);
+        return (tick, Duration::ZERO, c.pacing);
     }
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
+    let pacing = c.pacing;
+    let interval_ns = pacing.interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval_ns;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
+        pacing,
     )
 }
 
@@ -568,10 +692,11 @@ pub(crate) extern "system" fn wait(
     xiaohu_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, pacing) = next_tick(kind);
+    let interval = pacing.interval;
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    let _timed = crate::framewaits::call(if pacing.is_poll(limit) {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -588,7 +713,7 @@ pub(crate) extern "system" fn wait(
             .or_else(|_| std::env::var("VICTORY_LATE_WAITS"))
             .is_ok_and(|v| v.trim() == "1")
     });
-    let even = origin && !interval.is_zero() && limit >= interval && even_pacing();
+    let even = origin && !interval.is_zero() && !pacing.is_poll(limit) && even_pacing();
     let mut reserved = None;
     if even {
         let epoch = EVEN_EPOCH.get_or_init(Instant::now);
@@ -599,16 +724,13 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let plan = pacing.split_wait(wait, limit);
+    let slept = plan.slept_us();
+    crate::framewaits::slept(slept);
+    plan.run();
     let hr = if wait > limit {
-        if !limit.is_zero() {
-            std::thread::sleep(limit);
-        }
         TIMEOUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if let Some(target) = reserved {
             let now = EVEN_EPOCH.get().unwrap().elapsed().as_nanos() as u64 + 1;
@@ -622,7 +744,7 @@ pub(crate) extern "system" fn wait(
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, slept);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -636,6 +758,8 @@ pub(crate) extern "system" fn wait(
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::ramtrim::start();
+        // The frame begins here for Reflex's count of frames. Its submission
+        // is marked at its first work (`crate::reflex::submit_started`).
         crate::reflex::submit_begin();
         crate::xell::submit_begin();
         if !token.is_null() {
@@ -1680,6 +1804,23 @@ mod tests {
     }
 
     #[test]
+    fn an_interval_asked_for_is_new_only_when_something_of_it_changed() {
+        let first = Asked { interval: SIXTIETH, period: 2, flags: 0 };
+        let mut last = None;
+        assert!(asked_anew(&mut last, first));
+        assert!(!asked_anew(&mut last, first));
+        for changed in [
+            Asked { interval: 2 * SIXTIETH, ..first },
+            Asked { period: 3, ..first },
+            Asked { flags: 1, ..first },
+        ] {
+            assert!(asked_anew(&mut last, changed), "{changed:?}");
+            assert!(!asked_anew(&mut last, changed), "{changed:?}");
+            assert!(asked_anew(&mut last, first), "back from {changed:?}");
+        }
+    }
+
+    #[test]
     fn port2512_even_waiters_reserve_unique_ticks_and_timeouts_leave_no_gap() {
         let last = AtomicU64::new(0);
         std::thread::scope(|scope| {
@@ -1736,5 +1877,56 @@ mod tests {
             vec![RescueStep::StayedAway { attempt: 1 }]
         );
         assert_eq!(r.phase, RescuePhase::Idle);
+    }
+
+    #[test]
+    fn uncapped_and_default_waits_keep_plain_sleep() {
+        let wait = Duration::from_millis(2);
+        let limit = Duration::from_millis(20);
+        let uncapped = Pacing::for_interval(Duration::ZERO, || panic!("uncapped waits must ignore the switch"));
+        let default_capped = Pacing::for_interval(SIXTIETH, || parse_spin_margin(None).0);
+        let disabled = Pacing::for_interval(SIXTIETH, || parse_spin_margin(Some("0")).0);
+        for pacing in [uncapped, default_capped, disabled] {
+            let plan = pacing.split_wait(wait, limit);
+            assert_eq!(plan, Wait::Sleep(wait));
+            assert_eq!(plan.slept_us(), 2_000);
+            assert_eq!(pacing.split_wait(wait, Duration::ZERO), Wait::Sleep(Duration::ZERO));
+            assert_eq!(pacing.split_wait(Duration::ZERO, limit), Wait::Sleep(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn capped_spin_only_targets_blocking_waits_that_reach_the_tick() {
+        let pacing = Pacing::for_interval(Duration::from_millis(25), || parse_spin_margin(Some("1500")).0);
+        let limit = Duration::from_millis(25);
+        for (total_us, coarse_us) in [(500, 0), (1_500, 0), (1_501, 1), (2_000, 500), (25_000, 23_500)] {
+            let total = Duration::from_micros(total_us);
+            let coarse = Duration::from_micros(coarse_us);
+            let plan = pacing.split_wait(total, limit);
+            assert_eq!(plan, Wait::Spin { coarse, total });
+            assert_eq!(plan.slept_us(), coarse_us);
+        }
+
+        // A poll can reach the tick or time out before it. Neither spins.
+        let poll = Duration::from_millis(2);
+        let short = Duration::from_millis(1);
+        assert_eq!(pacing.split_wait(short, poll), Wait::Sleep(short));
+        assert_eq!(pacing.split_wait(limit, poll), Wait::Sleep(poll));
+        assert_eq!(pacing.split_wait(limit + short, limit), Wait::Sleep(limit));
+        assert_eq!(pacing.split_wait(Duration::ZERO, limit), Wait::Sleep(Duration::ZERO));
+        assert_eq!(pacing.split_wait(short, Duration::ZERO), Wait::Sleep(Duration::ZERO));
+    }
+
+    #[test]
+    fn frame_spin_us_parses_default_zero_clamped_and_invalid() {
+        let default = Duration::ZERO;
+        assert_eq!(parse_spin_margin(None), (default, false));
+        assert_eq!(parse_spin_margin(Some("")), (default, false));
+        assert_eq!(parse_spin_margin(Some("  ")), (default, false));
+        assert_eq!(parse_spin_margin(Some("0")), (Duration::ZERO, false));
+        assert_eq!(parse_spin_margin(Some("\"0\"")), (Duration::ZERO, false));
+        assert_eq!(parse_spin_margin(Some("750")), (Duration::from_micros(750), false));
+        assert_eq!(parse_spin_margin(Some("25000")), (Duration::from_micros(10_000), false));
+        assert_eq!(parse_spin_margin(Some("bad")), (default, true));
     }
 }

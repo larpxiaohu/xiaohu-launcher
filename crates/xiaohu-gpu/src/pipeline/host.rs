@@ -946,6 +946,12 @@ impl Stage {
     pub(crate) fn meta(&self) -> &super::NativeMeta {
         self.shader.native_meta()
     }
+
+    /// Its host code (DXIL), made again if `super::evict_dxil` let it go.
+    #[cfg(test)]
+    pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
+        self.shader.dxil(self.translated(), self.quad, self.lean)
+    }
 }
 
 /// A pipeline the host refused is made again without its shader
@@ -1178,6 +1184,71 @@ impl HostPipeline {
         };
         self.state_cache.get_or_init(|| info.format()).as_str()
     }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(super) fn for_compute_test(
+        pso: ID3D12PipelineState,
+        root: ID3D12RootSignature,
+        shader: Arc<Shader>,
+        name: &str,
+    ) -> Self {
+        let plan = Arc::new(Plan {
+            lists: false,
+            packed_shifts: false,
+            memory: false,
+            structures: false,
+            has_strides: false,
+            stores: true,
+            stores_by_address: false,
+            stores_images: false,
+            has_half_views: false,
+            biased: [0; 4],
+            structure_user: [None; xiaohu_shader::emit::sites::RTAS_VIEWS as usize],
+            table_used: Vec::new(),
+            tables: Vec::new(),
+            user_data_ops: Vec::new(),
+            user_data_ops_runs: Vec::new(),
+        });
+        let stages = vec![Stage {
+            shader,
+            user_data: None,
+            root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            lean: false,
+            plan,
+        }];
+        let static_meta = StaticDispatchMeta::of(true, false, &stages);
+        HostPipeline {
+            pair_shader_ok: false,
+            compute: true,
+            mesh: false,
+            static_meta,
+            pso,
+            _shared_pso: None,
+            root,
+            stages,
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: Arc::from(name),
+            state_info: None,
+            state_cache: std::sync::OnceLock::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
+            first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
+            compute_spec: None,
+        }
+    }
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -1274,6 +1345,7 @@ fn host_is_amd(host: &crate::host::Host) -> bool {
 fn root_for_stages(
     device: &ID3D12Device,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
+    leans: &[bool],
     stage_kind: u8,
     is_amd: bool,
     slot_shaders: &[ShaderRef],
@@ -1509,8 +1581,28 @@ fn root_for_stages(
         combined.extend_from_slice(&places);
         Arc::from(combined)
     };
-    let c0: &[u8] = stages.first().map_or(&[], |s| s.3.host.dxil.as_slice());
-    let c1: &[u8] = stages.get(1).map_or(&[], |s| s.3.host.dxil.as_slice());
+    let code0 = match stages.first() {
+        Some(s) => match s.0.dxil(s.3, s.2, leans.first().copied().unwrap_or(false)) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::info!(error = %e, stage = s.0.stage, hash = %s.0.hash, "host pipeline: refused, stage 0 code could not be made again");
+                return Err(windows::core::Error::empty());
+            }
+        },
+        None => None,
+    };
+    let code1 = match stages.get(1) {
+        Some(s) => match s.0.dxil(s.3, s.2, leans.get(1).copied().unwrap_or(false)) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::info!(error = %e, stage = s.0.stage, hash = %s.0.hash, "host pipeline: refused, stage 1 code could not be made again");
+                return Err(windows::core::Error::empty());
+            }
+        },
+        None => None,
+    };
+    let c0: &[u8] = code0.as_deref().unwrap_or(&[]);
+    let c1: &[u8] = code1.as_deref().unwrap_or(&[]);
     let blob_prefix = match stage_kind {
         STAGE_KIND_COMPUTE => super::blobs::name_prefix("compute", &blob, &[c0]),
         STAGE_KIND_MESH => super::blobs::name_prefix("mesh triangles", &blob, &[c0, c1]),
@@ -1530,7 +1622,9 @@ fn root_for_stages(
 /// Memoized rectangle-list geometry shader synthesis keyed by `(vs_ptr, ps_ptr)`.
 fn cached_rect_list_gs(
     vs: &Translated,
+    vs_dxil: &[u8],
     ps: Option<&Translated>,
+    ps_dxil: Option<&[u8]>,
     shaders: &[Arc<Shader>],
 ) -> Option<Arc<[u8]>> {
     use std::collections::HashMap;
@@ -1544,10 +1638,7 @@ fn cached_rect_list_gs(
     if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return hit.clone();
     }
-    let made = match xiaohu_shader::emit::rect_list_gs(
-        &vs.host.dxil,
-        ps.map(|t| &t.host.dxil[..]),
-    ) {
+    let made = match xiaohu_shader::emit::rect_list_gs(vs_dxil, ps_dxil) {
         Ok(gs) => Some(Arc::<[u8]>::from(gs)),
         Err(e) => {
             tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
@@ -1732,7 +1823,12 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     #[allow(dead_code)]
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, None, false, false).0
+        let made = Self::build(shaders, g, quad, None, false, false).0;
+        if made.is_some() {
+            // The NVIDIA driver maps and reads its shader cache as pipelines are made.
+            crate::drivercache::pipeline_made();
+        }
+        made
     }
 
     /// Like [`Self::new`], also recording `pending_key -> blob_name` into the
@@ -1743,7 +1839,11 @@ impl HostPipeline {
         quad: bool,
         pending_key: &str,
     ) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, Some(pending_key), false, false).0
+        let made = Self::build(shaders, g, quad, Some(pending_key), false, false).0;
+        if made.is_some() {
+            crate::drivercache::pipeline_made();
+        }
+        made
     }
 
     /// Offline preload fast-path: compiles/caches the driver PSO blob and drops
@@ -1757,7 +1857,11 @@ impl HostPipeline {
         quad: bool,
         pending_key: &str,
     ) -> bool {
-        Self::build(shaders, g, quad, Some(pending_key), true, false).1
+        let ok = Self::build(shaders, g, quad, Some(pending_key), true, false).1;
+        if ok {
+            crate::drivercache::pipeline_made();
+        }
+        ok
     }
 
     /// Like [`Self::preload_one`], optionally returning the newly created
@@ -1772,6 +1876,9 @@ impl HostPipeline {
         keep_pso: bool,
     ) -> (bool, Option<ID3D12PipelineState>) {
         let (_, ok, pso) = Self::build(shaders, g, quad, Some(pending_key), true, keep_pso);
+        if ok {
+            crate::drivercache::pipeline_made();
+        }
         (ok, pso)
     }
 
@@ -1846,6 +1953,7 @@ impl HostPipeline {
         let cached_root = match root_for_stages(
             &host.device,
             &stages,
+            &leans,
             stage_kind,
             host_is_amd(host),
             &slot_shaders[..slot_count],
@@ -1854,6 +1962,7 @@ impl HostPipeline {
             Err(_) if apply_lean_root_fallback(&mut stages, &mut leans, true) => root_for_stages(
                 &host.device,
                 &stages,
+                &leans,
                 stage_kind,
                 host_is_amd(host),
                 &slot_shaders[..slot_count],
@@ -2071,6 +2180,7 @@ impl HostPipeline {
         let cached_root = match root_for_stages(
             &host.device,
             &stages,
+            &leans,
             stage_kind,
             host_is_amd(host),
             slot_slice,
@@ -2081,6 +2191,7 @@ impl HostPipeline {
                     match root_for_stages(
                         &host.device,
                         &stages,
+                        &leans,
                         stage_kind,
                         host_is_amd(host),
                         slot_slice,
@@ -2114,12 +2225,26 @@ impl HostPipeline {
             }
         };
 
+        // Hold each stage's DXIL until the pipeline is created: `evict_dxil`
+        // may release the shader table's reference concurrently.
+        let mut codes: Vec<Arc<[u8]>> = Vec::with_capacity(stages.len());
+        for (i, &(s, _, quad, t)) in stages.iter().enumerate() {
+            let lean = leans.get(i).copied().unwrap_or(false);
+            match s.dxil(t, quad, lean) {
+                Ok(c) => codes.push(c),
+                Err(e) => {
+                    tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
+                    *refused = true;
+                    return (None, false, None);
+                }
+            }
+        }
         let code = |i: usize| {
-            stages.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |&(_, _, _, t)| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
@@ -2356,7 +2481,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).map(|&(_, _, _, t)| t);
-            cached_rect_list_gs(stages[0].3, ps, shaders)
+            cached_rect_list_gs(stages[0].3, &codes[0], ps, codes.get(1).map(|c| &c[..]), shaders)
         } else {
             None
         };
@@ -2370,11 +2495,10 @@ impl HostPipeline {
         if rect_gs.is_none()
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
             && xiaohu_shader::emit::barycentrics_emulated()
-            && let Some(ps) = stages.get(1).map(|&(_, _, _, t)| t)
-            && xiaohu_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+            && let Some(ps) = codes.get(1)
+            && xiaohu_shader::emit::reads_emulated_barycentrics(ps)
         {
-            let vs = &stages[0].3.host.dxil;
-            match xiaohu_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+            match xiaohu_shader::emit::barycentric_gs(&codes[0], ps) {
                 Ok(gs) => bary_gs = Some(Arc::from(gs)),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
@@ -2545,7 +2669,7 @@ impl HostPipeline {
                 slots: g.slots(),
                 inputs: g.elements(),
                 pair_shader_ok: crate::drawpairs::enabled() && rect_gs.is_none() && bary_gs.is_none()
-                    && stages.iter().all(|s| crate::drawpairs::shader_ok(&s.3.host.dxil)),
+                    && codes.iter().all(|c| crate::drawpairs::shader_ok(c)),
                 rects: rect_gs.is_some(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -3744,8 +3868,7 @@ mod replacement_fallback_tests {
     use xiaohu_shader::emit::HostShader;
 
     fn translated(stage: HwStage, dxil: Vec<u8>, replaced: bool) -> Translated {
-        Translated {
-            host: HostShader {
+        let mut host = HostShader {
                 stage,
                 dxil,
                 user_data: Vec::new(),
@@ -3763,7 +3886,10 @@ mod replacement_fallback_tests {
                 packed_shifts: false,
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
-            },
+            };
+        Translated {
+            code: super::super::Code::take(&mut host),
+            host,
             replaced,
             plan: OnceLock::new(),
         }
@@ -3781,8 +3907,13 @@ mod replacement_fallback_tests {
             translated(HwStage::Vs, replaced_dxil.clone(), true),
             Some(translated(HwStage::Vs, fallback_dxil.clone(), false)),
         );
-        assert_eq!(super::super::quad_mask_source(&vertex, false).unwrap().host.dxil, replaced_dxil);
-        assert_eq!(super::super::quad_mask_source(&vertex, true).unwrap().host.dxil, fallback_dxil);
+        let code = |fallback| {
+            let source = super::super::quad_mask_source(&vertex, fallback).unwrap();
+            assert!(source.host.dxil.is_empty());
+            vertex.dxil(source, false, false).unwrap().to_vec()
+        };
+        assert_eq!(code(false), replaced_dxil);
+        assert_eq!(code(true), fallback_dxil);
     }
 
     #[test]
@@ -3815,7 +3946,7 @@ mod replacement_fallback_tests {
         let bound = build_stages(&stages, &[bindings()], &[true], &[]);
         assert!(bound[0].fallback);
         assert!(!bound[0].translated().replaced);
-        assert_eq!(bound[0].translated().host.dxil, vec![2]);
+        assert_eq!(bound[0].dxil().unwrap().to_vec(), vec![2]);
         assert!(std::ptr::eq(bound[0].translated(), ps.translate_unreplaced(false).unwrap()));
     }
 
@@ -3882,8 +4013,8 @@ mod replacement_fallback_tests {
         let mut leans = Vec::new();
         assert!(apply_lean_root_fallback(&mut stages, &mut leans, false));
         assert_eq!(leans, vec![true, true]);
-        assert_eq!(stages[0].3.host.dxil, vec![2]);
-        assert_eq!(stages[1].3.host.dxil, vec![10]);
+        assert_eq!(stages[0].3.code.resident().unwrap().to_vec(), vec![2]);
+        assert_eq!(stages[1].3.code.resident().unwrap().to_vec(), vec![10]);
         assert!(
             stage_root_dwords(&stages[0].3.host) + stage_root_dwords(&stages[1].3.host)
                 <= MAX_ROOT_SIGNATURE_DWORDS
@@ -3897,7 +4028,7 @@ mod replacement_fallback_tests {
         let mut quad_leans = Vec::new();
         assert!(apply_lean_root_fallback(&mut quad_stages, &mut quad_leans, false));
         assert_eq!(quad_leans, vec![true, true]);
-        assert_eq!(quad_stages[1].3.host.dxil, vec![11]);
+        assert_eq!(quad_stages[1].3.code.resident().unwrap().to_vec(), vec![11]);
         let bindings = || StageBindings {
             user_data: None,
             root_cbvs: Vec::new(),
@@ -3908,7 +4039,7 @@ mod replacement_fallback_tests {
         };
         let bound = build_stages(&quad_stages, &[bindings(), bindings()], &[], &quad_leans);
         assert!(bound[1].lean && bound[1].quad);
-        assert_eq!(bound[1].translated().host.dxil, vec![11]);
+        assert_eq!(bound[1].dxil().unwrap().to_vec(), vec![11]);
 
         // Partner stage with 0 promoted CBVs + packed_shifts=true is preserved on proactive guard,
         // and only swapped when `force == true`.
@@ -3927,10 +4058,10 @@ mod replacement_fallback_tests {
         let mut mixed_leans = Vec::new();
         assert!(apply_lean_root_fallback(&mut mixed, &mut mixed_leans, false));
         assert_eq!(mixed_leans, vec![true, false]);
-        assert_eq!(mixed[1].3.host.dxil, vec![20]);
+        assert_eq!(mixed[1].3.code.resident().unwrap().to_vec(), vec![20]);
         assert!(apply_lean_root_fallback(&mut mixed, &mut mixed_leans, true));
         assert_eq!(mixed_leans, vec![true, true]);
-        assert_eq!(mixed[1].3.host.dxil, vec![21]);
+        assert_eq!(mixed[1].3.code.resident().unwrap().to_vec(), vec![21]);
     }
 
     #[test]

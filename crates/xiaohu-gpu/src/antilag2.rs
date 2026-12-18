@@ -296,15 +296,47 @@ unsafe fn safe_release(raw_api: *mut c_void) {
     }
 }
 
+/// Consecutive `MODE_ENABLED` v1 refusals tolerated before stopping retries
+/// until Anti-Lag 2 is toggled off and back on.
+const MAX_ENABLE_REFUSALS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModeState {
+    committed: (bool, u32),
+    enable_refusals: u32,
+    last_enable_refusal_hr: Option<i32>,
+}
+
+impl ModeState {
+    const fn new() -> Self {
+        Self {
+            committed: (false, 0),
+            enable_refusals: 0,
+            last_enable_refusal_hr: None,
+        }
+    }
+
+    fn capped_refusal_hr(&self) -> Option<i32> {
+        (self.enable_refusals >= MAX_ENABLE_REFUSALS)
+            .then_some(self.last_enable_refusal_hr)
+            .flatten()
+    }
+
+    fn clear_refusals(&mut self) {
+        self.enable_refusals = 0;
+        self.last_enable_refusal_hr = None;
+    }
+}
+
 struct ActiveInterface {
     /// Non-null COM interface whose vtable and required slots were verified at init.
     api: *mut IAmdExtAntiLagApi,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
     update_anti_lag_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
-    /// Last `(enabled, max_fps)` committed via `APIData_v1`. Guarded by a tiny
-    /// mutex so `Update` only needs a shared read lock on the outer `RwLock`
-    /// while sleeping in `UpdateAntiLagState(nullptr)`.
-    committed: Mutex<(bool, u32)>,
+    /// Last `(enabled, max_fps)` committed via `APIData_v1` and bounded enable
+    /// refusal tracking. Guarded by a tiny mutex so `Update` only needs a shared
+    /// read lock on the outer `RwLock` while sleeping in `UpdateAntiLagState(nullptr)`.
+    mode: Mutex<ModeState>,
 }
 
 // SAFETY: `IAmdExtAntiLagApi` is obtained from the free-threaded `ID3D12Device`
@@ -477,7 +509,7 @@ impl Session {
             api,
             release,
             update_anti_lag_state,
-            committed: Mutex::new((false, 0)),
+            mode: Mutex::new(ModeState::new()),
         })
     }
 
@@ -581,7 +613,7 @@ impl Session {
 
     /// Live-disables Anti-Lag 2 from the F1 menu (`APIData_v1` with `eMode = 2`)
     /// while keeping the COM interface open so it can be re-enabled cleanly on
-    /// a later frame without re-probing.
+    /// a later frame without re-probing (and resetting any enable refusal cap).
     pub(crate) fn disable_live(&self) {
         self.engaged.store(false, Ordering::SeqCst);
         if !self.active.swap(false, Ordering::SeqCst) {
@@ -593,11 +625,12 @@ impl Session {
         };
         let mut state_err = None;
         {
-            let mut committed = iface
-                .committed
+            let mut mode = iface
+                .mode
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if *committed != (false, 0) {
+            mode.clear_refusals();
+            if mode.committed != (false, 0) {
                 let mut data = ApiDataV1 {
                     ui_size: size_of::<ApiDataV1>() as u32,
                     ui_version: 1,
@@ -608,8 +641,8 @@ impl Session {
                 };
                 // SAFETY: `iface.api` is live for the duration of `guard`.
                 let hr = unsafe { (iface.update_anti_lag_state)(iface.api.cast(), (&raw mut data).cast()) };
-                if hr == S_OK || hr == S_FALSE {
-                    *committed = (false, 0);
+                if hr == S_OK {
+                    mode.committed = (false, 0);
                 } else {
                     state_err = Some(hr);
                 }
@@ -632,6 +665,17 @@ impl Session {
         }
         if let Some(StartOutcome::NotAvailable(why)) = guard.outcome.as_ref() {
             return xiaohu_core::i18n::format("status.not_there", &[why]);
+        }
+        if let Some(iface) = guard.iface.as_ref() {
+            let capped_hr = iface
+                .mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .capped_refusal_hr();
+            if let Some(hr) = capped_hr {
+                let why = format!("driver refused Anti-Lag 2 initialization ({:#010x})", hr as u32);
+                return xiaohu_core::i18n::format("status.not_there", &[&why]);
+            }
         }
         if self.active.load(Ordering::Acquire) {
             return String::new();
@@ -745,13 +789,19 @@ impl Session {
         };
 
         // Only send `APIData_v1` when `(enabled, max_fps)` changes (`ffx_antilag2_dx12.h:179-195`).
+        // Settings updates require `S_OK` to commit; consecutive `MODE_ENABLED` refusals retry
+        // up to `MAX_ENABLE_REFUSALS` times before capping retries until toggled off and back on.
         let mut state_err = None;
+        let mut refused_enable = false;
         {
-            let mut committed = iface
-                .committed
+            let mut mode = iface
+                .mode
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if *committed != (enabled, max_fps) {
+            if enabled && mode.committed != (true, max_fps) && mode.capped_refusal_hr().is_some() {
+                return false;
+            }
+            if mode.committed != (enabled, max_fps) {
                 let mut data = ApiDataV1 {
                     ui_size: size_of::<ApiDataV1>() as u32,
                     ui_version: 1,
@@ -762,13 +812,32 @@ impl Session {
                 };
                 // SAFETY: `iface.api` is live for the duration of `guard`; `data` is `APIData_v1`.
                 let hr = unsafe { (iface.update_anti_lag_state)(iface.api.cast(), (&raw mut data).cast()) };
-                if hr == S_OK || hr == S_FALSE {
-                    *committed = (enabled, max_fps);
+                if hr == S_OK {
+                    mode.committed = (enabled, max_fps);
+                    if enabled {
+                        mode.clear_refusals();
+                    }
                     self.engaged.store(enabled, Ordering::Release);
+                } else if enabled {
+                    let was_capped = mode.capped_refusal_hr().is_some();
+                    mode.enable_refusals = mode.enable_refusals.saturating_add(1);
+                    mode.last_enable_refusal_hr = Some(hr);
+                    self.engaged.store(false, Ordering::Release);
+                    refused_enable = true;
+                    if !was_capped && mode.enable_refusals >= MAX_ENABLE_REFUSALS {
+                        tracing::warn!(
+                            hresult = format_args!("{:#010x}", hr as u32),
+                            attempts = mode.enable_refusals,
+                            "Anti-Lag 2: driver refused MODE_ENABLED after {MAX_ENABLE_REFUSALS} attempts; stopping retries until toggled"
+                        );
+                    }
                 } else {
                     state_err = Some(hr);
                 }
             }
+        }
+        if refused_enable {
+            return false;
         }
         if let Some(hr) = state_err {
             drop(guard);
@@ -1653,9 +1722,9 @@ mod tests {
         // Test failure on: (a) v1 state update, (b) sleep(nullptr), (c) MarkEndOfFrameRendering, (d) SetFrameGenFrameType.
         let loader = FakeLoader::new(true, true);
 
-        // (a) Error on v1 state update inside `update()`.
+        // (a) Error on v1 disable update inside `update(false, ...)`.
         {
-            let mut fake_obj = FakeComObject::new(&FULL_VTBL, vec![S_OK, E_FAIL]);
+            let mut fake_obj = FakeComObject::new(&FULL_VTBL, vec![S_OK, S_OK, S_OK, E_FAIL]);
             let mut dev = FakeDeviceEnv {
                 factory_hr: S_OK,
                 returned_api: (&raw mut *fake_obj).cast(),
@@ -1667,7 +1736,8 @@ mod tests {
                 session.initialize(&loader, PCI_VENDOR_AMD, false, true, (&raw mut dev).cast()),
                 StartOutcome::On
             );
-            assert!(!session.update(true, 0));
+            assert!(session.update(true, 0));
+            assert!(!session.update(false, 0));
             assert!(!session.is_active());
             assert_eq!(fake_obj.releases.load(Ordering::SeqCst), 1);
             // Subsequent calls must be no-ops (no more driver calls, no double release).
@@ -1907,5 +1977,79 @@ mod tests {
             drop(session);
             assert_eq!(fake_obj.releases.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn transient_enable_refusals_retry_and_recover_on_s_ok() {
+        let loader = FakeLoader::new(true, true);
+        // Init=S_OK, enable#1=S_FALSE (not S_OK -> retry), enable#2=E_FAIL (retry),
+        // enable#3=S_OK (commit!), sleep=S_FALSE (valid for sleep).
+        let mut fake_obj = FakeComObject::new(&FULL_VTBL, vec![S_OK, S_FALSE, E_FAIL, S_OK, S_FALSE]);
+        let mut dev = FakeDeviceEnv {
+            factory_hr: S_OK,
+            returned_api: (&raw mut *fake_obj).cast(),
+            factory_calls: AtomicUsize::new(0),
+            saw_expected_guid: AtomicBool::new(false),
+        };
+        let session = Session::new();
+        assert_eq!(
+            session.initialize(&loader, PCI_VENDOR_AMD, false, true, (&raw mut dev).cast()),
+            StartOutcome::On
+        );
+
+        assert!(!session.update(true, 0));
+        assert!(!session.is_engaged());
+        assert_eq!(session.status(true, PCI_VENDOR_AMD), "");
+
+        assert!(!session.update(true, 0));
+        assert!(!session.is_engaged());
+        assert_eq!(session.status(true, PCI_VENDOR_AMD), "");
+
+        // Third attempt accepts MODE_ENABLED, clears refusal count, and runs sleep(nullptr).
+        assert!(session.update(true, 0));
+        assert!(session.is_engaged());
+        assert_eq!(session.status(true, PCI_VENDOR_AMD), "");
+        assert_eq!(fake_obj.calls.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn consecutive_enable_refusals_cap_retries_and_toggle_resets_window() {
+        let loader = FakeLoader::new(true, true);
+        // Init=S_OK, 3 refused enables (E_FAIL), then after toggle off/on: S_OK + S_OK sleep.
+        let mut fake_obj = FakeComObject::new(
+            &FULL_VTBL,
+            vec![S_OK, E_FAIL, E_FAIL, E_FAIL, S_OK, S_OK],
+        );
+        let mut dev = FakeDeviceEnv {
+            factory_hr: S_OK,
+            returned_api: (&raw mut *fake_obj).cast(),
+            factory_calls: AtomicUsize::new(0),
+            saw_expected_guid: AtomicBool::new(false),
+        };
+        let session = Session::new();
+        assert_eq!(
+            session.initialize(&loader, PCI_VENDOR_AMD, false, true, (&raw mut dev).cast()),
+            StartOutcome::On
+        );
+
+        for _ in 0..MAX_ENABLE_REFUSALS {
+            assert!(!session.update(true, 0));
+        }
+        let calls_at_cap = fake_obj.calls.lock().unwrap().len();
+        assert_eq!(calls_at_cap, 1 + MAX_ENABLE_REFUSALS as usize);
+        assert!(session.status(true, PCI_VENDOR_AMD).contains("0x80004005"));
+
+        // Further ticks make no driver calls while capped.
+        assert!(!session.update(true, 0));
+        assert!(!session.update(true, 0));
+        assert_eq!(fake_obj.calls.lock().unwrap().len(), calls_at_cap);
+
+        // Toggling off and back on resets the refusal cap and gives a fresh retry window.
+        session.disable_live();
+        assert_eq!(session.status(false, PCI_VENDOR_AMD), "");
+        assert_eq!(session.ensure_initialized(&loader), None);
+        assert_eq!(session.status(true, PCI_VENDOR_AMD), "");
+        assert!(session.update(true, 0));
+        assert!(session.is_engaged());
     }
 }

@@ -135,14 +135,16 @@ pub(crate) struct Snapshot {
     /// Bytes in use in the same segment at this look.
     pub(crate) non_local_used: u64,
     non_local_tight: bool,
+    discrete: bool,
 }
 
 impl Snapshot {
-    fn from_video_memory(
+    pub(crate) fn from_video_memory(
         [system, used, non_local_budget, non_local_used]: [u64; 4],
         asked: u64,
         uma: Option<bool>,
     ) -> Self {
+        let discrete = uma == Some(false);
         Self {
             local: Figures {
                 budget: if asked == 0 { system } else { system.min(asked) },
@@ -151,17 +153,23 @@ impl Snapshot {
             },
             non_local_budget,
             non_local_used,
-            // UMA may report the same RAM in both segments. Only a known
-            // discrete adapter can supply a second pressure signal.
-            non_local_tight: uma == Some(false)
-                && non_local_budget != 0
-                && non_local_used >= non_local_budget - non_local_budget / NON_LOCAL_MARGIN_DIVISOR,
+            non_local_tight: is_non_local_tight(discrete, non_local_budget, non_local_used),
+            discrete,
         }
     }
 
-    fn spill_cap(self, used: u64) -> Option<u64> {
+    /// Spill cap when `used` and optional `pending_pc` bytes push a discrete
+    /// adapter's shared memory into the last 5%.
+    pub(crate) fn spill_cap_with_pending(self, used: u64, pending_pc: u64) -> Option<u64> {
         let threshold = self.local.budget - self.local.budget / 4;
-        (self.non_local_tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+        let non_local_used = self.non_local_used.saturating_add(pending_pc);
+        let tight = self.non_local_tight
+            || is_non_local_tight(self.discrete, self.non_local_budget, non_local_used);
+        (tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    fn spill_cap(self, used: u64) -> Option<u64> {
+        self.spill_cap_with_pending(used, 0)
     }
 
     fn spill_pressure(self) -> bool {
@@ -169,21 +177,39 @@ impl Snapshot {
     }
 
     fn under_pressure(self) -> bool {
-        self.local.used > self.local.target() || self.spill_pressure()
+        self.local.over_target() || self.spill_pressure()
     }
 
     // Refusing a copy can send it to the already tight shared segment.
     // Let one request cross 75% within the normal 80% limit.
+    pub(crate) fn placement_cap_with_pending(self, used_before_request: u64, pending_pc: u64) -> u64 {
+        self.spill_cap_with_pending(used_before_request, pending_pc)
+            .unwrap_or_else(|| self.local.budget / 10 * 8)
+    }
+
     #[cfg(test)]
     fn placement_cap(self, used_before_request: u64) -> u64 {
-        self.spill_cap(used_before_request).unwrap_or_else(|| self.local.budget / 10 * 8)
+        self.placement_cap_with_pending(used_before_request, 0)
     }
+}
+
+fn is_non_local_tight(discrete: bool, non_local_budget: u64, non_local_used: u64) -> bool {
+    // UMA may report the same RAM in both segments. Only a known
+    // discrete adapter can supply a second pressure signal.
+    discrete
+        && non_local_budget != 0
+        && non_local_used >= non_local_budget - non_local_budget / NON_LOCAL_MARGIN_DIVISOR
 }
 
 /// Treat the last 5% of the shared budget as headroom for required uploads.
 const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 impl Figures {
+    // A zero budget gives no pressure signal. Placement still honors the limit.
+    pub(crate) fn over_target(self) -> bool {
+        self.budget != 0 && self.used > self.target()
+    }
+
     /// What the layer aims to stay under:
     /// - On 12-24 GB cards (`budget >= 7.5 GiB`): the budget less a thirty-second
     ///   of it, at least [`MARGIN_LEAST`] (or `XIAOHU_CARD_MARGIN_MB` if set).
@@ -670,6 +696,8 @@ struct Look {
     pressure_checked: Option<Instant>,
     watermarks: Watermarks,
     placed_look: u64,
+    room_look: u64,
+    sample_gen: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -684,6 +712,8 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     pressure_checked: None,
     watermarks: Watermarks::new(),
     placed_look: 0,
+    room_look: 0,
+    sample_gen: 0,
 });
 
 /// The card's room under the target at the last look, with the count of
@@ -701,12 +731,15 @@ const NO_FIGURES: u32 = u32::MAX;
 
 /// A look that gave `room` (`None`: no figures), published in `word` in one
 /// store with the next count of looks (wrapping at 32 bits; a count is only
-/// compared with another for change).
-fn publish_room(word: &AtomicU64, room: Option<u64>) {
+/// compared with another for change). Returns the count just published.
+fn publish_room(word: &AtomicU64, room: Option<u64>) -> u64 {
     let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let mut count = 0;
     let _ = word.try_update(Ordering::Release, Relaxed, |w| {
-        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+        count = (w >> 32).wrapping_add(1) & 0xFFFF_FFFF;
+        Some(count << 32 | u64::from(units))
     });
+    count
 }
 
 /// The count of looks and the room (`None`: no figures) in `word`, both of
@@ -738,7 +771,7 @@ pub(crate) fn set_room(room: Option<u64>) {
 static OVER_TARGET_CACHED: AtomicBool = AtomicBool::new(false);
 
 fn over_target_from_figures(figures: Option<Figures>) -> bool {
-    figures.is_some_and(|f| f.used >= f.target())
+    figures.is_some_and(|f| f.budget != 0 && f.used >= f.target())
 }
 
 /// Lock-free check of whether the last published VRAM look was at or over target.
@@ -1051,7 +1084,7 @@ fn budget_worker_loop(worker: &'static BudgetWorker) {
 /// Runs DXGI `QueryVideoMemoryInfo`, low-cadence `GlobalMemoryStatusEx`, and
 /// `texheap::bytes()` completely OUTSIDE `LOOK` mutex, then publishes the result
 /// under a brief lock.
-fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool) -> (Option<Snapshot>, u64, u64) {
+fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool) -> (Option<Snapshot>, u64, u64, u64, u64) {
     let _zone = xiaohu_tracy::zone!("cardmem: look");
     let now = Instant::now();
     let placed_before = PLACED_SINCE.load(Acquire);
@@ -1062,17 +1095,19 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
             .is_none_or(|at| now.saturating_duration_since(at) >= PRESSURE_CHECK_INTERVAL);
         (need, l.avail_page_file)
     };
-    let (avail_page_file, raw, heaps) = {
+    let (avail_page_file, raw, sample_gen, heaps) = {
         let _hitch = if background {
             crate::hitch::PagingSub::BudgetBg.enter()
         } else {
             crate::hitch::PagingSub::Budget.enter()
         };
         let avail = if need_commit_check { query_avail_page_file() } else { cached_avail };
+        let sample = crate::admission::begin_sample();
         let raw = host.video_memory();
+        let sample_gen = sample.finish(raw.is_some());
         crate::pager::sample_local_budget(raw);
         let heaps = crate::texheap::bytes().map_or(0, |[h, _]| h);
-        (avail, raw, heaps)
+        (avail, raw, sample_gen, heaps)
     };
     let uma = host.uma_classification();
     let asked = ASKED.load(Relaxed);
@@ -1113,16 +1148,21 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
     }
     l.heaps = heaps;
     let figs = l.figures.map(|s| s.local);
-    publish_room(&ROOM_LOOK, figs.map(|f| f.target().saturating_sub(f.used)));
+    let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
+    l.room_look = publish_room(
+        &ROOM_LOOK,
+        figs.map(|f| f.target().saturating_sub(f.used.saturating_add(pending_card))),
+    );
+    l.sample_gen = sample_gen;
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
     let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     l.placed_look = advance_placed_word_carrying_delta(&PLACED_SINCE, placed_before);
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
-    if figs.is_some_and(|f| f.used > f.target()) {
+    if figs.is_some_and(Figures::over_target) {
         add(LOOKS_OVER, 1);
     }
-    let out = (l.figures, l.heaps, l.placed_look);
+    let out = (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     drop(l);
     if crate::texheap::keep_empty_enabled() {
         crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
@@ -1138,33 +1178,35 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look_state() -> (Option<Snapshot>, u64, u64) {
+fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
         return (
             None,
             0,
             (PLACED_SINCE.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK,
+            0,
+            crate::admission::sample_gen(),
         );
     };
     let frame = crate::frame::current();
     if crate::perf_flags::async_paging() {
         let cached = {
             let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            l.at.map(|at| (l.figures, l.heaps, l.placed_look, at.elapsed() >= HELD))
+            l.at.map(|at| (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen, at.elapsed() >= HELD))
         };
-        if let Some((figures, heaps, placed_look, stale)) = cached {
+        if let Some((figures, heaps, placed_look, room_look, sample_gen, stale)) = cached {
             if stale {
                 poke_budget_worker(frame);
             }
-            return (figures, heaps, placed_look);
+            return (figures, heaps, placed_look, room_look, sample_gen);
         }
         // First look at startup: seed synchronously once so startup policies see live budget.
         return refresh_look_unlocked(host, frame, false);
     }
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps, l.placed_look);
+        return (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     }
     let _zone = xiaohu_tracy::zone!("cardmem: look");
     let _hitch = crate::hitch::PagingSub::Budget.enter();
@@ -1176,7 +1218,9 @@ fn look_state() -> (Option<Snapshot>, u64, u64) {
         l.avail_page_file = query_avail_page_file();
         l.pressure_checked = Some(now);
     }
+    let sample = crate::admission::begin_sample();
     let raw = host.video_memory();
+    let sample_gen = sample.finish(raw.is_some());
     let uma = host.uma_classification();
     crate::pager::sample_local_budget(raw);
     let (shared_budget, shared_used) = match raw {
@@ -1211,16 +1255,21 @@ fn look_state() -> (Option<Snapshot>, u64, u64) {
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     let figs = l.figures.map(|s| s.local);
-    publish_room(&ROOM_LOOK, figs.map(|f| f.target().saturating_sub(f.used)));
+    let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
+    l.room_look = publish_room(
+        &ROOM_LOOK,
+        figs.map(|f| f.target().saturating_sub(f.used.saturating_add(pending_card))),
+    );
+    l.sample_gen = sample_gen;
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
     let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
-    if figs.is_some_and(|f| f.used > f.target()) {
+    if figs.is_some_and(Figures::over_target) {
         add(LOOKS_OVER, 1);
     }
-    let out = (l.figures, l.heaps, l.placed_look);
+    let out = (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     drop(l);
     if crate::texheap::keep_empty_enabled() {
         crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
@@ -1271,8 +1320,20 @@ pub(crate) fn figures() -> Option<Figures> {
 }
 
 fn figures_with_look() -> (Option<Snapshot>, u64) {
-    let (figures, _, placed_look) = look_state();
+    let (figures, _, placed_look, _, _) = look_state();
     (figures, placed_look)
+}
+
+fn figures_with_looks() -> (Option<Snapshot>, u64, u64) {
+    let (figures, _, placed_look, _, sample_gen) = look_state();
+    (figures, placed_look, sample_gen)
+}
+
+/// The figures and the room-look count published by the same look in [`room`],
+/// even when the system stopped reporting a budget.
+pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
+    let (figures, _, _, room_look, _) = look_state();
+    (figures.map(|s| s.local), room_look)
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -1552,24 +1613,39 @@ const fn may_grow_fast(used: u64, target: u64, bytes: u64) -> Option<bool> {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// what those heaps grew by and any pre-driver committed card allocations
+/// since the frame's look, stays at or under the target. With no figures, they
+/// may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(snapshot), at_look, _) = look_state() else { return true };
+    let (Some(snapshot), at_look, _, _, _) = look_state() else { return true };
     let f = snapshot.local;
+    let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
     if crate::perf_flags::async_paging()
+        && pending_card == 0
         && let Some(fast) = may_grow_fast(f.used, f.target(), bytes)
     {
         return fast;
     }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    may_grow_at(f, grown, pending_card, bytes)
 }
 
-/// Active card-memory placement limit for `s`, preserving our small-card,
-/// 12 GB Series X profile, frame-generation headroom, shared/commit pressure,
-/// discrete non-local spill cap, and optional percentage override policies.
-fn active_place_limit(s: Snapshot, used_before_request: u64) -> u64 {
+fn may_grow_at(f: Figures, grown: u64, pending_card: u64, bytes: u64) -> bool {
+    f.used
+        .checked_add(grown)
+        .and_then(|u| u.checked_add(pending_card))
+        .and_then(|u| u.checked_add(bytes))
+        .is_some_and(|total| total <= f.target())
+}
+
+fn current_placed_bytes(placed: &impl PlacedWord, expected_look: u64) -> Option<u64> {
+    let placed_word = placed.load_acquire();
+    let live_look = (placed_word >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+    (live_look == (expected_look & PLACED_LOOK_MASK))
+        .then_some((placed_word & PLACED_UNITS_MASK).saturating_mul(PLACED_UNIT))
+}
+
+fn active_place_limit_with_pending(s: Snapshot, used_before_request: u64, pending_pc: u64) -> u64 {
     let normal = match place_limit_pct_override() {
         Some(pct) => (u128::from(s.local.budget) * u128::from(pct) / 100) as u64,
         None => place_limit_for_with_card12(
@@ -1581,7 +1657,44 @@ fn active_place_limit(s: Snapshot, used_before_request: u64) -> u64 {
             card12_profile(),
         ),
     };
-    s.spill_cap(used_before_request).map_or(normal, |spill| spill.min(normal))
+    s.spill_cap_with_pending(used_before_request, pending_pc)
+        .map_or(normal, |spill| spill.min(normal))
+}
+
+/// Reserves the 64 KiB-aligned committed footprint for `size` bytes on
+/// `Place::Card` before driver creation, retrying across concurrent look
+/// refreshes (`StaleLook`). Dropping without `commit()` rolls back the bytes.
+pub(crate) fn reserve_committed_card(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    let tracker = crate::admission::tracker();
+    loop {
+        let (figures, placed_look, sample_gen) = figures_with_looks();
+        let Some(placed_bytes) = current_placed_bytes(&PLACED_SINCE, placed_look) else {
+            continue;
+        };
+        match tracker.try_reserve_card_with(
+            sample_gen,
+            figures,
+            placed_bytes,
+            bytes,
+            |s, used_before, pending_pc, req| {
+                used_before
+                    .checked_add(req)
+                    .is_some_and(|total| total <= active_place_limit_with_pending(s, used_before, pending_pc))
+            },
+        ) {
+            crate::admission::ReserveAttempt::Reserved(res) => return Some(res),
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => continue,
+        }
+    }
+}
+
+/// Active card-memory placement limit for `s`, preserving our small-card,
+/// 12 GB Series X profile, frame-generation headroom, shared/commit pressure,
+/// discrete non-local spill cap, and optional percentage override policies.
+fn active_place_limit(s: Snapshot, used_before_request: u64) -> u64 {
+    active_place_limit_with_pending(s, used_before_request, 0)
 }
 
 /// Reserves `bytes` against the card-memory placement budget and returns a
@@ -1709,14 +1822,62 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`], and, with `XIAOHU_ALIAS_SHARE_BY_NEED=1`,
-/// from the first placement of the pool whose members need it
-/// ([`share_pool_of`]). Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
+/// budget is under [`SHARE_UNDER`], on native Windows when live commit
+/// headroom (`limit - used`, excluding growable page files) is under
+/// [`SHARE_COMMIT_UNDER`], and, with `XIAOHU_ALIAS_SHARE_BY_NEED=1` or tight
+/// live commit headroom, from the first placement of the pool whose members
+/// need it ([`share_pool_of`]). Sharing saves memory and nothing else,
+/// so a host with room keeps a host copy of its own for each resource.
 /// `VICTORY_ALIAS_SHARE` or `XIAOHU_ALIAS_SHARE` (`1`/`true`/`on`/`yes` or
 /// `0`/`false`/`off`/`no`) overrides it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    share_by_card() || BY_NEED.get().is_some()
+    share_pool_why().is_some()
+}
+
+/// Why [`share_pool`] is true, if it is.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    share_by_card_why().or_else(|| BY_NEED.get().copied())
+}
+
+#[cfg(test)]
+static TEST_COMMIT_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Scoped live-commit headroom override for isolated hardware tests.
+#[cfg(test)]
+#[must_use = "the override stays active only while the guard is held"]
+pub(crate) struct TestCommitHeadroom(u64);
+
+#[cfg(test)]
+pub(crate) fn test_commit_headroom(headroom: u64) -> TestCommitHeadroom {
+    debug_assert_ne!(headroom, u64::MAX, "u64::MAX is reserved as the unset sentinel");
+    TestCommitHeadroom(TEST_COMMIT_HEADROOM.swap(headroom, Relaxed))
+}
+
+#[cfg(test)]
+impl Drop for TestCommitHeadroom {
+    fn drop(&mut self) {
+        TEST_COMMIT_HEADROOM.store(self.0, Relaxed);
+    }
+}
+
+/// Live Windows commit headroom (`limit - used`), excluding growable page
+/// files: WDDM backs D3D12 allocations against system commit, so reclaiming
+/// commit before live headroom collapses avoids `pagefile.sys` expansion and
+/// working-set trimming.
+fn live_commit_headroom() -> Option<u64> {
+    #[cfg(test)]
+    {
+        let sample = TEST_COMMIT_HEADROOM.load(Relaxed);
+        if sample != u64::MAX {
+            return Some(sample);
+        }
+    }
+    xiaohu_core::commit::system_commit().map(|c| c.limit.saturating_sub(c.used))
+}
+
+/// Compare both sides in bytes times percent without rounding or overflowing.
+fn over_share_pct(bytes: u64, of: u64, pct: u64) -> bool {
+    u128::from(bytes) * 100 > u128::from(of) * u128::from(pct)
 }
 
 /// What `VICTORY_ALIAS_SHARE` / `XIAOHU_ALIAS_SHARE` says, if anything.
@@ -1735,21 +1896,45 @@ fn share_asked() -> Option<bool> {
     *ASKED
 }
 
-/// [`share_pool`] by the switch, the 12 GB profile and the card's budget
-/// alone (the rule of 3.2.4), without what a placement needs.
-fn share_by_card() -> bool {
+/// [`share_pool`] by the switch, the 12 GB profile, the card's budget, or live
+/// Windows commit headroom alone, without what a placement needs.
+fn share_by_card_why() -> Option<&'static str> {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    share_asked().unwrap_or_else(|| {
-        if card12_profile() {
-            return true;
-        }
-        match BY_BUDGET.get() {
-            Some(&share) => share,
-            None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+    static DECIDED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    if let Some(share) = share_asked() {
+        let why = share.then_some("XIAOHU_ALIAS_SHARE");
+        return *DECIDED.get_or_init(|| why);
+    }
+    if card12_profile() {
+        return *DECIDED.get_or_init(|| Some("12 GB profile"));
+    }
+    let f = figures()?;
+    let wine = crate::host::on_wine();
+    let commit_headroom = (!wine).then(live_commit_headroom).flatten();
+    *DECIDED.get_or_init(|| {
+        if f.budget < SHARE_UNDER {
+            Some("the card's budget is under 12 GB")
+        } else if !wine && commit_headroom.is_some_and(|h| h < SHARE_COMMIT_UNDER) {
+            tracing::info!(
+                "alias pool: host memory sharing on (live commit headroom {} MiB, threshold {} GiB, card budget {} MiB); \
+                 XIAOHU_ALIAS_SHARE=0 turns it off",
+                commit_headroom.unwrap_or(0) >> 20,
+                SHARE_COMMIT_UNDER >> 30,
+                f.budget >> 20,
+            );
+            Some("live system commit headroom is under 3 GiB")
+        } else {
+            None
         }
     })
+}
+
+fn share_by_card() -> bool {
+    share_by_card_why().is_some()
 }
 
 /// Whether [`share_pool`] may still become true by what a placement of the
@@ -1768,20 +1953,39 @@ pub(crate) fn may_share_by_need() -> bool {
         && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
 }
 
+/// Whether [`share_pool`] may still become true at pool layout time based on
+/// live Windows commit headroom ([`share_pool_of`]): native Windows with
+/// `XIAOHU_ALIAS_SHARE` unset.
+pub(crate) fn may_share_by_commit() -> bool {
+    share_asked().is_none() && !crate::host::on_wine()
+}
+
 /// Whether the members of a placement of the pool share memory, whose host
 /// copies come to `own` bytes with memory of their own each: the reason, if
 /// they do. Asked once for a placement, before any host copy of it is made.
 /// Once one shares by its need, every later one does. `budget`: the card's
 /// ([`figures`]), as the caller read it for the line it logs.
 pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
-    if share_by_card() {
-        return Some("by the card (budget, profile or XIAOHU_ALIAS_SHARE)");
-    }
-    if let Some(&why) = BY_NEED.get() {
-        return Some(why);
-    }
-    let why = shares_by_need(may_share_by_need(), budget?, own)?;
-    Some(*BY_NEED.get_or_init(|| why))
+    share_pool_why().or_else(|| {
+        let by_need = may_share_by_need();
+        let by_commit = may_share_by_commit();
+        let commit_headroom = by_commit.then(live_commit_headroom).flatten();
+        let why = shares_by_need(by_need, budget, own, by_commit, commit_headroom)?;
+        Some(*BY_NEED.get_or_init(|| {
+            if let Some(headroom) = commit_headroom
+                && shares_by_need(false, None, own, by_commit, Some(headroom)).is_some()
+            {
+                tracing::info!(
+                    "alias pool: host memory sharing on by layout need (pool {} MiB, live commit headroom {} MiB, \
+                     thresholds {} GiB and {SHARE_COMMIT_OVER}%): {why}",
+                    own >> 20,
+                    headroom >> 20,
+                    SHARE_COMMIT_UNDER >> 30,
+                );
+            }
+            why
+        }))
+    })
 }
 
 /// Whether the pool shares only because a placement needed it
@@ -1797,12 +2001,37 @@ static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// [`share_pool_of`]'s rule past the card's own: why a pool shares whose
 /// members come to `own` bytes with memory of their own each, on a card
-/// with `budget`. `by_need`: the card is one whose pool may share by what
-/// it needs ([`may_share_by_need`]). Only under [`SHARE_BY_NEED_UNDER`]: a
-/// card above it has room for the pool.
-fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget * SHARE_OVER / 100)
-        .then_some("by need: memory of their own each would take too much of the card's budget (strict all-pages rule)")
+/// with `budget` and live Windows commit `commit_headroom`.
+///
+/// - `by_commit`: native Windows with `XIAOHU_ALIAS_SHARE` unset
+///   ([`may_share_by_commit`]); shares at any card budget when live commit
+///   headroom (`limit - used`, excluding growable page files) is under
+///   [`SHARE_COMMIT_UNDER`] or `own` exceeds [`SHARE_COMMIT_OVER`]% of live headroom.
+/// - `by_need`: a discrete NVIDIA card on Windows ([`may_share_by_need`]),
+///   checked only under [`SHARE_BY_NEED_UNDER`].
+fn shares_by_need(
+    by_need: bool,
+    budget: Option<u64>,
+    own: u64,
+    by_commit: bool,
+    commit_headroom: Option<u64>,
+) -> Option<&'static str> {
+    if by_commit && let Some(headroom) = commit_headroom {
+        if headroom < SHARE_COMMIT_UNDER {
+            return Some("live system commit headroom is under 3 GiB");
+        }
+        if over_share_pct(own, headroom, SHARE_COMMIT_OVER) {
+            return Some("separate allocations would take over 50% of live system commit headroom");
+        }
+    }
+    if by_need
+        && let Some(budget) = budget
+        && budget < SHARE_BY_NEED_UNDER
+        && over_share_pct(own, budget, SHARE_OVER)
+    {
+        return Some("by need: memory of their own each would take too much of the card's budget (strict all-pages rule)");
+    }
+    None
 }
 
 /// The percentage of the budget past which the members of the alias pool
@@ -1812,6 +2041,16 @@ fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> 
 /// 2774 MiB of an 11229 MiB budget, just below a quarter. A fifth includes
 /// that pool while leaving the smaller Series S pool alone.
 const SHARE_OVER: u64 = 20;
+
+/// Live Windows commit headroom (`limit - used`, excluding growable page
+/// files) under which native Windows shares the alias pool's host copies
+/// ([`share_by_card_why`], [`shares_by_need`]), even on a high-VRAM card whose
+/// budget is at or above [`SHARE_BY_NEED_UNDER`].
+const SHARE_COMMIT_UNDER: u64 = 3 << 30;
+
+/// Share if separate allocations would consume more than this percentage
+/// of remaining system commit, independent of the card's budget.
+const SHARE_COMMIT_OVER: u64 = 50;
 
 /// The budget from which the alias pool no longer shares by what it needs
 /// ([`shares_by_need`]). A budget is under its card's size, so a card of
@@ -1954,7 +2193,7 @@ const KEPT_DROPPED: usize = 2;
 const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
-pub(crate) const PAST_TARGET: usize = 4;
+const PAST_TARGET: usize = 4;
 pub(crate) const OWN_HEAP: usize = 5;
 /// Streamed textures placed; those of them placed on 4 KiB, and the bytes
 /// that took less than the default alignment would have
@@ -1966,7 +2205,35 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 /// and their bytes ([`KeptDrop`]).
 const KEPT_CEILING: usize = 9;
 const KEPT_CEILING_BYTES: usize = 10;
-const COUNTS: usize = 11;
+const DRAIN_REJECTED: usize = 11;
+const DRIVER_REFUSED: usize = 12;
+const COUNTS: usize = 13;
+
+/// A failed attempt, separate from a skipped candidate or a cache hit.
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    /// A placement needed growth after finding no space in existing heaps.
+    NoFit,
+    /// The heap no longer matched its snapshot.
+    Rejected,
+    /// The host refused the texture or its placement metadata.
+    Driver,
+}
+
+impl Refusal {
+    fn index(self) -> usize {
+        match self {
+            Self::NoFit => PAST_TARGET,
+            Self::Rejected => DRAIN_REJECTED,
+            Self::Driver => DRIVER_REFUSED,
+        }
+    }
+
+    /// Records refusals of this kind for the next memory line.
+    pub(crate) fn record(self, count: u64) {
+        add(self.index(), count);
+    }
+}
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2108,7 +2375,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
     format!(
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
          kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
-         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
+         {} host texture requests refused",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -2120,6 +2388,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[DRAIN_REJECTED],
+        c[DRIVER_REFUSED],
     )
 }
 #[cfg(test)]
@@ -2147,6 +2417,17 @@ mod tests {
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
         publish_room(&word, Some(ROOM_UNIT));
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    #[test]
+    fn compaction_refusals_do_not_inflate_no_room() {
+        let mut counts = [0; COUNTS];
+        for (reason, n) in [(Refusal::Rejected, 2), (Refusal::Driver, 3), (Refusal::NoFit, 1)] {
+            counts[reason.index()] += n;
+        }
+        assert_eq!(counts[PAST_TARGET], 1);
+        assert_eq!(counts[DRAIN_REJECTED], 2);
+        assert_eq!(counts[DRIVER_REFUSED], 3);
     }
 
     /// A kept texture dropped for the card's target and those dropped for
@@ -2243,11 +2524,11 @@ mod tests {
     fn a_series_x_pool_at_1440p_with_dlss_shares_above_one_fifth_of_the_budget() {
         let mib = |n: u64| n << 20;
         // 639 members on a 12 GB RTX 4070 SUPER, 1968x1104 upscaled to 2560x1440.
-        assert!(shares_by_need(true, mib(11229), mib(2774)).is_some());
-        assert!(shares_by_need(true, mib(12000), mib(2400)).is_none());
-        assert!(shares_by_need(true, mib(12000), mib(2400) + 1).is_some());
-        assert!(shares_by_need(true, mib(15200), mib(2774)).is_none());
-        assert!(shares_by_need(false, mib(11229), mib(2774)).is_none());
+        assert!(shares_by_need(true, Some(mib(11229)), mib(2774), false, None).is_some());
+        assert!(shares_by_need(true, Some(mib(12000)), mib(2400), false, None).is_none());
+        assert!(shares_by_need(true, Some(mib(12000)), mib(2400) + 1, false, None).is_some());
+        assert!(shares_by_need(true, Some(mib(15200)), mib(2774), false, None).is_none());
+        assert!(shares_by_need(false, Some(mib(11229)), mib(2774), false, None).is_none());
     }
 
     #[test]
@@ -2255,23 +2536,48 @@ mod tests {
         let mb = |n: u64| n << 20;
         // A 16 GB NVIDIA card on Windows (budget about 14.2 to 15.4 GiB): the
         // pool at native 4K as a Series X shares, at 1080p as a Series S not.
-        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(15200), mb(1800)).is_none());
+        assert!(shares_by_need(true, Some(mb(15200)), mb(5855), false, None).is_some());
+        assert!(shares_by_need(true, Some(mb(16383)), mb(5855), false, None).is_some());
+        assert!(shares_by_need(true, Some(mb(15200)), mb(1800), false, None).is_none());
         // The measured 12 GB figures of the rule (the card rule shares there
         // already in this tree, so they only show the arithmetic).
-        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(true, Some(mb(11323)), mb(5500), false, None).is_some());
+        assert!(shares_by_need(true, Some(mb(12200)), mb(3400), false, None).is_some());
         // One of 24 GB has room for the pool at native 4K, on either side of
-        // the quarter of its budget that pool comes to; from the 16 GiB line
-        // on, no pool shares by its need.
-        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
-        // Switch off, another vendor's card or Wine: never by need.
-        assert!(shares_by_need(false, mb(15200), mb(5855)).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+        // the quarter of its budget that pool comes to (when commit headroom is ample);
+        // from the 16 GiB line on, no pool shares by its card budget alone.
+        assert!(shares_by_need(true, Some(mb(23400)), mb(5855), true, Some(32 << 30)).is_none());
+        assert!(shares_by_need(true, Some(mb(23500)), mb(5855), true, Some(32 << 30)).is_none());
+        assert!(shares_by_need(true, Some(mb(16384)), mb(5855), false, None).is_none());
+        assert!(shares_by_need(true, Some(mb(16384)), u64::MAX, false, None).is_none());
+        // Switch off, another vendor's card or Wine: never by card budget need.
+        assert!(shares_by_need(false, Some(mb(15200)), mb(5855), false, None).is_none());
+        assert!(shares_by_need(false, Some(mb(15500)), mb(15000), false, None).is_none());
+    }
+
+    #[test]
+    fn high_vram_native_windows_pool_shares_when_live_commit_headroom_is_tight() {
+        for by_need in [false, true] {
+            for budget in [None, Some(16 * GIB), Some(24 * GIB)] {
+                let reason = |own, left| shares_by_need(by_need, budget, own, true, left);
+                assert_eq!(reason(GIB, Some(3 * GIB - 1)), Some("live system commit headroom is under 3 GiB"));
+                assert_eq!(reason(GIB, Some(3 * GIB)), None);
+                assert_eq!(reason(2 * GIB, Some(4 * GIB)), None);
+                assert_eq!(
+                    reason(2 * GIB + 1, Some(4 * GIB)),
+                    Some("separate allocations would take over 50% of live system commit headroom")
+                );
+                assert_eq!(reason(5500 * MIB, Some(24 * GIB)), None);
+                assert_eq!(reason(5500 * MIB, None), None);
+            }
+        }
+        // Wine or XIAOHU_ALIAS_SHARE=0 never shares via commit headroom.
+        assert_eq!(shares_by_need(false, Some(24 * GIB), 5500 * MIB, false, Some(0)), None);
+        assert_eq!(shares_by_need(false, Some(24 * GIB), u64::MAX, false, Some(GIB)), None);
+        for pct in [SHARE_OVER, SHARE_COMMIT_OVER] {
+            assert!(over_share_pct(u64::MAX, u64::MAX, pct));
+            assert!(!over_share_pct(0, 0, pct));
+        }
     }
 
     const MIB: u64 = 1 << 20;
@@ -2794,16 +3100,27 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * SPARE_GB, 8 * SPARE_GB, 6 * SPARE_GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * SPARE_GB, 9 * SPARE_GB));
         assert_eq!(s.local.target(), 7936 * SPARE_MB);
-        let counts = [17, 4, 5, 6 * SPARE_MB, 7, 8, 19, 10, 11 * SPARE_MB, 12, 13 * SPARE_MB];
+        let counts = [17, 4, 5, 6 * SPARE_MB, 7, 8, 19, 10, 11 * SPARE_MB, 12, 13 * SPARE_MB, 14, 15];
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2]),
             "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
              ceiling (13 MB), 7 textures placed in a heap made past the target, 8 given a heap of their own; \
-             of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; staging placed: 3 card-mapped, \
+             of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
+             15 host texture requests refused; staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
         );
+    }
+
+    #[test]
+    fn zero_local_budget_does_not_thin_textures_without_refusals() {
+        let s = Snapshot::from_video_memory([0, 4 * SPARE_GB, SPARE_GB, SPARE_GB], 0, Some(false));
+        let sample = Sample { card_over: s.under_pressure(), ..CALM };
+        let mut p = Pressure::default();
+        assert!(run(&mut p, sample, RAISE_FRAMES * 2).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert!(local_sample(4 * SPARE_GB, 4 * SPARE_GB).under_pressure());
     }
 
     #[test]

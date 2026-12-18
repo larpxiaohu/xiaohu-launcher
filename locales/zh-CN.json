@@ -9,11 +9,15 @@
     "zh-Hans-SG"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Windows 内存提交量紧张：已用 {0} MiB / 上限 {1} MiB，计入页面文件可增长部分后仍剩 {2} MiB；运行游戏约需 {3} GiB，Windows 提交量耗尽时游戏可能崩溃。",
+    "advisor.commit_low_fix": "[advisor] 要腾出空间，请让 Windows 自动管理页面文件大小，或将其最大值至少调高 {0} GiB（Windows 虚拟内存设置），并在启动前关闭占用大量内存的应用。",
+    "advisor.commit_low_fix_disk": "[advisor] 清理驱动器 {0}: 的空间可让页面文件增长并提高上限；在此之前，请在启动前关闭占用大量内存的应用。",
     "advisor.nv_heap_existing_profile": "[advisor] 此可执行文件属于另一个程序的 NVIDIA 配置文件“{0}”（重命名的 victory.exe 可能如此），除非明确要求，victory nv-profile 不会更改它。",
     "advisor.nv_heap_fix": "[advisor] 请在管理员 PowerShell 中执行一次修复：{0}",
     "advisor.nv_heap_fix_existing": "[advisor] 或直接在“{0}”中调高，这会作用于该配置文件中的所有程序（`victory nv-profile --remove` 无法撤销），在管理员 PowerShell 中执行一次：{1}",
     "advisor.nv_heap_fix_reassign": "[advisor] 可以在 NVIDIA Profile Inspector 中将此可执行文件移出该配置文件，然后在管理员 PowerShell 中执行一次：{0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA 着色器堆仍为默认 512 MiB（可能导致 0x887A0005 设备丢失崩溃）。",
+    "advisor.page_file_disk_low": "[advisor] 驱动器 {0}: 仅剩 {1} MiB 可用空间（低于 {2} GiB），Windows 可能无法在其上扩大页面文件；请清理该驱动器的空间。",
     "advisor.ram_below_rated": "[advisor] 桌面内存当前运行在 {0} MT/s（额定 {1} MT/s，BIOS 中可能未开启 XMP/EXPO）。",
     "controls.about.enabled": "启用 PC 鼠标和键盘输入（手柄仍可用；XIAOHU_CONTROLS=pad 会锁定关闭）。",
     "controls.about.invert_wheel": "反转滚轮切换武器/电台的方向。",

@@ -882,10 +882,10 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             match folder()? {
-                Some(dir) => {
+                Some((dir, bundled)) => {
                     // Before the files load: an edit while reading changes this, so it fails closed.
                     let _ = READ_IDENTITY.set(folder_identity(&dir));
-                    read(&dir).map(compact)
+                    read_with_candidates(&dir, replace_candidates_enabled(), bundled).map(compact)
                 }
                 None => Ok(HashMap::new()),
             }
@@ -946,6 +946,15 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
+/// Whether a named folder is the package's, including a relative path to it.
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// The replacements' folder: `XIAOHU_SHADER_REPLACE` (or `VICTORY_SHADER_REPLACE`)
 /// when explicitly set (and not [`switched_off`]), else the first holding compiled
 /// replacements (`.dxil`) of:
@@ -954,19 +963,23 @@ pub(super) fn missing_wide_variants() -> usize {
 /// - `<exe_dir>\..\..\shader-replace`
 /// (falling back to the first existing directory only when none holds `.dxil`).
 ///
+/// Also returns whether the folder is a bundled release/build set (`true`) vs
+/// an explicit custom folder (`false`).
+///
 /// Returns `Ok(None)` when no env var is set and none of those folders exists.
-fn folder() -> Result<Option<PathBuf>, String> {
+fn folder() -> Result<Option<(PathBuf, bool)>, String> {
     for var in ["XIAOHU_SHADER_REPLACE", "VICTORY_SHADER_REPLACE"] {
         if let Some(p) = std::env::var_os(var).as_deref().and_then(named_folder) {
             if p.is_dir() {
                 let files = count_dxil(&p);
+                let bundled = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&p, &exe));
                 tracing::info!(
                     folder = %p.display(),
                     files,
                     source = var,
                     "shader replacements: the folder taken"
                 );
-                return Ok(Some(p));
+                return Ok(Some((p, bundled)));
             }
             return Err(format!(
                 "replacement shaders folder from {var} does not exist: {}",
@@ -1001,7 +1014,7 @@ fn folder() -> Result<Option<PathBuf>, String> {
             "shader replacements: these other sets exist and are not the one taken"
         );
     }
-    Ok(Some(taken))
+    Ok(Some((taken, true)))
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -1079,13 +1092,15 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
+#[cfg(test)]
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    read_with_candidates(dir, replace_candidates_enabled())
+    read_with_candidates(dir, replace_candidates_enabled(), false)
 }
 
 fn read_with_candidates(
     dir: &Path,
     include_candidates: bool,
+    bundled: bool,
 ) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -1103,7 +1118,7 @@ fn read_with_candidates(
         if path.extension().is_some_and(|e| e == "part") {
             continue;
         }
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -1177,7 +1192,7 @@ fn read_with_candidates(
             if !od_path.is_file() {
                 continue;
             }
-            match load(&od_path) {
+            match load(&od_path, bundled) {
                 Ok((_, mut od_file)) => {
                     od_file.views.clone_from(&base.views);
                     od_file.interface.clone_from(&base.interface);
@@ -1205,7 +1220,7 @@ fn read_with_candidates(
             if !small_path.is_file() {
                 continue;
             }
-            match load(&small_path) {
+            match load(&small_path, bundled) {
                 Ok((_, mut small_file)) => {
                     small_file.views.clone_from(&base.views);
                     small_file.interface.clone_from(&base.interface);
@@ -1233,7 +1248,7 @@ fn read_with_candidates(
             if !structured_path.is_file() {
                 continue;
             }
-            match load(&structured_path) {
+            match load(&structured_path, bundled) {
                 Ok((_, mut structured_file)) => {
                     structured_file.views.clone_from(&base.views);
                     structured_file.interface.clone_from(&base.interface);
@@ -1261,7 +1276,7 @@ fn read_with_candidates(
             if !counters_path.is_file() {
                 continue;
             }
-            match load(&counters_path) {
+            match load(&counters_path, bundled) {
                 Ok((_, mut counters_file)) => {
                     counters_file.views.clone_from(&base.views);
                     counters_file.interface.clone_from(&base.interface);
@@ -1292,7 +1307,7 @@ fn read_with_candidates(
         let fname = file.path.file_name().expect("loaded from the folder");
         let path = wide_dir.join(fname);
         if path.is_file() {
-            match load(&path) {
+            match load(&path, bundled) {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
@@ -1300,7 +1315,7 @@ fn read_with_candidates(
                     if wide_od_dir.is_dir() {
                         let wide_od_path = wide_od_dir.join(fname);
                         if wide_od_path.is_file() {
-                            match load(&wide_od_path) {
+                            match load(&wide_od_path, bundled) {
                                 Ok((_, mut od_file)) => {
                                     od_file.views.clone_from(&file.views);
                                     od_file.interface.clone_from(&file.interface);
@@ -1320,7 +1335,7 @@ fn read_with_candidates(
                     if wide_small_dir.is_dir() {
                         let wide_small_path = wide_small_dir.join(fname);
                         if wide_small_path.is_file() {
-                            match load(&wide_small_path) {
+                            match load(&wide_small_path, bundled) {
                                 Ok((_, mut small_file)) => {
                                     small_file.views.clone_from(&file.views);
                                     small_file.interface.clone_from(&file.interface);
@@ -1340,7 +1355,7 @@ fn read_with_candidates(
                     if wide_structured_dir.is_dir() {
                         let wide_structured_path = wide_structured_dir.join(fname);
                         if wide_structured_path.is_file() {
-                            match load(&wide_structured_path) {
+                            match load(&wide_structured_path, bundled) {
                                 Ok((_, mut structured_file)) => {
                                     structured_file.views.clone_from(&file.views);
                                     structured_file.interface.clone_from(&file.interface);
@@ -1360,7 +1375,7 @@ fn read_with_candidates(
                     if wide_rt_counters_dir.is_dir() {
                         let wide_counters_path = wide_rt_counters_dir.join(fname);
                         if wide_counters_path.is_file() {
-                            match load(&wide_counters_path) {
+                            match load(&wide_counters_path, bundled) {
                                 Ok((_, mut counters_file)) => {
                                     counters_file.views.clone_from(&file.views);
                                     counters_file.interface.clone_from(&file.interface);
@@ -1399,7 +1414,7 @@ fn read_with_candidates(
             if !intel_path.is_file() {
                 continue;
             }
-            match load(&intel_path) {
+            match load(&intel_path, bundled) {
                 Ok((_, mut intel_file)) => {
                     intel_file.views.clone_from(&base.views);
                     intel_file.interface.clone_from(&base.interface);
@@ -1407,7 +1422,7 @@ fn read_with_candidates(
                     if intel_wide_dir.is_dir() {
                         let intel_wide_path = intel_wide_dir.join(fname);
                         if intel_wide_path.is_file() {
-                            match load(&intel_wide_path) {
+                            match load(&intel_wide_path, bundled) {
                                 Ok((_, mut wide_file)) => {
                                     wide_file.views.clone_from(&base.views);
                                     wide_file.interface.clone_from(&base.interface);
@@ -1442,7 +1457,7 @@ fn read_with_candidates(
     if include_candidates {
         let cand_dir = dir.join(CANDIDATES_SUBDIR);
         if cand_dir.is_dir() {
-            match read_with_candidates(&cand_dir, false) {
+            match read_with_candidates(&cand_dir, false, bundled) {
                 Ok(cand_files) => {
                     candidates_loaded = cand_files.len();
                     for (k, v) in cand_files {
@@ -1679,9 +1694,23 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Returns whether a custom file needed an in-memory digest repair.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    let digest = xiaohu_shader::emit::container_digest(bytes);
+    let stored = bytes.get_mut(4..20).ok_or("missing DXIL digest")?;
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -1702,11 +1731,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
-    let digest = xiaohu_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -1731,6 +1756,10 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1744,6 +1773,10 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    // The last record must include even the fields the host does not read.
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -2277,6 +2310,30 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut bytes = [0u8; 32];
+        let digest = xiaohu_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+        bytes[31] ^= 1;
+        assert!(super::check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+        assert_eq!(super::check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+    }
+
+    #[test]
+    fn psv_requires_the_entire_declared_record_including_flags() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -3215,12 +3272,12 @@ mod env_tests {
         // Default off: folder identity ignores candidates/ and read_with_candidates(false) skips them.
         assert_eq!(super::folder_identity_with(&dir, false), id_off_empty);
         assert_ne!(super::folder_identity_with(&dir, true), id_on_empty);
-        let off_loaded = super::read_with_candidates(&dir, false).expect("read off");
+        let off_loaded = super::read_with_candidates(&dir, false, false).expect("read off");
         assert!(off_loaded.is_empty(), "candidates must stay off by default");
 
         // Opt-in on: both mesh candidates and their 2M-heap wide variants load with 0 refusals.
         let before_refused = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
-        let on_loaded = super::read_with_candidates(&dir, true).expect("read on");
+        let on_loaded = super::read_with_candidates(&dir, true, false).expect("read on");
         let added_refused = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused candidate shaders");
         assert_eq!(on_loaded.len(), 2);

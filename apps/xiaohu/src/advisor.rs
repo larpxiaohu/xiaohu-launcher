@@ -405,6 +405,11 @@ pub fn check(
     own_exe: Option<&std::path::Path>,
     vram_mb: Option<u64>,
 ) {
+    // Always tell the device-removal report what the driver profile held at
+    // startup, even if console advisor warnings are silenced.
+    if let Some(read) = read {
+        xiaohu_gpu::nvheap::shader_heap_is(read.mb, removal_target(&read.target, own_exe));
+    }
     let card6_on = card6_profile_enabled();
     if silenced() {
         return;
@@ -441,6 +446,51 @@ pub fn check(
     if let Some(warning) = commit_headroom_warning(query_avail_commit_bytes()) {
         tracing::warn!("{warning}");
         eprintln!("[Xiaohu advisor] {warning}");
+    }
+
+    // 3b. Page-file drive free space and total commit headroom counting page-file growth
+    let system_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|d| xiaohu_core::commit::drive_of(&d));
+    let pf_advice = page_file_advice(
+        xiaohu_core::commit::system_commit(),
+        xiaohu_core::commit::page_files().as_deref(),
+        system_drive,
+        xiaohu_core::commit::drive_free,
+    );
+    if let Some(low) = pf_advice.low_disk {
+        eprintln!(
+            "{}",
+            xiaohu_core::i18n::format(
+                "advisor.page_file_disk_low",
+                &[
+                    &char::from(low.drive),
+                    &low.free_mib,
+                    &(DISK_RESERVE_MIB >> 10)
+                ]
+            )
+        );
+    }
+    if let Some(tight) = pf_advice.tight {
+        eprintln!(
+            "{}",
+            xiaohu_core::i18n::format(
+                "advisor.commit_low",
+                &[
+                    &tight.used_mib,
+                    &tight.limit_mib,
+                    &tight.free_mib,
+                    &(RUN_COMMIT_MIB >> 10)
+                ]
+            )
+        );
+        let fix = match pf_advice.disk_fix {
+            Some(drive) => {
+                xiaohu_core::i18n::format("advisor.commit_low_fix_disk", &[&char::from(drive)])
+            }
+            None => xiaohu_core::i18n::format("advisor.commit_low_fix", &[&tight.short_gib]),
+        };
+        eprintln!("{fix}");
     }
 
     // 4. 6 GB / 8 GB VRAM guidance (advice only; never changes settings unless opted in)
@@ -547,6 +597,40 @@ fn nv_heap_command(exe: &str) -> String {
     nv_heap_command_for_mb(exe, 2048, false)
 }
 
+/// The target as the device-removal report keeps it, which offers the plain
+/// `nv-profile --mb` only where it raises the heap, and through `own_exe`:
+/// the command writes for the name of the executable that runs it, so a
+/// renamed copy has to be the one named (as [`nv_heap_command_for_mb`] has it).
+#[cfg(any(windows, test))]
+fn removal_target(target: &HeapTarget, own_exe: Option<&std::path::Path>) -> xiaohu_gpu::nvheap::Target {
+    match target {
+        HeapTarget::Ours => xiaohu_gpu::nvheap::Target::Ours(
+            own_exe.map(|path| powershell_invocation(&path.display().to_string())),
+        ),
+        HeapTarget::Existing(name) => xiaohu_gpu::nvheap::Target::Existing(name.clone()),
+        HeapTarget::ByPath => xiaohu_gpu::nvheap::Target::ByPath,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn powershell_invocation(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return exe.to_owned();
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}'")
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn nv_heap_command_for_mb(
     exe: &str,
@@ -558,21 +642,7 @@ pub(crate) fn nv_heap_command_for_mb(
     } else {
         ""
     };
-    let bare = exe
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
-    if bare {
-        return format!("{exe} nv-profile --mb {mb}{opt_in}");
-    }
-    let mut quoted = String::with_capacity(exe.len() + 2);
-    for c in exe.chars() {
-        // PowerShell also reads the typographic single quotes as quotes.
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            quoted.push(c);
-        }
-        quoted.push(c);
-    }
-    format!("& '{quoted}' nv-profile --mb {mb}{opt_in}")
+    format!("{} nv-profile --mb {mb}{opt_in}", powershell_invocation(exe))
 }
 
 #[cfg(not(windows))]
@@ -660,6 +730,126 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
         i = j;
     }
     worst
+}
+
+#[cfg(any(windows, test))]
+const RUN_COMMIT_MIB: u64 = 24 << 10;
+
+/// Free space a page-file drive keeps, in MiB: the reserve left on each drive
+/// holding a growable page file, so page file growth into it is not counted,
+/// and a drive with less is warned of.
+#[cfg(any(windows, test))]
+const DISK_RESERVE_MIB: u64 = xiaohu_core::commit::PAGE_FILE_DRIVE_RESERVE >> 20;
+
+/// A drive holding a page file Windows may still grow, with less than
+/// [`DISK_RESERVE_MIB`] free.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LowDisk {
+    drive: u8,
+    free_mib: u64,
+}
+
+/// The commit at the start, when it leaves a run too little.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommitTight {
+    used_mib: u64,
+    limit_mib: u64,
+    free_mib: u64,
+    short_gib: u64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PageFileAdvice {
+    low_disk: Option<LowDisk>,
+    tight: Option<CommitTight>,
+    disk_fix: Option<u8>,
+}
+
+#[cfg(any(windows, test))]
+fn disk_capped_drive(
+    files: &[xiaohu_core::commit::PageFile],
+    free_for: &mut impl FnMut(u8) -> Option<u64>,
+) -> Option<u8> {
+    let mut per_drive: Vec<(u8, u64)> = Vec::new();
+    for file in files {
+        let Some(drive) = file.drive else { continue };
+        let grows = file.most.saturating_sub(file.size);
+        match per_drive.iter_mut().find(|d| d.0 == drive) {
+            Some(d) => d.1 = d.1.saturating_add(grows),
+            None => per_drive.push((drive, grows)),
+        }
+    }
+    for (drive, grows) in per_drive {
+        if grows == 0 {
+            continue;
+        }
+        if free_for(drive).is_some_and(|free| {
+            free.saturating_sub(xiaohu_core::commit::PAGE_FILE_DRIVE_RESERVE) < grows
+        }) {
+            return Some(drive);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn page_file_advice(
+    commit: Option<xiaohu_core::commit::SystemCommit>,
+    files: Option<&[xiaohu_core::commit::PageFile]>,
+    system_drive: Option<u8>,
+    mut free_for: impl FnMut(u8) -> Option<u64>,
+) -> PageFileAdvice {
+    let mut low_disk_on = |drive: u8| {
+        let free_mib = free_for(drive)? >> 20;
+        (free_mib < DISK_RESERVE_MIB).then_some(LowDisk { drive, free_mib })
+    };
+    let low_disk = match files {
+        Some(files) => files
+            .iter()
+            .filter(|f| f.most > f.size)
+            .find_map(|f| low_disk_on(f.drive?)),
+        None => system_drive.and_then(low_disk_on),
+    };
+    let tight = match (commit, files) {
+        (Some(commit), Some(files)) => {
+            let growth = xiaohu_core::commit::usable_growth(
+                files,
+                &mut free_for,
+                xiaohu_core::commit::PAGE_FILE_DRIVE_RESERVE,
+            );
+            page_file_commit_warning(commit, growth)
+        }
+        _ => None,
+    };
+    let disk_fix = if tight.is_some() {
+        low_disk
+            .map(|low| low.drive)
+            .or_else(|| files.and_then(|files| disk_capped_drive(files, &mut free_for)))
+    } else {
+        None
+    };
+    PageFileAdvice { low_disk, tight, disk_fix }
+}
+
+#[cfg(any(windows, test))]
+fn page_file_commit_warning(
+    commit: xiaohu_core::commit::SystemCommit,
+    growth: u64,
+) -> Option<CommitTight> {
+    let free_mib = commit
+        .limit
+        .saturating_add(growth)
+        .saturating_sub(commit.used)
+        >> 20;
+    (free_mib < RUN_COMMIT_MIB).then(|| CommitTight {
+        used_mib: commit.used >> 20,
+        limit_mib: commit.limit >> 20,
+        free_mib,
+        short_gib: (RUN_COMMIT_MIB - free_mib).div_ceil(1 << 10),
+    })
 }
 
 #[cfg(test)]
@@ -999,5 +1189,88 @@ mod tests {
         assert!(!silenced_for(Some(OsStr::new("off")), Some(OsStr::new("on"))));
         assert!(silenced_for(None, Some(OsStr::new("yes"))));
         assert!(silenced_for(Some(OsStr::new("")), Some(OsStr::new("on"))));
+    }
+
+    /// The device-removal report keeps whose profile the heap is in, so it
+    /// offers the plain command only for xiaohu's own.
+    #[test]
+    fn the_removal_report_keeps_the_heap_target() {
+        use xiaohu_gpu::nvheap::Target;
+        let exe = std::path::Path::new(r"D:\Games\Xiaohu\bin\xiaohu.exe");
+        assert_eq!(
+            removal_target(&HeapTarget::Ours, Some(exe)),
+            Target::Ours(Some(r"D:\Games\Xiaohu\bin\xiaohu.exe".to_owned()))
+        );
+        assert_eq!(removal_target(&HeapTarget::Ours, None), Target::Ours(None));
+        assert_eq!(
+            removal_target(&HeapTarget::Existing("Some Other Game".to_owned()), Some(exe)),
+            Target::Existing("Some Other Game".to_owned())
+        );
+        assert_eq!(removal_target(&HeapTarget::ByPath, Some(exe)), Target::ByPath);
+    }
+
+    #[test]
+    fn page_file_commit_and_disk_advice_cases() {
+        use xiaohu_core::commit::{PageFile, SystemCommit};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let commit = |used_mib, limit_mib| SystemCommit {
+            used: used_mib * MIB,
+            limit: limit_mib * MIB,
+        };
+        let file = |drive, size, most| PageFile {
+            drive: Some(drive),
+            size,
+            most,
+        };
+        let advice = |c, f: Option<&[PageFile]>, sys, free: &[(u8, u64)]| {
+            page_file_advice(c, f, sys, |d| free.iter().find(|x| x.0 == d).map(|x| x.1))
+        };
+
+        // Full C: and tight limit -> both low_disk and tight + disk_fix.
+        let files = [file(b'C', 16 * GIB, 48 * GIB)];
+        let got = advice(Some(commit(9_200, 31_656)), Some(&files), Some(b'C'), &[(b'C', 0)]);
+        assert_eq!(got.low_disk, Some(LowDisk { drive: b'C', free_mib: 0 }));
+        assert_eq!(
+            got.tight,
+            Some(CommitTight {
+                used_mib: 9_200,
+                limit_mib: 31_656,
+                free_mib: 22_456,
+                short_gib: 3
+            })
+        );
+        assert_eq!(got.disk_fix, Some(b'C'));
+
+        // System-managed page file with plenty of disk -> quiet.
+        let files = [file(b'C', 4 * GIB, 32 * GIB)];
+        assert_eq!(
+            advice(Some(commit(6 << 10, 20 << 10)), Some(&files), Some(b'C'), &[(b'C', 100 * GIB)]),
+            PageFileAdvice::default()
+        );
+
+        // Small fixed page file -> tight with no disk_fix.
+        let files = [file(b'C', 8 * GIB, 8 * GIB)];
+        let got = advice(Some(commit(8 << 10, 24 << 10)), Some(&files), Some(b'C'), &[(b'C', 100 * GIB)]);
+        assert_eq!(got.low_disk, None);
+        assert_eq!(got.disk_fix, None);
+        assert_eq!(got.tight.map(|t| (t.free_mib, t.short_gib)), Some((16 << 10, 8)));
+
+        // Disk-capped growth above 2 GiB reserve -> no low_disk, tight with disk_fix.
+        let files = [file(b'C', 4 * GIB, 32 * GIB)];
+        let got = advice(Some(commit(8 << 10, 20 << 10)), Some(&files), Some(b'C'), &[(b'C', 4 * GIB)]);
+        assert_eq!(got.low_disk, None);
+        assert_eq!(got.disk_fix, Some(b'C'));
+        assert_eq!(got.tight.map(|t| (t.free_mib, t.short_gib)), Some((14 << 10, 10)));
+
+        // Boundaries & reserve constants.
+        assert_eq!(page_file_commit_warning(commit(0, 24 << 10), 0), None);
+        assert_eq!(
+            page_file_commit_warning(commit(1, 24 << 10), 0).map(|t| (t.free_mib, t.short_gib)),
+            Some(((24 << 10) - 1, 1))
+        );
+        assert_eq!(page_file_commit_warning(commit(1, 24 << 10), MIB), None);
+        assert_eq!(DISK_RESERVE_MIB, 2 << 10);
+        assert_eq!(RUN_COMMIT_MIB >> 10, 24);
     }
 }

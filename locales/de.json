@@ -9,11 +9,15 @@
     "de-LU"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Der Windows-Speicher-Commit ist knapp: {0} MiB von {1} MiB Limit belegt, {2} MiB frei samt Wachstum der Auslagerungsdatei; ein Lauf braucht etwa {3} GiB, das Spiel kann also abstürzen, wenn Windows der Commit ausgeht.",
+    "advisor.commit_low_fix": "[advisor] Für mehr Spielraum Windows die Größe der Auslagerungsdatei verwalten lassen oder ihr Maximum um mindestens {0} GiB erhöhen (Windows-Einstellungen für virtuellen Arbeitsspeicher) und speicherhungrige Programme vor dem Start schließen.",
+    "advisor.commit_low_fix_disk": "[advisor] Freier Platz auf Laufwerk {0}: lässt die Auslagerungsdatei wachsen und hebt das Limit an; bis dahin speicherhungrige Programme vor dem Start schließen.",
     "advisor.nv_heap_existing_profile": "[advisor] Diese ausführbare Datei gehört zum NVIDIA-Profil eines anderen Programms, „{0}“ (das kann bei einer umbenannten victory.exe passieren); dort ändert victory nv-profile nur auf ausdrücklichen Wunsch etwas.",
     "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Oder erhöhe ihn direkt in „{0}“, für alle Programme dieses Profils (`victory nv-profile --remove` macht das nicht rückgängig), einmalig in einer Administrator-PowerShell: {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Entweder nimm diese Datei im NVIDIA Profile Inspector aus dem Profil heraus und führe dann einmalig in einer Administrator-PowerShell aus: {0}",
     "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
+    "advisor.page_file_disk_low": "[advisor] Laufwerk {0}: hat nur {1} MiB frei (unter {2} GiB), daher kann Windows die Auslagerungsdatei dort möglicherweise nicht vergrößern; Platz auf diesem Laufwerk freigeben.",
     "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",
     "controls.about.enabled": "PC-Maus und -Tastatur aktivieren (Controller funktionieren weiter; XIAOHU_CONTROLS=pad sperrt aus).",
     "controls.about.invert_wheel": "Mausradrichtung für Waffen-/Radiowechsel umkehren.",

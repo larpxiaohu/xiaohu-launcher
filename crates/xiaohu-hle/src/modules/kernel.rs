@@ -489,13 +489,52 @@ fn priority_max() -> Option<i32> {
     })
 }
 
-/// Holds `given` at `max` at most while keeping `TIME_CRITICAL` (`15`).
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+
+/// Holds `given` at `max` at most while keeping `TIME_CRITICAL` (`15`) and
+/// background-mode commands (`THREAD_MODE_BACKGROUND_BEGIN/END`).
 fn held_at(given: i32, max: Option<i32>) -> i32 {
-    const TIME_CRITICAL: i32 = 15;
-    match max {
-        Some(max) if given != TIME_CRITICAL => given.min(max),
-        _ => given,
+    if matches!(
+        given,
+        THREAD_PRIORITY_TIME_CRITICAL | THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
+    ) {
+        return given;
     }
+    match max {
+        Some(max) => given.min(max),
+        None => given,
+    }
+}
+
+fn keep_priority_boost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::opt_in("XIAOHU_KEEP_PRIORITY_BOOST")
+            || xiaohu_core::switch::opt_in("VICTORY_KEEP_PRIORITY_BOOST")
+    })
+}
+
+fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
+    if keep_boost { 0 } else { asked_disable }
+}
+
+/// Opt-in (`XIAOHU_KEEP_PRIORITY_BOOST=1`, default off) intercept for
+/// `SetProcessPriorityBoost`: when enabled, keeps Windows' dynamic scheduler
+/// priority boost active (`disable_boost = 0`). When off, passes through unchanged.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_boost: i32) -> i32 {
+    let keep = keep_priority_boost();
+    let effective = boost_disable_arg(disable_boost, keep);
+    if keep && disable_boost != 0 {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "kernel: keeping Windows dynamic priority boost enabled (XIAOHU_KEEP_PRIORITY_BOOST=1)"
+            );
+        }
+    }
+    host::set_process_priority_boost(process, effective)
 }
 
 /// [`title_priority`] and [`priority_max`].
@@ -836,6 +875,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
@@ -860,7 +900,7 @@ mod host {
         GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::{
-        ExitProcess, SetThreadPriority, TerminateProcess,
+        ExitProcess, SetProcessPriorityBoost, SetThreadPriority, TerminateProcess,
     };
 
     unsafe extern "C" {
@@ -946,6 +986,11 @@ mod host {
         unsafe { SetThreadPriority(thread, priority) }
     }
 
+    pub(super) fn set_process_priority_boost(process: *mut c_void, disable_boost: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetProcessPriorityBoost(process, disable_boost) }
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -1008,6 +1053,18 @@ mod tests {
         assert_eq!(parse_priority_max(Some(" unlimited ")), None);
         assert_eq!(parse_priority_max(Some("-15")), Some(-2));
         assert_eq!(parse_priority_max(Some("-2")), Some(-2));
+        assert_eq!(
+            held_at(THREAD_MODE_BACKGROUND_BEGIN, Some(0)),
+            THREAD_MODE_BACKGROUND_BEGIN
+        );
+        assert_eq!(
+            held_at(THREAD_MODE_BACKGROUND_END, Some(0)),
+            THREAD_MODE_BACKGROUND_END
+        );
+        assert_eq!(boost_disable_arg(1, true), 0);
+        assert_eq!(boost_disable_arg(0, true), 0);
+        assert_eq!(boost_disable_arg(1, false), 1);
+        assert_eq!(boost_disable_arg(0, false), 0);
         assert_eq!(parse_priority_max(Some("0")), Some(0));
         assert_eq!(parse_priority_max(Some("1")), Some(1));
         assert_eq!(parse_priority_max(Some("2")), Some(2));

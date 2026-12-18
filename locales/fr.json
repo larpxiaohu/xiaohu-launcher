@@ -9,11 +9,15 @@
     "fr-LU"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] La mémoire validée de Windows est juste : {0} Mio utilisés sur une limite de {1} Mio, {2} Mio encore libres en comptant la croissance du fichier d\u0027échange ; une partie demande environ {3} Gio, le jeu peut donc planter si Windows en manque.",
+    "advisor.commit_low_fix": "[advisor] Pour faire de la place, laissez Windows gérer la taille du fichier d\u0027échange ou augmentez son maximum d\u0027au moins {0} Gio (paramètres de mémoire virtuelle de Windows), et fermez les applications gourmandes en mémoire avant de lancer.",
+    "advisor.commit_low_fix_disk": "[advisor] Libérer de l\u0027espace sur le lecteur {0}: permet au fichier d\u0027échange de grandir et relève la limite ; d\u0027ici là, fermez les applications gourmandes en mémoire avant de lancer.",
     "advisor.nv_heap_existing_profile": "[advisor] Cet exécutable fait partie du profil NVIDIA d’un autre programme, « {0} » (cela peut arriver à un victory.exe renommé), où victory nv-profile ne change rien sans demande explicite.",
     "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Soit augmentez-le dans « {0} » même, pour tous les programmes de ce profil (`victory nv-profile --remove` ne l’annulera pas), une fois depuis PowerShell administrateur : {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Soit retirez cet exécutable de ce profil dans NVIDIA Profile Inspector, puis lancez une fois depuis PowerShell administrateur : {0}",
     "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
+    "advisor.page_file_disk_low": "[advisor] Le lecteur {0}: n\u0027a que {1} Mio libres (moins de {2} Gio), Windows risque donc de ne pas pouvoir y agrandir le fichier d\u0027échange ; libérez de l\u0027espace sur ce lecteur.",
     "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
     "controls.about.enabled": "Active la souris et le clavier du PC (les manettes marchent toujours ; XIAOHU_CONTROLS=pad verrouille).",
     "controls.about.invert_wheel": "Inverse la molette pour changer d'arme/radio.",

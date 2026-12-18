@@ -257,10 +257,24 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// Multi-wave descriptor joins and their cache tag must apply to the same programs.
+pub(super) fn wide_joins_any_group(hash: u64) -> bool {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    PROGRAMS.contains(&hash)
+        && *ON.get_or_init(|| xiaohu_core::switch::exact_on("XIAOHU_WIDE_JOINS_ANY_GROUP", "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
     pub(super) static TEST_NO_LDS_FENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests on this thread: override [`hash`] for synthetic empty containers.
+    pub(super) static TEST_HASH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the program currently being emitted on this thread has [`Rule::NoLdsFence`].
@@ -548,6 +562,10 @@ fn stripped_gone_of(h: u64) -> bool {
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
+    #[cfg(test)]
+    if let Some(h) = TEST_HASH.get() {
+        return h;
+    }
     let h = blake3::hash(c.raw);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
@@ -613,13 +631,15 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–6 for rules/tables, tags 11–17 for scoped subsystems:
+/// as one digest (tags 1–6 for rules/tables, 40 for wide descriptor joins,
+/// tags 11–17 for scoped subsystems:
 /// `rayquery.rs` for CS programs with BVH ops, `alike.rs` for `ALIKE`,
 /// `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts, `bitcode/pairs.rs`
 /// for `Rule::LanePairs` on wave64 CS targeting wave32 and for a one-wave
-/// wave64 CS with a loop there, `intersect.rs` for BVH ops, `lower/perm.rs` for
-/// `v_perm_b32`/`v_movrel*`, and `counted.rs` for backward branches, and tag 18
-/// when `XIAOHU_NO_LIVE_QUADS_EXCEPT` excludes a pixel shader from
+/// wave64 CS with a loop or multiple returning LDS counter atomics there,
+/// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
+/// and `counted.rs` for backward branches, and tag 18 when
+/// `XIAOHU_NO_LIVE_QUADS_EXCEPT` excludes a pixel shader from
 /// `XIAOHU_NO_LIVE_QUADS`); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
@@ -670,7 +690,7 @@ fn host_rules_digest(
     *both.finalize().as_bytes()
 }
 
-fn rules_digest(
+pub(super) fn rules_digest(
     h: u64,
     program: Option<&crate::native::NativeProgram>,
     r: Rules,
@@ -813,6 +833,10 @@ fn rules_digest_with_scoped(
         push_tag!(6);
         any = true;
     }
+    if wide_joins_any_group(h) {
+        push_tag!(40);
+        any = true;
+    }
     let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
         crate::gfx10::scan_features(&p.patched_code())
     });
@@ -832,13 +856,14 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop, once
-    // it has lowered the program: [`super::one_console_wave`])
-    let one_wave_loop = program.is_some_and(super::one_console_wave) && features.backward_branch;
+    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop or
+    // multiple returning LDS counter atomics, once it has lowered the program: [`super::one_console_wave`])
+    let one_wave_pairs = program.is_some_and(super::one_console_wave)
+        && (features.backward_branch || features.multi_returning_lds_atomics);
     if host_wave32
         && (rule_of(h) == Some(Rule::LanePairs)
             && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
-            || one_wave_loop)
+            || one_wave_pairs)
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
@@ -1201,6 +1226,46 @@ mod tests {
         );
         let no_loop = cs_program(true, [64, 1, 1]);
         assert!(!tags(&no_loop, true).contains(&14), "no loop");
+    }
+
+    #[test]
+    fn tag14_keys_a_loop_free_one_wave_program_with_two_returning_lds_atomics_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0006;
+        assert_eq!(rule_of(UNLISTED), None);
+        let with_words = |wave64: bool, threads: [u32; 3], words: &[u32]| {
+            let mut p = cs_program(wave64, threads);
+            p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            p
+        };
+        let two_atomics = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD884_000C, 0x0800_0605, // ds_sub_rtn_u32 v8, v5, v6 offset:12
+            0xBF81_0000,              // s_endpgm
+        ];
+        let one_atomic = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF81_0000,              // s_endpgm
+        ];
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        let p_two = with_words(true, [64, 1, 1], &two_atomics);
+        assert!(tags(&p_two, true).contains(&14), "{:?}", tags(&p_two, true));
+        assert!(!tags(&p_two, false).contains(&14));
+
+        let p_128 = with_words(true, [128, 1, 1], &two_atomics);
+        assert!(!tags(&p_128, true).contains(&14));
+
+        let p_one = with_words(true, [64, 1, 1], &one_atomic);
+        assert!(!tags(&p_one, true).contains(&14));
     }
 
     #[test]

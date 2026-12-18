@@ -566,6 +566,9 @@ public:
     */
     ID3D12Heap* GetHeap() const;
 
+    // xiaohu: credits this placed piece until its actual return to the block vector.
+    BOOL XiaohuLeaving();
+
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
 
@@ -631,6 +634,7 @@ private:
         {
             AllocHandle allocHandle;
             NormalBlock* block;
+            bool leaving; // xiaohu: protected by the block vector lock.
         } m_Placed;
 
         struct
@@ -1039,6 +1043,11 @@ public:
     /** \brief xiaohu: the completely empty blocks the pool holds now. The pool releases no
     block when it empties; the layer releases them with `ReleaseOldestEmptyBlock`. */
     size_t GetEmptyBlockCount();
+
+    // xiaohu: texture maintenance. All snapshots copy numeric identities, never owned pointers.
+    void XiaohuState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
+    BOOL XiaohuSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    BOOL XiaohuDrain(UINT64 heap, UINT64 taken);
 
     /** \brief xiaohu: when (`GetTickCount64()`, ms) the block that has been completely empty the
     longest became empty. FALSE if the pool holds no empty block. */

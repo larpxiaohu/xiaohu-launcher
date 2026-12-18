@@ -2537,17 +2537,20 @@ fn report() {
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
+const ERROR_OPERATION_ABORTED: u32 = 995;
 
 fn resume_created_thread(
     thread: *mut c_void,
     flags: u32,
     resume: impl FnOnce(*mut c_void) -> u32,
+    terminate: impl FnOnce(*mut c_void),
     close: impl FnOnce(*mut c_void),
 ) -> bool {
     if flags & CREATE_SUSPENDED != 0 {
         return true;
     }
     if resume(thread) == u32::MAX {
+        terminate(thread);
         close(thread);
         false
     } else {
@@ -2620,15 +2623,30 @@ pub extern "system" fn CreateThread(
         if apply_selected_cpu_sets(thread, sets) {
             BOUND_THREADS[Side::Title as usize].fetch_add(1, Relaxed);
         }
+        let mut resume_error = 0;
         if !resume_created_thread(
             thread,
             flags,
-            |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+            |thread| {
+                let resumed = host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+                if resumed == u32::MAX {
+                    resume_error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+                }
+                resumed
+            },
+            |thread| {
+                let terminate = host!("kernel32.dll", "TerminateThread": extern "system" fn(*mut c_void, u32) -> i32);
+                if terminate(thread, ERROR_OPERATION_ABORTED) == 0 {
+                    let error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+                    tracing::warn!(error, "thread placement: TerminateThread failed after ResumeThread failure");
+                }
+            },
             |thread| {
                 host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
             },
         ) {
-            tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+            tracing::warn!(error = resume_error, "thread placement: ResumeThread failed; aborting title thread creation");
+            host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(resume_error);
             return std::ptr::null_mut();
         }
         return thread;
@@ -2651,15 +2669,30 @@ pub extern "system" fn CreateThread(
     }
     register_protected_tid(thread_id_of(thread));
     bind(thread, Side::Title);
+    let mut resume_error = 0;
     if !resume_created_thread(
         thread,
         flags,
-        |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+        |thread| {
+            let resumed = host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+            if resumed == u32::MAX {
+                resume_error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+            }
+            resumed
+        },
+        |thread| {
+            let terminate = host!("kernel32.dll", "TerminateThread": extern "system" fn(*mut c_void, u32) -> i32);
+            if terminate(thread, ERROR_OPERATION_ABORTED) == 0 {
+                let error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+                tracing::warn!(error, "thread placement: TerminateThread failed after ResumeThread failure");
+            }
+        },
         |thread| {
             host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
         },
     ) {
-        tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+        tracing::warn!(error = resume_error, "thread placement: ResumeThread failed; aborting title thread creation");
+        host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(resume_error);
         return std::ptr::null_mut();
     }
     thread
@@ -3965,15 +3998,18 @@ mod symmetric_l3_tests {
     }
 
     #[test]
-    fn failed_resume_closes_the_new_thread() {
+    fn failed_resume_terminates_and_closes_the_new_thread() {
         let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let mut terminated = std::ptr::null_mut();
         let mut closed = std::ptr::null_mut();
         assert!(!resume_created_thread(
             thread,
             0,
             |_| u32::MAX,
+            |handle| terminated = handle,
             |handle| closed = handle,
         ));
+        assert_eq!(terminated, thread);
         assert_eq!(closed, thread);
     }
 
@@ -3984,6 +4020,7 @@ mod symmetric_l3_tests {
             thread,
             CREATE_SUSPENDED,
             |_| panic!("a caller-suspended thread must stay suspended"),
+            |_| panic!("a caller-suspended thread must not be terminated"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
     }

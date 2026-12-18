@@ -278,17 +278,15 @@ fn take_screenshot_impl(
     if result.is_null() {
         return super::xasync::E_INVALIDARG;
     }
-    if hdr_active {
-        tracing::warn!(
-            "screenshot: refused because HDR output is active (only 8-bit SDR frames are supported)"
-        );
-        return NOT_SUPPORTED;
-    }
     let Some((local_id, path)) = resolve_target() else {
         tracing::warn!("screenshot: not taken; Pictures folder unavailable");
         return NOT_SUPPORTED;
     };
-    tracing::info!(path = %path.display(), "screenshot: scheduled next presented frame");
+    tracing::info!(
+        path = %path.display(),
+        hdr_active,
+        "screenshot: scheduled next presented frame"
+    );
     enqueue(path);
     put(
         result,
@@ -296,9 +294,10 @@ fn take_screenshot_impl(
     )
 }
 
-/// Queues the next presented 8-bit SDR frame to be saved as a full-size PNG
-/// (excluding our overlay) and returns immediately so the presenting thread
-/// cannot deadlock. Read-back streams remain unimplemented (`missing`).
+/// Queues the next presented frame (8-bit SDR, 10-bit SDR/HDR10 PQ, or scRGB
+/// f16 tonemapped to sRGB) to be saved as a full-size PNG (excluding our
+/// overlay) and returns immediately so the presenting thread cannot deadlock.
+/// Read-back streams remain unimplemented (`missing`).
 extern "system" fn take_screenshot(
     _: This,
     _user: *const c_void,
@@ -483,31 +482,27 @@ mod tests {
     }
 
     #[test]
-    fn take_screenshot_refuses_hdr_with_warning_and_writes_nothing() {
+    fn take_screenshot_hdr_fills_result_and_queues_capture() {
+        let expected_path = PathBuf::from(r"E:\vt\tmp\Grand Theft Auto VI\2026-12-18_10-20-31.png");
+        let mut queued = None;
         let mut out = TakeScreenshotResult {
             local_id: [0x55; MAX_SCREENSHOT_LOCAL_ID],
-            available_formats: 0x1234,
+            available_formats: 0,
         };
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let hr = tracing::subscriber::with_default(WarnCollector(Arc::clone(&warnings)), || {
             take_screenshot_impl(
                 &mut out,
                 true,
-                || panic!("HDR refusal must not touch Pictures folder"),
-                |_| panic!("HDR refusal must not queue GPU readback"),
+                || Some(("2026-12-18_10-20-31".to_owned(), expected_path.clone())),
+                |p| queued = Some(p),
             )
         });
-        assert_eq!(hr, NOT_SUPPORTED);
-        assert_eq!(out.available_formats, 0x1234);
-        assert!(out.local_id.iter().all(|&b| b == 0x55));
-
-        let logged = warnings.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(logged.len(), 1, "expected 1 warning, got {logged:?}");
-        assert!(
-            logged[0].contains("HDR"),
-            "unexpected HDR refusal warning: {:?}",
-            logged[0]
-        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(queued, Some(expected_path));
+        assert_eq!(&out.local_id[..20], b"2026-12-18_10-20-31\0");
+        assert_eq!(out.available_formats, SCREENSHOT_FORMAT_SDR);
+        assert!(warnings.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 
     #[test]

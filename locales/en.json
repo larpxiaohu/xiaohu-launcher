@@ -6,11 +6,15 @@
     "en-GB"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Windows memory commit is tight: {0} MiB in use of a {1} MiB limit, {2} MiB still free counting page file growth; a run needs about {3} GiB, so the game can crash when Windows runs out.",
+    "advisor.commit_low_fix": "[advisor] To make room, let Windows manage the page file size or raise its maximum by at least {0} GiB (Windows Virtual Memory settings), and close memory-heavy programs before starting.",
+    "advisor.commit_low_fix_disk": "[advisor] Freeing space on drive {0}: lets the page file grow and raises the limit; until then, close memory-heavy programs before starting.",
     "advisor.nv_heap_existing_profile": "[advisor] This executable is in another program's NVIDIA profile, \"{0}\" (victory.exe or a renamed executable can be), where victory nv-profile changes nothing unless asked to.",
     "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Or raise it in \"{0}\" itself, for every program in that profile (`victory nv-profile --remove` will not undo it), once from an Administrator PowerShell: {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Either take this executable out of that profile in NVIDIA Profile Inspector, then run once from an Administrator PowerShell: {0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
+    "advisor.page_file_disk_low": "[advisor] Drive {0}: has only {1} MiB free (under {2} GiB), so Windows may not be able to grow the page file there; free up space on that drive.",
     "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
     "controls.about.enabled": "Enable PC mouse & keyboard input (controllers still work; XIAOHU_CONTROLS=pad locks off).",
     "controls.about.invert_wheel": "Reverse scroll wheel direction for weapon/radio cycling.",

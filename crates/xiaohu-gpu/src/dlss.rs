@@ -2347,18 +2347,31 @@ impl<K: Copy + PartialEq> FeatureRemake<K> {
     }
 }
 
+/// Consecutive dispatches can straddle a pause even when the title reports
+/// a normal frame time. Measure the gap on the host before reusing history.
+const MAX_HISTORY_GAP_US: u64 = 1_000_000;
+
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
 #[derive(Default)]
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// Start of this feature's last evaluation, under the same NGX lock as `next_dispatch`.
+    last_evaluation_us: AtomicU64,
 }
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
+    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
+        title_reset
+            || self.next_dispatch.load(Relaxed) != dispatch
+            || now_us.saturating_sub(self.last_evaluation_us.load(Relaxed)) > MAX_HISTORY_GAP_US
+    }
+
+    #[cfg(test)]
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        self.needs_reset_at(dispatch, title_reset, 0)
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -2368,8 +2381,14 @@ impl History {
         next != 0 && next != dispatch
     }
 
-    fn evaluated(&self, dispatch: u64, result: u32) {
+    fn evaluated_at(&self, dispatch: u64, result: u32, now_us: u64) {
+        self.last_evaluation_us.store(now_us, Relaxed);
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    }
+
+    #[cfg(test)]
+    fn evaluated(&self, dispatch: u64, result: u32) {
+        self.evaluated_at(dispatch, result, 0);
     }
 }
 
@@ -2390,19 +2409,137 @@ impl Drop for Feature {
     }
 }
 
+/// What a Super Resolution feature is made for, or a dispatch asks of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SrShape {
+    /// Render size the feature takes (at least the dispatch's).
+    render: [u32; 2],
+    output: [u32; 2],
+    /// Finds the exposure itself (the context's flag, or a dispatch without
+    /// an exposure texture).
+    auto_exposure: bool,
+    /// Render preset hint this feature was made with.
+    preset: u32,
+}
+
+/// Whether a render size is at most its output on both sides. NGX refuses a
+/// feature made for a larger one, and a feature cannot be given more than it
+/// was made for, so a dispatch of such a size is not passed to NGX.
+fn fits_output(render: [u32; 2], output: [u32; 2]) -> bool {
+    render[0] <= output[0] && render[1] <= output[1]
+}
+
+/// Whether a feature made for `made` evaluates a dispatch that asks `asked`:
+/// the same output and preset, a render size it takes, and its own exposure
+/// where the dispatch gives none.
+fn sr_feature_fits(made: SrShape, asked: SrShape) -> bool {
+    made.output == asked.output
+        && asked.render[0] <= made.render[0]
+        && asked.render[1] <= made.render[1]
+        && made.preset == asked.preset
+        && (made.auto_exposure || !asked.auto_exposure)
+}
+
+/// What a context has of NGX: the SR feature (an `F`) it evaluates.
+enum Slot<F> {
+    Empty,
+    Made(SrShape, Arc<F>),
+    /// The last feature asked for could not be made: not tried again as long
+    /// as the title asks the same shape.
+    Refused(SrShape),
+}
+
+/// What a context's [`Slot`] has for a dispatch.
+enum Found<F> {
+    Fits(Arc<F>),
+    Refused,
+    /// A feature of this shape is to be made.
+    Missing(SrShape),
+}
+
+/// Result of trying to create a replacement feature inside [`find_or_make`].
+enum MakeOutcome<F> {
+    Made(F),
+    Refused,
+    /// Creation was deferred (for example while `FeatureRemake` settles):
+    /// clear any replaced feature without caching a refusal.
+    Deferred,
+}
+
+impl<F> Slot<F> {
+    fn find(&self, asked: SrShape, create: SrShape) -> Found<F> {
+        match self {
+            Slot::Made(made, feature) if sr_feature_fits(*made, asked) => Found::Fits(feature.clone()),
+            Slot::Refused(refused) if *refused == create => Found::Refused,
+            Slot::Made(_, _) | Slot::Refused(_) | Slot::Empty => Found::Missing(create),
+        }
+    }
+}
+
+/// The feature in `slot` for a dispatch that asks `asked` (creating `create`
+/// on a miss), made by `make` if there is none that fits, and whether NGX
+/// creation ran. None: NGX refused it or creation was deferred.
+///
+/// `make` runs under `ngx` alone (NGX's calls are serialised), never under
+/// the slot's lock. The order of the two is `ngx`, then `slot`, and the slot
+/// is looked at again under `ngx`: of two lists that miss at once the second
+/// finds what the first made. Any replaced feature is dropped only after both
+/// locks are released, because [`Feature`]'s `Drop` takes `ngx`.
+fn find_or_make<F>(
+    slot: &Mutex<Slot<F>>,
+    ngx: &Mutex<()>,
+    asked: SrShape,
+    create: SrShape,
+    make: impl FnOnce(SrShape, Option<&Arc<F>>) -> MakeOutcome<F>,
+) -> (Option<Arc<F>>, bool) {
+    match slot.lock().unwrap_or_else(|e| e.into_inner()).find(asked, create) {
+        Found::Fits(feature) => return (Some(feature), false),
+        Found::Refused => return (None, false),
+        Found::Missing(_) => {}
+    }
+    let (feature, replaced, made_here) = {
+        let _held = ngx.lock().unwrap_or_else(|e| e.into_inner());
+        let (shape, prev) = {
+            let s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match s.find(asked, create) {
+                Found::Fits(feature) => return (Some(feature), false),
+                Found::Refused => return (None, false),
+                Found::Missing(shape) => {
+                    let prev = match &*s {
+                        Slot::Made(_, f) => Some(f.clone()),
+                        _ => None,
+                    };
+                    (shape, prev)
+                }
+            }
+        };
+        let outcome = make(shape, prev.as_ref());
+        let (feature, now, made_here) = match outcome {
+            MakeOutcome::Made(f) => {
+                let arc = Arc::new(f);
+                (Some(arc.clone()), Slot::Made(shape, arc), true)
+            }
+            MakeOutcome::Refused => (None, Slot::Refused(shape), true),
+            MakeOutcome::Deferred => (None, Slot::Empty, false),
+        };
+        let replaced = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), now);
+        (feature, (replaced, prev), made_here)
+    };
+    drop(replaced);
+    (feature, made_here)
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
+    /// Held for a look or a swap only, never across a call into NGX
+    /// ([`find_or_make`]).
+    feature: Mutex<Slot<Feature>>,
     rr_feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
-    /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure, preset): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     rr_refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool, u32)>>,
     sr_remake: Mutex<FeatureRemake<([u32; 2], [u32; 2], bool, u32)>>,
     rr_remake: Mutex<FeatureRemake<([u32; 2], [u32; 2], bool, bool, u32)>>,
@@ -2565,10 +2702,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render,
         max_upscale,
-        feature: Mutex::new(None),
+        feature: Mutex::new(Slot::Empty),
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
-        refused: Mutex::new(None),
         rr_refused: Mutex::new(None),
         sr_remake: Mutex::new(FeatureRemake::default()),
         rr_remake: Mutex::new(FeatureRemake::default()),
@@ -3014,22 +3150,54 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
-    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let placed = place(list, resource);
+    read_by_shaders(list, resource, placed);
+    crate::resource::host_resource(resource)
+}
+
+/// Whether an input is a view the title placed in the memory of another
+/// texture (`crate::resource::alias_of`). On the host it is a texture of its
+/// own, which a copy brings up to date (`crate::texture::alias`). It rests in
+/// the common layout, which holds both that copy's write and a shader's read,
+/// and the title's barriers do not name it: it is never moved for an
+/// evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    No,
+    /// Holds what the host wrote to the texture it is placed in.
+    Current,
+    /// The copy could not be made: it holds something older.
+    Stale,
+}
+
+/// Brings input `resource` up to date if it is a placed view. The copy is
+/// recorded here, in the layouts the title left, so this comes before any
+/// input is moved.
+fn place(list: &crate::host::HostList, resource: This) -> Placed {
+    match crate::resource::alias_of(resource) {
+        None => Placed::No,
+        Some(source) if crate::texture::alias(list, resource, source) => Placed::Current,
+        Some(_) => Placed::Stale,
+    }
+}
+
+/// Notes that compute shaders read input `resource` from here on, in the
+/// layout it then is in.
+fn read_by_shaders(list: &crate::host::HostList, resource: This, placed: Placed) {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     #[cfg(feature = "diagnostics")]
-    if !aliased
+    if placed != Placed::Current
         && let Some(t) = crate::resource::host_resource(resource)
         && crate::texture::title_written(t)
     {
         crate::texture::used(resource);
     }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = aliased;
+    let _ = placed;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
-    crate::resource::host_resource(resource)
 }
 
 /// The output's host copy: the title hands its upscaler an output in the
@@ -3046,6 +3214,139 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     }
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     crate::resource::host_resource(resource)
+}
+
+/// Where the dispatch description (`ffx_upscale.h`) names the reactive mask:
+/// an `FfxApiResource`, 0x30 bytes each starting from colour at 0x18.
+const REACTIVE: usize = 0xD8;
+const _: () = {
+    assert!(std::mem::size_of::<crate::ffx::Resource>() == 0x30);
+    assert!(REACTIVE + std::mem::offset_of!(crate::ffx::Resource, state) == 0x100);
+};
+
+/// How the title's reactive mask goes into an evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskUse {
+    /// Not given to NGX, which evaluates without one.
+    Left,
+    /// Given in the layout it is in.
+    AsIs,
+    /// Given, moved between these legacy D3D12 states for the evaluation and
+    /// back after it.
+    Moved { from: u32, to: u32 },
+}
+
+/// How the reactive mask `mask`, which the title states in
+/// `FfxApiResourceState` `stated`, goes into an evaluation that also reads
+/// `inputs` and writes `output`. Asked with what became of its copy
+/// ([`place`]), so no move is decided before the copy stands.
+///
+/// Left out: none named, one with no host texture (`has_host`), one whose
+/// copy failed (its old contents would mark the wrong pixels), and the output
+/// itself, which is not read while it is written. Moved: only a texture the
+/// title's barriers drive and no other place names, stated in no read of
+/// compute shaders; another place's texture stays as that place needs it.
+fn mask_use(mask: This, stated: u32, placed: Placed, has_host: bool, inputs: &[This], output: This) -> MaskUse {
+    if mask.is_null() || !has_host || placed == Placed::Stale || mask == output {
+        return MaskUse::Left;
+    }
+    if placed == Placed::Current || stated & crate::ffx::STATE_COMPUTE_READ != 0 || inputs.contains(&mask) {
+        return MaskUse::AsIs;
+    }
+    MaskUse::Moved {
+        from: ffx_legacy_state(stated),
+        to: ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ),
+    }
+}
+
+/// Records a cross-queue layout bracket on `list` when DLSS temporarily moves
+/// a read-only reactive mask around evaluation (`MaskUse::Moved`), so a
+/// concurrent read on another host queue does not overlap with the transition.
+fn note_moved_mask(
+    list: &crate::host::HostList,
+    mask: MaskUse,
+    copy: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+) {
+    if matches!(mask, MaskUse::Moved { .. })
+        && let Some(copy) = copy
+    {
+        list.note_bracket(copy);
+    }
+}
+
+/// Runs `evaluate` with the reactive mask moved as `mask` says: `barrier` is
+/// called with the states before and after right ahead of it, and the other
+/// way round right behind it, so the title's own barriers find the mask where
+/// the title left it.
+fn with_mask_moved<R>(mask: MaskUse, barrier: impl Fn(u32, u32), evaluate: impl FnOnce() -> R) -> R {
+    if let MaskUse::Moved { from, to } = mask {
+        barrier(from, to);
+    }
+    let result = evaluate();
+    if let MaskUse::Moved { from, to } = mask {
+        barrier(to, from);
+    }
+    result
+}
+
+/// The context's SR feature for a dispatch that asks `asked` (creating
+/// `create` on a miss), made on `list` if it has none that fits; none where
+/// NGX refuses it or creation is deferred. The list holds the feature from
+/// here: what its making and its evaluation record needs it until the list
+/// has run.
+fn ensure_feature(
+    ngx: &Ngx,
+    ctx: &Context,
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    asked: SrShape,
+    create: SrShape,
+) -> Option<Arc<Feature>> {
+    let (feature, made_here) = find_or_make(&ctx.feature, &LOCK, asked, create, |shape, prev| {
+        // Keep exact stock immediate-remake behaviour when XIAOHU_DLSS_RR_SHADOWS is off;
+        // only apply FeatureRemake settling when RR shadows was requested.
+        let may_make = if crate::dlss_rr::switch_requested() {
+            let mut remake = ctx.sr_remake.lock().unwrap_or_else(|e| e.into_inner());
+            remake.ready_to_make(
+                (shape.render, shape.output, shape.auto_exposure, shape.preset),
+                prev,
+                Instant::now(),
+                REMAKE_SETTLE,
+                "DLSS",
+                shape.render,
+                shape.output,
+            )
+        } else {
+            true
+        };
+        if !may_make {
+            return MakeOutcome::Deferred;
+        }
+        crate::cardzones::own(list, CARD_UPSCALING);
+        match make_feature(
+            ngx,
+            ctx,
+            list.list.as_raw(),
+            shape.render,
+            shape.output,
+            shape.auto_exposure,
+            shape.preset,
+        ) {
+            Some(feature) => MakeOutcome::Made(feature),
+            None => MakeOutcome::Refused,
+        }
+    });
+    match &feature {
+        Some(feature) => list.hold(Box::new(feature.clone())),
+        None if made_here => {
+            // A failed creation may have set heaps, a root signature or
+            // a pipeline of NGX's: the title's next draw sets its own.
+            state.after_foreign(list);
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+        }
+        None => {}
+    }
+    feature
 }
 
 /// What the card's time in the feature's making and evaluation goes under
@@ -3120,11 +3421,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         resource(0x48),
         resource(0x78),
         resource(0xA8),
-        resource(0xD8),
+        resource(REACTIVE),
         resource(0x138),
     );
-    // `FfxApiResource::state` lies at +0x28 inside each 0x30-byte entry.
-    let reactive_state: u32 = read(desc, 0xD8 + 0x28);
+    let reactive_state: u32 = read(desc, REACTIVE + std::mem::offset_of!(crate::ffx::Resource, state));
     let is_dlss = ctx.fsr.is_none() && ctx.xess.is_none();
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if is_dlss && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
@@ -3215,9 +3515,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return FFX_ERROR;
     };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    if !fits_output(render, upscale) {
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "DLSS: a dispatch recorded nothing; its render size is larger than its output, which NGX does not \
+                 take, and the output keeps what it had (said once; counted)"
+            );
+        }
+        if pending_reset {
+            rearm_pending_history_reset();
+        }
+        return FFX_ERROR;
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_depth, title_vectors, title_out) = (depth, vectors, out);
+    let title_inputs = [color, depth, vectors, exposure];
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
@@ -3356,9 +3673,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let view_to_clip = guides.view_to_clip;
                     let (result, rr_reset) = {
                         let _held = lock();
+                        let now_us = crate::host::now_us();
                         let rr_reset = rr_feature
                             .history
-                            .needs_reset(dispatch, reset || crate::dlss_rr::is_switching_path(true));
+                            .needs_reset_at(dispatch, reset || crate::dlss_rr::is_switching_path(true), now_us);
                         map.set_resource(c"Color", color);
                         map.set_resource(c"Output", out);
                         map.set_resource(c"Depth", depth);
@@ -3399,7 +3717,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null())
                         };
                         crate::dlss_rr::end_eval_timing(list, guides.timing_slot);
-                        rr_feature.history.evaluated(dispatch, result);
+                        rr_feature.history.evaluated_at(dispatch, result, now_us);
                         (result, rr_reset)
                     };
                     state.after_foreign(list);
@@ -3443,96 +3761,45 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         // Standard DLSS Super Resolution path (byte-identical when XIAOHU_DLSS_RR_SHADOWS is off).
-        // The feature for these sizes, made on this list if it is not yet.
-        // NGX's creation records into the list (`make_feature`), failed or
-        // not: the list's state is NGX's from then on.
-        let mut made_here = false;
-        let wanted_preset = active_preset();
-        let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && f.preset == wanted_preset
-                    && (f.auto_exposure || !auto_exposure)
-            });
-            let asked = (wanted_render, upscale, auto_exposure, wanted_preset);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
-                (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
-            } else {
-                let old = slot.take();
-                // Keep exact stock immediate-remake behaviour when XIAOHU_DLSS_RR_SHADOWS is off;
-                // only apply FeatureRemake settling when RR shadows was requested.
-                let may_make = if crate::dlss_rr::switch_requested() {
-                    let mut remake = ctx.sr_remake.lock().unwrap_or_else(|e| e.into_inner());
-                    remake.ready_to_make(
-                        asked,
-                        old.as_ref(),
-                        Instant::now(),
-                        REMAKE_SETTLE,
-                        "DLSS",
-                        wanted_render,
-                        upscale,
-                    )
-                } else {
-                    true
-                };
-                if may_make {
-                    made_here = true;
-                    crate::cardzones::own(list, CARD_UPSCALING);
-                    let made = {
-                        let _held = lock();
-                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, wanted_preset)
-                    };
-                    *refused = made.is_none().then_some(asked);
-                    let feature = made.map(Arc::new);
-                    *slot = feature.clone();
-                    (feature, old)
-                } else {
-                    (None, old)
+        // Copy any placed-alias reactive mask before moving it around the evaluation.
+        let (placed, host_mask, mask) = if reactive_enabled() {
+            let placed = place(list, reactive);
+            let host_mask = crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw);
+            let mask = mask_use(reactive, reactive_state, placed, host_mask.is_some(), &title_inputs, title_out);
+            if mask == MaskUse::Left && !reactive.is_null() {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        host_copy = host_mask.is_some(),
+                        out_of_date = placed == Placed::Stale,
+                        is_the_output = reactive == title_out,
+                        "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
+                    );
                 }
             }
-        };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
-        let Some(feature) = feature else {
-            if made_here {
-                // A failed creation may have set heaps, a root signature or
-                // a pipeline of NGX's: the title's next draw sets its own.
-                state.after_foreign(list);
-                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            }
-            return;
-        };
-        // Transition the FidelityFX reactive mask (`0xD8`) into SRV if the title
-        // left it in another state (typically UAV, matching `fsr.rs:486-494`) and
-        // restore its original state cleanly after NGX evaluates.
-        let mut reactive_moved: Option<(u32, u32)> = None;
-        let reactive_raw = if reactive_enabled() && !reactive.is_null() {
-            if crate::resource::host_side(reactive).is_some()
-                && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
-            {
-                let from = ffx_legacy_state(reactive_state);
-                let to = 0x40u32; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                if from != to {
-                    crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
-                    reactive_moved = Some((from, to));
-                }
-            }
-            input(list, reactive).unwrap_or(std::ptr::null_mut())
+            (placed, host_mask, mask)
         } else {
-            std::ptr::null_mut()
+            (Placed::No, None, MaskUse::Left)
         };
+        let wanted_preset = active_preset();
+        let asked = SrShape { render, output: upscale, auto_exposure, preset: wanted_preset };
+        let create = SrShape { render: wanted_render, output: upscale, auto_exposure, preset: wanted_preset };
+        let Some(feature) = ensure_feature(ngx, ctx, list, state, asked, create) else { return };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let exposure_raw = effective_exposure(feature.auto_exposure, exposure);
         let fast = fast_record();
         crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
+        note_moved_mask(list, mask, crate::resource::host_copy(reactive).as_ref());
+        let move_mask = |from, to| crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
+        let (result, reset) = with_mask_moved(mask, move_mask, || {
+            // Null where none is given, so the map (kept from frame to
+            // frame) never holds an earlier frame's mask.
+            let mut reactive_raw = std::ptr::null_mut();
+            if mask != MaskUse::Left {
+                read_by_shaders(list, reactive, placed);
+                reactive_raw = host_mask.unwrap_or(std::ptr::null_mut());
+            }
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
@@ -3544,9 +3811,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
+            let now_us = crate::host::now_us();
             let rr_switch_reset =
                 crate::dlss_rr::switch_requested() && crate::dlss_rr::is_switching_path(false);
-            let reset = feature.history.needs_reset(dispatch, reset || rr_switch_reset);
+            let reset = feature.history.needs_reset_at(dispatch, reset || rr_switch_reset, now_us);
             let reset_i32 = i32::from(reset);
             if fast {
                 let now_eval = LastEvalParams::from_frame(
@@ -3599,6 +3867,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_i32(c"Reset", reset_i32);
                 }
                 if prev.is_none() {
+                    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+                    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
                     map.set_f32(c"Sharpness", 0.0);
                     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
                 }
@@ -3622,6 +3892,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"MotionVectors", vectors);
                 map.set_resource(c"ExposureTexture", exposure_raw);
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_raw);
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
                 map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
                 map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
                 map.set_f32(c"MV.Scale.X", mv_scale[0]);
@@ -3636,16 +3908,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
+            feature.history.evaluated_at(dispatch, result, now_us);
             (result, reset)
-        };
-        if let Some((from, to)) = reactive_moved {
-            crate::barriers::title_transition(list, reactive as usize, u32::MAX, to, from);
-        }
+        });
         // NGX left the list in a state of its own.
         state.after_foreign(list);
-        // The list's run needs the feature: released only after it.
-        list.hold(Box::new(feature));
         if succeeded(result) {
             if crate::dlss_rr::switch_requested() {
                 crate::dlss_rr::record_path_taken(false);
@@ -3743,6 +4010,24 @@ mod history_tests {
         history.evaluated(4, NGX_SUCCESS);
         assert!(!history.needs_reset(5, false));
         assert!(History::default().needs_reset(5, false));
+    }
+
+    #[test]
+    fn a_gap_over_one_second_resets_only_the_next_dlss_evaluation() {
+        let history = History::default();
+        let other = History::default();
+        let check = |h: &History, dispatch, now_us, expected| {
+            let reset = h.needs_reset_at(dispatch, false, now_us);
+            assert_eq!(reset, expected, "dispatch {dispatch} at {now_us}us");
+            h.evaluated_at(dispatch, NGX_SUCCESS, now_us);
+        };
+        check(&history, 1, 0, true);
+        check(&history, 2, 16_000, false);
+        check(&history, 3, 1_016_000, false); // Exactly one second.
+        check(&other, 1, 1_900_000, true); // Cannot keep the first context's history alive.
+        check(&history, 4, 2_016_001, true);
+        check(&history, 5, 2_032_001, false);
+        check(&other, 2, 2_048_001, false);
     }
 
     #[test]
@@ -4409,4 +4694,271 @@ fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
     assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
     // Native: the output.
     assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+}
+
+#[cfg(test)]
+mod reactive_and_lock_tests {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::{
+        MakeOutcome, MaskUse, PRESET_K, PRESET_M, Placed, Slot, SrShape, find_or_make, fits_output, mask_use,
+        note_moved_mask, with_mask_moved,
+    };
+    use crate::object::This;
+
+    fn shape(render: [u32; 2], preset: u32, auto_exposure: bool) -> SrShape {
+        SrShape { render, output: [2560, 1440], auto_exposure, preset }
+    }
+
+    #[test]
+    fn a_render_size_past_the_output_on_either_side_does_not_fit_it() {
+        assert!(fits_output([2560, 1440], [2560, 1440]));
+        assert!(!fits_output([2561, 1440], [2560, 1440]));
+        assert!(!fits_output([2560, 1441], [2560, 1440]));
+        // Fewer pixels on one side do not make up for more on the other.
+        assert!(!fits_output([1440, 2560], [2560, 1440]));
+    }
+
+    /// Stands for a feature: its number, and the locks it looks at when it is
+    /// dropped (a feature's release takes the NGX lock).
+    struct Probe {
+        number: u32,
+        locks: &'static Locks,
+    }
+
+    struct Locks {
+        ngx: Mutex<()>,
+        slot: Mutex<Slot<Probe>>,
+        /// Each feature dropped: its number, and whether both locks were free.
+        dropped: Mutex<Vec<(u32, bool)>>,
+    }
+
+    impl Locks {
+        fn new() -> &'static Self {
+            Box::leak(Box::new(Self {
+                ngx: Mutex::new(()),
+                slot: Mutex::new(Slot::Empty),
+                dropped: Mutex::default(),
+            }))
+        }
+
+        fn ask(
+            &'static self,
+            asked: SrShape,
+            make: impl FnOnce(SrShape) -> MakeOutcome<u32>,
+        ) -> (Option<u32>, bool) {
+            let (feature, made) = find_or_make(&self.slot, &self.ngx, asked, asked, |s, _| match make(s) {
+                MakeOutcome::Made(number) => MakeOutcome::Made(Probe { number, locks: self }),
+                MakeOutcome::Refused => MakeOutcome::Refused,
+                MakeOutcome::Deferred => MakeOutcome::Deferred,
+            });
+            (feature.map(|f| f.number), made)
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let free = self.locks.ngx.try_lock().is_ok() && self.locks.slot.try_lock().is_ok();
+            self.locks.dropped.lock().unwrap().push((self.number, free));
+        }
+    }
+
+    #[test]
+    fn a_feature_is_made_under_ngxs_lock_alone_and_kept() {
+        let locks = Locks::new();
+        let asked = shape([1280, 720], PRESET_M, false);
+        let made = locks.ask(asked, |s| {
+            assert_eq!(s, asked);
+            assert!(locks.ngx.try_lock().is_err(), "NGX's calls are serialised");
+            assert!(locks.slot.try_lock().is_ok(), "the context's slot is locked across the call into NGX");
+            MakeOutcome::Made(1)
+        });
+        assert_eq!(made, (Some(1), true));
+        assert_eq!(locks.ask(asked, |_| panic!("made twice")), (Some(1), false));
+        // Smaller render size reuses the existing feature.
+        assert_eq!(locks.ask(shape([1200, 700], PRESET_M, false), |_| panic!("made twice")), (Some(1), false));
+        // Larger render size replaces it, dropping the old one with no lock held.
+        let taller = locks.ask(shape([1280, 736], PRESET_M, false), |s| {
+            assert_eq!(s.render, [1280, 736]);
+            MakeOutcome::Made(2)
+        });
+        assert_eq!(taller, (Some(2), true));
+        assert_eq!(*locks.dropped.lock().unwrap(), [(1, true)]);
+    }
+
+    #[test]
+    fn a_refused_feature_is_asked_again_only_after_another_shape() {
+        let locks = Locks::new();
+        let (quality, perf) = (shape([1707, 960], PRESET_K, false), shape([1280, 720], PRESET_M, false));
+        assert_eq!(locks.ask(perf, |_| MakeOutcome::Made(1)), (Some(1), true));
+        assert_eq!(locks.ask(quality, |_| MakeOutcome::Refused), (None, true));
+        // The one before it does not stay on the card, and goes with no lock held.
+        assert_eq!(*locks.dropped.lock().unwrap(), [(1, true)]);
+        assert_eq!(locks.ask(quality, |_| panic!("asked again")), (None, false));
+        assert_eq!(locks.ask(perf, |_| MakeOutcome::Made(2)), (Some(2), true));
+        assert_eq!(locks.ask(quality, |_| MakeOutcome::Made(3)), (Some(3), true));
+    }
+
+    #[test]
+    fn a_deferred_feature_clears_slot_without_caching_refusal() {
+        let locks = Locks::new();
+        let (quality, perf) = (shape([1707, 960], PRESET_M, false), shape([1280, 720], PRESET_M, false));
+        assert_eq!(locks.ask(perf, |_| MakeOutcome::Made(1)), (Some(1), true));
+        assert_eq!(locks.ask(quality, |_| MakeOutcome::Deferred), (None, false));
+        assert_eq!(*locks.dropped.lock().unwrap(), [(1, true)]);
+        // Asking the same shape again is allowed once settling finishes.
+        assert_eq!(locks.ask(quality, |_| MakeOutcome::Made(2)), (Some(2), true));
+    }
+
+    #[test]
+    fn lists_that_miss_at_once_share_one_feature() {
+        const LISTS: usize = 8;
+        let locks = Locks::new();
+        let (start, made) = (Barrier::new(LISTS), AtomicU32::new(0));
+        let asked = shape([1280, 720], PRESET_M, false);
+        let ask = || {
+            start.wait();
+            locks.ask(asked, |_| {
+                // Room for the others to miss and wait for NGX.
+                (0..1000).for_each(|_| std::thread::yield_now());
+                MakeOutcome::Made(made.fetch_add(1, Relaxed) + 1)
+            })
+        };
+        let got: Vec<_> = std::thread::scope(|s| {
+            let lists: Vec<_> = (0..LISTS).map(|_| s.spawn(ask)).collect();
+            lists.into_iter().map(|list| list.join().unwrap()).collect()
+        });
+        assert!(got.iter().all(|(feature, _)| *feature == Some(1)), "{got:?}");
+        assert_eq!(got.iter().filter(|(_, made_here)| *made_here).count(), 1, "{got:?}");
+        assert!(locks.dropped.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_replaced_feature_lives_while_a_list_holds_it() {
+        let locks = Locks::new();
+        let (held, _) = find_or_make(
+            &locks.slot,
+            &locks.ngx,
+            shape([1280, 720], PRESET_M, false),
+            shape([1280, 720], PRESET_M, false),
+            |_, _| MakeOutcome::Made(Probe { number: 1, locks }),
+        );
+        locks.ask(shape([1707, 960], PRESET_M, false), |_| MakeOutcome::Made(2));
+        assert!(locks.dropped.lock().unwrap().is_empty());
+        assert_eq!(held.as_ref().map(Arc::strong_count), Some(1), "the list's share is the last");
+        drop(held);
+        assert_eq!(*locks.dropped.lock().unwrap(), [(1, true)]);
+    }
+
+    /// A title resource numbered `n`, never read.
+    fn title(n: usize) -> This {
+        std::ptr::without_provenance(n * 0x100)
+    }
+
+    // `FfxApiResourceState`s; the legacy D3D12 states they stand for are
+    // unordered access 0x8, non-pixel read 0x40, pixel read 0x80 and render
+    // target 0x4.
+    const COMMON: u32 = 1 << 0;
+    const WRITTEN: u32 = 1 << 1;
+    const COMPUTE_READ: u32 = 1 << 2;
+    const PIXEL_READ: u32 = 1 << 3;
+    const RENDER_TARGET: u32 = 1 << 8;
+
+    /// [`mask_use`] beside colour 1, depth 2, motion vectors 3, exposure 4 and
+    /// output 6.
+    fn mask(resource: This, stated: u32, placed: Placed, has_host: bool) -> MaskUse {
+        mask_use(resource, stated, placed, has_host, &[1, 2, 3, 4].map(title), title(6))
+    }
+
+    #[test]
+    fn a_mask_not_readable_by_compute_is_moved_to_a_shader_resource() {
+        for (stated, from) in [(WRITTEN, 0x8), (RENDER_TARGET, 0x4), (PIXEL_READ, 0x80), (COMMON, 0), (0, 0)] {
+            assert_eq!(mask(title(5), stated, Placed::No, true), MaskUse::Moved { from, to: 0x40 }, "stated {stated:#x}");
+        }
+        for stated in [COMPUTE_READ, PIXEL_READ | COMPUTE_READ] {
+            assert_eq!(mask(title(5), stated, Placed::No, true), MaskUse::AsIs, "stated {stated:#x}");
+        }
+    }
+
+    #[test]
+    fn a_placed_mask_stays_where_its_copy_left_it_and_is_left_out_when_the_copy_failed() {
+        for stated in [WRITTEN, RENDER_TARGET, COMPUTE_READ] {
+            assert_eq!(mask(title(5), stated, Placed::Current, true), MaskUse::AsIs, "stated {stated:#x}");
+            assert_eq!(mask(title(5), stated, Placed::Stale, true), MaskUse::Left, "stated {stated:#x}");
+        }
+    }
+
+    #[test]
+    fn a_mask_another_place_names_is_not_moved() {
+        for (n, what) in [(1, "colour"), (2, "depth"), (3, "motion vectors"), (4, "exposure")] {
+            assert_eq!(mask(title(n), WRITTEN, Placed::No, true), MaskUse::AsIs, "{what}");
+        }
+        for stated in [WRITTEN, COMPUTE_READ] {
+            assert_eq!(mask(title(6), stated, Placed::No, true), MaskUse::Left, "stated {stated:#x}");
+        }
+    }
+
+    #[test]
+    fn no_mask_or_one_without_a_host_texture_is_left_out() {
+        assert_eq!(mask(title(5), WRITTEN, Placed::No, false), MaskUse::Left);
+        let inputs = [title(1), title(2), title(3), std::ptr::null()];
+        assert_eq!(mask_use(std::ptr::null(), 0, Placed::No, false, &inputs, title(6)), MaskUse::Left);
+    }
+
+    #[test]
+    fn a_moved_mask_goes_there_right_before_the_evaluation_and_back_right_after() {
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Barrier(u32, u32),
+            Evaluate,
+        }
+        let run = |mask| {
+            let did = RefCell::new(Vec::new());
+            let barrier = |from, to| did.borrow_mut().push(Did::Barrier(from, to));
+            let result = with_mask_moved(mask, barrier, || {
+                did.borrow_mut().push(Did::Evaluate);
+                7
+            });
+            assert_eq!(result, 7, "the evaluation's result is given back");
+            did.into_inner()
+        };
+        let moved = [Did::Barrier(0x8, 0x40), Did::Evaluate, Did::Barrier(0x40, 0x8)];
+        assert_eq!(run(MaskUse::Moved { from: 0x8, to: 0x40 }), moved);
+        assert_eq!(run(MaskUse::AsIs), [Did::Evaluate]);
+        assert_eq!(run(MaskUse::Left), [Did::Evaluate]);
+    }
+
+    #[test]
+    fn a_moved_read_only_reactive_mask_orders_against_another_queues_read() {
+        const COMPUTE_READ_STATE: u32 = 0x40;
+        const COPY_SRC: u32 = 1 << 4;
+        let texture = crate::resource::copyback_tests::host_texture();
+        let [(dlss_list, _a), (other_queue, _b)] =
+            std::array::from_fn(|_| crate::host::pix_test_support::mock_host_list());
+        other_queue.uses(std::ptr::null(), &texture, COMPUTE_READ_STATE);
+        dlss_list.uses(std::ptr::null(), &texture, COMPUTE_READ_STATE);
+
+        let as_is = mask(title(5), COMPUTE_READ, Placed::No, true);
+        assert_eq!(as_is, MaskUse::AsIs);
+        note_moved_mask(&dlss_list, as_is, Some(&texture));
+        assert!(!crate::host::touch_orders_lists(&dlss_list, &other_queue));
+
+        for (stated, from) in [(0, 0), (COMMON, 0), (COPY_SRC, 0x800), (PIXEL_READ, 0x80)] {
+            let (moved_list, _c) = crate::host::pix_test_support::mock_host_list();
+            moved_list.uses(std::ptr::null(), &texture, COMPUTE_READ_STATE);
+            let m = mask(title(5), stated, Placed::No, true);
+            assert_eq!(m, MaskUse::Moved { from, to: COMPUTE_READ_STATE }, "stated {stated:#x}");
+            note_moved_mask(&moved_list, m, Some(&texture));
+            assert!(
+                crate::host::touch_orders_lists(&moved_list, &other_queue),
+                "stated {stated:#x}"
+            );
+            assert!(
+                crate::host::touch_orders_lists(&other_queue, &moved_list),
+                "stated {stated:#x}"
+            );
+        }
+    }
 }

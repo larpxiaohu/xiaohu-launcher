@@ -154,7 +154,8 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! growing. Above budget the sweep first tries to empty the thinnest heaps
+//! held entirely by the cache. The rest goes least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -233,7 +234,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
-use crate::texevents::{Hosted, Maker, Shape};
+use crate::texevents::{Hosted, Maker, Shape, TextureLock};
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -531,8 +532,19 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     if crate::perf_flags::mip_handles_ahead() {
         ensure_ahead_started();
     }
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    with_locked_mips(MIPS.lock().unwrap_or_else(|e| e.into_inner()), f)
+}
+
+// Both handle changes and submissions can evict the last owner of a texture.
+// Hosted::drop can enter host retirement and release COM objects.
+fn with_locked_mips<R>(guard: std::sync::MutexGuard<'_, Option<Mips>>, f: impl FnOnce(&mut Mips) -> R) -> R {
+    let mut guard = TextureLock::new(guard);
+    let mips = guard.get_or_insert_with(Mips::default);
+    let result = f(mips);
+    let deferred = std::mem::take(&mut mips.store.deferred);
+    drop(guard);
+    drop(deferred);
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -568,9 +580,10 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let from = queued.len();
     queued.extend(ops);
-    if !crate::perf_flags::mip_handles_ahead() {
+    if from == queued.len() || !crate::perf_flags::mip_handles_ahead() {
         return;
     }
+    let pressure = crate::commit_pressure::current();
     let mut last: Option<&Arc<Hosted>> = None;
     for op in &queued[from..] {
         let hosted = match op {
@@ -579,7 +592,7 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
         };
         // (A change's upload or copies and its showing name one texture.)
         if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
-            ahead(hosted);
+            ahead(hosted, pressure);
         }
         last = Some(hosted);
     }
@@ -590,36 +603,140 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
 const AHEAD_MAX_WORKERS: usize = 4;
 /// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
+/// Textures each of the pool's workers awake is left with before another is
+/// woken: a change queues a handful, which one worker that is still warm makes
+/// sooner than several woken for one each.
+const AHEAD_BACKLOG: usize = 16;
+
+/// Outcome of handing one texture to the mip-ahead worker(s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadEnqueue {
+    Queued,
+    Settled,
+    CriticalPressure,
+    NoPlace,
+}
+
+/// Reason a speculative mip-ahead job was skipped by a worker instead of
+/// making its texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadSkip {
+    CriticalPressure,
+    Dropped,
+    Settled,
+}
+
+/// Counts of speculative mip-ahead jobs skipped instead of making a texture,
+/// since the last periodic [`line`].
+struct AheadSkipCounters {
+    critical_enqueue: AtomicU64,
+    critical_worker: AtomicU64,
+    dropped: AtomicU64,
+    settled: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AheadSkips {
+    critical_enqueue: u64,
+    critical_worker: u64,
+    dropped: u64,
+    settled: u64,
+}
+
+impl AheadSkips {
+    fn critical_total(self) -> u64 {
+        self.critical_enqueue.saturating_add(self.critical_worker)
+    }
+
+    fn any(self) -> bool {
+        self.critical_enqueue > 0
+            || self.critical_worker > 0
+            || self.dropped > 0
+            || self.settled > 0
+    }
+}
+
+impl AheadSkipCounters {
+    const fn new() -> Self {
+        Self {
+            critical_enqueue: AtomicU64::new(0),
+            critical_worker: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
+        }
+    }
+
+    fn record_enqueue_critical(&self) {
+        self.critical_enqueue.fetch_add(1, Relaxed);
+    }
+
+    fn record_worker_skip(&self, skip: AheadSkip) {
+        match skip {
+            AheadSkip::CriticalPressure => self.critical_worker.fetch_add(1, Relaxed),
+            AheadSkip::Dropped => self.dropped.fetch_add(1, Relaxed),
+            AheadSkip::Settled => self.settled.fetch_add(1, Relaxed),
+        };
+    }
+
+    fn take(&self) -> AheadSkips {
+        AheadSkips {
+            critical_enqueue: self.critical_enqueue.swap(0, Relaxed),
+            critical_worker: self.critical_worker.swap(0, Relaxed),
+            dropped: self.dropped.swap(0, Relaxed),
+            settled: self.settled.swap(0, Relaxed),
+        }
+    }
+}
+
+static AHEAD_SKIPS: AheadSkipCounters = AheadSkipCounters::new();
+
+fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool {
+    pressure != crate::commit_pressure::CommitPressure::Critical
+}
+
+fn enqueue_ahead<T>(
+    item: &Arc<T>,
+    settled: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+    push: impl FnOnce(Weak<T>) -> bool,
+) -> AheadEnqueue {
+    if settled {
+        return AheadEnqueue::Settled;
+    }
+    if !ahead_allowed_under(pressure) {
+        return AheadEnqueue::CriticalPressure;
+    }
+    if push(Arc::downgrade(item)) {
+        AheadEnqueue::Queued
+    } else {
+        AheadEnqueue::NoPlace
+    }
+}
+
+fn record_ahead_enqueue(outcome: AheadEnqueue, skips: &AheadSkipCounters, no_place: Option<&AtomicU64>) {
+    match outcome {
+        AheadEnqueue::Queued | AheadEnqueue::Settled => {}
+        AheadEnqueue::CriticalPressure => skips.record_enqueue_critical(),
+        AheadEnqueue::NoPlace => {
+            if let Some(counter) = no_place {
+                counter.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
 
 /// Has the `xiaohu-mips-ahead` worker(s) make `hosted`'s texture before the
-/// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Does not wait for a place in the queue, nor for
-/// a worker to make anything: with no place left ([`ahead_no_place`] counts
-/// it), or no pool/thread, the drain makes it as before. It is sent as a
-/// `Weak`, so a texture let go before a worker reaches it is not made and
-/// lives no longer.
-///
-/// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the queue mutex / channel is leaf-only and used only for the hand-over.
-/// Workers take neither the handles' lock nor `OPS`: they hold no lock of
-/// this module while making a texture.
-fn ahead(hosted: &Arc<Hosted>) {
-    if hosted.settled() {
-        return;
-    }
-    if crate::perf_flags::tex_worker_pools() {
-        if let Some(queue) = ahead_pool()
-            && !queue.push(Arc::downgrade(hosted))
-        {
-            AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+/// drain that sends its copies needs it, unless commit pressure is critical
+/// (in which case the drain makes it on demand and the skip is counted).
+fn ahead(hosted: &Arc<Hosted>, pressure: crate::commit_pressure::CommitPressure) {
+    let outcome = enqueue_ahead(hosted, hosted.settled(), pressure, |weak| {
+        if crate::perf_flags::tex_worker_pools() {
+            ahead_pool().is_none_or(|queue| queue.push(weak))
+        } else {
+            ahead_thread().is_none_or(|send| send.try_send(weak).is_ok())
         }
-        return;
-    }
-    if let Some(send) = ahead_thread()
-        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
-    {
-        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
-    }
+    });
+    record_ahead_enqueue(outcome, &AHEAD_SKIPS, Some(&AHEAD_NO_PLACE));
 }
 
 type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
@@ -639,6 +756,7 @@ fn ahead_pool() -> Option<&'static AheadQueue> {
             "xiaohu-mips-ahead",
             workers,
             Some(AHEAD_PLACES),
+            AHEAD_BACKLOG,
             |name| {
                 xiaohu_tracy::thread_name(name);
                 crate::host::frame_thread();
@@ -646,7 +764,14 @@ fn ahead_pool() -> Option<&'static AheadQueue> {
             },
             |hosted: Weak<Hosted>| {
                 let _bg = crate::hitch::bg_alloc_scope();
-                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+                if let Err(skip) = make_ahead_of(
+                    hosted,
+                    crate::commit_pressure::current(),
+                    Hosted::settled,
+                    Hosted::make_ahead,
+                ) {
+                    AHEAD_SKIPS.record_worker_skip(skip);
+                }
             },
         )
     })
@@ -672,7 +797,14 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> 
             crate::host::frame_thread();
             let _bg = crate::hitch::bg_alloc_scope();
             for hosted in receive {
-                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+                if let Err(skip) = make_ahead_of(
+                    hosted,
+                    crate::commit_pressure::current(),
+                    Hosted::settled,
+                    Hosted::make_ahead,
+                ) {
+                    AHEAD_SKIPS.record_worker_skip(skip);
+                }
             }
         };
         match std::thread::Builder::new().name("xiaohu-mips-ahead".into()).spawn(work) {
@@ -696,16 +828,26 @@ pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
 }
 
-/// One texture for the thread that makes textures ahead: made with `make`
-/// if it still lives and `settled` says none made it yet. Whether `make`
-/// ran.
-fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
-    let Some(item) = item.upgrade() else { return false };
+/// One texture for the worker(s) that make textures ahead: made with `make`
+/// if commit pressure is not critical, it still lives, and `settled` says none
+/// made it yet.
+fn make_ahead_of<T>(
+    item: Weak<T>,
+    pressure: crate::commit_pressure::CommitPressure,
+    settled: impl FnOnce(&T) -> bool,
+    make: impl FnOnce(&T),
+) -> Result<(), AheadSkip> {
+    if !ahead_allowed_under(pressure) {
+        return Err(AheadSkip::CriticalPressure);
+    }
+    let Some(item) = item.upgrade() else {
+        return Err(AheadSkip::Dropped);
+    };
     if settled(&item) {
-        return false;
+        return Err(AheadSkip::Settled);
     }
     make(&item);
-    true
+    Ok(())
 }
 
 /// What waits for the submission about to start, in order.
@@ -1936,11 +2078,13 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 // ---------------------------------------------------------------------------
 // Kept textures (module comment).
 
-/// Frames after a drop when its bytes are taken to be free space of the
-/// heaps by the allocator's own count: the slots that showed the texture keep it for up to
+/// Fallback for untracked pieces. Frames until the allocator is assumed
+/// to count the drop as free. A slot can keep the texture for up to
 /// `crate::texevents`' two frames of linger, and its memory goes when the
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
+
+mod maintenance;
 
 /// A texture of the store.
 struct Stored {
@@ -1961,17 +2105,26 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    /// Keep removed textures alive until `with_locked_mips` releases MIPS.
+    deferred: Vec<Arc<Hosted>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
+    sweep: maintenance::Sweep,
+    /// Fallback for non-pooled drops. Pooled pieces are counted by the
+    /// allocator through actual destruction, never in both places.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
+    /// `(frame, room_look)` of the last look at the card's memory ([`Store::trim`]).
+    looked: Option<(u64, u64)>,
+    /// The kept-side ceiling at that look before commit-pressure scaling.
+    ceiling: u64,
+    /// The effective kept-side limit at that look after commit-pressure scaling (zero without a budget).
     limit: u64,
+    /// Whether the higher automatic kept-mip ceiling is currently active.
+    high_tier: bool,
+    /// Last host RAM + commit headroom sample from submission.
+    headroom: Option<MemoryHeadroom>,
     /// Gradual kept-cache ceiling stepped down under `XIAOHU_VRAM_WATERMARKS`
     /// `low_reserve` (`None` when reserve is comfortable or switch is off).
     watermark_limit: Option<u64>,
@@ -2024,7 +2177,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let entry = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes };
+        if let Some(replaced) = self.by_name.insert(name, entry) {
+            self.deferred.push(replaced.hosted);
+        }
         true
     }
 
@@ -2040,7 +2196,9 @@ impl Store {
             return false;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(removed) = self.by_name.remove(&name) {
+                self.deferred.push(removed.hosted);
+            }
             return false;
         };
         self.tick += 1;
@@ -2051,30 +2209,40 @@ impl Store {
         true
     }
 
+    fn update_headroom(&mut self, sample: Option<MemoryHeadroom>) {
+        self.headroom = sample;
+        self.looked = None;
+        if self.high_tier && !allows_high_tier(sample, true) {
+            self.high_tier = false;
+        }
+    }
+
     /// Evicts kept textures, least recently kept first, until the kept store is
     /// within its ceiling and the host textures' heaps have the free space the
-    /// card's budget asks for (module comment, "The limit"; the bytes dropped
-    /// whose textures may not have gone yet count as free), returning the
-    /// evicted [`Stored`] entries so the caller drops their [`Hosted`] textures
-    /// OUTSIDE `MIPS`. The card is queried once a frame; the ceiling is
-    /// enforced at every keep because a frame can release tens of textures.
-    /// Capped at [`MAX_TRIM_EVICTIONS`] textures per call unless critically
-    /// close to or over the card's hard budget.
+    /// card's budget asks for (module comment, "The limit"; pending drops are
+    /// credited by the allocator or `going`). Evicted [`Hosted`] handles are
+    /// queued in `self.deferred` and dropped OUTSIDE `MIPS` by `with_locked_mips`.
+    /// The card is queried once per `(frame, room_look)`; the ceiling is enforced
+    /// at every keep because a frame can release tens of textures. Capped at
+    /// [`MAX_TRIM_EVICTIONS`] textures per call unless critically close to or
+    /// over the card's hard budget.
     fn trim(
         &mut self,
         frame: u64,
+        room_look: u64,
         figures: Option<crate::cardmem::Figures>,
         texheap: Option<[u64; 2]>,
         sampled_deficit: Option<u64>,
         finished: u64,
-    ) -> Vec<Stored> {
+    ) {
         if self.kept.is_empty() {
-            return Vec::new();
+            return;
         }
-        if self.looked == Some(frame) {
-            return self.trim_to_limit(frame, MAX_TRIM_EVICTIONS);
+        if self.looked == Some((frame, room_look)) {
+            self.trim_to_limit(frame, MAX_TRIM_EVICTIONS);
+            return;
         }
-        self.looked = Some(frame);
+        self.looked = Some((frame, room_look));
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
@@ -2082,34 +2250,47 @@ impl Store {
                     .into()
             });
             let (cap, override_env) = effective_kept_bytes_cap_info();
-            self.limit = kept_limit_for_budget(false, cap, override_env);
-            return self.trim_to_limit(frame, usize::MAX);
+            self.ceiling = kept_limit_for_budget(false, cap, override_env);
+            self.limit = kept_limit_under(self.ceiling, crate::commit_pressure::current());
+            self.high_tier = false;
+            self.trim_to_limit(frame, usize::MAX);
+            return;
         };
         let (cap, override_env) = effective_kept_bytes_cap_info();
-        self.limit = kept_limit_for_budget(true, cap, override_env);
+        let base_limit = kept_limit_for_budget(true, cap, override_env);
+        let (scaled, next_high_tier) = scaled_kept_limit(
+            base_limit,
+            Some(f.target()),
+            self.headroom,
+            self.high_tier,
+            override_env || crate::cardmem::card12_profile(),
+        );
+        self.ceiling = scaled;
+        self.high_tier = next_high_tier;
         if let Some(small_cap) = small_target_kept_cap(
             f.target(),
             override_env,
             crate::perf_flags::small_card_stream_guard(),
         ) {
-            self.limit = self.limit.min(small_cap);
+            self.ceiling = self.ceiling.min(small_cap);
         }
         if let Some(gov_limit) = crate::vram_governor::kept_limit_override() {
-            self.limit = self.limit.min(gov_limit);
+            self.ceiling = self.ceiling.min(gov_limit);
         }
         let wm_trim = crate::cardmem::trim_pressure();
         let wm_low = crate::cardmem::low_reserve();
-        let pre_wm_limit = self.limit;
+        let pre_wm_limit = self.ceiling;
         let wm_override = step_watermark_kept_limit(
             &mut self.watermark_limit,
             self.kept_bytes,
-            self.limit,
+            self.ceiling,
             wm_trim,
             wm_low,
         );
         if let Some(wm_limit) = wm_override {
-            self.limit = self.limit.min(wm_limit);
+            self.ceiling = self.ceiling.min(wm_limit);
         }
+        self.limit = kept_limit_under(self.ceiling, crate::commit_pressure::current());
         let critical = f.used.saturating_add(CRITICAL_BUDGET_HEADROOM) >= f.budget;
         let cap = if critical {
             emergency_trim_cap_for(f.budget)
@@ -2129,48 +2310,74 @@ impl Store {
         }
         let asked = sampled_deficit.unwrap_or_else(|| trim_deficit(f));
         if asked == 0 {
-            return evicted;
+            return;
         }
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        // Snapshot before the block pass. Each new drop is credited once
+        // here, even if its whole heap disappears before the next DXGI look.
+        let asked = self.going.iter().fold(asked, |left, g| left.saturating_sub(g.2));
+        let dropped = self.compact(frame, f);
         let mut free = match texheap {
-            Some([heaps, taken]) => heaps.saturating_sub(taken) + going,
+            Some([heaps, taken]) => heaps.saturating_sub(taken).saturating_add(dropped),
             None => u64::MAX,
         };
-        while evicted.len() < cap
+        while evicted < cap
             && let Some(why) = drop_reason(self.limit, self.kept_bytes, Some(Room { free, asked }))
         {
-            let Some((s, bytes)) = self.drop_oldest(frame, why) else { break };
+            let Some(bytes) = self.drop_oldest(frame, why) else { break };
             free = free.saturating_add(bytes);
-            evicted.push(s);
+            evicted += 1;
         }
-        evicted
     }
 
-    fn trim_to_limit(&mut self, frame: u64, cap: usize) -> Vec<Stored> {
-        let mut evicted = Vec::new();
-        while evicted.len() < cap
+    /// Holds the kept side at once to the last look's ceiling at the commit
+    /// `pressure` now ([`kept_limit_under`]), with no new look at the card.
+    /// Never raises `limit`; the next look sets it anew. Evicted handles are
+    /// queued in `self.deferred` and dropped OUTSIDE `MIPS`.
+    fn trim_for_commit_pressure(
+        &mut self,
+        pressure: crate::commit_pressure::CommitPressure,
+        frame: u64,
+    ) {
+        self.limit = self.limit.min(kept_limit_under(self.ceiling, pressure));
+        if self.kept.is_empty() {
+            return;
+        }
+        self.trim_to_limit(frame, usize::MAX);
+    }
+
+    fn trim_to_limit(&mut self, frame: u64, cap: usize) -> usize {
+        let mut evicted = 0;
+        while evicted < cap
             && let Some(why) = drop_reason(self.limit, self.kept_bytes, None)
         {
-            let Some((s, _)) = self.drop_oldest(frame, why) else { break };
-            evicted.push(s);
+            if self.drop_oldest(frame, why).is_none() {
+                break;
+            }
+            evicted += 1;
         }
         evicted
     }
 
     /// The least recently kept texture leaves the store (counted, for `why`):
-    /// returns the removed [`Stored`] and its bytes so the caller drops it
-    /// outside `MIPS`, or `None` with nothing kept.
-    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<(Stored, u64)> {
-        let (_, name) = self.kept.pop_first()?;
+    /// its bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_kept(frame, since, why)
+    }
+
+    fn drop_kept(&mut self, frame: u64, since: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
-        let bytes = s.bytes;
-        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
-        self.going.push_back((crate::host::started(), frame, bytes));
+        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if !s.hosted.placement().is_some_and(crate::texheap::Placement::leaving) {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
-        add(DROPPED_BYTES, bytes);
+        add(DROPPED_BYTES, s.bytes);
         crate::texevents::note_kept_evicted();
-        crate::cardmem::kept_dropped(why, bytes);
-        Some((s, bytes))
+        crate::cardmem::kept_dropped(why, s.bytes);
+        self.deferred.push(s.hosted);
+        Some(s.bytes)
     }
 }
 
@@ -2374,7 +2581,181 @@ fn trim_deficit(f: crate::cardmem::Figures) -> u64 {
     f.used.saturating_add(f.reserve()).saturating_sub(f.target())
 }
 
-/// Runs [`Store::trim`] with DXGI memory queries (`crate::cardmem::figures`),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoryHeadroom {
+    available_ram_bytes: u64,
+    commit_headroom_bytes: u64,
+}
+
+const HIGH_TIER_MIN_RAM: u64 = 30 << 30;
+const HIGH_TIER_CAP: u64 = 2048 << 20;
+const HIGH_TIER_RAM_ENTER: u64 = 8 << 30;
+const HIGH_TIER_RAM_EXIT: u64 = 6 << 30;
+const HIGH_TIER_COMMIT_ENTER: u64 = 512 << 20;
+const HIGH_TIER_COMMIT_EXIT: u64 = 256 << 20;
+const HEADROOM_SAMPLE_MS: u64 = 250;
+
+fn allows_high_tier(sample: Option<MemoryHeadroom>, active: bool) -> bool {
+    let Some(h) = sample else { return false };
+    let (ram_floor, commit_floor) = if active {
+        (HIGH_TIER_RAM_EXIT, HIGH_TIER_COMMIT_EXIT)
+    } else {
+        (HIGH_TIER_RAM_ENTER, HIGH_TIER_COMMIT_ENTER)
+    };
+    h.available_ram_bytes >= ram_floor && h.commit_headroom_bytes >= commit_floor
+}
+
+/// Scales the kept-mip ceiling UP (never below `base_limit`) to 10% of VRAM
+/// target (capped at 2048 MiB) on hosts with >= 30 GiB RAM when host RAM and
+/// commit headroom hysteresis hold. Explicit overrides and the 12 GB profile
+/// keep `base_limit` untouched.
+fn scaled_kept_limit(
+    base_limit: u64,
+    target: Option<u64>,
+    headroom: Option<MemoryHeadroom>,
+    high_tier: bool,
+    locked: bool,
+) -> (u64, bool) {
+    if locked || base_limit == u64::MAX {
+        return (base_limit, false);
+    }
+    let Some(target) = target else {
+        return (base_limit, false);
+    };
+    if allows_high_tier(headroom, high_tier) {
+        let high = (target / 10).min(HIGH_TIER_CAP);
+        (base_limit.max(high), true)
+    } else {
+        (base_limit, false)
+    }
+}
+
+fn claim_headroom_sample(next_ms: &AtomicU64, now_ms: u64) -> bool {
+    let cur = next_ms.load(Relaxed);
+    if now_ms < cur {
+        return false;
+    }
+    next_ms
+        .compare_exchange(cur, now_ms.saturating_add(HEADROOM_SAMPLE_MS), Relaxed, Relaxed)
+        .is_ok()
+}
+
+/// Samples host RAM and commit headroom at most once every 250 ms outside `MIPS`.
+/// Returns `None` if throttled or ineligible (`< 30 GiB` total RAM or explicit cap),
+/// or `Some(sample)` when a fresh reading was taken.
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    use std::sync::atomic::AtomicBool;
+    static BELOW_MIN_RAM: AtomicBool = AtomicBool::new(false);
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static NEXT_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+    let (_, override_env) = effective_kept_bytes_cap_info();
+    if override_env || crate::cardmem::card12_profile() || BELOW_MIN_RAM.load(Relaxed) {
+        return None;
+    }
+    if total_physical_ram() < HIGH_TIER_MIN_RAM {
+        BELOW_MIN_RAM.store(true, Relaxed);
+        return None;
+    }
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    if !claim_headroom_sample(&NEXT_SAMPLE_MS, now_ms) {
+        return None;
+    }
+    let avail_ram = {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data filled by Win32 call.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            Some(m.ullAvailPhys)
+        } else {
+            None
+        }
+    };
+    let commit_headroom = xiaohu_core::commit::system_commit()
+        .map(|c| c.limit.saturating_sub(c.used));
+    Some(match (avail_ram, commit_headroom) {
+        (Some(available_ram_bytes), Some(commit_headroom_bytes)) => Some(MemoryHeadroom {
+            available_ram_bytes,
+            commit_headroom_bytes,
+        }),
+        _ => None,
+    })
+}
+
+/// The kept-side ceiling `limit` at the system's commit `pressure`
+/// (`crate::commit_pressure`): unchanged when normal, halved when tight,
+/// zero when critical.
+fn kept_limit_under(limit: u64, pressure: crate::commit_pressure::CommitPressure) -> u64 {
+    use crate::commit_pressure::CommitPressure;
+    match pressure {
+        CommitPressure::Normal => limit,
+        CommitPressure::Tight => limit / 2,
+        CommitPressure::Critical => 0,
+    }
+}
+
+/// Holds kept mip textures to their ceiling at the system's commit `pressure`
+/// immediately when commit pressure rises (called from `commit_pressure::note`
+/// on the progress thread with no lock held). Evicted [`Hosted`] handles are
+/// dropped outside `MIPS`.
+pub(crate) fn trim_kept(pressure: crate::commit_pressure::CommitPressure) {
+    trim_kept_in(&MIPS, pressure, crate::frame::current());
+}
+
+fn trim_kept_in(
+    mips: &Mutex<Option<Mips>>,
+    pressure: crate::commit_pressure::CommitPressure,
+    frame: u64,
+) {
+    let mut guard = TextureLock::new(mips.lock().unwrap_or_else(|e| e.into_inner()));
+    let deferred = if let Some(m) = guard.as_mut() {
+        let _zone = xiaohu_tracy::zone!("mips: trim kept textures for commit pressure");
+        m.store.trim_for_commit_pressure(pressure, frame);
+        std::mem::take(&mut m.store.deferred)
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+    drop(deferred);
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)>) {
+    let mut store = Store {
+        limit: ceiling,
+        ceiling,
+        looked: Some((crate::frame::current(), crate::cardmem::room().0)),
+        ..Store::default()
+    };
+    for (id, hosted, bytes) in textures {
+        store.tick += 1;
+        let name = Name { path: id, index: id, first: 0 };
+        store.by_name.insert(
+            name,
+            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None },
+        );
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+    }
+    let mut mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    *mips = Some(Mips { store, ..Mips::default() });
+}
+
+#[cfg(test)]
+pub(crate) fn test_kept_resources() -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = mips.as_ref() else { return Vec::new() };
+    m.store.kept.values().filter_map(|name| m.store.by_name.get(name)?.hosted.test_resource()).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_kept() {
+    let mut mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    *mips = None;
+}
+
+/// Runs [`Store::trim`] with DXGI memory queries (`crate::cardmem::figures_with_room_look`),
 /// heap queries (`crate::texheap::bytes`), and evicted [`Hosted`] drops all
 /// performed OUTSIDE the `MIPS` mutex.
 fn trim_store() {
@@ -2382,43 +2763,109 @@ fn trim_store() {
 }
 
 fn trim_store_inner(submission: Option<&AtomicU64>) {
-    let (frame, need_query, evicted) = with_mips(|m| {
+    let current_room_look = crate::cardmem::room().0;
+    let (frame, need_query) = with_mips(|m| {
         let frame = crate::frame::current();
         if submission.is_some_and(|trimmed| !claim_trim_frame(trimmed, frame)) {
-            return (frame, false, Vec::new());
+            return (frame, false);
         }
         if m.store.kept.is_empty() {
-            return (frame, false, Vec::new());
+            return (frame, false);
         }
-        if m.store.looked == Some(frame) {
-            return (frame, false, m.store.trim_to_limit(frame, MAX_TRIM_EVICTIONS));
+        if m.store.looked == Some((frame, current_room_look)) {
+            m.store.trim_to_limit(frame, MAX_TRIM_EVICTIONS);
+            return (frame, false);
         }
-        (frame, true, Vec::new())
+        (frame, true)
     });
-    drop(evicted);
     if !need_query {
         return;
     }
     let _zone = xiaohu_tracy::zone!("mips: Store::trim");
-    let figures = crate::cardmem::figures();
+    let (figures, room_look) = crate::cardmem::figures_with_room_look();
     // D3D12MA GetBudget may refresh DXGI under allocation churn. The
     // allocator's free bytes only affect evictions when a deficit exists.
     let sampled_deficit = figures.filter(|_| crate::perf_flags::trim_budget_on_demand()).map(trim_deficit);
     let texheap = if figures.is_some() && sampled_deficit != Some(0) {
-        crate::texheap::bytes()
+        crate::texheap::sweep_bytes()
     } else {
         None
     };
     let finished = crate::host::finished();
-    let evicted = with_mips(|m| m.store.trim(frame, figures, texheap, sampled_deficit, finished));
-    drop(evicted);
+    with_mips(|m| m.store.trim(frame, room_look, figures, texheap, sampled_deficit, finished));
 }
 #[cfg(test)]
 mod kept_drop_tests {
-    use super::{Room, drop_reason};
+    use super::{Arc, Hosted, Mips, Mutex, Name, Room, Stored, drop_reason};
     use crate::cardmem::KeptDrop;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn placement_survives_registry_release_under_mips() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = super::HANDLE | 0xfff2 << 24 | 1;
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let shape = crate::texevents::handle_shape(&key, 0).expect("a plain texture has a layout");
+        let (hosted, refs) = Hosted::counted_mip();
+        crate::texevents::handle_shows(handle, key, 0, shape, hosted, None);
+        let mips = Mutex::new(None);
+        let locked = super::with_locked_mips(mips.lock().unwrap(), |_| {
+            crate::texevents::handle_released(handle);
+            refs()
+        });
+        assert_eq!(locked, [2, 1], "releasing REGISTRY must not release the owners under MIPS");
+        assert_eq!(refs(), [0, 0]);
+    }
+
+    #[test]
+    fn eviction_releases_the_last_hosted_reference_after_unlocking_mips() {
+        let mips = Arc::new(Mutex::new(None));
+        let lock = Arc::downgrade(&mips);
+        let (send, dropped) = std::sync::mpsc::channel();
+        let hosted = Hosted::with_drop_probe(move || {
+            let unlocked = lock.upgrade().is_some_and(|mips| mips.try_lock().is_ok());
+            let _ = send.send(unlocked);
+        });
+        super::with_locked_mips(mips.lock().unwrap(), |m| {
+            let store = &mut m.store;
+            let name = Name { path: 0, index: 1, first: 0 };
+            store.kept.insert(1, name);
+            store.kept_bytes = MB;
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            store.by_name.insert(name, entry);
+            assert_eq!(store.drop_oldest(0, KeptDrop::Target), Some(MB));
+        });
+        assert_eq!(dropped.try_recv(), Ok(true), "Hosted must drop after unlocking and before returning");
+    }
+
+    #[test]
+    fn commit_pressure_trim_releases_evicted_hosted_references_after_unlocking_mips() {
+        let mips = Arc::new(Mutex::new(Some(Mips::default())));
+        let lock = Arc::downgrade(&mips);
+        let (send, dropped) = std::sync::mpsc::channel();
+        let hosted = Hosted::with_drop_probe(move || {
+            let unlocked = lock.upgrade().is_some_and(|mips| mips.try_lock().is_ok());
+            let _ = send.send(unlocked);
+        });
+        {
+            let mut guard = mips.lock().unwrap();
+            let store = &mut guard.as_mut().unwrap().store;
+            store.limit = 16 * MB;
+            store.ceiling = 16 * MB;
+            let name = Name { path: 0, index: 2, first: 0 };
+            store.kept.insert(1, name);
+            store.kept_bytes = MB;
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            store.by_name.insert(name, entry);
+        }
+        super::trim_kept_in(&mips, crate::commit_pressure::CommitPressure::Critical, 1);
+        assert_eq!(
+            dropped.try_recv(),
+            Ok(true),
+            "trim_kept_in must drop evicted Hosted references after unlocking MIPS"
+        );
+    }
 
     /// A drop over the kept side's own ceiling is the ceiling's, also at a
     /// look at the card where the heaps are short (the ceiling goes first):
@@ -2459,19 +2906,16 @@ pub(crate) fn evict_cold_kept(target_bytes: u64, max_evict: usize) -> (usize, u6
         return (0, 0);
     }
     let frame = crate::frame::current();
-    let (evicted, bytes) = with_mips(|m| {
-        let mut evicted = Vec::new();
+    with_mips(|m| {
+        let mut count = 0usize;
         let mut bytes = 0u64;
-        while m.store.kept_bytes > target_bytes && evicted.len() < max_evict {
-            let Some((s, b)) = m.store.drop_oldest(frame, crate::cardmem::KeptDrop::Target) else { break };
+        while m.store.kept_bytes > target_bytes && count < max_evict {
+            let Some(b) = m.store.drop_oldest(frame, crate::cardmem::KeptDrop::Target) else { break };
             bytes = bytes.saturating_add(b);
-            evicted.push(s);
+            count += 1;
         }
-        (evicted, bytes)
-    });
-    let count = evicted.len();
-    drop(evicted);
-    (count, bytes)
+        (count, bytes)
+    })
 }
 
 /// The latest title frame checked by a submission, plus one. Zero means
@@ -2482,6 +2926,9 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// textures enforce the same limit in `Store::release`. The caller holds
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
+    if let Some(sample) = sample_headroom() {
+        with_mips(|m| m.store.update_headroom(sample));
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| {
         let name = if std::env::var_os("XIAOHU_MIP_TRIM_ONCE_PER_FRAME").is_some() {
@@ -3105,17 +3552,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = crate::host::host().zip(hosted.made()).and_then(|(host, texture)| {
+        host.read_now(texture, &plan.parts, plan.total, |bytes| {
+            // SAFETY: read_now waited for this plan's copies. Only the
+            // initialized row bytes of each footprint are read, never padding.
+            unsafe { tight(bytes.as_ptr().cast(), &plan.parts, plan.rows, plan.row_bytes) }
+        })
+    });
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
 }
 
@@ -3332,9 +3781,11 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+        let count = f.Footprint.Depth as usize * rows;
+        let (count, bytes) = if pitch == row_bytes && count != 0 { (1, count * row_bytes) } else { (count, row_bytes) };
+        for row in 0..count {
+            // SAFETY: the caller holds the footprint. With no row padding its rows are contiguous.
+            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), bytes) };
             out.extend_from_slice(from);
         }
     }
@@ -3400,6 +3851,57 @@ mod upload_row_tests {
 #[cfg(test)]
 mod upload_image_tests {
     use super::*;
+
+    #[test]
+    fn packed_rows_keep_depth_planes_and_skip_padding_between_rows() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        };
+        let parts = [(2, footprint(1, 2, 2)), (6, footprint(10, 3, 1))];
+        let mapped = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 0, 11, 12];
+        // SAFETY: the two footprints occupy bytes 1..9 and 10..15 in mapped.
+        let image = unsafe { tight(mapped.as_ptr(), &parts, 2, 2) };
+        assert_eq!(image, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    /// `cargo test --release -p xiaohu-gpu --lib bench_level_readback -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "D3D12 readback benchmark"]
+    fn bench_level_readback() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping level readback without a supported D3D12 device");
+            return;
+        };
+        // RGBA8, one level. The first width needs padding in the readback buffer.
+        for (w, h) in [(253, 256), (1024, 1024), (1920, 1080)] {
+            let desc = [3, 0, 0, 0, w, 0, h, 1 | (1 << 16), 28, 1, 0, 0, 0, 0];
+            let shape = crate::texevents::handle_shape(&desc, 0).unwrap();
+            let layout = shape.layout();
+            let pixels: Vec<_> = (0..w * h * 4).map(|i| (i * 7 + i / 61) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &pixels, w as usize * 4, pixels.len()).unwrap();
+            let handle = hand_out_loaded(&Loaded {
+                texture: 1,
+                desc,
+                memory: tiled.as_ptr() as usize,
+                size: layout.size,
+                row_prefix_len: 0,
+            });
+            field_names(handle, true);
+            let list = host.new_list().unwrap();
+            list.close();
+            host.execute(&[&list]);
+            assert!(with_mips(|m| record(m, handle).unwrap().loaded.as_ref().unwrap().sent));
+            assert!(level_image(handle, 0).unwrap().bytes.as_ref() == pixels);
+            let start = std::time::Instant::now();
+            for _ in 0..16 {
+                std::hint::black_box(level_image(handle, 0).unwrap());
+            }
+            println!("{w} x {h} RGBA8 readback in {:?} per image", start.elapsed() / 16);
+            field_names(handle, false);
+        }
+    }
 
     #[test]
     fn unsent_image_uses_upload_footprints_in_level_order() {
@@ -3739,11 +4241,27 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+fn ahead_skips_line(skips: AheadSkips) -> Option<String> {
+    if !skips.any() {
+        return None;
+    }
+    Some(format!(
+        "mip handles: mip-ahead skipped since the last line: {} jobs for critical commit pressure \
+         ({} before enqueue, {} on worker), {} dropped, {} already settled",
+        skips.critical_total(),
+        skips.critical_enqueue,
+        skips.critical_worker,
+        skips.dropped,
+        skips.settled,
+    ))
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
-/// diagnostics build the handles' counts per frame; in every build the
-/// premises found wrong since the start, when one of the counts moved since
-/// the line last said them.
+/// diagnostics build the handles' counts per frame and worker mip-ahead skips;
+/// in every build critical-pressure mip-ahead skips and the premises found
+/// wrong since the start, when one of the counts moved since the line last said them.
 pub(crate) fn line(frames: f64) {
+    let ahead_skips = AHEAD_SKIPS.take();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
@@ -3837,9 +4355,19 @@ pub(crate) fn line(frames: f64) {
                 stored - kept,
             );
         }
+        if ahead_skips.critical_total() == 0
+            && let Some(skip_line) = ahead_skips_line(ahead_skips)
+        {
+            tracing::debug!("{skip_line}");
+        }
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+    if ahead_skips.critical_total() > 0
+        && let Some(skip_line) = ahead_skips_line(ahead_skips)
+    {
+        tracing::info!("{skip_line}");
+    }
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -3989,34 +4517,77 @@ mod tests {
 #[cfg(test)]
 mod make_ahead_tests {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Weak};
 
-    use super::make_ahead_of;
+    use crate::commit_pressure::CommitPressure;
+
+    use super::{
+        AheadEnqueue, AheadSkip, AheadSkipCounters, ahead_skips_line, enqueue_ahead, make_ahead_of,
+        record_ahead_enqueue,
+    };
 
     #[test]
     fn makes_a_live_unsettled_texture_once() {
         let live = Arc::new(5u32);
         let made = Cell::new(Vec::new());
-        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
-        assert!(ran);
+        let ran = make_ahead_of(Arc::downgrade(&live), CommitPressure::Normal, |_| false, |v| made.set(vec![*v]));
+        assert_eq!(ran, Ok(()));
         assert_eq!(made.take(), vec![5]);
+
+        let calls = Cell::new(0);
+        assert_eq!(
+            make_ahead_of(Arc::downgrade(&live), CommitPressure::Tight, |_| false, |_| calls.set(calls.get() + 1)),
+            Ok(())
+        );
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
-    fn skips_a_texture_let_go_or_already_settled() {
+    fn skips_a_texture_let_go_or_already_settled_or_under_critical_pressure() {
         let calls = Cell::new(0);
-        // Let go before the thread reached it: not upgraded, not made.
+        let skips = AheadSkipCounters::new();
         let gone = Arc::downgrade(&Arc::new(1u32));
-        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let err = make_ahead_of(gone, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("dropped");
+        assert_eq!(err, AheadSkip::Dropped);
+        skips.record_worker_skip(err);
+
         let never: Weak<u32> = Weak::new();
-        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
-        // Made (or settled unmade) by another maker first.
+        let err = make_ahead_of(never, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("empty");
+        assert_eq!(err, AheadSkip::Dropped);
+        skips.record_worker_skip(err);
+
         let settled = Arc::new(2u32);
-        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
-        assert_eq!(calls.get(), 0);
-        // Positive control: the same calls on a live, unsettled one make it.
+        let err = make_ahead_of(Arc::downgrade(&settled), CommitPressure::Normal, |_| true, |_| calls.set(calls.get() + 1))
+            .expect_err("settled");
+        assert_eq!(err, AheadSkip::Settled);
+        skips.record_worker_skip(err);
+
         let live = Arc::new(3u32);
-        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
+        let err = make_ahead_of(Arc::downgrade(&live), CommitPressure::Critical, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("critical");
+        assert_eq!(err, AheadSkip::CriticalPressure);
+        skips.record_worker_skip(err);
+        assert_eq!(calls.get(), 0);
+
+        let no_place = AtomicU64::new(0);
+        let enq = enqueue_ahead(&live, false, CommitPressure::Critical, |_| panic!("must not push"));
+        assert_eq!(enq, AheadEnqueue::CriticalPressure);
+        record_ahead_enqueue(enq, &skips, Some(&no_place));
+        assert_eq!(no_place.load(Relaxed), 0);
+
+        let snap = skips.take();
+        assert_eq!((snap.critical_enqueue, snap.critical_worker, snap.dropped, snap.settled), (1, 1, 2, 1));
+        assert_eq!(snap.critical_total(), 2);
+        assert!(ahead_skips_line(snap).is_some());
+        assert_eq!(ahead_skips_line(skips.take()), None);
+
+        assert_eq!(
+            make_ahead_of(Arc::downgrade(&live), CommitPressure::Normal, |v| *v != 3, |_| calls.set(calls.get() + 1)),
+            Ok(())
+        );
         assert_eq!(calls.get(), 1);
     }
 
@@ -4026,7 +4597,10 @@ mod make_ahead_tests {
         let weak = Arc::downgrade(&strong);
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
-        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+        assert_eq!(
+            make_ahead_of(weak, CommitPressure::Normal, |_| false, |_| panic!("a texture let go is never made")),
+            Err(AheadSkip::Dropped)
+        );
     }
 
     #[test]
@@ -4097,5 +4671,111 @@ mod make_ahead_tests {
         assert_eq!(step_watermark_kept_limit(&mut wm, 68 * MIB, guarded, false, true), Some(64 * MIB));
         assert_eq!(step_watermark_kept_limit(&mut wm, 64 * MIB, guarded, true, true), Some(0));
         assert_eq!(step_watermark_kept_limit(&mut wm, 0, guarded, false, false), None);
+    }
+
+    #[test]
+    fn scaled_kept_limit_scales_up_with_headroom_and_never_lowers_base_cap() {
+        use super::{
+            HIGH_TIER_CAP, MemoryHeadroom, allows_high_tier, claim_headroom_sample, scaled_kept_limit,
+        };
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let ample = Some(MemoryHeadroom {
+            available_ram_bytes: 12 * GIB,
+            commit_headroom_bytes: 4 * GIB,
+        });
+        let mid = Some(MemoryHeadroom {
+            available_ram_bytes: 7 * GIB,
+            commit_headroom_bytes: 300 * MIB,
+        });
+        let tight = Some(MemoryHeadroom {
+            available_ram_bytes: 4 * GIB,
+            commit_headroom_bytes: 128 * MIB,
+        });
+
+        // Hysteresis: mid stays active once entered, but does not enter from cold.
+        assert!(!allows_high_tier(mid, false));
+        assert!(allows_high_tier(ample, false));
+        assert!(allows_high_tier(mid, true));
+        assert!(!allows_high_tier(tight, true));
+
+        // 8 GB card with 1024 MiB base cap: never lowered below 1024 MiB even when high_tier is on or off.
+        assert_eq!(scaled_kept_limit(1024 * MIB, Some(7800 * MIB), ample, false, false), (1024 * MIB, true));
+        assert_eq!(scaled_kept_limit(1024 * MIB, Some(7800 * MIB), tight, true, false), (1024 * MIB, false));
+
+        // 24 GB card with 1024 MiB base cap: scales up to 2048 MiB cap when headroom is ample.
+        assert_eq!(scaled_kept_limit(1024 * MIB, Some(23 * GIB), ample, false, false), (HIGH_TIER_CAP, true));
+        // 16 GB card with 1024 MiB base cap: scales up to 10% of target (~1536 MiB).
+        let target16 = 15 * GIB;
+        assert_eq!(scaled_kept_limit(1024 * MIB, Some(target16), ample, false, false), (target16 / 10, true));
+
+        // Explicit override (locked = true) keeps base_limit untouched.
+        assert_eq!(scaled_kept_limit(512 * MIB, Some(23 * GIB), ample, false, true), (512 * MIB, false));
+
+        // Sampling throttle claims at most once per 250 ms window.
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(claim_headroom_sample(&next, 0));
+        assert!(!claim_headroom_sample(&next, 100));
+        assert!(!claim_headroom_sample(&next, 249));
+        assert!(claim_headroom_sample(&next, 250));
+    }
+
+    #[test]
+    fn commit_pressure_halves_then_empties_kept_side_and_normal_changes_nothing() {
+        use std::sync::Mutex;
+        use super::{Mips, Name, Store, Stored, kept_limit_under, trim_kept_in};
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        use crate::texevents::Hosted;
+
+        const MIB: u64 = 1 << 20;
+        const FRAME: u64 = 7;
+
+        for limit in [128 * MIB, 320 * MIB, 512 * MIB, 1024 * MIB, 2048 * MIB, 0, u64::MAX] {
+            assert_eq!(kept_limit_under(limit, Normal), limit);
+            assert_eq!(kept_limit_under(limit, Tight), limit / 2);
+            assert_eq!(kept_limit_under(limit, Critical), 0);
+        }
+
+        let name = |n: u32| Name { path: n, index: n, first: 0 };
+        let mut s = Store { limit: 320 * MIB, ceiling: 320 * MIB, looked: Some((FRAME, 0)), ..Store::default() };
+        for n in 0..4u32 {
+            s.tick += 1;
+            s.by_name.insert(
+                name(n),
+                Stored { hosted: Hosted::never_made(), key: [0; 14], users: 0, since: s.tick, bytes: 80 * MIB, hashes: None },
+            );
+            s.kept.insert(s.tick, name(n));
+            s.kept_bytes += 80 * MIB;
+        }
+        s.by_name.insert(
+            name(99),
+            Stored { hosted: Hosted::never_made(), key: [0; 14], users: 1, since: 0, bytes: 0, hashes: None },
+        );
+        let mips = Mutex::new(Some(Mips { store: s, ..Mips::default() }));
+
+        // Normal drops nothing.
+        trim_kept_in(&mips, Normal, FRAME);
+        assert_eq!(mips.lock().unwrap().as_ref().unwrap().store.kept_bytes, 320 * MIB);
+
+        // Tight halves ceiling to 160 MiB, evicting oldest 2 while keeping shown texture 99.
+        trim_kept_in(&mips, Tight, FRAME);
+        {
+            let guard = mips.lock().unwrap();
+            let st = &guard.as_ref().unwrap().store;
+            assert_eq!((st.limit, st.kept_bytes, st.kept.len()), (160 * MIB, 160 * MIB, 2));
+            assert!(st.by_name.contains_key(&name(99)));
+        }
+
+        // Critical empties kept side, still keeping shown texture 99.
+        trim_kept_in(&mips, Critical, FRAME);
+        {
+            let guard = mips.lock().unwrap();
+            let st = &guard.as_ref().unwrap().store;
+            assert_eq!((st.limit, st.kept_bytes, st.kept.len()), (0, 0, 0));
+            assert!(st.by_name.contains_key(&name(99)));
+        }
+        // Recovery to Normal does not raise limit until next card look.
+        trim_kept_in(&mips, Normal, FRAME);
+        assert_eq!(mips.lock().unwrap().as_ref().unwrap().store.limit, 0);
     }
 }

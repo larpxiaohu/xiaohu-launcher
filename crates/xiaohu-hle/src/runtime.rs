@@ -448,4 +448,35 @@ mod tests {
             "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
         assert_eq!(Title::from_manifest(max_u64).storage_bytes, MAX_ALIGNED);
     }
+
+    #[test]
+    fn console_timers_leave_idle_sleep_enabled() {
+        use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+
+        // Isolate the process-wide timer and throttling settings from other tests.
+        const CHILD: &str = "XIAOHU_TEST_CONSOLE_TIMERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let name = current.name().expect("named libtest thread");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the timer test in isolation");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // SAFETY: ES_CONTINUOUS alone clears this test thread's requests and
+        // returns its previous flags. Zero would mean the query failed.
+        let clear = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        assert_ne!(clear(), 0);
+        use_console_timers();
+        assert_eq!(clear(), ES_CONTINUOUS, "timer setup left a sleep inhibitor active");
+    }
 }

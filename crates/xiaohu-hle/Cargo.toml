@@ -60,14 +60,16 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+loom = "0.7"
 xiaohu-core = { workspace = true, features = ["test-support"] }
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
-
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["xiaohu-gpu/diagnostics", "xiaohu-loader/diagnostics"]
 # NVIDIA's Aftermath (`xiaohu-gpu` `aftermath.rs`).
 aftermath = ["xiaohu-gpu/aftermath"]
+# Experimental XMA packet cursor; keep disabled until representative playback A/B data exists.
+xma-packet-cursor = []
 
 [lints]
 workspace = true

@@ -860,6 +860,8 @@ struct Voice {
     /// Heap-allocated so `Option<Voice>` is ~128 bytes instead of ~60 KB,
     /// eliminating multi-KB `memcpy`s on every `Xma::enable` / `disable`.
     decoder: Option<Box<xma::Decoder>>,
+    #[cfg(feature = "xma-packet-cursor")]
+    packet_cursor: xma::PacketCursor,
     /// Pooled PCM ring from [`BUFFERS`], returned when the voice is disabled.
     pcm: VecDeque<i16>,
     /// Pooled encoded-frame scratch buffer reused across [`xma::read_frame_into`].
@@ -870,6 +872,15 @@ struct Voice {
     trace: Trace,
 }
 
+#[cfg(feature = "xma-packet-cursor")]
+#[inline]
+fn reset_packet_cursor(voice: &mut Voice) {
+    voice.packet_cursor = xma::PacketCursor::default();
+}
+
+#[cfg(not(feature = "xma-packet-cursor"))]
+#[inline]
+fn reset_packet_cursor(_: &mut Voice) {}
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Option<Instant>,
@@ -1096,6 +1107,8 @@ impl Xma {
         let VoiceBuffers { pcm, frame_buf } = buffers;
         *voice = Some(Voice {
             decoder,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm,
             frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -1391,6 +1404,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
+        // A refill can reuse the same storage and bit offset.
+        reset_packet_cursor(voice);
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: what the decoder carries goes to the overlap
             // buffer for the context after this one (the decoder keeps it
@@ -1418,6 +1433,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        reset_packet_cursor(voice);
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1426,7 +1442,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    #[cfg(feature = "xma-packet-cursor")]
+    let frame = voice.packet_cursor.read_frame_into(data, at, &mut voice.frame_buf);
+    #[cfg(not(feature = "xma-packet-cursor"))]
+    let frame = xma::read_frame_into(data, at, &mut voice.frame_buf);
+    let Some(frame) = frame else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1458,6 +1478,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
+        reset_packet_cursor(voice);
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         pcm.truncate(keep);
         next = context.field(3, 0, 26) as usize;
@@ -1568,41 +1589,359 @@ fn voice_log(xma: &Xma) {
 /// Parses `VICTORY_XMA_PRIORITY` / `XIAOHU_XMA_PRIORITY` (`-2..=2`),
 /// defaulting to `0` (`THREAD_PRIORITY_NORMAL`) so XMA decoding does not
 /// preempt normal-priority game/render/recording threads on 4–6 core CPUs.
+#[cfg(test)]
 fn parse_xma_priority(raw: Option<&str>) -> i32 {
     raw.and_then(|v| v.trim().parse::<i32>().ok())
         .map_or(0, |p| p.clamp(-2, 2))
 }
 
+/// Whether sound threads enter Windows' `"Pro Audio"` MMCSS class
+/// (`XIAOHU_SOUND_THREADS=1|on|true|yes` enables; opt-in, default off).
+fn parse_sound_threads(raw: Option<&str>) -> bool {
+    raw.map(xiaohu_core::switch::unquoted).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+pub(crate) fn sound_threads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var_os("XIAOHU_SOUND_THREADS")
+            .or_else(|| std::env::var_os("VICTORY_SOUND_THREADS"));
+        let on = parse_sound_threads(raw.as_deref().and_then(|v| v.to_str()));
+        tracing::info!(on, "audio: MMCSS Pro Audio sound threads (XIAOHU_SOUND_THREADS)");
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum XmaPriority {
+    ProAudio,
+    Offset(i32),
+}
+
+fn xma_priority(
+    raw: Option<&std::ffi::OsStr>,
+    sound_threads_on: bool,
+    warn_invalid: impl FnOnce(&std::ffi::OsStr),
+) -> XmaPriority {
+    match raw {
+        None if sound_threads_on => XmaPriority::ProAudio,
+        None => XmaPriority::Offset(0),
+        Some(value) => match value.to_str().and_then(|s| s.trim().parse::<i32>().ok()) {
+            Some(offset) => XmaPriority::Offset(offset.clamp(-2, 2)),
+            None => {
+                warn_invalid(value);
+                XmaPriority::Offset(0)
+            }
+        },
+    }
+}
+
+#[cfg(windows)]
+mod mmcss {
+    use super::{OnceLock, XmaPriority};
+    use std::cell::OnceCell;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        AVRT_PRIORITY, AVRT_PRIORITY_HIGH, GetCurrentThread, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    use windows_sys::core::BOOL;
+
+    type Register = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+    type Revert = unsafe extern "system" fn(HANDLE) -> BOOL;
+    type SetPriority = unsafe extern "system" fn(HANDLE, AVRT_PRIORITY) -> BOOL;
+
+    struct Avrt {
+        register: Register,
+        revert: Revert,
+        priority: SetPriority,
+    }
+
+    impl Avrt {
+        fn load() -> Option<Self> {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            // SAFETY: the System32 module stays loaded for the process lifetime, including
+            // TLS teardown. Each named export has the corresponding avrt.h system ABI.
+            unsafe {
+                let module = LoadLibraryExW(
+                    windows_sys::w!("avrt.dll"),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return None;
+                }
+                let register =
+                    GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())?;
+                let revert =
+                    GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast())?;
+                let priority = GetProcAddress(module, c"AvSetMmThreadPriority".as_ptr().cast())?;
+                Some(Self {
+                    register: std::mem::transmute::<_, Register>(register),
+                    revert: std::mem::transmute::<_, Revert>(revert),
+                    priority: std::mem::transmute::<_, SetPriority>(priority),
+                })
+            }
+        }
+
+        fn join(&'static self) -> Option<Registration> {
+            let mut index = 0;
+            // SAFETY: w! supplies terminated UTF-16 and the first task index is writable and zero.
+            let handle = unsafe { (self.register)(windows_sys::w!("Pro Audio"), &mut index) };
+            if handle.is_null() {
+                return None;
+            }
+            Some(Registration { handle, api: self })
+        }
+    }
+
+    /// The raw HANDLE makes the guard !Send and !Sync. Only the joining thread can revert it.
+    #[must_use]
+    pub(super) struct Registration {
+        handle: HANDLE,
+        api: &'static Avrt,
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: join gave this thread sole ownership of a non-null task handle.
+            unsafe { (self.api.revert)(self.handle) };
+        }
+    }
+
+    fn sound_class() -> Option<Registration> {
+        static API: OnceLock<Option<Avrt>> = OnceLock::new();
+        API.get_or_init(Avrt::load).as_ref()?.join()
+    }
+
+    thread_local! {
+        static GUEST: OnceCell<Registration> = const { OnceCell::new() };
+    }
+
+    /// A feeder can also be detected as a pacer. Only a new registration costs a pacer slot.
+    fn register_guest_in(
+        slot: &OnceCell<Registration>,
+        register: impl FnOnce() -> Option<Registration>,
+    ) -> bool {
+        slot.get().is_none() && register().is_some_and(|guard| slot.set(guard).is_ok())
+    }
+
+    /// Returns true only for the first successful registration on this guest thread.
+    pub(super) fn register_guest() -> bool {
+        GUEST
+            .try_with(|slot| register_guest_in(slot, sound_class))
+            .unwrap_or(false)
+    }
+
+    fn apply_priority(
+        priority: XmaPriority,
+        register: impl FnOnce() -> Option<Registration>,
+        set_base: impl FnOnce(i32),
+    ) -> Option<Registration> {
+        let offset = match priority {
+            XmaPriority::ProAudio => {
+                if let Some(guard) = register() {
+                    // SAFETY: the live registration belongs to this decoder thread.
+                    let high =
+                        unsafe { (guard.api.priority)(guard.handle, AVRT_PRIORITY_HIGH) } != 0;
+                    // If the boost is refused, keep the task's default relative priority.
+                    tracing::info!(high, "XMA decoder: joined Pro Audio");
+                    return Some(guard);
+                }
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+            XmaPriority::Offset(offset) => offset,
+        };
+        if offset != 0 {
+            set_base(offset);
+        }
+        None
+    }
+
+    /// Keep the returned registration for the lifetime of the decoder loop.
+    pub(super) fn decoder(priority: XmaPriority) -> Option<Registration> {
+        apply_priority(priority, sound_class, |offset| {
+            // SAFETY: the pseudo-handle refers to this thread and the offset is in -2..=2.
+            let set = unsafe { SetThreadPriority(GetCurrentThread(), offset) } != 0;
+            tracing::info!(offset, set, "XMA decoder: base priority");
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        const TASK: HANDLE = std::ptr::without_provenance_mut(42);
+        thread_local! {
+            static REVERTS: Cell<(u32, HANDLE)> = const { Cell::new((0, std::ptr::null_mut())) };
+            static PRIORITY: Cell<Option<(HANDLE, AVRT_PRIORITY)>> = const { Cell::new(None) };
+            static ACCEPT: Cell<BOOL> = const { Cell::new(1) };
+        }
+
+        extern "system" fn register(_: *const u16, _: *mut u32) -> HANDLE {
+            TASK
+        }
+
+        extern "system" fn revert(handle: HANDLE) -> BOOL {
+            REVERTS.set((REVERTS.get().0.saturating_add(1), handle));
+            1
+        }
+
+        extern "system" fn priority(handle: HANDLE, relative: AVRT_PRIORITY) -> BOOL {
+            PRIORITY.set(Some((handle, relative)));
+            ACCEPT.get()
+        }
+
+        static API: Avrt = Avrt {
+            register,
+            revert,
+            priority,
+        };
+
+        fn reset_calls(accept_priority: BOOL) {
+            ACCEPT.set(accept_priority);
+            PRIORITY.set(None);
+            REVERTS.set((0, std::ptr::null_mut()));
+        }
+
+        #[test]
+        fn feeder_and_pacer_share_one_guard_until_thread_state_drops() {
+            reset_calls(1);
+            let slot = OnceCell::new();
+            assert!(register_guest_in(&slot, || API.join()));
+            assert!(!register_guest_in(&slot, || panic!(
+                "duplicate registration"
+            )));
+            assert_eq!(PRIORITY.get(), None);
+            assert_eq!(REVERTS.get().0, 0);
+            drop(slot);
+            assert_eq!(REVERTS.get(), (1, TASK));
+        }
+
+        #[test]
+        fn decoder_keeps_registration_even_when_relative_priority_is_refused() {
+            for accepted in [1, 0] {
+                reset_calls(accepted);
+                let guard = apply_priority(
+                    XmaPriority::ProAudio,
+                    || API.join(),
+                    |_| panic!("registered decoder changed base priority"),
+                );
+                assert!(guard.is_some());
+                assert_eq!(PRIORITY.get(), Some((TASK, AVRT_PRIORITY_HIGH)));
+                assert_eq!(REVERTS.get().0, 0);
+                drop(guard);
+                assert_eq!(REVERTS.get(), (1, TASK));
+            }
+        }
+
+        #[test]
+        fn refused_registration_and_explicit_offsets_only_use_base_priority() {
+            extern "system" fn refuse(_: *const u16, _: *mut u32) -> HANDLE {
+                std::ptr::null_mut()
+            }
+            static REFUSED: Avrt = Avrt {
+                register: refuse,
+                revert,
+                priority,
+            };
+            reset_calls(1);
+            for (policy, expected) in [
+                (XmaPriority::ProAudio, Some(1)),
+                (XmaPriority::Offset(0), None),
+                (XmaPriority::Offset(-2), Some(-2)),
+                (XmaPriority::Offset(1), Some(1)),
+            ] {
+                let mut base = None;
+                let guard = apply_priority(
+                    policy,
+                    || {
+                        assert_eq!(policy, XmaPriority::ProAudio);
+                        REFUSED.join()
+                    },
+                    |offset| base = Some(offset),
+                );
+                assert!(guard.is_none());
+                assert_eq!(base, expected);
+                assert_eq!(PRIORITY.get(), None);
+                assert_eq!(REVERTS.get().0, 0);
+            }
+        }
+    }
+}
+
+/// Retains a new feeder or pacer registration until the calling thread exits.
+pub(crate) fn register_sound_thread() -> bool {
+    #[cfg(windows)]
+    {
+        mmcss::register_guest()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+thread_local! {
+    static SOUND_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a guest thread calling `ADVANCE_XMA_READ` (mixer / packet feeder)
+/// and registers it in Windows' `"Pro Audio"` MMCSS class once.
+pub(crate) fn sound_thread_seen() {
+    if !sound_threads() || SOUND_THREAD.replace(true) {
+        return;
+    }
+    let newly_registered = register_sound_thread();
+    #[cfg(windows)]
+    // SAFETY: queries the calling thread's OS id.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let thread = 0u32;
+    tracing::info!(thread, newly_registered, "audio: packet feeder detected");
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `VICTORY_XMA_PRIORITY` / `XIAOHU_XMA_PRIORITY=<-2..2>` (default `0`,
-/// `NORMAL`, so it does not preempt normal-priority game/render/recording
-/// threads on 4–6 core CPUs; set `1` to raise it to `ABOVE_NORMAL`). If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// `NORMAL`, or opt-in MMCSS `"Pro Audio"` + `AVRT_PRIORITY_HIGH` when
+/// `XIAOHU_SOUND_THREADS=1` and priority is unset). If the thread does not
+/// start, the log says so and there is nothing to wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_XMA_PRIORITY")
-            .or_else(|_| std::env::var("VICTORY_XMA_PRIORITY"))
-            .ok();
-        let priority = parse_xma_priority(raw.as_deref());
-        tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY/XIAOHU_XMA_PRIORITY)");
+        let raw = std::env::var_os("XIAOHU_XMA_PRIORITY")
+            .or_else(|| std::env::var_os("VICTORY_XMA_PRIORITY"));
+        let priority = xma_priority(
+            raw.as_deref(),
+            sound_threads(),
+            |value| {
+                tracing::warn!(
+                    ?value,
+                    "XIAOHU_XMA_PRIORITY: invalid integer, using priority 0 without MMCSS. \
+                     Use -2 to 2 or unset the variable (said once)"
+                );
+            },
+        );
+        tracing::info!(?priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY/XIAOHU_XMA_PRIORITY)");
         decoder_thread(
             std::thread::Builder::new()
                 .name("xiaohu-xma-decoder".into())
-            .spawn(move || {
-                super::placement::place_background_worker();
-                // Fading voices decode to denormal floats without FTZ/DAZ.
-                super::placement::enable_ftz_daz();
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                let mut decode_buf = Vec::with_capacity(xma::FRAME_SAMPLES * 2);
+                .spawn(move || {
+                    super::placement::place_background_worker();
+                    // Fading voices decode to denormal floats without FTZ/DAZ.
+                    super::placement::enable_ftz_daz();
+                    #[cfg(windows)]
+                    let _registration = mmcss::decoder(priority);
+                    let mut decode_buf = Vec::with_capacity(xma::FRAME_SAMPLES * 2);
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
@@ -1863,6 +2202,9 @@ extern "system" fn submit(
         {
             tracing::info!(command, "first coprocessor command of this kind");
         }
+    }
+    if command == ADVANCE_XMA_READ {
+        sound_thread_seen();
     }
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
@@ -2367,6 +2709,8 @@ mod tests {
     fn queued_voice(blocks: usize) -> Voice {
         Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             frame_buf: Vec::new(),
             skip: 0,
@@ -2719,6 +3063,8 @@ mod tests {
         context.set(8, overlap_apu);
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::new(),
             frame_buf: Vec::new(),
             skip: 0,
@@ -2864,6 +3210,42 @@ mod tests {
         ApuFree(buffer);
     }
 
+    #[cfg(feature = "xma-packet-cursor")]
+    #[test]
+    fn xma_refill_at_the_same_address_and_offset_starts_a_new_packet_walk() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut apu, 0x800, 0x800, 1), S_OK);
+        let packet = heap_slice(apu, xma::PACKET_BYTES).unwrap();
+        packet.write_at(0, &silent_stream()[..xma::PACKET_BYTES]);
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 1 | 1 << 20);
+        context.set(1, 3 << 27);
+        context.set(5, apu);
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        let mut decode_buf = Vec::new();
+        assert!(decode(&mut decoding, &mut voice, &mut decode_buf));
+        assert_eq!(context.field(2, 0, 26), 63);
+
+        // The refilled packet has only one start, exactly where the old
+        // input had two frames left. The second frame is now padding.
+        decoding.set_field(0, 20, 1, 0);
+        decode(&mut decoding, &mut voice, &mut decode_buf);
+        assert!(voice.ended);
+        packet.write_at(0, &(1u32 << 26 | 31 << 11).to_be_bytes());
+        decoding.set_field(0, 20, 1, 1);
+        assert!(decode(&mut decoding, &mut voice, &mut decode_buf));
+        assert_eq!(voice.trace.frames, 2);
+        assert_eq!(voice.trace.bad_frames, 0);
+        assert_eq!(context.field(2, 0, 26), 0);
+        assert_eq!(context.field(0, 20, 1), 0);
+        ApuFree(input);
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -2893,6 +3275,8 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::new(),
             frame_buf: Vec::new(),
             skip: 0,
@@ -3208,6 +3592,8 @@ mod tests {
 
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
             frame_buf: Vec::new(),
             skip: 0,
@@ -3283,6 +3669,60 @@ mod tests {
 
         drop(slice);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn sound_threads_switch_defaults_off_and_enables_opt_in() {
+        assert!(!parse_sound_threads(None));
+        assert!(!parse_sound_threads(Some("")));
+        assert!(!parse_sound_threads(Some("0")));
+        assert!(!parse_sound_threads(Some(" \"0\" ")));
+        assert!(!parse_sound_threads(Some("off")));
+        assert!(!parse_sound_threads(Some(" \"OFF\" ")));
+        assert!(parse_sound_threads(Some("1")));
+        assert!(parse_sound_threads(Some(" \"1\" ")));
+        assert!(parse_sound_threads(Some("on")));
+        assert!(parse_sound_threads(Some(" \"ON\" ")));
+        assert!(parse_sound_threads(Some("true")));
+        assert!(parse_sound_threads(Some("yes")));
+    }
+
+    #[test]
+    fn xma_only_uses_pro_audio_for_an_absent_override() {
+        use XmaPriority::{Offset, ProAudio};
+        for (raw, enabled, expected) in [
+            (None, true, ProAudio),
+            (None, false, Offset(0)),
+            (Some(" 0 "), true, Offset(0)),
+            (Some("1"), true, Offset(1)),
+            (Some("-7"), true, Offset(-2)),
+            (Some("9"), false, Offset(2)),
+        ] {
+            let priority = xma_priority(raw.map(std::ffi::OsStr::new), enabled, |_| {
+                panic!("unexpected warning for {raw:?}")
+            });
+            assert_eq!(priority, expected, "{raw:?}, enabled={enabled}");
+        }
+    }
+
+    #[test]
+    fn invalid_xma_priority_warns_and_preserves_normal() {
+        let check = |value: &std::ffi::OsStr| {
+            for enabled in [false, true] {
+                let mut warned = None;
+                let priority = xma_priority(Some(value), enabled, |v| warned = Some(v.to_owned()));
+                assert_eq!(priority, XmaPriority::Offset(0), "{value:?}");
+                assert_eq!(warned.as_deref(), Some(value));
+            }
+        };
+        for value in ["", "  ", "high", "1.5", "2147483648"] {
+            check(value.as_ref());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            check(&std::ffi::OsString::from_wide(&[0xD800]));
+        }
     }
 }
 

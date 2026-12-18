@@ -70,6 +70,7 @@ pub mod mapmouse;
 pub mod memcheck;
 pub mod scriptevents;
 pub mod settings;
+pub mod water_order;
 pub mod spatial_fallback;
 pub mod vehicle;
 mod process_memory;

@@ -6,11 +6,15 @@
     "tr-CY"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Windows bellek taahhüdü (commit) sınırda: {1} MiB sınırın {0} MiB\u0027ı kullanımda, sayfa dosyası büyümesi dahil {2} MiB boş; bir oturum yaklaşık {3} GiB gerektirir, bu yüzden Windows\u0027un belleği bittiğinde oyun çökebilir.",
+    "advisor.commit_low_fix": "[advisor] Yer açmak için sayfa dosyası boyutunu Windows\u0027un yönetmesine izin verin veya en büyük boyutunu en az {0} GiB artırın (Windows sanal bellek ayarları) ve başlatmadan önce çok bellek kullanan uygulamaları kapatın.",
+    "advisor.commit_low_fix_disk": "[advisor] {0}: sürücüsünde yer açmak sayfa dosyasının büyümesine izin verir ve sınırı yükseltir; o zamana kadar başlatmadan önce çok bellek kullanan uygulamaları kapatın.",
     "advisor.nv_heap_existing_profile": "[advisor] Bu yürütülebilir dosya başka bir programın NVIDIA profilinde, \"{0}\" (yeniden adlandırılmış bir victory.exe'de olabilir); victory nv-profile orada istenmedikçe hiçbir şeyi değiştirmez.",
     "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Ya da onu doğrudan \"{0}\" içinde, o profildeki tüm programlar için artırın (`victory nv-profile --remove` bunu geri almaz), Yönetici PowerShell'de bir kez: {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Ya bu dosyayı NVIDIA Profile Inspector'da o profilden çıkarın, sonra Yönetici PowerShell'de bir kez çalıştırın: {0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA gölgelendirici yığını varsayılan 512 MiB (0x887A0005 Device Lost çökmelerine yol açabilir).",
+    "advisor.page_file_disk_low": "[advisor] {0}: sürücüsünde yalnızca {1} MiB boş alan var ({2} GiB altında), bu yüzden Windows sayfa dosyasını orada büyütemeyebilir; o sürücüde yer açın.",
     "advisor.ram_below_rated": "[advisor] Masaüstü RAM {0} MT/s hızında çalışıyor (nominal {1} MT/s — BIOS'ta XMP/EXPO kapalı görünüyor).",
     "controls.about.enabled": "PC fare ve klavyesini etkinleştirir (kollar çalışmaya devam eder; XIAOHU_CONTROLS=pad kapatır).",
     "controls.about.invert_wheel": "Silah/radyo geçişinde tekerlek yönünü ters çevirir.",

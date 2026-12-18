@@ -55,9 +55,8 @@
 //!   generated to is one whose dispatch was copied after; the feature is
 //!   made at the first frame with inputs;
 //! - off: what waits of the last frame is caught up with, our lists are
-//!   waited for, and the presenting side, the feature, our pictures and
-//!   input copies are released; the title's presents go the plain way, as
-//!   in a run that never had frame generation;
+//!   waited for, and the title's presents go the plain way. The presenting
+//!   side keeps everything named by its lists until the fence catches up;
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -75,7 +74,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -88,16 +87,21 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory4, IDXGISwapChain3,
 };
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
-use crate::host::{Host, HostList, transition};
+use crate::host::{Host, HostList, WaitSlice, transition};
 use crate::object::This;
 use crate::reflex::Presentation;
+use crate::slfg::{Drained, fence_device_removed, fence_reached};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -888,8 +892,8 @@ pub(crate) fn wanted() -> (Generator, u32) {
 
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
-/// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
-/// side exactly while they are not 0.
+/// [`switch`] and swap-chain retirement, serialized by the host presenter.
+/// A buffer resize temporarily takes the presenting side without changing them.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
@@ -1703,6 +1707,8 @@ fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i3
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    /// The set of [`COPIES`] they are in.
+    slot: usize,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -1717,7 +1723,285 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// The most sets of copies frames take in turn ([`COPIES`]) where the swap
+/// chain presents on a queue of its own: frame generation then reads a
+/// frame's copies on that queue while the next frames are drawn on ours, so
+/// the set given to the present being made, the set of a frame submitted
+/// meanwhile and the set the next frame writes are three.
+const COPY_SETS_MOST: usize = 3;
+
+/// How many sets of copies frames take in turn: one where the frames' own
+/// queue presents (frame generation's reading is then ahead of whatever
+/// that queue runs next), else up to [`COPY_SETS_MOST`].
+fn copy_sets() -> usize {
+    if crate::slfg::present_queue().is_some() { COPY_SETS_MOST } else { 1 }
+}
+
+/// A set of copies of [`CopyPool`], and what writing it again waits for.
+struct CopySlot<C> {
+    copies: Option<C>,
+    /// The present queue fence's value at which frame generation is done
+    /// with these copies (`crate::slfg::present_fence`, 0: nothing to wait
+    /// for), as said after the last present that gave them to it.
+    release: u64,
+    /// The title list whose recorded, not yet submitted upscaler dispatch
+    /// writes this set.
+    owner: Option<usize>,
+}
+
+impl<C> CopySlot<C> {
+    const fn empty() -> Self {
+        CopySlot { copies: None, release: 0, owner: None }
+    }
+}
+
+/// [`CopyPool::pick`]'s choice: the set, and the present queue fence's
+/// value the host queue waits for before the list that writes it runs (0:
+/// none, it was reached).
+#[derive(Debug, PartialEq, Eq)]
+struct Picked {
+    slot: usize,
+    wait: u64,
+}
+
+/// Which set of copies an upscaler dispatch writes. With one set, always
+/// the first, as with no present queue of its own. With more, never a set
+/// frame generation may still read unless the host queue waits for it: not
+/// the set given to the present being made, nor the set of the inputs
+/// submitted for the next present, nor a set another title list's recorded
+/// dispatch writes. The same title list keeps its set until its submission,
+/// so a list that records two dispatches, or one discarded and recorded
+/// again, writes one set.
+struct CopyPool<C> {
+    slots: [CopySlot<C>; COPY_SETS_MOST],
+    /// The set given to the present being made ([`for_streamline`] to
+    /// [`finish_streamline_present`]).
+    presenting: Option<usize>,
+    /// The set given to the last present made.
+    last_tagged: Option<usize>,
+}
+
+impl<C> CopyPool<C> {
+    const fn new() -> Self {
+        CopyPool { slots: [CopySlot::empty(), CopySlot::empty(), CopySlot::empty()], presenting: None, last_tagged: None }
+    }
+
+    /// Whether a recorded dispatch holds any set.
+    fn owned(&self) -> bool {
+        self.slots.iter().any(|slot| slot.owner.is_some())
+    }
+
+    /// Title list `key` was submitted or its recording discarded: its set
+    /// is not held for it any more (submitted inputs hold theirs through
+    /// [`SUBMITTED`]).
+    fn let_go(&mut self, key: usize) {
+        for slot in &mut self.slots {
+            if slot.owner == Some(key) {
+                slot.owner = None;
+            }
+        }
+    }
+
+    /// The set `slot` was given to the present being made.
+    fn give_to_present(&mut self, slot: usize) {
+        self.presenting = Some(slot);
+    }
+
+    /// Drops the [`CopyPool::give_to_present`] reservation for a frame that
+    /// was rejected before `Present`, without touching `last_tagged` or any
+    /// slot's `release`.
+    fn cancel_present(&mut self) {
+        self.presenting = None;
+    }
+
+    /// Evicts idle copy sets (no active owner and not currently presenting)
+    /// matching `idle`, returning them to drop outside the pool lock.
+    fn evict_idle(&mut self, idle: impl Fn(&C) -> bool) -> Vec<C> {
+        let mut evicted = Vec::new();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.owner.is_some() || self.presenting == Some(i) {
+                continue;
+            }
+            if slot.copies.as_ref().is_some_and(&idle) {
+                if let Some(old) = slot.copies.take() {
+                    evicted.push(old);
+                }
+                slot.release = 0;
+                if self.last_tagged == Some(i) {
+                    self.last_tagged = None;
+                }
+            }
+        }
+        evicted
+    }
+
+    /// The set title list `key`'s dispatch writes, held for it until its
+    /// submission or its discard ([`CopyPool::let_go`]); `None` when every
+    /// set is in use. `sets` is [`copy_sets`]; `submitted` is the set of
+    /// [`SUBMITTED`]'s inputs; `reached` says whether the present queue's
+    /// fence reached a value. Preferred, in order: the set the list holds
+    /// already; a set made before whose release was reached, not the last
+    /// present's; such a set not reached (the queue waits); a set not made
+    /// yet; the last present's set (the queue waits).
+    fn pick(&mut self, key: usize, sets: usize, submitted: Option<usize>, reached: impl Fn(u64) -> bool) -> Option<Picked> {
+        if sets <= 1 {
+            return Some(Picked { slot: 0, wait: 0 });
+        }
+        let sets = sets.min(COPY_SETS_MOST);
+        if let Some(slot) = self.slots[..sets].iter().position(|slot| slot.owner == Some(key)) {
+            return Some(self.reserve(slot, key, &reached));
+        }
+        let last = self.last_tagged;
+        let choice = self
+            .first_free(sets, submitted, |at, slot| slot.copies.is_some() && Some(at) != last && reached(slot.release))
+            .or_else(|| self.first_free(sets, submitted, |at, slot| slot.copies.is_some() && Some(at) != last))
+            .or_else(|| self.first_free(sets, submitted, |_, slot| slot.copies.is_none()))
+            .or_else(|| self.first_free(sets, submitted, |_, slot| slot.copies.is_some()))?;
+        Some(self.reserve(choice, key, &reached))
+    }
+
+    /// The first of the first `sets` sets that no one else holds or reads
+    /// and that `want` takes.
+    fn first_free(&self, sets: usize, submitted: Option<usize>, want: impl Fn(usize, &CopySlot<C>) -> bool) -> Option<usize> {
+        self.slots[..sets]
+            .iter()
+            .enumerate()
+            .position(|(at, slot)| slot.owner.is_none() && Some(at) != submitted && Some(at) != self.presenting && want(at, slot))
+    }
+
+    fn reserve(&mut self, slot: usize, key: usize, reached: &impl Fn(u64) -> bool) -> Picked {
+        let chosen = &mut self.slots[slot];
+        chosen.owner = Some(key);
+        Picked { slot, wait: if reached(chosen.release) { 0 } else { chosen.release } }
+    }
+
+    /// New copies in set `slot`; the ones it held, with when frame
+    /// generation is done with them. Nothing reads the new ones yet.
+    fn install(&mut self, slot: usize, copies: C) -> Option<(C, u64)> {
+        let chosen = &mut self.slots[slot];
+        let release = std::mem::take(&mut chosen.release);
+        chosen.copies.replace(copies).map(|old| (old, release))
+    }
+
+    /// The present the set of [`CopyPool::give_to_present`] was given to is
+    /// made, and frame generation is done with it once the present queue's
+    /// fence reaches `release` (0: at once): it is written again only after
+    /// that. No set given: nothing changes.
+    fn presented(&mut self, release: u64) {
+        let Some(at) = self.presenting.take() else { return };
+        self.last_tagged = Some(at);
+        self.slots[at].release = release;
+    }
+
+    /// Takes every set's copies with when frame generation is done with
+    /// them, and forgets which set is where.
+    fn forget(&mut self) -> Vec<(C, u64)> {
+        self.presenting = None;
+        self.last_tagged = None;
+        let mut taken = Vec::new();
+        for slot in &mut self.slots {
+            let slot = std::mem::replace(slot, CopySlot::empty());
+            if let Some(copies) = slot.copies {
+                taken.push((copies, slot.release));
+            }
+        }
+        taken
+    }
+}
+
+/// The sets of copies frames take in turn ([`CopyPool`]). Lock order: before
+/// [`SUBMITTED`]; [`PENDING`] is never held when it is taken.
+static COPIES: Mutex<CopyPool<Arc<InputCopies>>> = Mutex::new(CopyPool::new());
+
+/// A set of [`COPIES`] is held for a recorded dispatch ([`CopyPool::owned`]).
+static COPY_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Dispatches whose copies were left out since the last report: every set
+/// was in use.
+static NO_COPY_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches whose copies were left out since the last report:
+/// [`COPY_WAITS_MOST`] host lists waited already.
+static WAITS_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// A host list that waits before it runs: an upscaler dispatch recorded
+/// into it writes a set of copies frame generation may still read until the
+/// present queue's fence reaches `value`.
+#[derive(Debug, PartialEq, Eq)]
+struct CopyWait {
+    /// The host list's command list, as a raw pointer (only compared).
+    host: usize,
+    /// The title list it was recorded for, until the title submits that
+    /// list; `None` after. Its host lists may run later than that (a part
+    /// held behind a memory value wait), after the title reset the list.
+    title: Option<usize>,
+    value: u64,
+}
+
+/// The waits of host lists not yet sent to a host queue ([`COPY_WAITS`]).
+struct CopyWaits(Vec<CopyWait>);
+
+impl CopyWaits {
+    const fn new() -> Self {
+        CopyWaits(Vec::new())
+    }
+
+    /// Host list `host` of title list `title` waits for `value`; a second
+    /// wait of the same pair keeps the later value. `false`, nothing noted,
+    /// where [`COPY_WAITS_MOST`] wait already.
+    fn register(&mut self, host: usize, title: usize, value: u64) -> bool {
+        if let Some(wait) = self.0.iter_mut().find(|wait| wait.host == host && wait.title == Some(title)) {
+            wait.value = wait.value.max(value);
+            return true;
+        }
+        if self.0.len() >= COPY_WAITS_MOST {
+            return false;
+        }
+        self.0.push(CopyWait { host, title: Some(title), value });
+        true
+    }
+
+    /// The title submitted list `title`: the waits of its host lists stay
+    /// until those are sent, whatever the title does with its list.
+    fn hand_over(&mut self, title: usize) {
+        for wait in &mut self.0 {
+            if wait.title == Some(title) {
+                wait.title = None;
+            }
+        }
+    }
+
+    /// Title list `title`'s recording was discarded before it was submitted:
+    /// its host lists never run, nor go their waits.
+    fn discard(&mut self, title: usize) {
+        self.0.retain(|wait| wait.title != Some(title));
+    }
+
+    /// The host lists `sent` says are about to go to a queue: their waits
+    /// taken, and the latest value of them back (0: none).
+    fn take_max(&mut self, sent: impl Fn(usize) -> bool) -> u64 {
+        let mut most = 0;
+        self.0.retain(|wait| {
+            let taken = sent(wait.host);
+            if taken {
+                most = most.max(wait.value);
+            }
+            !taken
+        });
+        most
+    }
+}
+
+/// Waits of host lists not yet sent ([`copy_waits`]); and whether there are
+/// any, changed only under that lock. Taken with no other lock held.
+static COPY_WAITS: Mutex<CopyWaits> = Mutex::new(CopyWaits::new());
+static COPY_WAITS_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The most [`COPY_WAITS`] at once. A wait goes when its host list is sent
+/// or its recording discarded; this bounds what host lists never sent
+/// would leave. A dispatch past it has its copies left out (its frame is
+/// presented without inputs) rather than a wait dropped.
+const COPY_WAITS_MOST: usize = 64;
 
 /// `XIAOHU_FG_INPUT_RING` (alias `VICTORY_FG_INPUT_RING`), default off: the
 /// most input copy pairs kept in a ring, so that a frame's copies are never
@@ -1932,16 +2216,12 @@ pub(crate) fn compact_under_pressure() {
     let under_pressure = crate::cardmem::trim_pressure_raw();
     if !fg_active {
         let mut evicted_bytes = 0u64;
-        let dropped_single = if let Ok(mut slot) = COPIES.try_lock() {
-            if slot.as_ref().is_some_and(|c| Arc::strong_count(c) == 1) {
-                slot.take()
-            } else {
-                None
-            }
+        let dropped_pool = if let Ok(mut pool) = COPIES.try_lock() {
+            pool.evict_idle(|c| Arc::strong_count(c) == 1)
         } else {
-            None
+            Vec::new()
         };
-        if let Some(old) = dropped_single {
+        for old in dropped_pool {
             evicted_bytes = evicted_bytes.saturating_add(old.bytes);
             drop(old);
         }
@@ -1971,16 +2251,12 @@ pub(crate) fn on_streamline_fg_off() {
         return;
     }
     let mut evicted_bytes = 0u64;
-    let dropped_single = if let Ok(mut slot) = COPIES.try_lock() {
-        if slot.as_ref().is_some_and(|c| Arc::strong_count(c) == 1) {
-            slot.take()
-        } else {
-            None
-        }
+    let dropped_pool = if let Ok(mut pool) = COPIES.try_lock() {
+        pool.evict_idle(|c| Arc::strong_count(c) == 1)
     } else {
-        None
+        Vec::new()
     };
-    if let Some(old) = dropped_single {
+    for old in dropped_pool {
         evicted_bytes = evicted_bytes.saturating_add(old.bytes);
         drop(old);
     }
@@ -2071,34 +2347,76 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
-    let most = input_ring_most();
-    if most != 0 {
-        return ring_copies(depth, vectors, most);
+/// Our copies for a depth and a motion vector texture of the title, in the
+/// set a dispatch of title list `key` writes ([`CopyPool::pick`]): the ones
+/// there are if they fit, else new ones; with the release its list waits
+/// for first, if any. `None`: a texture could not be made, or every set is
+/// in use.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, key: usize) -> Option<(Arc<InputCopies>, Picked)> {
+    let sets = copy_sets();
+    if sets <= 1 {
+        let most = input_ring_most();
+        if most != 0 {
+            return ring_copies(depth, vectors, most).map(|c| (c, Picked { slot: 0, wait: 0 }));
+        }
+        let (depth_desc, depth_key) = describe(depth);
+        let (vectors_desc, vectors_key) = describe(vectors);
+        let made_for = [depth_key, vectors_key];
+        let mut pool = held(&COPIES);
+        let slot = &mut pool.slots[0].copies;
+        if let Some(copies) = slot.as_ref().filter(|c| c.made_for == made_for) {
+            return Some((copies.clone(), Picked { slot: 0, wait: 0 }));
+        }
+        let made = make_copies((depth_desc, depth_key), (vectors_desc, vectors_key))?;
+        let prev = slot.replace(made.clone());
+        drop(pool);
+        if let Some(old) = prev {
+            let idle_bytes = if crate::perf_flags::fg_compact() && Arc::strong_count(&old) == 1 {
+                old.bytes
+            } else {
+                0
+            };
+            drop(old);
+            if idle_bytes > 0 {
+                note_fg_compact_saved("input_copy_mismatch", idle_bytes);
+            }
+        }
+        return Some((made, Picked { slot: 0, wait: 0 }));
     }
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
-    }
-    let made = make_copies((depth_desc, depth_key), (vectors_desc, vectors_key))?;
-    let prev = slot.replace(made.clone());
-    drop(slot);
-    if let Some(old) = prev {
-        let idle_bytes = if crate::perf_flags::fg_compact() && Arc::strong_count(&old) == 1 {
-            old.bytes
-        } else {
-            0
+    let made_for = [depth_key, vectors_key];
+    let reached = crate::slfg::present_reached_by_now();
+    let (picked, fits) = {
+        let mut pool = held(&COPIES);
+        let submitted = held(&SUBMITTED).as_ref().map(|inputs| inputs.slot);
+        let Some(picked) = pool.pick(key, sets, submitted, reached) else {
+            drop(pool);
+            NO_COPY_SET.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    sets,
+                    "frame generation: every set of input copies is in use; a frame goes without depth and motion vectors (said once)"
+                );
+            }
+            return None;
         };
-        drop(old);
-        if idle_bytes > 0 {
-            note_fg_compact_saved("input_copy_mismatch", idle_bytes);
-        }
+        COPY_OWNED.store(true, Relaxed);
+        let fits = pool.slots[picked.slot].copies.as_ref().filter(|c| c.made_for == made_for).cloned();
+        (picked, fits)
+    };
+    if let Some(copies) = fits {
+        return Some((copies, picked));
     }
-    Some(made)
+    // The set is held for `key`: no other dispatch takes it meanwhile.
+    let made = make_copies((depth_desc, depth_key), (vectors_desc, vectors_key))?;
+    let old = held(&COPIES).install(picked.slot, made.clone());
+    if let Some((old, release)) = old {
+        let_go_copies(old, release);
+    }
+    // New textures: frame generation reads none of them yet.
+    Some((made, Picked { slot: picked.slot, wait: 0 }))
 }
 
 /// A new pair of copies for textures like these two.
@@ -2118,10 +2436,11 @@ fn make_copies(
     let depth = texture(&d_desc, INPUT_REST)?;
     let vectors = texture(&v_desc, INPUT_REST)?;
     let bytes = texture_alloc_bytes(&d_desc).saturating_add(texture_alloc_bytes(&v_desc));
+    let made_for = [depth_key, vectors_key];
     let made = Arc::new(InputCopies {
         depth,
         vectors,
-        made_for: [depth_key, vectors_key],
+        made_for,
         bytes,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
@@ -2237,6 +2556,62 @@ fn ring_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, most: usize) ->
     Some(picked)
 }
 
+/// Lets go of copies a set held: at once where no present on a queue of its
+/// own gave them to frame generation (`release` 0; a list that names them
+/// holds a share of its own until it has run), else once frame generation
+/// is done with them.
+fn let_go_copies(copies: Arc<InputCopies>, release: u64) {
+    if release == 0 {
+        drop(copies);
+    } else {
+        crate::slfg::retire_after_present(release, Box::new(copies));
+    }
+}
+
+/// Notes that `list`, a host list of title list `key`, waits for the
+/// present queue's fence to reach `value` before it runs ([`copy_waits`]).
+/// `false`, counted and said once, where [`COPY_WAITS_MOST`] wait already:
+/// then its copies are not recorded.
+fn wait_before(key: usize, list: &HostList, value: u64) -> bool {
+    let mut waits = held(&COPY_WAITS);
+    if waits.register(list.list.as_raw() as usize, key, value) {
+        COPY_WAITS_ANY.store(true, Relaxed);
+        return true;
+    }
+    drop(waits);
+    WAITS_FULL.fetch_add(1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            waiting = COPY_WAITS_MOST,
+            "frame generation: too many lists not yet submitted wait for frame generation; a frame goes without depth and motion vectors (said once)"
+        );
+    }
+    false
+}
+
+/// Before `runs` go to a host queue: the present queue fence's value they
+/// wait for first (0: none), their waits taken. Their upscaler dispatches
+/// write a set of copies frame generation may still read
+/// (`crate::slfg::present_queue`). One relaxed load where no list waits.
+pub(crate) fn copy_waits(runs: &[&HostList]) -> u64 {
+    if !COPY_WAITS_ANY.load(Relaxed) {
+        return 0;
+    }
+    let mut waits = held(&COPY_WAITS);
+    let value = waits.take_max(|host| runs.iter().any(|run| run.list.as_raw() as usize == host));
+    COPY_WAITS_ANY.store(!waits.0.is_empty(), Relaxed);
+    value
+}
+
+/// The present [`for_streamline`] gave inputs to is made, and frame
+/// generation is done with them once the present queue's fence reaches
+/// `release` (0: at once; `crate::slfg::after_present`): their set is
+/// written again only after that. No inputs given: nothing changes.
+pub(crate) fn finish_streamline_present(release: u64) {
+    held(&COPIES).presented(release);
+}
+
 /// What the card's time in [`dispatched`]'s copies goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
@@ -2257,7 +2632,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let key = title_list as usize;
+    let Some((copies, picked)) = input_copies(depth, vectors, key) else { return };
+    // Frame generation may still read the set on the present queue: the
+    // host queue that runs `list` waits for it first.
+    if picked.wait != 0 && !wait_before(key, list, picked.wait) {
+        return;
+    }
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -2284,6 +2665,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
+        slot: picked.slot,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -2296,7 +2678,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
-    let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
@@ -2317,31 +2698,61 @@ pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Opt
 /// The title discards this recording on list reset or destruction. Inputs
 /// already moved to SUBMITTED still belong to the upcoming present.
 pub(crate) fn discard_recording(list: This) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+    let key = list as usize;
+    if PENDING_ANY.load(Relaxed) {
+        let mut pending = held(&PENDING);
+        let _ = take_pending(&mut pending, key);
+        PENDING_ANY.store(!pending.is_empty(), Relaxed);
     }
-    let mut pending = held(&PENDING);
-    let _ = take_pending(&mut pending, list as usize);
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    // Its copies are never written: neither its set nor the waits of its
+    // host lists not submitted stay (those of a submission do, until they
+    // are sent: [`CopyWaits::hand_over`]).
+    if COPY_OWNED.load(Relaxed) {
+        let mut pool = held(&COPIES);
+        pool.let_go(key);
+        COPY_OWNED.store(pool.owned(), Relaxed);
+    }
+    if COPY_WAITS_ANY.load(Relaxed) {
+        let mut waits = held(&COPY_WAITS);
+        waits.discard(key);
+        COPY_WAITS_ANY.store(!waits.0.is_empty(), Relaxed);
+    }
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue until its waits are met
 /// or that queue presents.
 pub(crate) fn submitted(lists: &[This]) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+    if PENDING_ANY.load(Relaxed) {
+        let mut pending = held(&PENDING);
+        for &list in lists {
+            if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+                let mut submitted = held(&SUBMITTED);
+                // A dispatch no present took: its reset still counts.
+                inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+                *submitted = Some(inputs);
+            }
+        }
+        PENDING_ANY.store(!pending.is_empty(), Relaxed);
     }
-    let mut pending = held(&PENDING);
-    for &list in lists {
-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+    // Their sets are held through SUBMITTED now, or by no one (a dispatch
+    // whose inputs were dropped unsubmitted). After PENDING is let go: the
+    // lock order puts COPIES first.
+    if COPY_OWNED.load(Relaxed) {
+        let mut pool = held(&COPIES);
+        for &list in lists {
+            pool.let_go(list as usize);
+        }
+        COPY_OWNED.store(pool.owned(), Relaxed);
+    }
+    // Their host lists' waits stay until those are sent, also where they
+    // are held behind a wait and the title resets its list first.
+    if COPY_WAITS_ANY.load(Relaxed) {
+        let mut waits = held(&COPY_WAITS);
+        for &list in lists {
+            waits.hand_over(list as usize);
         }
     }
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 #[cfg(test)]
@@ -2351,6 +2762,249 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+#[cfg(test)]
+mod copy_pool_tests {
+    use super::{COPY_SETS_MOST, COPY_WAITS_MOST, CopyPool, CopyWaits, Picked, take_submitted_for_present};
+
+    type Pool = CopyPool<&'static str>;
+
+    const LIST_A: usize = 0xa0;
+    const LIST_B: usize = 0xb0;
+    const LIST_C: usize = 0xc0;
+
+    /// A pick by `key` with the present queue's fence at `completed`, copies
+    /// made where the set has none.
+    fn pick(pool: &mut Pool, key: usize, submitted: Option<usize>, completed: u64) -> Option<Picked> {
+        let picked = pool.pick(key, COPY_SETS_MOST, submitted, |value| value <= completed)?;
+        if pool.slots[picked.slot].copies.is_none() {
+            let _ = pool.install(picked.slot, "copies");
+        }
+        Some(picked)
+    }
+
+    /// One frame: `key` dispatches, is submitted, its inputs are presented
+    /// and frame generation is done with them at `release`. Its set.
+    fn frame(pool: &mut Pool, key: usize, completed: u64, release: u64) -> usize {
+        let slot = pick(pool, key, None, completed).expect("a free set").slot;
+        pool.let_go(key);
+        pool.give_to_present(slot);
+        pool.presented(release);
+        slot
+    }
+
+    #[test]
+    fn one_set_is_always_the_first_with_nothing_waited_for() {
+        let mut pool = Pool::new();
+        let _ = pool.install(0, "copies");
+        pool.give_to_present(0);
+        pool.presented(10);
+        pool.give_to_present(0);
+        for key in [LIST_A, LIST_B] {
+            assert_eq!(pool.pick(key, 1, Some(0), |_| false), Some(Picked { slot: 0, wait: 0 }));
+        }
+        assert!(!pool.owned(), "one set is held by no one");
+        // Positive control: with more sets, that set is out.
+        let picked = pool.pick(LIST_C, COPY_SETS_MOST, Some(0), |_| false).expect("a free set");
+        assert_ne!(picked.slot, 0);
+    }
+
+    #[test]
+    fn frames_take_two_sets_in_turn_and_never_make_a_third() {
+        let mut pool = Pool::new();
+        let mut slots = Vec::new();
+        for n in 1..=6 {
+            // Frame generation is done with every frame before the next one.
+            slots.push(frame(&mut pool, LIST_A, n, n));
+        }
+        assert_eq!(slots, [0, 1, 0, 1, 0, 1]);
+        assert!(pool.slots[2].copies.is_none(), "no third set made");
+        // Frame generation still reading: the next frame takes the other
+        // set, made before, and its queue waits for that set's release.
+        let mut pool = Pool::new();
+        assert_eq!(frame(&mut pool, LIST_A, 0, 10), 0);
+        assert_eq!(frame(&mut pool, LIST_A, 0, 11), 1);
+        assert_eq!(pick(&mut pool, LIST_A, None, 0), Some(Picked { slot: 0, wait: 10 }));
+        assert!(pool.slots[2].copies.is_none(), "a wait, not a third set");
+        // Reached by then: no wait.
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        assert_eq!(pick(&mut pool, LIST_A, None, 10), Some(Picked { slot: 0, wait: 0 }));
+    }
+
+    /// Turning to the other set at every dispatch let a second dispatch
+    /// before the present, or one recorded again after a discard, write the
+    /// set frame generation was reading.
+    #[test]
+    fn dispatches_before_the_present_keep_one_set() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        assert_eq!(pool.last_tagged, Some(1));
+        let first = pick(&mut pool, LIST_A, None, 0).expect("a free set").slot;
+        assert_ne!(first, 1, "not the set the last present gave frame generation");
+        for _ in 0..3 {
+            assert_eq!(pick(&mut pool, LIST_A, None, 0).map(|p| p.slot), Some(first), "the same list keeps its set");
+        }
+        // Another list recording meanwhile writes neither.
+        let other = pick(&mut pool, LIST_B, None, 0).expect("a free set").slot;
+        assert!(other != first && other != 1, "{other}");
+        // A's dispatch submitted: its set is SUBMITTED's now. A list
+        // recording before the present takes neither that one nor B's: the
+        // last present's set is left, and its queue waits for it.
+        pool.let_go(LIST_A);
+        assert_eq!(pick(&mut pool, LIST_C, Some(first), 0), Some(Picked { slot: 1, wait: 11 }));
+    }
+
+    #[test]
+    fn a_discarded_recording_never_moves_onto_the_set_being_read() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        let tagged = pool.last_tagged.expect("a present made");
+        for _ in 0..4 {
+            let slot = pick(&mut pool, LIST_A, None, 0).expect("a free set").slot;
+            assert_ne!(slot, tagged);
+            // The title resets the list without submitting it.
+            pool.let_go(LIST_A);
+            assert!(!pool.owned());
+        }
+    }
+
+    #[test]
+    fn a_frame_recorded_while_two_others_are_in_flight_takes_a_third_set() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        frame(&mut pool, LIST_A, 0, 11);
+        // Frame N is being presented from set 0, frame N+1 submitted in set 1.
+        pool.give_to_present(0);
+        let submitted = Some(1);
+        let picked = pick(&mut pool, LIST_C, submitted, 0).expect("a third set");
+        assert_eq!(picked, Picked { slot: 2, wait: 0 }, "a new set, nothing to wait for");
+        // Nothing else is free: no fourth dispatch writes 0, 1 or 2.
+        assert_eq!(pick(&mut pool, LIST_B, submitted, u64::MAX - 1), None);
+        // Positive control: once the present is made, its set waits for its
+        // release and is the one left.
+        pool.presented(12);
+        assert_eq!(pick(&mut pool, LIST_B, submitted, 0), Some(Picked { slot: 0, wait: 12 }));
+    }
+
+    #[test]
+    fn replaced_and_forgotten_copies_carry_their_release() {
+        let mut pool = Pool::new();
+        frame(&mut pool, LIST_A, 0, 10);
+        assert_eq!(pool.install(0, "bigger copies"), Some(("copies", 10)));
+        assert_eq!(pool.slots[0].release, 0, "nothing reads the new ones yet");
+        frame(&mut pool, LIST_B, 0, 11);
+        let mut forgotten = pool.forget();
+        forgotten.sort_by_key(|(copies, _)| *copies);
+        assert_eq!(forgotten, vec![("bigger copies", 0), ("copies", 11)]);
+        assert_eq!((pool.presenting, pool.last_tagged), (None, None));
+        assert!(pool.slots.iter().all(|slot| slot.copies.is_none() && slot.release == 0 && slot.owner.is_none()));
+    }
+
+    const HOST_A: usize = 0x1a0;
+    const HOST_B: usize = 0x1b0;
+
+    /// A list after a memory value wait is held and runs after the title may
+    /// have reset or dropped its list: the wait of its host list stays.
+    #[test]
+    fn a_submitted_lists_wait_outlives_the_titles_reset() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        // A decoy of another title list, not submitted, which the title
+        // resets too.
+        assert!(waits.register(HOST_B, LIST_B, 9));
+        waits.hand_over(LIST_A);
+        waits.discard(LIST_A);
+        waits.discard(LIST_B);
+        assert_eq!(waits.take_max(|host| host == HOST_B), 0, "a discarded recording's wait went");
+        assert_eq!(waits.take_max(|host| host == HOST_A), 5, "the held part still waits");
+        assert!(waits.0.is_empty(), "taken once sent");
+    }
+
+    #[test]
+    fn a_recording_discarded_before_its_submission_waits_for_nothing() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        assert!(waits.register(HOST_B, LIST_B, 9));
+        waits.discard(LIST_A);
+        assert_eq!(waits.take_max(|host| host == HOST_A), 0);
+        // Positive control: the other title list's wait is untouched.
+        assert_eq!(waits.take_max(|host| host == HOST_B), 9);
+    }
+
+    #[test]
+    fn waits_of_one_submission_combine_to_the_latest() {
+        let mut waits = CopyWaits::new();
+        assert!(waits.register(HOST_A, LIST_A, 5));
+        // Recorded again into the same host list: one wait, the later value,
+        // whichever order they come in.
+        assert!(waits.register(HOST_A, LIST_A, 7));
+        assert!(waits.register(HOST_A, LIST_A, 6));
+        assert_eq!(waits.0.len(), 1);
+        assert!(waits.register(HOST_B, LIST_B, 4));
+        // A list not in this submission keeps its wait.
+        assert!(waits.register(0x1c0, LIST_C, 12));
+        assert_eq!(waits.take_max(|host| host == HOST_A || host == HOST_B), 7);
+        assert_eq!(waits.take_max(|host| host == HOST_A || host == HOST_B), 0, "taken once");
+        assert_eq!(waits.take_max(|_| true), 12);
+    }
+
+    #[test]
+    fn waits_past_the_most_are_refused_not_dropped() {
+        let mut waits = CopyWaits::new();
+        for host in 0..COPY_WAITS_MOST {
+            assert!(waits.register(host, LIST_A, host as u64 + 1));
+        }
+        assert!(!waits.register(COPY_WAITS_MOST, LIST_A, 1000), "refused when full");
+        // Positive control: a wait already noted still takes a later value.
+        assert!(waits.register(0, LIST_A, 2000));
+        assert_eq!(waits.take_max(|_| true), 2000);
+    }
+
+    /// Taking `SUBMITTED` for Streamline must mark `presenting` under the same
+    /// lock pair so a concurrent recorder cannot pick the slot with its old
+    /// reached release while validation runs, and a rejection frees it without
+    /// altering `last_tagged` or its release.
+    #[test]
+    fn submitted_to_presenting_handoff_never_exposes_slot_to_a_concurrent_pick() {
+        let mut pool = Pool::new();
+        assert_eq!(frame(&mut pool, LIST_A, 1, 1), 0);
+        assert_eq!(frame(&mut pool, LIST_A, 2, 2), 1);
+        assert_eq!(pool.last_tagged, Some(1));
+
+        let next = pick(&mut pool, LIST_A, None, 2).expect("reuses reached slot 0");
+        assert_eq!(next, Picked { slot: 0, wait: 0 });
+        let mut submitted = Some(next.slot);
+        pool.let_go(LIST_A);
+
+        let handed = take_submitted_for_present(&mut pool, &mut submitted, true, |&slot| slot);
+        assert_eq!(handed, Some(0));
+        assert_eq!(submitted, None);
+        assert_eq!(pool.presenting, Some(0));
+
+        // Concurrent recorder during validation: slot 0 is still protected.
+        let concurrent = pick(&mut pool, LIST_B, submitted, 2).expect("another free slot");
+        assert_ne!(concurrent.slot, 0, "presenting slot must not be handed out mid-validation");
+        pool.let_go(LIST_B);
+
+        // Rejection releases `presenting` without clobbering `last_tagged` or `release`.
+        pool.cancel_present();
+        assert_eq!(pool.presenting, None);
+        assert_eq!(pool.last_tagged, Some(1));
+        assert_eq!(pool.slots[0].release, 1);
+        assert_eq!(pick(&mut pool, LIST_C, None, 2), Some(Picked { slot: 0, wait: 0 }));
+        pool.let_go(LIST_C);
+
+        // Disabled path consumes `SUBMITTED` without reserving `presenting`.
+        let mut disabled = Some(1usize);
+        assert_eq!(take_submitted_for_present(&mut pool, &mut disabled, false, |&slot| slot), None);
+        assert_eq!(disabled, None);
+        assert_eq!(pool.presenting, None);
+    }
 }
 
 type M4 = [[f64; 4]; 4];
@@ -2646,9 +3300,20 @@ enum Shown {
 struct PaceAnchor {
     fence_value: u64,
     batch_id: u64,
+    /// The title's present: the times of the pictures that wait count from here.
     base: Instant,
+    /// When the picture went onto the card's queue, a preparation after `base`.
+    /// How deep the queue is counts from here so slow CPU preparation in front
+    /// of an idle card does not read as a deep GPU queue.
+    sent: Instant,
     interval: Duration,
     each: u32,
+}
+
+/// How long the card took to make the anchor's picture, of the `took` since
+/// `anchor.base`: what is left after the time it was prepared in.
+fn queue_time(took: Duration, anchor: &PaceAnchor) -> Duration {
+    took.saturating_sub(anchor.sent.saturating_duration_since(anchor.base))
 }
 
 /// After each back-buffer copy, wait for its graphics fence and then one
@@ -2848,6 +3513,11 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
+    event: HANDLE,
+    /// Once a drain fails, poll that submission on later presents without
+    /// registering another event or spending another two seconds on it.
+    deferred: Option<(u64, Drained)>,
     lists: Vec<OwnList>,
     /// Reusable per-frame picture buffers (1 slot in legacy mode, up to 2 slots
     /// when `even_pace_enabled()` routes `Present()` through [`pacer`]).
@@ -2892,8 +3562,268 @@ struct Presenting {
     mid: Midframe,
 }
 
-static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
-static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
+/// Sharing a single atomic word binds every submission's state snapshot and list-count
+/// increment to the same frame generation, so a submitter paused across disable and
+/// rollover cannot add stale command lists into the next frame's sample or inject late.
+static MIDFRAME: AtomicU64 = AtomicU64::new(0);
+
+const MIDFRAME_COUNT_BITS: u32 = 16;
+const MIDFRAME_COUNT_MASK: u64 = (1u64 << MIDFRAME_COUNT_BITS) - 1;
+const MIDFRAME_MAX_COUNT: u32 = MIDFRAME_COUNT_MASK as u32;
+const MIDFRAME_STATE_SHIFT: u32 = MIDFRAME_COUNT_BITS;
+const MIDFRAME_GEN_SHIFT: u32 = MIDFRAME_COUNT_BITS * 2;
+const MIDFRAME_GEN_MASK: u32 = u32::MAX;
+
+/// Encoded state sentinel when manual 2x midframe tracking is disabled
+/// (FG off, Streamline FG, 3x+ FG, stepped-aside frames, resize).
+const MIDFRAME_DISABLED: u32 = 0;
+
+/// Encoded state sentinel when manual 2x FG is active and counting command
+/// lists, while midframe injection is disarmed for the current frame.
+const MIDFRAME_COUNTING: u32 = MIDFRAME_MAX_COUNT;
+
+const fn next_midframe_gen(epoch: u32) -> u32 {
+    epoch.wrapping_add(1) & MIDFRAME_GEN_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidframeState {
+    Disabled,
+    Counting,
+    Armed(u32),
+}
+
+impl MidframeState {
+    const fn decode_raw(raw: u32) -> Self {
+        let masked = raw & MIDFRAME_MAX_COUNT;
+        match masked {
+            MIDFRAME_DISABLED => Self::Disabled,
+            MIDFRAME_COUNTING => Self::Counting,
+            target => Self::Armed(target),
+        }
+    }
+
+    const fn encode_raw(self) -> u32 {
+        match self {
+            Self::Disabled => MIDFRAME_DISABLED,
+            Self::Counting => MIDFRAME_COUNTING,
+            Self::Armed(target) => {
+                if target == MIDFRAME_DISABLED {
+                    1
+                } else if target >= MIDFRAME_COUNTING {
+                    MIDFRAME_COUNTING - 1
+                } else {
+                    target
+                }
+            }
+        }
+    }
+
+    const fn for_present(target: usize) -> Self {
+        if target == 0 {
+            Self::Counting
+        } else if target >= MIDFRAME_COUNTING as usize {
+            Self::Armed(MIDFRAME_COUNTING - 1)
+        } else {
+            Self::Armed(target as u32)
+        }
+    }
+
+    const fn is_armed(self) -> bool {
+        matches!(self, Self::Armed(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MidframePacked {
+    epoch: u32,
+    state: MidframeState,
+    lists: u32,
+}
+
+impl MidframePacked {
+    const fn new(epoch: u32, state: MidframeState, lists: u32) -> Self {
+        Self {
+            epoch: epoch & MIDFRAME_GEN_MASK,
+            state,
+            lists: if lists > MIDFRAME_MAX_COUNT { MIDFRAME_MAX_COUNT } else { lists },
+        }
+    }
+
+    const fn decode(raw: u64) -> Self {
+        Self {
+            epoch: ((raw >> MIDFRAME_GEN_SHIFT) as u32) & MIDFRAME_GEN_MASK,
+            state: MidframeState::decode_raw(((raw >> MIDFRAME_STATE_SHIFT) & MIDFRAME_COUNT_MASK) as u32),
+            lists: (raw & MIDFRAME_COUNT_MASK) as u32,
+        }
+    }
+
+    fn encode(self) -> u64 {
+        (u64::from(self.epoch & MIDFRAME_GEN_MASK) << MIDFRAME_GEN_SHIFT)
+            | (u64::from(self.state.encode_raw()) << MIDFRAME_STATE_SHIFT)
+            | u64::from(if self.lists > MIDFRAME_MAX_COUNT {
+                MIDFRAME_MAX_COUNT
+            } else {
+                self.lists
+            })
+    }
+}
+
+/// Atomic word operations for midframe state transitions.
+trait MidframeWord {
+    fn load_acquire(&self) -> u64;
+    fn fetch_update_acqrel_acquire(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64>;
+    fn compare_exchange_acqrel_acquire(&self, current: u64, new: u64) -> Result<u64, u64>;
+}
+
+impl MidframeWord for AtomicU64 {
+    #[inline]
+    fn load_acquire(&self) -> u64 {
+        // Acquire: pairs with AcqRel RMWs in disable_midframe_word,
+        // disarm_midframe_injection_word, midframe_record_lists_after_load,
+        // and midframe_finish_frame.
+        self.load(Acquire)
+    }
+
+    #[inline]
+    fn fetch_update_acqrel_acquire(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        // AcqRel/Acquire: participates in the single modification-order chain on `MIDFRAME`.
+        self.fetch_update(AcqRel, Acquire, f)
+    }
+
+    #[inline]
+    fn compare_exchange_acqrel_acquire(&self, current: u64, new: u64) -> Result<u64, u64> {
+        self.compare_exchange(current, new, AcqRel, Acquire)
+    }
+}
+
+fn midframe_packed() -> MidframePacked {
+    MidframePacked::decode(MIDFRAME.load_acquire())
+}
+
+fn midframe_state() -> MidframeState {
+    midframe_packed().state
+}
+
+/// Atomically bumps the generation, resets the list count to zero, and transitions to `Disabled`.
+fn disable_midframe_word<A: MidframeWord>(word: &A) {
+    let _ = word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+    });
+}
+
+fn disable_midframe() {
+    disable_midframe_word(&MIDFRAME);
+}
+
+/// Transitions `Armed(_)` -> `Counting` within the same frame without overwriting `Disabled`
+/// or disarming a newer generation when `expected_epoch` is given. Returns `true` if updated.
+fn disarm_midframe_injection_word<A: MidframeWord>(word: &A, expected_epoch: Option<u32>) -> bool {
+    word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        if expected_epoch.is_some_and(|e| cur.epoch != (e & MIDFRAME_GEN_MASK)) {
+            return None;
+        }
+        match cur.state {
+            MidframeState::Armed(_) => {
+                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, cur.lists).encode())
+            }
+            MidframeState::Disabled | MidframeState::Counting => None,
+        }
+    })
+    .is_ok()
+}
+
+fn disarm_midframe_injection() {
+    let _ = disarm_midframe_injection_word(&MIDFRAME, None);
+}
+
+/// Adds `n_lists` only if the word is still active in `initial.epoch`, preventing a paused
+/// submitter from adding old counts after disable or frame rollover. Returns `(total, epoch)`
+/// when an armed threshold is reached.
+fn midframe_record_lists_after_load<A: MidframeWord>(
+    word: &A,
+    initial: MidframePacked,
+    n_lists: usize,
+) -> Option<(usize, u32)> {
+    if n_lists == 0 || initial.state == MidframeState::Disabled {
+        return None;
+    }
+    let add = u32::try_from(n_lists).unwrap_or(MIDFRAME_MAX_COUNT);
+    let prev_raw = word
+        .fetch_update_acqrel_acquire(|raw| {
+            let cur = MidframePacked::decode(raw);
+            if cur.epoch != initial.epoch || cur.state == MidframeState::Disabled {
+                return None;
+            }
+            let next = MidframePacked::new(
+                cur.epoch,
+                cur.state,
+                cur.lists.saturating_add(add),
+            );
+            Some(next.encode())
+        })
+        .ok()?;
+    let prev = MidframePacked::decode(prev_raw);
+    let total = prev.lists.saturating_add(add).min(MIDFRAME_MAX_COUNT);
+    match prev.state {
+        MidframeState::Armed(target) if total >= target => Some((total as usize, prev.epoch)),
+        MidframeState::Disabled | MidframeState::Counting | MidframeState::Armed(_) => None,
+    }
+}
+
+fn midframe_record_lists<A: MidframeWord>(word: &A, n_lists: usize) -> Option<(usize, u32)> {
+    if n_lists == 0 {
+        return None;
+    }
+    let initial = MidframePacked::decode(word.load_acquire());
+    midframe_record_lists_after_load(word, initial, n_lists)
+}
+
+fn midframe_finish_frame<A: MidframeWord>(
+    word: &A,
+    mid: &mut Midframe,
+    each: u32,
+    arm: bool,
+) -> MidframeState {
+    // Atomically harvest the completed frame's count and invalidate any in-flight
+    // `initial.epoch` snapshot by advancing `epoch` and clearing to `(closed_epoch, Disabled, 0)`.
+    let prev_raw = word
+        .fetch_update_acqrel_acquire(|raw| {
+            let cur = MidframePacked::decode(raw);
+            Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+        })
+        .expect("unconditional harvest update cannot return None");
+    let prev_word = MidframePacked::decode(prev_raw);
+    let closed_word = MidframePacked::new(next_midframe_gen(prev_word.epoch), MidframeState::Disabled, 0);
+    let prev = if prev_word.state == MidframeState::Disabled { 0 } else { prev_word.lists as usize };
+    let target = mid.arm_for_next_frame(prev, each);
+    let next = if each != 1 {
+        MidframeState::Disabled
+    } else if arm {
+        MidframeState::for_present(mid.target_for_present(target))
+    } else {
+        // Manual 2x FG stays active even when injection is disarmed (e.g., p.sent <= before),
+        // so keep counting the next frame's lists rather than discarding its sample.
+        MidframeState::Counting
+    };
+    if next == MidframeState::Disabled {
+        return MidframeState::Disabled;
+    }
+    // Publish the next frame only if no concurrent `disable_midframe()` bumped `epoch`
+    // while `arm_for_next_frame` ran (e.g. a swap-chain resize between harvest and publish).
+    let published = MidframePacked::new(next_midframe_gen(closed_word.epoch), next, 0);
+    if word
+        .compare_exchange_acqrel_acquire(closed_word.encode(), published.encode())
+        .is_ok()
+    {
+        next
+    } else {
+        MidframeState::Disabled
+    }
+}
 
 fn parse_midpoint_pacer(raw: Option<&str>) -> Option<bool> {
     let raw = raw?.trim();
@@ -2957,11 +3887,22 @@ fn midframe_on(host: &Host) -> bool {
     })
 }
 
+/// A sample the card has not completed in this long is not one (a stalled
+/// queue, a fence that will not get there): [`Midframe::drain_completed_at`]
+/// lets it go, and the pacer stops looking every 500 us for it.
+const OBSERVE_STALE: Duration = Duration::from_secs(1);
+
 struct Midframe {
     prev_lists: f64,
     split_frac: f64,
-    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
-    observe: VecDeque<(u64, bool, bool)>,
+    /// True while recent 2x frames completed in `< step / 2` (shallow GPU queue:
+    /// FPS-capped, CPU-bound, or menu). Suppresses arming `MIDFRAME_TARGET` at
+    /// `present()` so `graphics_submitted()` cannot hijack `Kept` early before
+    /// `pacer()`'s anchor wait finishes.
+    shallow_queue: bool,
+    /// Pending GPU fence observations: `(fence_value, sent_at, is_generated, was_injected)`,
+    /// `sent_at` being when the picture went onto the queue (not the title's present).
+    observe: VecDeque<(u64, Instant, bool, bool)>,
     last_gpu_gen: Option<Instant>,
     last_gpu_kept: Option<Instant>,
     last_dt_gen_to_kept: Option<(f64, bool)>,
@@ -2972,6 +3913,7 @@ impl Midframe {
         Self {
             prev_lists: 0.0,
             split_frac: 0.50,
+            shallow_queue: false,
             observe: VecDeque::new(),
             last_gpu_gen: None,
             last_gpu_kept: None,
@@ -2996,11 +3938,21 @@ impl Midframe {
         }
     }
 
-    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+    /// Returns `target` only when the GPU queue is not shallow, keeping
+    /// `MIDFRAME_TARGET` disarmed while FPS-capped / CPU-bound.
+    fn target_for_present(&self, target: usize) -> usize {
+        if self.shallow_queue { 0 } else { target }
+    }
+
+    fn note_queue_depth(&mut self, took: Duration, step: Duration) {
+        self.shallow_queue = took < step / 2;
+    }
+
+    fn push_observe(&mut self, fence: u64, sent_at: Instant, is_gen: bool, injected: bool) {
         if self.observe.len() >= 12 {
             self.observe.pop_front();
         }
-        self.observe.push_back((fence, is_gen, injected));
+        self.observe.push_back((fence, sent_at, is_gen, injected));
     }
 
     /// Records one completed GPU present timestamp and nudges `split_frac` so
@@ -3033,23 +3985,84 @@ impl Midframe {
         }
     }
 
-    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+    fn drain_completed(&mut self, fence: &ID3D12Fence, step: Duration) {
         // SAFETY: our fence.
         let done = unsafe { fence.GetCompletedValue() };
-        let now = Instant::now();
-        while let Some(&(val, is_gen, injected)) = self.observe.front() {
-            if done < val {
+        self.drain_completed_at(done, Instant::now(), step);
+    }
+
+    fn drain_completed_at(&mut self, done: u64, now: Instant, step: Duration) {
+        while let Some(&(val, sent_at, is_gen, injected)) = self.observe.front() {
+            if !fence_reached(done, val) {
+                // Not completed. One that has waited [`OBSERVE_STALE`] is let
+                // go unrecorded, and the next looked at; a later completion
+                // cannot pair with it (`record_gpu_completion` takes no gap
+                // over 150 ms).
+                if now.saturating_duration_since(sent_at) >= OBSERVE_STALE {
+                    self.observe.pop_front();
+                    continue;
+                }
                 break;
             }
             self.observe.pop_front();
+            if is_gen {
+                self.note_queue_depth(now.saturating_duration_since(sent_at), step);
+            }
             self.record_gpu_completion(now, is_gen, injected);
         }
+    }
+
+    fn reset_for_mode_switch(&mut self) {
+        self.observe.clear();
+        self.shallow_queue = false;
+        self.last_gpu_gen = None;
+        self.last_gpu_kept = None;
+        self.last_dt_gen_to_kept = None;
+    }
+}
+
+/// What the batch that crosses the midframe target does with the title's
+/// picture that waits ([`crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crossing {
+    /// A deep queue: the picture goes onto the queue now.
+    Inject,
+    /// A shallow queue: disarmed, the pacer's timer shows the picture.
+    Shallow,
+    /// Too early to tell: stays armed for the next batch or the pacer.
+    Wait,
+}
+
+/// The pacer judges a frame's queue by how long the card took to make the
+/// generated picture (under half a step: shallow, the card is idle and a
+/// picture put on the queue now would land at once, right behind the
+/// generated one). A batch can cross the target before the pacer has looked;
+/// `judged` is then `Some((made, since the picture was sent))` (sent, not
+/// the title's present: [`PaceAnchor::sent`]), and the same rule is applied
+/// here, so that the order of the two threads does not change the outcome.
+/// `None`: the pacer has looked and left the target armed, or no wait was
+/// started (`XIAOHU_FG_PACE_MADE=0`).
+fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
+    match judged {
+        None => Crossing::Inject,
+        // Half a step gone with the picture not made, or only just: deep.
+        Some((_, took)) if took >= step / 2 => Crossing::Inject,
+        Some((true, _)) => Crossing::Shallow,
+        Some((false, _)) => Crossing::Wait,
     }
 }
 
 impl Drop for Presenting {
     fn drop(&mut self) {
-        MIDFRAME_TARGET.store(0, Release);
+        disable_midframe();
+        // Never close a handle the fence may still signal.
+        // SAFETY: the presenting side owns the fence until drop.
+        if !self.event.is_invalid() && fence_reached(unsafe { self.fence.GetCompletedValue() }, self.sent) {
+            // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
     }
 }
 
@@ -3063,26 +4076,56 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if !midframe_on(host) || n_lists == 0 {
         return;
     }
-    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
-    let target = MIDFRAME_TARGET.load(Acquire);
-    if target == 0 || total < target {
+    let Some((total, trigger_gen)) = midframe_record_lists(&MIDFRAME, n_lists) else {
         return;
-    }
+    };
     let _swap = held(&SWAP_PRESENT);
     let to_present = {
         let mut presenting = held(&PRESENTING);
         let Some(p) = presenting.as_mut() else {
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             return;
         };
-        let target = MIDFRAME_TARGET.load(Acquire);
-        if target == 0 || total < target {
+        let packed = midframe_packed();
+        if packed.epoch != trigger_gen {
+            return;
+        }
+        let MidframeState::Armed(target) = packed.state else {
+            return;
+        };
+        if total < target as usize {
             return;
         }
         if !p.waiting.front().is_some_and(|w| w.shown == Shown::Kept) {
             return;
         }
-        MIDFRAME_TARGET.store(0, Release);
+        // The pacer may not have judged this frame's queue yet (`Presenting::anchor`
+        // still set): the batch must not take the title's picture ahead of that.
+        let judged = p.anchor.map(|anchor| {
+            // SAFETY: our fence.
+            let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, anchor.fence_value);
+            (made, anchor.sent.elapsed())
+        });
+        let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+        let step = p.interval / (each + 1);
+        match crossing(judged, step) {
+            Crossing::Inject => {}
+            Crossing::Shallow => {
+                // The pacer times it from the CPU clock, as it does unarmed.
+                let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
+                if let Some((_, took)) = judged {
+                    p.mid.note_queue_depth(took, step);
+                }
+                drop(presenting);
+                drop(_swap);
+                notify_pacer();
+                return;
+            }
+            // Still armed: the next batch looks again, and the pacer's own
+            // judgement or its safety time shows the picture if none comes.
+            Crossing::Wait => return,
+        }
+        let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
         let item = p.waiting.pop_front().expect("checked front is Kept");
         p.anchor = None;
         let before = p.sent;
@@ -3092,7 +4135,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
             p.record_show_from::<false>(host, &item.pictures, item.shown, None)
         };
         if p.sent > before {
-            p.mid.push_observe(p.sent, false, true);
+            p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
         sc
     };
@@ -3119,6 +4162,123 @@ unsafe impl Sync for NgxFeature {}
 static SWAP_PRESENT: Mutex<()> = Mutex::new(());
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+/// True while [`PRESENTING`] still holds a previous presenting side after turning
+/// frame generation off because its GPU fence did not drain within the 2 s bound.
+static RETAINED_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Title presents and resizes are serialized by the host. Leave the slot
+/// empty for the pacer while draining, then restore the entire owner on
+/// failure so neither a new presenter nor a resize can bypass its fence.
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_drained<T>(slot: &Mutex<Option<T>>, wait: impl FnOnce(&mut T) -> Drained) -> Result<Option<T>, ()> {
+    let Some(mut owner) = held(slot).take() else { return Ok(None) };
+    if wait(&mut owner) != Drained::Reached {
+        *held(slot) = Some(owner);
+        return Err(());
+    }
+    Ok(Some(owner))
+}
+
+/// A wake can belong to a previous registration. Only the fence reading
+/// authorizes retirement, including at the timeout boundary.
+fn wait_for_lists(
+    sent: u64,
+    deferred: &mut Option<(u64, Drained)>,
+    mut completed: impl FnMut() -> u64,
+    wait: impl FnOnce(u32) -> Option<WaitSlice>,
+) -> Drained {
+    const LIMIT_MS: u32 = 2_000;
+    let mut check = || {
+        let done = completed();
+        if fence_device_removed(done) {
+            Some(Drained::DeviceRemoved)
+        } else {
+            fence_reached(done, sent).then_some(Drained::Reached)
+        }
+    };
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    if let Some((target, outcome)) = *deferred && target == sent {
+        return outcome;
+    }
+    let until = Instant::now() + Duration::from_millis(u64::from(LIMIT_MS));
+    let result = wait(LIMIT_MS);
+    let outcome = loop {
+        if let Some(outcome) = check() {
+            *deferred = None;
+            return outcome;
+        }
+        match result {
+            None | Some(WaitSlice::Failed(_)) => break Drained::Failed,
+            Some(WaitSlice::Signaled) if Instant::now() < until => std::thread::sleep(Duration::from_micros(200)),
+            _ => break Drained::TimedOut,
+        }
+    };
+    *deferred = Some((sent, outcome));
+    outcome
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_fence_value_releases_the_presenter() {
+        for (result, expected) in [
+            (Some(WaitSlice::TimedOut), Drained::TimedOut),
+            (Some(WaitSlice::Failed(u32::MAX)), Drained::Failed),
+            (None, Drained::Failed),
+        ] {
+            let resource = Arc::new(());
+            let live = Arc::downgrade(&resource);
+            let slot = Mutex::new(Some((resource, None)));
+            let drain = |done| take_drained(&slot, |(_, deferred)| {
+                assert!(slot.try_lock().is_ok(), "wait outside the presenter lock");
+                wait_for_lists(7, deferred, || done, |_| panic!("do not re-arm the same wait"))
+            });
+            let first = take_drained(&slot, |(_, deferred)| {
+                let outcome = wait_for_lists(7, deferred, || 5, |ms| {
+                    assert_eq!(ms, 2_000);
+                    result
+                });
+                assert_eq!(outcome, expected);
+                outcome
+            });
+            assert!(first.is_err());
+            assert!(drain(6).is_err());
+            assert!(live.upgrade().is_some(), "still in flight after {expected:?}");
+            drop(drain(7).expect("fence reached").expect("retained presenter"));
+            assert!(live.upgrade().is_none(), "released at completion");
+        }
+    }
+
+    #[test]
+    fn removed_device_never_retires_even_after_a_wake() {
+        let slot = Mutex::new(Some(42));
+        let result = take_drained(&slot, |_| {
+            let mut reads = [4, u64::MAX].into_iter();
+            let outcome = wait_for_lists(5, &mut None, || reads.next().unwrap(), |_| Some(WaitSlice::Signaled));
+            assert_eq!(outcome, Drained::DeviceRemoved);
+            outcome
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(*held(&slot), Some(42));
+        assert_eq!(wait_for_lists(0, &mut None, || u64::MAX, |_| unreachable!()), Drained::DeviceRemoved);
+        assert_eq!(wait_for_lists(5, &mut None, || 6, |_| unreachable!()), Drained::Reached);
+    }
+
+    #[test]
+    fn completion_is_rechecked_after_wait_and_before_retrying() {
+        for result in [WaitSlice::Signaled, WaitSlice::TimedOut] {
+            let mut reads = [2, 3].into_iter();
+            let mut deferred = Some((2, Drained::TimedOut));
+            assert_eq!(wait_for_lists(3, &mut deferred, || reads.next().unwrap(), |_| Some(result)), Drained::Reached);
+            assert_eq!(deferred, None);
+        }
+    }
+}
 
 /// Told when [`Presenting::waiting`] gains a picture or is drained.
 static WAITING: Condvar = Condvar::new();
@@ -3264,6 +4424,8 @@ impl Presenting {
                 (fence, Vec::new())
             }
         };
+        // SAFETY: plain unnamed auto-reset event owned by `Presenting`.
+        let event = unsafe { CreateEventW(None, false, false, None) }?;
         #[cfg(feature = "diagnostics")]
         SHOWN_GAP.reset();
         Ok(Presenting {
@@ -3271,6 +4433,8 @@ impl Presenting {
             window,
             fence,
             sent: 0,
+            event,
+            deferred: None,
             lists,
             pictures_pool: Vec::new(),
             feature: None,
@@ -3306,6 +4470,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -3316,12 +4483,13 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
-    /// Only a complete display list returns the current frame from `record`.
+    /// Only a complete display list returns `Finish` from `record`; manual
+    /// generation preparation returns `Start`, and pacer lists return `None`.
     fn run<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
         self.run_on(host, name, false, record)
     }
@@ -3334,10 +4502,14 @@ impl Presenting {
         host: &Host,
         name: &'static str,
         shows_only: bool,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            // Neither the retired objects nor an allocator can be reused.
+            return false;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -3440,7 +4612,7 @@ impl Presenting {
         };
         // A mod's present hook may read the buffer from the graphics queue.
         let shows_only = !crate::presentq::list_waits_for_graphics(true, MODS && shown == Shown::Kept);
-        let display = reflex.as_deref_mut();
+        let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
         let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -3584,7 +4756,7 @@ impl Presenting {
     /// immediate presentation outside [`PRESENTING`]. Caller MUST hold
     /// [`SWAP_PRESENT`].
     fn record_catch_up<const MODS: bool>(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
-        MIDFRAME_TARGET.store(0, Release);
+        disarm_midframe_injection();
         self.anchor = None;
         self.copy_spacing = None;
         let waiting = std::mem::take(&mut self.waiting);
@@ -3612,14 +4784,34 @@ impl Presenting {
         latest_kept.and_then(|pics| self.record_show_from::<MODS>(host, &pics, Shown::Kept, None))
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
+    /// Only a completed fence permits releasing what our lists name.
+    fn wait(&mut self) -> Drained {
+        let outcome = wait_for_lists(
+            self.sent,
+            &mut self.deferred,
+            // SAFETY: the caller owns the presenting side throughout the wait.
+            || unsafe { self.fence.GetCompletedValue() },
+            |ms| {
+                // SAFETY: our live auto-reset event stays with the fence even
+                // if the registration outlives this bounded wait.
+                unsafe {
+                    ResetEvent(self.event).ok()?;
+                    self.fence.SetEventOnCompletion(self.sent, self.event).ok()?;
+                    Some(WaitSlice::from_win32(WaitForSingleObject(self.event, ms)))
+                }
+            },
+        );
+        if outcome != Drained::Reached {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    ?outcome,
+                    target = self.sent,
+                    "frame generation: could not drain the GPU within 2 s, keeping its resources for retry (said once)"
+                );
+            });
         }
+        outcome
     }
 
     fn is_pictures_in_waiting(&self, pic: &Arc<Pictures>) -> bool {
@@ -3938,7 +5130,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(
+        c"DLSSG.ColorBuffersHDR",
+        u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())),
+    );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -3960,6 +5155,57 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// Whether NGX's `DLSSG.ColorBuffersHDR` flag should be set for color
+/// buffers in `format`.
+///
+/// Half-float (`R16G16B16A16_FLOAT`) swap-chain pictures are scRGB HDR
+/// unconditionally. Ten-bit (`R10G10B10A2_UNORM`) pictures carry HDR10
+/// (PQ / BT.2020) only while the swap chain is presenting HDR10
+/// (`hdr10_active`); otherwise they are 10-bit SDR.
+fn color_buffers_hdr(format: DXGI_FORMAT, hdr10_active: bool) -> bool {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => hdr10_active,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn color_buffers_hdr_tracks_scrgb_and_active_hdr10() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_UNKNOWN,
+    };
+    let cases = [
+        // scRGB half-float is always HDR regardless of the HDR10 PQ swap-chain flag.
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1u32),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, true, 1),
+        // 10-bit UNORM is HDR10 only when the swap chain is actively presenting PQ / BT.2020.
+        (DXGI_FORMAT_R10G10B10A2_UNORM, true, 1),
+        (DXGI_FORMAT_R10G10B10A2_UNORM, false, 0),
+        // 8-bit SDR and non-swapchain/typeless formats are never flagged as HDR, even if hdr10_active is true.
+        (DXGI_FORMAT_R8G8B8A8_UNORM, false, 0),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, true, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, false, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, true, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, false, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, true, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, false, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, true, 0),
+        (DXGI_FORMAT_UNKNOWN, false, 0),
+        (DXGI_FORMAT_UNKNOWN, true, 0),
+    ];
+    for (format, hdr10_active, expected) in cases {
+        let actual = u32::from(color_buffers_hdr(format, hdr10_active));
+        assert_eq!(
+            actual, expected,
+            "DLSSG.ColorBuffersHDR mismatch for format {:?} with hdr10_active={hdr10_active}",
+            format
+        );
+    }
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -4206,7 +5452,14 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    let sets = {
+        let mut pool = held(&COPIES);
+        COPY_OWNED.store(false, Relaxed);
+        pool.forget()
+    };
+    for (copies, release) in sets {
+        let_go_copies(copies, release);
+    }
     {
         let mut ring = held(&RING);
         ring.slots.clear();
@@ -4214,20 +5467,56 @@ fn forget_inputs() {
     }
 }
 
-/// Turns frame generation off under `SWAP_PRESENT` -> `PRESENTING`, returning
-/// any pending `Shown::Kept` swap-chain handle to present and the owned
-/// `Presenting` state to drain (`wait()`) outside [`PRESENTING`].
-fn switch_off<const MODS: bool>(presenting: &mut Option<Presenting>, host: &Host) -> (Option<IDXGISwapChain3>, Option<Presenting>) {
-    let mut late = None;
-    let taken = presenting.take().map(|mut p| {
-        late = p.record_catch_up::<MODS>(host);
-        p
-    });
-    forget_inputs();
-    GENERATED_EACH.store(0, Relaxed);
-    RUNNING.store(0, Relaxed);
-    tracing::info!("frame generation: off; the title's frames are presented as they are");
-    (late, taken)
+/// Turns frame generation off (or polls a retained presenting side that failed
+/// to drain earlier). Holds `SWAP_PRESENT` only while taking the presenter and
+/// presenting any catch-up `Shown::Kept`, then waits outside both locks and
+/// restores the presenter on incomplete drain so nothing bypasses its fence.
+/// Returns `Ok(())` when no previous presenting side remains in flight.
+fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
+    if current != 0 {
+        disable_midframe();
+    }
+    let taken = {
+        let _swap = held(&SWAP_PRESENT);
+        let (late, taken) = {
+            let mut presenting = held(&PRESENTING);
+            let mut late = None;
+            let taken = presenting.take().map(|mut p| {
+                if current != 0 {
+                    late = p.record_catch_up::<MODS>(host);
+                }
+                p
+            });
+            (late, taken)
+        };
+        if let Some(sc) = late {
+            present_swap_chain(host, &sc, false, None);
+        }
+        taken
+    };
+    if current != 0 {
+        forget_inputs();
+        disable_midframe();
+        GENERATED_EACH.store(0, Relaxed);
+        RUNNING.store(0, Relaxed);
+        tracing::info!("frame generation: off; the title's frames are presented as they are");
+    }
+    let Some(mut p) = taken else {
+        RETAINED_OFF.store(false, Release);
+        notify_pacer();
+        return Ok(());
+    };
+    if p.wait() != Drained::Reached {
+        *held(&PRESENTING) = Some(p);
+        RETAINED_OFF.store(true, Release);
+        notify_pacer();
+        return Err(());
+    }
+    RETAINED_OFF.store(false, Release);
+    p.land();
+    drop(p);
+    notify_pacer();
+    Ok(())
 }
 
 /// Cooldown before retrying a transient `make_feature` failure (permanent
@@ -4263,10 +5552,13 @@ fn switch_on<const MODS: bool>(
             p.refused = None;
             p.vram_paused = false;
             p.vram_low_streak = 0;
+            disable_midframe();
+            p.mid.reset_for_mode_switch();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
+            disable_midframe();
             let made = match Presenting::new(host, swap_chain, window) {
                 Ok(made) => made,
                 Err(error) => {
@@ -4302,6 +5594,7 @@ fn step_aside<const MODS: bool>(
     swap_chain: &IDXGISwapChain3,
     counter: &AtomicU64,
 ) -> bool {
+    disable_midframe();
     let mut need_drain = false;
     if let Some(p) = presenting.as_mut() {
         counter.fetch_add(1, Relaxed);
@@ -4360,29 +5653,20 @@ pub(crate) fn present<const MODS: bool>(
     if min_fps_paused() {
         target.1 = 0;
     }
-    if target.1 == 0 && generated_each() == 0 {
+    let current = generated_each();
+    if target.1 == 0 && current == 0 && !RETAINED_OFF.load(Acquire) {
         // Off, and nothing of ours is left.
         return false;
     }
     #[cfg(not(feature = "diagnostics"))]
     maybe_log_periodic_summary();
     let _zone = xiaohu_tracy::zone!("frame generation: present");
-    if target.1 == 0 {
-        let _swap = held(&SWAP_PRESENT);
-        let (off_swap, off_p) = {
-            let mut presenting = held(&PRESENTING);
-            switch_off::<MODS>(&mut presenting, host)
-        };
-        if let Some(sc) = off_swap {
-            present_swap_chain(host, &sc, false, None);
+    if target.1 == 0 || current == 0 {
+        // While off the slot can still own a previous generation whose drain
+        // timed out. Poll it on both stay-off and re-enable presents.
+        if drain_off::<MODS>(host, current).is_err() || target.1 == 0 {
+            return false;
         }
-        if let Some(mut p) = off_p {
-            p.wait();
-            p.land();
-        }
-        drop(_swap);
-        notify_pacer();
-        return false;
     }
     let mut presenting = held(&PRESENTING);
     let each = switch_on::<MODS>(&mut presenting, host, swap_chain, (window, format), target);
@@ -4769,7 +6053,7 @@ pub(crate) fn present<const MODS: bool>(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-        None
+        Some(crate::reflex::FrameWork::Start(reflex))
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -4918,17 +6202,15 @@ pub(crate) fn present<const MODS: bool>(
             let before = p.sent;
             let sc = p.record_show_from::<MODS>(host, &pictures, first, Some(reflex));
             if eval_ok {
+                let sent = Instant::now();
                 if midframe_on(host) {
-                    let prev = MIDFRAME_LISTS.swap(0, Relaxed);
-                    let target = p.mid.arm_for_next_frame(prev, each);
-                    if p.sent > before {
-                        p.mid.push_observe(p.sent, true, false);
-                        MIDFRAME_TARGET.store(target, Release);
-                    } else {
-                        MIDFRAME_TARGET.store(0, Release);
+                    let arm = p.sent > before && each == 1;
+                    if arm {
+                        p.mid.push_observe(p.sent, sent, true, false);
                     }
+                    midframe_finish_frame(&MIDFRAME, &mut p.mid, each, arm);
                 }
-                let base = Instant::now();
+                let base = sent;
                 let batch_id = p.next_batch_id;
                 p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
                 let step = interval / (each + 1);
@@ -4957,6 +6239,7 @@ pub(crate) fn present<const MODS: bool>(
                         fence_value: p.sent,
                         batch_id,
                         base,
+                        sent,
                         interval,
                         each,
                     })
@@ -4964,6 +6247,7 @@ pub(crate) fn present<const MODS: bool>(
                     None
                 };
             } else {
+                disable_midframe();
                 p.anchor = None;
             }
             sc.map(|sc| (sc, matches!(first, Shown::Generated(_))))
@@ -4981,11 +6265,50 @@ pub(crate) fn present<const MODS: bool>(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
-    MIDFRAME_TARGET.store(0, Release);
-    let _swap = held(&SWAP_PRESENT);
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+/// On timeout keep the chain and retry on the next title present.
+pub(crate) fn before_resize() -> Option<()> {
+    let Ok(drained) = take_for_resize() else {
+        let _ = for_streamline(false);
+        return None;
+    };
+    *held(&PRESENTING) = drained;
+    Some(())
+}
+
+/// Drain the pacer, then let the host disable any proxy while its UI
+/// resources are still alive. DXGI needs the last flip-chain reference
+/// released before another chain can be created on the same window. On
+/// timeout keep the presenter and its proxy intact for another attempt.
+pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let Ok(old) = take_for_resize() else {
+        let _ = for_streamline(false);
+        return None;
+    };
+    // Otherwise switch's unchanged-settings fast path skips reattachment.
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    disable_proxy();
+    if old.is_some() {
+        forget_inputs();
+    }
+    drop(old);
+    Some(())
+}
+
+/// The host serializes title presents with resize and retirement. Taking
+/// the slot stops the pacer and midframe submissions while we wait without
+/// holding PRESENTING. A timeout restores the old state for either path.
+fn take_for_resize() -> Result<Option<Presenting>, ()> {
+    disable_midframe();
+    let taken = {
+        let _swap = held(&SWAP_PRESENT);
+        held(&PRESENTING).take()
+    };
+    let Some(mut p) = taken else {
+        RETAINED_OFF.store(false, Release);
+        return Ok(None);
+    };
+    disable_midframe();
     p.mid.observe.clear();
     let dropped_gen = p
         .waiting
@@ -4999,9 +6322,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.refused = None;
-    p.wait();
-    drop(presenting);
-    drop(_swap);
+    let drained = p.wait();
     if dropped_gen > 0 {
         crate::frame::fg_telemetry::record_dropped_gen(
             crate::frame::current(),
@@ -5010,6 +6331,169 @@ pub(crate) fn before_resize() {
         );
     }
     notify_pacer();
+    if drained != Drained::Reached {
+        *held(&PRESENTING) = Some(p);
+        return Err(());
+    }
+    RETAINED_OFF.store(false, Release);
+    p.land();
+    Ok(Some(p))
+}
+
+#[cfg(test)]
+pub(crate) mod recreate_test {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    fn test_inputs(host: &Host, width: u32, height: u32, reset: bool) -> Inputs {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = || -> ID3D12Resource {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain test texture allocation on a live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, INPUT_REST, None, &mut out)
+            }
+            .expect("test input texture");
+            out.expect("test input resource")
+        };
+        let key = (u64::from(width), height, DXGI_FORMAT_R8G8B8A8_UNORM.0);
+        let bytes = texture_alloc_bytes(&desc).saturating_add(texture_alloc_bytes(&desc));
+        Inputs {
+            copies: Arc::new(InputCopies { depth: make(), vectors: make(), made_for: [key, key], bytes }),
+            slot: 0,
+            render: [width, height],
+            vectors_size: [width, height],
+            vectors_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            reset,
+            planes: [0.1, 1000.0],
+            fov: 1.0,
+            depth_inverted: true,
+            vectors_jittered: false,
+            vectors_at_output: false,
+            camera: Some(Camera {
+                matrix: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: 60.0,
+                aspect: 16.0 / 9.0,
+            }),
+        }
+    }
+
+    pub(crate) fn seed_timeout_probe(host: &Host, pending_key: usize) -> ID3D12Fence {
+        let fence = {
+            let mut slot = held(&PRESENTING);
+            let p = slot.as_mut().expect("installed presenting side");
+            p.sent = 7;
+            p.anew = false;
+            p.earlier = View::of_dispatch(
+                test_inputs(host, 1280, 720, false).camera.as_ref().unwrap(),
+                [1000.0, 0.1],
+                60.0f32.to_radians(),
+                true,
+            );
+            // SAFETY: this test owns the only producer of the live fence.
+            unsafe { p.fence.Signal(6) }.expect("hold fence at 6/7");
+            p.fence.clone()
+        };
+        *held(&SUBMITTED) = Some(test_inputs(host, 1280, 720, false));
+        {
+            let mut pending = held(&PENDING);
+            pending.clear();
+            pending.push((pending_key, test_inputs(host, 1600, 720, false)));
+            PENDING_ANY.store(true, Relaxed);
+        }
+        *held(&SL_EARLIER) = Some(None);
+        fence
+    }
+
+    pub(crate) fn probe_state(pending_key: usize) -> (bool, bool, bool, bool, bool, bool) {
+        let (presenting_alive, anew, earlier_none) = {
+            let slot = held(&PRESENTING);
+            match slot.as_ref() {
+                Some(p) => (true, p.anew, p.earlier.is_none()),
+                None => (false, false, false),
+            }
+        };
+        let submitted_none = held(&SUBMITTED).is_none();
+        let pending_preserved = held(&PENDING).iter().any(|(k, _)| *k == pending_key);
+        let sl_earlier_none = held(&SL_EARLIER).is_none();
+        (presenting_alive, anew, earlier_none, submitted_none, pending_preserved, sl_earlier_none)
+    }
+
+    pub(crate) fn clear_probe() {
+        forget_inputs();
+        *held(&SL_EARLIER) = None;
+        let old = held(&PRESENTING).take();
+        drop(old);
+        GENERATED_EACH.store(0, Relaxed);
+        RUNNING.store(0, Relaxed);
+    }
+
+    /// Install a real presenting side without starting the pacer, so only
+    /// the thread dropping it can own PRESENTING when the probe runs.
+    pub(crate) fn hold(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        struct CheckUnlocked;
+        impl Drop for CheckUnlocked {
+            fn drop(&mut self) {
+                assert!(PRESENTING.try_lock().is_ok_and(|slot| slot.is_none()), "drop outside PRESENTING");
+            }
+        }
+        let mut p = Presenting::new(host, chain, window).expect("frame-generation fence and event");
+        p.retire(Box::new(CheckUnlocked));
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        *slot = Some(p);
+        GENERATED_EACH.store(1, Relaxed);
+        RUNNING.store(Generator::Mvfg.index() as u32 + 1, Relaxed);
+    }
+
+    /// Only this test can signal the fence. A timed-out retirement must
+    /// keep the old resources and settings until it does so.
+    pub(crate) fn check_timeout() {
+        let fence = {
+            let mut slot = held(&PRESENTING);
+            let p = slot.as_mut().expect("installed presenting side");
+            p.sent = 1;
+            p.fence.clone()
+        };
+        assert!(before_swap_chain_recreate(|| panic!("proxy disabled before drain")).is_none());
+        assert!(held(&PRESENTING).is_some());
+        assert_eq!(generated_each(), 1);
+        assert_eq!(running(), Some(Generator::Mvfg));
+        // SAFETY: this test owns the only producer of the live fence.
+        unsafe { fence.Signal(1) }.expect("release simulated submission");
+    }
+
+    /// Exercise the same generator and count on the next title present.
+    pub(crate) fn reattach(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
+        let mut slot = held(&PRESENTING);
+        assert!(slot.is_none());
+        assert_eq!(generated_each(), 0);
+        assert_eq!(running(), None);
+        assert_eq!(switch_on::<false>(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 1);
+        let p = slot.as_ref().expect("presenting side rebuilt");
+        assert_eq!(&p.swap_chain, chain);
+        assert_eq!(p.window, window);
+    }
 }
 
 /// RAII handle for the pacer thread's Windows high-resolution waitable timer.
@@ -5080,6 +6564,52 @@ fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> I
     since + took + step
 }
 
+/// A deep GPU queue can keep the midframe pacer waiting past the ordinary
+/// cap. Give it at least four title frames and 250 ms to observe completion,
+/// then let the existing safety timer schedule the kept picture.
+fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Duration {
+    if mid_armed {
+        interval.saturating_mul(4).max(most).max(Duration::from_millis(250))
+    } else {
+        most
+    }
+}
+
+/// With the midframe target armed, where the pictures that wait go once the
+/// first generated one is made, `took` after `since` and `queued` after it
+/// was sent ([`queue_time`]). True: a shallow queue, and the caller disarms
+/// the target.
+fn armed_deadlines_on<T>(
+    waiting: &mut VecDeque<T>,
+    mut deadline: impl FnMut(&mut T) -> Option<&mut Instant>,
+    since: Instant,
+    took: Duration,
+    queued: Duration,
+    step: Duration,
+) -> bool {
+    if queued < step / 2 {
+        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+        for item in waiting.iter_mut() {
+            if let Some(at) = deadline(item) {
+                *at += took;
+            }
+        }
+        true
+    } else {
+        // Deep GPU queue (GPU-bound): keep midframe injection armed so
+        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+        // bound the fallback timer to `Gen_completed + step` so a CPU
+        // hitch before the 50% mark never leaves the GPU sitting idle.
+        let safety = midframe_safety_deadline(since, took, step);
+        for item in waiting.iter_mut() {
+            if let Some(at) = deadline(item) {
+                *at = safety;
+            }
+        }
+        false
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time, anchoring
 /// deadlines to the GPU fence completion of the first generated frame, using a
 /// Windows high-resolution waitable timer + short spin-tail, and releasing
@@ -5131,7 +6661,8 @@ fn pacer<const MODS: bool>() {
                         }
                     }
                     if midframe_on(host) {
-                        p.mid.drain_completed(&p.fence);
+                        let step = p.interval / (generated_each().max(1) + 1);
+                        p.mid.drain_completed(&p.fence, step);
                     }
                 }
                 if let Some(p) = presenting.as_mut()
@@ -5144,34 +6675,37 @@ fn pacer<const MODS: bool>() {
                     if !batch_at_front {
                         p.anchor = None;
                     } else {
-                        let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
+                        let mid_armed = midframe_on(host) && midframe_state().is_armed();
                         let now = Instant::now();
-                        let cap_deadline = if mid_armed {
-                            anchor.base + anchor.interval.mul_f32(1.5)
-                        } else {
-                            anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace)
-                        };
+                        let most = anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
+                        let cap_deadline =
+                            anchor.base + anchor_wait_limit(anchor.interval, most, mid_armed);
                         // SAFETY: our live D3D12 fence.
-                        let done = unsafe { p.fence.GetCompletedValue() } >= anchor.fence_value;
+                        let done = fence_reached(unsafe { p.fence.GetCompletedValue() }, anchor.fence_value);
                         if done || now >= cap_deadline {
-                            if mid_armed && done {
-                                let took = now.saturating_duration_since(anchor.base);
-                                let step = anchor.interval / (anchor.each + 1);
-                                if took < step / 2 {
-                                    // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
-                                    MIDFRAME_TARGET.store(0, Release);
-                                    shift_waiting_batch(&mut p.waiting, anchor.batch_id, took);
-                                } else {
-                                    // Deep GPU queue (GPU-bound): keep midframe injection armed so
-                                    // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                                    // bound the fallback timer to `Gen_completed + step` so a CPU
-                                    // hitch before the 50% mark never leaves the GPU sitting idle.
-                                    let safety = midframe_safety_deadline(anchor.base, took, step);
-                                    for item in p.waiting.iter_mut() {
-                                        if item.batch_id == anchor.batch_id {
-                                            item.at = safety;
-                                        }
-                                    }
+                            let took = now.saturating_duration_since(anchor.base);
+                            let queued = queue_time(took, &anchor);
+                            let step = anchor.interval / (anchor.each + 1);
+                            if midframe_on(host) && anchor.each == 1 {
+                                p.mid.note_queue_depth(queued, step);
+                            }
+                            if mid_armed {
+                                if !done {
+                                    tracing::warn!(
+                                        fence = anchor.fence_value,
+                                        waited = ?took,
+                                        "frame generation: timed out waiting for the first generated picture",
+                                    );
+                                }
+                                if armed_deadlines_on(
+                                    &mut p.waiting,
+                                    |item| (item.batch_id == anchor.batch_id).then_some(&mut item.at),
+                                    anchor.base,
+                                    took,
+                                    queued,
+                                    step,
+                                ) {
+                                    disarm_midframe_injection();
                                 }
                             } else {
                                 let shift = smart_anchor_shift(
@@ -5255,11 +6789,8 @@ fn pacer<const MODS: bool>() {
                 // Wait up to `cap_deadline` (from `anchor.base`) for the first generated
                 // frame to finish on the GPU, waking immediately if a new frame, midpoint
                 // injection, or resize signals `ev`.
-                let cap_deadline = if mid_armed {
-                    anchor.base + anchor.interval.mul_f32(1.5)
-                } else {
-                    anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace)
-                };
+                let most = anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
+                let cap_deadline = anchor.base + anchor_wait_limit(anchor.interval, most, mid_armed);
                 let remaining = cap_deadline.saturating_duration_since(Instant::now());
                 let mut woken_by_ev = false;
                 if !remaining.is_zero() {
@@ -5277,7 +6808,7 @@ fn pacer<const MODS: bool>() {
                         let handles = [fence_ev.0, ev];
                         loop {
                             // SAFETY: our live fence.
-                            if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                            if fence_reached(unsafe { fence.GetCompletedValue() }, anchor.fence_value) {
                                 break;
                             }
                             let rem = cap_deadline.saturating_duration_since(Instant::now());
@@ -5297,7 +6828,7 @@ fn pacer<const MODS: bool>() {
                                     // Guard against a stale completion signal from an earlier
                                     // `SetEventOnCompletion` on the shared `fence_ev` handle.
                                     // SAFETY: our live fence.
-                                    if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                                    if fence_reached(unsafe { fence.GetCompletedValue() }, anchor.fence_value) {
                                         break;
                                     }
                                     continue;
@@ -5312,7 +6843,7 @@ fn pacer<const MODS: bool>() {
                             // zero-timeout wake check + bounded cooperative yield.
                             while Instant::now() < cap_deadline {
                                 // SAFETY: our live fence and process-lifetime wake event (0 ms never blocks).
-                                if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                                if fence_reached(unsafe { fence.GetCompletedValue() }, anchor.fence_value) {
                                     break;
                                 }
                                 if unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
@@ -5328,26 +6859,36 @@ fn pacer<const MODS: bool>() {
                 if !woken_by_ev {
                     let now = Instant::now();
                     // SAFETY: our live fence.
-                    let fence_done = unsafe { fence.GetCompletedValue() } >= anchor.fence_value;
+                    let fence_done = fence_reached(unsafe { fence.GetCompletedValue() }, anchor.fence_value);
                     let mut presenting = held(&PRESENTING);
                     if let Some(p) = presenting.as_mut()
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
                     {
                         let still_armed =
-                            mid_armed && midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
-                        if still_armed && fence_done {
-                            let took = now.saturating_duration_since(anchor.base);
-                            let step = anchor.interval / (anchor.each + 1);
-                            if took < step / 2 {
-                                MIDFRAME_TARGET.store(0, Release);
-                                shift_waiting_batch(&mut p.waiting, anchor.batch_id, took);
-                            } else {
-                                let safety = midframe_safety_deadline(anchor.base, took, step);
-                                for item in p.waiting.iter_mut() {
-                                    if item.batch_id == anchor.batch_id {
-                                        item.at = safety;
-                                    }
-                                }
+                            mid_armed && midframe_on(host) && midframe_state().is_armed();
+                        let took = now.saturating_duration_since(anchor.base);
+                        let queued = queue_time(took, &anchor);
+                        let step = anchor.interval / (anchor.each + 1);
+                        if midframe_on(host) && anchor.each == 1 {
+                            p.mid.note_queue_depth(queued, step);
+                        }
+                        if still_armed {
+                            if !fence_done {
+                                tracing::warn!(
+                                    fence = anchor.fence_value,
+                                    waited = ?took,
+                                    "frame generation: timed out waiting for the first generated picture",
+                                );
+                            }
+                            if armed_deadlines_on(
+                                &mut p.waiting,
+                                |item| (item.batch_id == anchor.batch_id).then_some(&mut item.at),
+                                anchor.base,
+                                took,
+                                queued,
+                                step,
+                            ) {
+                                disarm_midframe_injection();
                             }
                         } else {
                             let shift = smart_anchor_shift(
@@ -5412,20 +6953,18 @@ fn pacer<const MODS: bool>() {
                     let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
                     let before = p.sent;
                     let sc = p.record_show_from::<MODS>(host, &item.pictures, item.shown, None);
+                    let sent = Instant::now();
                     if midframe_on(host) {
                         if item.shown == Shown::Generated(0) {
-                            let prev = MIDFRAME_LISTS.swap(0, Relaxed);
-                            let target = p.mid.arm_for_next_frame(prev, item.each);
-                            if p.sent > before {
-                                p.mid.push_observe(p.sent, true, false);
-                                MIDFRAME_TARGET.store(target, Release);
-                            } else {
-                                MIDFRAME_TARGET.store(0, Release);
+                            let arm = p.sent > before && item.each == 1;
+                            if arm {
+                                p.mid.push_observe(p.sent, sent, true, false);
                             }
+                            midframe_finish_frame(&MIDFRAME, &mut p.mid, item.each, arm);
                         } else if item.shown == Shown::Kept {
-                            MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
-                                p.mid.push_observe(p.sent, false, false);
+                            disarm_midframe_injection();
+                            if p.sent > before && item.each == 1 {
+                                p.mid.push_observe(p.sent, sent, false, false);
                             }
                         }
                     }
@@ -5448,6 +6987,7 @@ fn pacer<const MODS: bool>() {
                             fence_value: p.sent,
                             batch_id: item.batch_id,
                             base: item.batch_base,
+                            sent,
                             interval: item.interval,
                             each: item.each,
                         });
@@ -5574,7 +7114,7 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} VRAM-headroom guarded, {:.2} resets, {:.2} of its \
          own pictures shown late (the next frame was there), {:.2} generated pictures let go (skipped_gen={}); \
-         {} inputs of lists never submitted; since the start {} DLSS features and {} FSR contexts made, {} input \
+         {} inputs of lists never submitted, {} left without a free set of input copies, {} with too many lists waiting for frame generation; since the start {} DLSS features and {} FSR contexts made, {} input \
          copy pairs",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
@@ -5596,6 +7136,8 @@ pub(crate) fn report(frames: f64) {
         take(&DROPPED) / frames,
         crate::frame::fg_telemetry::skipped_gen_total(),
         UNSUBMITTED.swap(0, Relaxed),
+        NO_COPY_SET.swap(0, Relaxed),
+        WAITS_FULL.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
@@ -6335,10 +7877,89 @@ pub(crate) fn take_warp_inputs() -> Option<crate::framewarp::PresentInputs> {
 }
 
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    take_streamline_frame(enabled, &SUBMITTED, &SL_EARLIER, streamline_frame)
+    let inputs = {
+        let mut pool = held(&COPIES);
+        let mut submitted = held(&SUBMITTED);
+        take_submitted_for_present(&mut pool, &mut submitted, enabled, |inputs| inputs.slot)
+    };
+    finish_streamline_frame(inputs, &SL_EARLIER, streamline_frame)
+}
+
+/// Discards the submission queued for a skipped present and resets camera
+/// history on both the native presenting side and Streamline, preserving
+/// unsubmitted recordings in `PENDING` and any timed-out presenting side.
+pub(crate) fn discard_skipped_present() {
+    discard_skipped_present_with(
+        &PRESENTING,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        for_streamline,
+    );
+}
+
+pub(super) fn discard_skipped_present_with<P, F>(
+    presenting: &Mutex<Option<P>>,
+    reset_presenting: impl FnOnce(&mut P),
+    take_streamline: impl FnOnce(bool) -> Option<F>,
+) {
+    if let Some(p) = held(presenting).as_mut() {
+        reset_presenting(p);
+    }
+    let _ = take_streamline(false);
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_present_discard_resets_histories_preserving_pending_and_presenter() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct NativeState {
+        id: u32,
+        anew: bool,
+        earlier: Option<u32>,
+    }
+    let presenting = Mutex::new(Some(NativeState { id: 7, anew: false, earlier: Some(19) }));
+    let submitted = Mutex::new(Some([101u32, 102]));
+    let earlier = Mutex::new(Some([19u32, 19]));
+    let mut pending = vec![(21usize, [201u32, 202])];
+
+    discard_skipped_present_with(
+        &presenting,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        |enabled| {
+            take_streamline_frame(enabled, &submitted, &earlier, |ids| {
+                *earlier.lock().unwrap() = Some(ids);
+                Some(ids)
+            })
+        },
+    );
+
+    // Timed-out/preserved presenter and pending recordings survive; skipped 101/102 and camera history are cleared.
+    assert_eq!(*presenting.lock().unwrap(), Some(NativeState { id: 7, anew: true, earlier: None }));
+    assert_eq!(*submitted.lock().unwrap(), None);
+    assert_eq!(*earlier.lock().unwrap(), None);
+    assert_eq!(pending, vec![(21, [201, 202])]);
+
+    // Empty retry / cancellation without a new dispatch never sees 101/102.
+    let empty_next = take_streamline_frame(true, &submitted, &earlier, |ids| Some(ids));
+    assert_eq!(empty_next, None);
+
+    // Fresh 201/202 control from the preserved pending recording delivers 201/202 cleanly.
+    *submitted.lock().unwrap() = take_pending(&mut pending, 21);
+    let fresh = take_streamline_frame(true, &submitted, &earlier, |ids| {
+        *earlier.lock().unwrap() = Some(ids);
+        Some(ids)
+    });
+    assert_eq!(fresh, Some([201, 202]));
+    assert!(pending.is_empty());
 }
 
 /// Take this present's submission once, even if it cannot be tagged.
+#[cfg(test)]
 pub(super) fn take_streamline_frame<I, C, F>(
     enabled: bool,
     submitted: &Mutex<Option<I>>,
@@ -6346,12 +7967,38 @@ pub(super) fn take_streamline_frame<I, C, F>(
     make_frame: impl FnOnce(I) -> Option<F>,
 ) -> Option<F> {
     let inputs = held(submitted).take();
-    let frame = inputs.filter(|_| enabled).and_then(make_frame);
+    finish_streamline_frame(inputs.filter(|_| enabled), earlier, make_frame)
+}
+
+fn finish_streamline_frame<I, C, F>(
+    inputs: Option<I>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let frame = inputs.and_then(make_frame);
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
         *held(earlier) = None;
     }
     frame
+}
+
+/// Hands `submitted`'s inputs over to `pool.presenting` while both locks are
+/// held (`COPIES` before `SUBMITTED`), so a concurrent [`input_copies`] never
+/// sees the slot free between taking `SUBMITTED` and marking `presenting`.
+/// Consumes `submitted` even when `!enabled`.
+fn take_submitted_for_present<C, T>(
+    pool: &mut CopyPool<C>,
+    submitted: &mut Option<T>,
+    enabled: bool,
+    slot_of: impl FnOnce(&T) -> usize,
+) -> Option<T> {
+    let inputs = submitted.take()?;
+    if !enabled {
+        return None;
+    }
+    pool.give_to_present(slot_of(&inputs));
+    Some(inputs)
 }
 
 fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
@@ -6388,12 +8035,15 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
             if why == StreamlineRejected::Projection {
                 NO_CAMERA.fetch_add(1, Relaxed);
             }
+            held(&COPIES).cancel_present();
             return None;
         }
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    // `inputs.slot` stays reserved in `COPIES.presenting` until after the
+    // present (`finish_streamline_present`).
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
@@ -6763,6 +8413,498 @@ mod midframe_tests {
         let deadline = midframe_safety_deadline(since, took, step);
         assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
         assert!(deadline < since + interval.mul_f32(1.5));
+    }
+
+    #[test]
+    fn midframe_anchor_wait_limit_bounds_midframe_and_preserves_plain_cap() {
+        use super::{anchor_wait_cap_with, anchor_wait_limit};
+        let interval = Duration::from_millis(33);
+        let most = anchor_wait_cap_with(interval, 1, false);
+        assert_eq!(anchor_wait_limit(interval, most, false), most);
+
+        let limit = anchor_wait_limit(interval, most, true);
+        assert_eq!(limit, Duration::from_millis(250));
+        assert!(limit > most);
+
+        assert_eq!(
+            anchor_wait_limit(Duration::from_millis(100), Duration::from_millis(45), true),
+            Duration::from_millis(400)
+        );
+
+        let large_most = Duration::from_millis(500);
+        assert_eq!(anchor_wait_limit(interval, large_most, true), large_most);
+    }
+
+    // A 32 ms title frame at 2x (16 ms step): the card made the generated
+    // picture 1 ms after it was sent, and the batch that crosses the target
+    // comes at 2 ms, before the pacer has looked. The title's picture must
+    // not follow the generated one by 2 ms.
+    #[test]
+    fn midframe_crossing_before_the_pacer_looks_leaves_a_shallow_queue_alone() {
+        use super::{Crossing, crossing};
+        let step = Duration::from_millis(16);
+        let ms = Duration::from_millis;
+        assert_eq!(crossing(Some((true, ms(2))), step), Crossing::Shallow);
+        // Not made yet, 2 ms in: a shallow queue's picture may be made the
+        // next moment, a deep one's not for half a step. Nothing is shown.
+        assert_eq!(crossing(Some((false, ms(2))), step), Crossing::Wait);
+        // Half a step gone: deep, as the pacer has it.
+        assert_eq!(crossing(Some((false, ms(8))), step), Crossing::Inject);
+        assert_eq!(crossing(Some((true, ms(9))), step), Crossing::Inject);
+        // The pacer looked first and left the target armed: deep.
+        assert_eq!(crossing(None, step), Crossing::Inject);
+    }
+
+    // A 32 ms title frame at 2x (16 ms step) whose generated picture took
+    // 6.5 ms to prepare: sent 6.5 ms after the title's present, made by an
+    // idle card 1 ms later. More than half a step has passed since the
+    // present when either thread looks, but the queue is shallow, and the
+    // title's picture must follow the generated one by a step whichever
+    // looks first: not by 2 ms.
+    #[test]
+    fn midframe_preparation_time_is_not_queue_time_whichever_thread_looks_first() {
+        use super::{Crossing, PaceAnchor, Shown, VecDeque, anchor_wait_cap_with, armed_deadlines_on, crossing, queue_time};
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = PaceAnchor {
+            fence_value: 7,
+            batch_id: 1,
+            base: present,
+            sent: present + us(6_500),
+            interval: step * 2,
+            each: 1,
+        };
+        let made_at = us(7_500);
+        let kept = |waiting: &VecDeque<(Instant, Shown)>| waiting.back().unwrap().0.duration_since(present);
+        let waits = || VecDeque::from([(present + step, Shown::Kept)]);
+
+        // The batch first: it crosses the target 8.5 ms after the present,
+        // 2 ms after the picture was sent. Shallow: it takes nothing.
+        let crossed = present + us(8_500);
+        let since_sent = crossed.duration_since(anchor.sent);
+        assert_eq!(since_sent, us(2_000));
+        assert_eq!(crossing(Some((true, since_sent)), step), Crossing::Shallow);
+        // The control, the time counted from the present as before: deep,
+        // the title's picture 2 ms behind the generated one.
+        assert_eq!(crossing(Some((true, crossed.duration_since(present))), step), Crossing::Inject);
+        // The pacer then looks at 9.5 ms with the target disarmed.
+        let mut waiting = waits();
+        let took = us(9_500);
+        let shift = took.min(anchor_wait_cap_with(step * 2, 1, false));
+        for (at, _) in &mut waiting {
+            *at += shift;
+        }
+        assert_eq!(kept(&waiting), us(25_500));
+        assert!(kept(&waiting) >= made_at + step);
+
+        // The pacer first, at 7.5 ms, with the target armed: 1 ms on the
+        // queue, shallow, and its own timer shows the title's picture.
+        let mut waiting = waits();
+        let took = made_at;
+        let queued = queue_time(took, &anchor);
+        assert_eq!(queued, us(1_000));
+        assert!(
+            armed_deadlines_on(&mut waiting, |(at, _)| Some(at), present, took, queued, step),
+            "shallow: disarmed"
+        );
+        assert_eq!(kept(&waiting), us(23_500));
+        assert!(kept(&waiting) >= made_at + step);
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 0, "and the next frame starts disarmed");
+
+        // The observation the pacer drains carries the same time.
+        let mut mid = Midframe::new();
+        mid.push_observe(anchor.fence_value, anchor.sent, true, false);
+        mid.drain_completed_at(anchor.fence_value, present + made_at, step);
+        assert_eq!(mid.target_for_present(100), 0);
+    }
+
+    // The same preparation in front of a busy card: the picture is made
+    // 10 ms after it was sent. Deep in both orders, as before.
+    #[test]
+    fn midframe_a_deep_queue_stays_deep_behind_a_preparation() {
+        use super::{Crossing, PaceAnchor, Shown, VecDeque, armed_deadlines_on, crossing, queue_time};
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = PaceAnchor {
+            fence_value: 7,
+            batch_id: 1,
+            base: present,
+            sent: present + us(6_500),
+            interval: step * 2,
+            each: 1,
+        };
+
+        // The batch crosses 8 ms after the picture was sent, not made yet.
+        assert_eq!(crossing(Some((false, us(8_000))), step), Crossing::Inject);
+        // Early in that wait it leaves the picture alone.
+        assert_eq!(crossing(Some((false, us(2_000))), step), Crossing::Wait);
+
+        // The pacer sees it made 16.5 ms after the present, 10 ms on the queue.
+        let took = us(16_500);
+        let queued = queue_time(took, &anchor);
+        assert_eq!(queued, us(10_000));
+        let mut waiting = VecDeque::from([(present + step, Shown::Kept)]);
+        assert!(
+            !armed_deadlines_on(&mut waiting, |(at, _)| Some(at), present, took, queued, step),
+            "deep: stays armed"
+        );
+        assert_eq!(waiting.back().unwrap().0.duration_since(present), took + step);
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 100);
+
+        // A picture sent with no preparation: both times are the same.
+        let at_once = PaceAnchor { fence_value: 8, batch_id: 1, base: present, sent: present, interval: step * 2, each: 1 };
+        assert_eq!(queue_time(us(3_000), &at_once), us(3_000));
+        // A clock read out of order never underflows.
+        let odd = PaceAnchor { fence_value: 9, batch_id: 1, base: present + us(5), sent: present, interval: step * 2, each: 1 };
+        assert_eq!(queue_time(us(3_000), &odd), us(3_000));
+        assert_eq!(queue_time(us(1_000), &anchor), Duration::ZERO);
+    }
+
+    // A fence that stalls: what the card has not completed in a second is
+    // let go unrecorded, so the pacer does not go on looking for it every
+    // 500 us, and a completion behind it is still taken.
+    #[test]
+    fn midframe_lets_go_of_a_sample_the_card_never_completes() {
+        use super::OBSERVE_STALE;
+        let ms = Duration::from_millis;
+        let step = ms(16);
+        let t0 = Instant::now();
+        let mut mid = Midframe::new();
+        mid.push_observe(10, t0, true, false);
+        mid.push_observe(11, t0 + ms(8), false, true);
+
+        // Not completed and young: both stay.
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE - ms(1), step);
+        assert_eq!(mid.observe.len(), 2);
+        // The first is a second old: let go. The second is 8 ms younger.
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE, step);
+        assert_eq!(mid.observe.len(), 1);
+        assert!(mid.last_gpu_gen.is_none(), "not recorded as a completion");
+        assert!(!mid.shallow_queue, "and no judgement of the queue from it");
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE + ms(8), step);
+        assert!(mid.observe.is_empty());
+        assert!(mid.last_gpu_kept.is_none());
+
+        // A stale one in front of a completed one: the completed is recorded.
+        mid.push_observe(12, t0, true, false);
+        mid.push_observe(13, t0 + OBSERVE_STALE, false, false);
+        let now = t0 + OBSERVE_STALE + ms(5);
+        mid.drain_completed_at(11, now, step);
+        assert_eq!(mid.observe.len(), 1, "12 let go, 13 not completed yet");
+        mid.drain_completed_at(13, now + ms(1), step);
+        assert!(mid.observe.is_empty());
+        assert_eq!(mid.last_gpu_kept, Some(now + ms(1)));
+    }
+
+    #[test]
+    fn midframe_disarms_on_shallow_queue_and_rearms_when_deep() {
+        let mut mid = Midframe::new();
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0);
+        // Initially not marked shallow -> present() arms the target.
+        assert_eq!(mid.target_for_present(target), target);
+
+        // Shallow GPU queue (e.g. 30 FPS cap: Gen finishes in 3.5 ms < step/2 = 8.3 ms):
+        // suppress MIDFRAME_TARGET so graphics_submitted() cannot hijack Kept early.
+        let step = Duration::from_micros(16_667);
+        mid.note_queue_depth(Duration::from_micros(3_500), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        // Deep GPU queue (GPU-bound: Gen takes 12 ms >= step/2): re-arm for next present.
+        mid.note_queue_depth(Duration::from_millis(12), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        // `drain_completed_at` also clears `shallow_queue` when GPU depth recovers
+        // (e.g. when `XIAOHU_FG_PACE_MADE=0` leaves `p.anchor` unset), and `reset_for_mode_switch`
+        // clears stale observations across `2x <-> 3x+` transitions.
+        let t0 = Instant::now();
+        mid.push_observe(10, t0, true, false);
+        mid.drain_completed_at(10, t0 + Duration::from_millis(2), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        mid.push_observe(11, t0 + Duration::from_millis(20), true, false);
+        mid.drain_completed_at(11, t0 + Duration::from_millis(32), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        mid.push_observe(12, t0 + Duration::from_millis(40), true, false);
+        mid.note_queue_depth(Duration::from_millis(1), step);
+        mid.reset_for_mode_switch();
+        assert!(mid.observe.is_empty());
+        assert_eq!(mid.target_for_present(target), target);
+    }
+
+    #[test]
+    fn midframe_disabled_submissions_do_not_accumulate_or_corrupt_initial_ema() {
+        use super::{
+            AtomicU64, MidframePacked, MidframeState, Relaxed, midframe_finish_frame,
+            midframe_record_lists,
+        };
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Disabled, 0).encode());
+        let mut mid = Midframe::new();
+
+        for _ in 0..50 {
+            for _ in 0..4 {
+                assert_eq!(midframe_record_lists(&word, 50), None);
+            }
+        }
+        assert_eq!(
+            MidframePacked::decode(word.load(Relaxed)).lists,
+            0,
+            "MIDFRAME lists must stay 0 while manual 2x FG splitting is disabled"
+        );
+
+        let frame1 = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(frame1, MidframeState::Counting);
+        assert_eq!(
+            mid.prev_lists, 0.0,
+            "initial EMA on enable must not absorb frames submitted while disabled"
+        );
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        for _ in 0..4 {
+            assert_eq!(midframe_record_lists(&word, 50), None);
+        }
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 200);
+
+        let frame2 = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(frame2, MidframeState::Armed(100));
+    }
+
+    #[test]
+    fn midframe_counts_full_frame_after_injection_and_on_shallow_queue() {
+        use super::{
+            Acquire, AtomicU64, MidframePacked, MidframeState, Relaxed,
+            disarm_midframe_injection_word, midframe_finish_frame, midframe_record_lists,
+        };
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(100), 0).encode());
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        let (total, epoch) = midframe_record_lists(&word, 40).expect("should hit armed target at 120");
+        assert_eq!(total, 120);
+
+        assert!(disarm_midframe_injection_word(&word, Some(epoch)));
+        let after_disarm = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(after_disarm.state, MidframeState::Counting);
+        assert!(!after_disarm.state.is_armed());
+
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(
+            MidframePacked::decode(word.load(Relaxed)).lists,
+            200,
+            "tail submissions after midframe injection must still count toward the frame total"
+        );
+
+        let next = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(next, MidframeState::Armed(100));
+
+        mid.note_queue_depth(Duration::from_millis(1), Duration::from_millis(16));
+        let shallow = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(shallow, MidframeState::Counting);
+        assert!(!shallow.is_armed());
+
+        assert_eq!(midframe_record_lists(&word, 160), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 160);
+
+        mid.note_queue_depth(Duration::from_millis(12), Duration::from_millis(16));
+        let rearmed = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert!((mid.prev_lists - 194.0).abs() < 1e-9);
+        assert_eq!(rearmed, MidframeState::Armed(97));
+    }
+
+    #[test]
+    fn midframe_disable_and_reenable_cycles_reset_cleanly_without_stale_counts() {
+        use super::{
+            Acquire, AtomicU64, MidframePacked, MidframeState, Relaxed, disable_midframe_word,
+            disarm_midframe_injection_word, midframe_finish_frame, midframe_record_lists,
+        };
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Disabled, 0).encode());
+        let mut mid = Midframe::new();
+
+        // Disabled -> disarm stays Disabled (never turns into Counting).
+        assert!(!disarm_midframe_injection_word(&word, None));
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).state, MidframeState::Disabled);
+
+        // Enable -> Frame 1 (bootstrap) -> Frame 2 (200 lists -> armed at 100).
+        assert_eq!(midframe_finish_frame(&word, &mut mid, 1, true), MidframeState::Counting);
+        assert_eq!(midframe_record_lists(&word, 200), None);
+        assert_eq!(
+            midframe_finish_frame(&word, &mut mid, 1, true),
+            MidframeState::Armed(100)
+        );
+
+        // 3x FG (each == 2) disables counting and clears residual counts.
+        assert_eq!(midframe_finish_frame(&word, &mut mid, 2, true), MidframeState::Disabled);
+        assert_eq!(midframe_record_lists(&word, 200), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Explicit disable + 30 disabled frames + synthetic Disabled residual count.
+        disable_midframe_word(&word);
+        for _ in 0..30 {
+            assert_eq!(midframe_record_lists(&word, 200), None);
+        }
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+        let disabled_epoch = MidframePacked::decode(word.load(Relaxed)).epoch;
+        word.store(
+            MidframePacked::new(disabled_epoch, MidframeState::Disabled, 37).encode(),
+            Relaxed,
+        );
+
+        // Re-enable with a fresh Midframe: Frame 1 must discard any residual while Disabled.
+        let mut fresh_mid = Midframe::new();
+        let reenable_frame1 = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(reenable_frame1, MidframeState::Counting);
+        assert_eq!(fresh_mid.prev_lists, 0.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Frame 2 measures 120 lists cleanly.
+        assert_eq!(midframe_record_lists(&word, 120), None);
+        let reenable_frame2 = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(fresh_mid.prev_lists, 120.0);
+        assert_eq!(reenable_frame2, MidframeState::Armed(60));
+    }
+
+    #[test]
+    fn midframe_state_round_trip_and_bounds() {
+        use super::{
+            MIDFRAME_COUNTING, MIDFRAME_GEN_MASK, MIDFRAME_MAX_COUNT, MidframePacked,
+            MidframeState, next_midframe_gen,
+        };
+        for state in [
+            MidframeState::Disabled,
+            MidframeState::Counting,
+            MidframeState::Armed(1),
+            MidframeState::Armed(100),
+            MidframeState::Armed(MIDFRAME_COUNTING - 1),
+        ] {
+            assert_eq!(MidframeState::decode_raw(state.encode_raw()), state);
+        }
+        for (epoch, lists) in [(0, 0), (1, 17), (MIDFRAME_GEN_MASK, MIDFRAME_MAX_COUNT)] {
+            let packed = MidframePacked::new(epoch, MidframeState::Armed(123), lists);
+            assert_eq!(MidframePacked::decode(packed.encode()), packed);
+        }
+        assert_eq!(next_midframe_gen(MIDFRAME_GEN_MASK), 0);
+        assert_eq!(MidframeState::for_present(0), MidframeState::Counting);
+        assert_eq!(MidframeState::for_present(1), MidframeState::Armed(1));
+        assert_eq!(
+            MidframeState::for_present(usize::MAX),
+            MidframeState::Armed(MIDFRAME_COUNTING - 1)
+        );
+        assert!(!MidframeState::Disabled.is_armed());
+        assert!(!MidframeState::Counting.is_armed());
+        assert!(MidframeState::Armed(1).is_armed());
+    }
+
+    #[test]
+    fn midframe_active_disarmed_frame_keeps_counting_next_frame_sample() {
+        use super::{
+            Acquire, AtomicU64, MidframePacked, MidframeState, Relaxed, disable_midframe_word,
+            disarm_midframe_injection_word, midframe_finish_frame, midframe_record_lists,
+        };
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(100), 0).encode());
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+
+        let (total, epoch) = midframe_record_lists(&word, 120).expect("crosses Armed(100)");
+        assert_eq!(total, 120);
+        assert!(disarm_midframe_injection_word(&word, Some(epoch)));
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 200);
+
+        // `each == 1 && !arm` (e.g., `p.sent <= before` in `present()`) must keep
+        // counting rather than transitioning to Disabled.
+        let disarmed = midframe_finish_frame(&word, &mut mid, 1, false);
+        assert_eq!(disarmed, MidframeState::Counting);
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).state, MidframeState::Counting);
+        assert!(!disarmed.is_armed());
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Next frame accumulates cleanly without injecting and feeds the EMA.
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 160);
+
+        let rearmed = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert!((mid.prev_lists - 194.0).abs() < 1e-9);
+        assert_eq!(rearmed, MidframeState::Armed(97));
+
+        // Transitioning from Disabled on an active-but-disarmed frame (`each == 1 && !arm`)
+        // must discard any residual count and still leave state in Counting for the next frame.
+        disable_midframe_word(&word);
+        let disabled_epoch = MidframePacked::decode(word.load(Relaxed)).epoch;
+        word.store(
+            MidframePacked::new(disabled_epoch, MidframeState::Disabled, 37).encode(),
+            Relaxed,
+        );
+        let mut fresh_mid = Midframe::new();
+        let boot_disarmed = midframe_finish_frame(&word, &mut fresh_mid, 1, false);
+        assert_eq!(boot_disarmed, MidframeState::Counting);
+        assert_eq!(fresh_mid.prev_lists, 0.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        assert_eq!(midframe_record_lists(&word, 120), None);
+        let boot_next = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(fresh_mid.prev_lists, 120.0);
+        assert_eq!(boot_next, MidframeState::Armed(60));
+
+        // Negative control: 3x+ FG (`each != 1 && !arm`) still transitions to Disabled.
+        let multi_fg = midframe_finish_frame(&word, &mut fresh_mid, 2, false);
+        assert_eq!(multi_fg, MidframeState::Disabled);
+        assert_eq!(midframe_record_lists(&word, 50), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+    }
+
+    #[test]
+    fn paused_submitter_after_disable_rollover_and_reenable_cannot_contaminate_next_frame() {
+        use super::{
+            Acquire, AtomicU64, MidframePacked, MidframeState, Relaxed, disable_midframe_word,
+            disarm_midframe_injection_word, midframe_finish_frame, midframe_record_lists,
+            midframe_record_lists_after_load,
+        };
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(10), 0).encode());
+        let initial_armed = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(initial_armed.state, MidframeState::Armed(10));
+
+        // Paused submitter is suspended right after `load_acquire()`. Presenter disables,
+        // rolls over, and re-enables into Counting.
+        disable_midframe_word(&word);
+        let mut mid = Midframe::new();
+        let reenabled = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(reenabled, MidframeState::Counting);
+        assert_eq!(mid.prev_lists, 0.0);
+
+        // Resuming the paused old-frame submitter must reject on generation mismatch.
+        assert_eq!(midframe_record_lists_after_load(&word, initial_armed, 37), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Finishing the new frame must observe prev_lists == 0.0 (never 37.0).
+        let after_counting = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(after_counting, MidframeState::Counting);
+        assert_eq!(mid.prev_lists, 0.0);
+
+        // Same pause across re-enable into Armed(20): stale snapshot cannot inject or disarm.
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        let armed_next = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(armed_next, MidframeState::Armed(20));
+        assert!(!disarm_midframe_injection_word(&word, Some(initial_armed.epoch)));
+        assert_eq!(
+            MidframePacked::decode(word.load(Acquire)).state,
+            MidframeState::Armed(20),
+            "stale trigger generation must not disarm a newer frame"
+        );
+        assert_eq!(midframe_record_lists_after_load(&word, initial_armed, 37), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
     }
 }
 

@@ -28,8 +28,8 @@ pub fn run(
     use xiaohu_hle::{HleResolver, HostPolicy};
     use xiaohu_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // A title that relaunched itself: the old process must be gone first.
-    xiaohu_hle::modules::lifecycle::wait_for_previous();
+    // `main()` already waited for any relaunched predecessor before opening
+    // logs or zone traces (except `Command::Play`, which may still call this).
     crate::outln!("{}", start_banner());
     if let Some(log) = log_path {
         crate::outln!("log            {}", log.display());
@@ -500,6 +500,10 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::mapmouse::install(image.base()) };
+    // The water disturbers' order against their rotation (XIAOHU_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

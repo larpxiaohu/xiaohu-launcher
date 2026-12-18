@@ -17,16 +17,19 @@
 //! exit get a bounded drain.
 //! The legacy LOG_THREAD switches retain their pipeline breadcrumb waits.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -35,6 +38,95 @@ use crate::policy::ensure_outside_repo;
 /// Filename prefix for Xiaohu v3 run log files under `%LOCALAPPDATA%\victory\logs`.
 pub const LOG_PREFIX: &str = "xiaohu-v3-";
 
+thread_local! {
+    // Only the presenting thread's periodic report is deferred. A nested
+    // scope contributes to the same batch.
+    static REPORT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct InfoWriter;
+
+impl Write for InfoWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let buffered = REPORT.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(batch) = slot.as_mut() else {
+                return false;
+            };
+            batch.extend_from_slice(bytes);
+            true
+        });
+        if matches!(buffered, Ok(true)) {
+            Ok(bytes.len())
+        } else {
+            std::io::stderr().write(bytes)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Collects informational lines until the guard drops on this thread.
+/// A slow log file or launcher pipe must not hold up the next present.
+/// Warnings, errors and crash output still go directly to stderr.
+#[must_use]
+pub fn frame_report() -> impl Drop {
+    struct Guard(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0
+                && let Some(batch) = REPORT.take().filter(|b| !b.is_empty())
+            {
+                submit(batch);
+            }
+        }
+    }
+    Guard(
+        REPORT.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(Vec::new());
+            true
+        }),
+        std::marker::PhantomData,
+    )
+}
+
+fn submit(batch: Vec<u8>) {
+    // Keep at most eight reports queued even if the reader stops entirely.
+    const BACKLOG: usize = 8;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static OMITTED: AtomicU64 = AtomicU64::new(0);
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(BACKLOG);
+        std::thread::Builder::new()
+            .name("frame reports".into())
+            .spawn(move || {
+                for report in rx {
+                    let _ = std::io::stderr().write_all(&report);
+                    let missed = OMITTED.swap(0, Relaxed);
+                    if missed != 0 {
+                        crate::out::stderr(format_args!(
+                            "frame reports: skipped {missed} reports while stderr was busy"
+                        ));
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(queue) = queue {
+        if queue.try_send(batch).is_err() {
+            OMITTED.fetch_add(1, Relaxed);
+        }
+    } else {
+        let _ = std::io::stderr().write_all(&batch);
+    }
+}
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::TRACE
@@ -418,7 +510,11 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(
+                    std::io::stderr
+                        .with_filter(|metadata| *metadata.level() != tracing::Level::INFO)
+                        .or_else(|| InfoWriter),
+                ),
         )
         .with(file_layer)
         .try_init();
@@ -642,6 +738,21 @@ mod tests {
             .collect();
         assert_eq!(remaining.len(), 9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_frame_reports_keep_one_batch_until_the_outer_scope_ends() {
+        let report = super::frame_report();
+        let mut writer = super::InfoWriter;
+        writer.write_all(b"first").unwrap();
+        {
+            let _nested = super::frame_report();
+            writer.write_all(b"second").unwrap();
+        }
+        let batch = super::REPORT.take();
+        drop(report);
+        assert_eq!(batch.as_deref(), Some(b"firstsecond".as_slice()));
+        assert!(super::REPORT.take().is_none());
     }
 
     #[test]

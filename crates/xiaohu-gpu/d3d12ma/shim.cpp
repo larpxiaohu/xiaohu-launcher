@@ -28,6 +28,8 @@
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+// {6D3F9F2C-A405-4C1D-B7E2-4F801C3BAD55}
+static const GUID TRACKED_PIECE_IID = { 0x6d3f9f2c, 0xa405, 0x4c1d, { 0xb7, 0xe2, 0x4f, 0x80, 0x1c, 0x3b, 0xad, 0x55 } };
 
 struct TrackedHeap {
     UINT64 liveCount;
@@ -60,11 +62,13 @@ public:
     TrackedPiece(Heaps* h, D3D12MA::Allocation* a, ID3D12Heap* backing)
         : refs(1), heaps(h), alloc(a), heap(backing) {}
 
+    D3D12MA::Allocation* allocation() const noexcept { return alloc; }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown) {
+        if (riid == IID_IUnknown || riid == TRACKED_PIECE_IID) {
             AddRef();
-            *ppv = static_cast<IUnknown*>(this);
+            *ppv = (riid == TRACKED_PIECE_IID) ? static_cast<void*>(this) : static_cast<IUnknown*>(this);
             return S_OK;
         }
         *ppv = nullptr;
@@ -404,4 +408,52 @@ extern "C" UINT32 xiaohu_d3d12ma_restore_demoted_heaps(Heaps* heaps, ID3D12Heap*
     }
     ReleaseSRWLockExclusive(&heaps->trackedLock);
     return count;
+}
+
+// GetPrivateData gives the caller one reference. Query before publishing the
+// resource, so maintenance never queries a driver under the handles' lock.
+// Unwraps TrackedPiece when streamed-heap tracking is enabled.
+extern "C" D3D12MA::Allocation* xiaohu_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes) noexcept {
+    IUnknown* unk = nullptr;
+    UINT size = sizeof(unk);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &unk)) || !unk) return nullptr;
+    D3D12MA::Allocation* piece = nullptr;
+    TrackedPiece* wrapped = nullptr;
+    if (SUCCEEDED(unk->QueryInterface(TRACKED_PIECE_IID, reinterpret_cast<void**>(&wrapped))) && wrapped) {
+        piece = wrapped->allocation();
+        if (piece) piece->AddRef();
+        wrapped->Release();
+        unk->Release();
+        if (!piece) return nullptr;
+    } else {
+        piece = static_cast<D3D12MA::Allocation*>(unk);
+    }
+    *heap = reinterpret_cast<UINT64>(piece->GetHeap());
+    *bytes = piece->GetSize();
+    return piece;
+}
+
+extern "C" BOOL xiaohu_d3d12ma_leaving(D3D12MA::Allocation* piece) noexcept {
+    return piece && piece->XiaohuLeaving();
+}
+
+// State per pool: revision, bytes pending return, heaps draining, heap count,
+// occupied bytes. Each pool reports pending and occupied under the same lock.
+extern "C" void xiaohu_d3d12ma_state(Heaps* heaps, UINT64* state) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        UINT64* s = state + 5 * i;
+        heaps->pools[i]->XiaohuState(s, s + 1, s + 2, s + 3, s + 4);
+    }
+}
+
+// Each row belongs to the requested pool. The caller caches it with the
+// revision and occupancy threshold and retries a raced scan on the next look.
+extern "C" BOOL xiaohu_d3d12ma_sparse(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                   UINT64* pairs, UINT64 capacity, UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && most <= 1000 &&
+        heaps->pools[pool]->XiaohuSparse(revision, most, pairs, capacity, count);
+}
+
+extern "C" BOOL xiaohu_d3d12ma_drain(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->XiaohuDrain(heap, taken);
 }

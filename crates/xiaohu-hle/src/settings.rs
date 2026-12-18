@@ -32,6 +32,14 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 }
 
 #[cfg(test)]
+static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// An option's value: one of its choices, or `None`, the title's/layer's own default.
@@ -1917,9 +1925,48 @@ mod layer_tests {
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(test)]
     xiaohu_core::test_home::assert_safe_write_path(path, "settings.ini");
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+}
+
+/// Publishes a complete INI file using the caller's replacement or first-save policy.
+pub(crate) fn save_ini_with(
+    path: &Path,
+    text: &str,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let temp = PathBuf::from(name);
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        // Bound time spent retrying on the input path. Windows scanners can
+        // briefly deny access, sharing or locking during a rename.
+        const RETRY_MS: [u64; 3] = [1, 2, 4];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            let Err(error) = publish(&temp, path) else { return Ok(()) };
+            if !cfg!(windows) || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                return Err(error);
+            }
+            let Some(delay) = delays.next() else { return Err(error) };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    });
+    if result.is_err() || !cfg!(windows) {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Returns the explicitly requested output resolution `(width, height)` from
@@ -4074,13 +4121,11 @@ mod tests {
     use xiaohu_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, alt_enter_switched_state,
-        apply_draw_scale, applying, asking, display_mode_fixed_by_env, env, env_values, env_with,
-        file, get, legacy_ui_size, lod_hold, lod_say, lod_want_value, menu, parse, put,
-        render_scale, scaled_draw_value, state,
+        EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
+        alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
+        env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, lod_want_value,
+        menu, parse, put, render_scale, scaled_draw_value, state,
     };
-
-    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // The strength the layer uses where none is set is one the menu offers,
     // and the one it names as the default (kept off unless the player opts in).
@@ -4093,6 +4138,56 @@ mod tests {
         assert_eq!(xiaohu_gpu::sharpen::DEFAULT, 0.0, "default stays off (no sharpening)");
         assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
         assert!(s.choices.iter().any(|c| c.text == "0.2" && c.value == 0.2), "0.2 stays an opt-in choice");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ini_publication_retries_only_transient_locks_and_reuses_the_staged_file() {
+        let path = std::env::temp_dir().join(format!("xiaohu-ini-retry-{}.ini", std::process::id()));
+        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 4), (183, 1, 1)] {
+            let mut attempts = 0;
+            let mut staged = None;
+            let result = super::save_ini_with(&path, "ready", |temp, destination| {
+                assert_eq!(staged.get_or_insert_with(|| temp.to_owned()), temp);
+                assert_eq!(std::fs::read_to_string(temp).unwrap(), "ready");
+                attempts += 1;
+                if attempts <= failures {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                std::fs::rename(temp, destination)
+            });
+            assert_eq!(attempts, expected);
+            assert!(!staged.unwrap().exists());
+            if failures < expected {
+                result.unwrap();
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn saving_settings_preserves_other_staged_writes_and_cleans_up_failures() {
+        let root = std::env::temp_dir().join(format!("xiaohu-settings-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        let staged = root.join("settings.ini.new");
+        std::fs::write(&staged, "another writer").unwrap();
+        super::save(&path, "first").unwrap();
+        super::save(&path, "second").unwrap();
+        let other = std::fs::read_to_string(&staged).ok();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let blocked = root.join("blocked.ini");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = super::save(&blocked, "ignored");
+        let entries = std::fs::read_dir(&root).unwrap().count();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(other.as_deref(), Some("another writer"));
+        assert_eq!(contents, "second");
+        assert!(error.is_err());
+        assert_eq!(entries, 3);
     }
 
     #[test]

@@ -1620,6 +1620,23 @@ fn tls_scratch_active() -> bool {
     tls_scratch_enabled() && !staging_warm_enabled()
 }
 
+/// Keep small buffers warm across pauses, but release streaming peaks
+/// after a quiet interval even if the worker never gets another request.
+const IDLE_SCRATCH_CAP: usize = 256 << 10;
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
+    ScratchSlot::Read.with(&mut visit);
+    ScratchSlot::Packed.with(&mut visit);
+    store::with_reader_scratch(visit);
+}
+
+fn has_large_scratch() -> bool {
+    let mut large = false;
+    visit_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
+    large
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ScratchSlot {
     Read,
@@ -1641,6 +1658,7 @@ impl ScratchSlot {
     }
 
     /// Releases both TLS scratch slots on the calling thread back to the OS.
+    #[cfg(test)]
     fn clear_current_thread() {
         for slot in [Self::Read, Self::Packed] {
             slot.with(|buf| {
@@ -2668,7 +2686,6 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     /// Selectively wakes up to `added.min(worker_count).min(idle)` sleeping
     /// workers so small batches avoid thundering-herd wakeups.
     fn wake_workers(&self, added: usize, idle: usize) {
@@ -2676,6 +2693,39 @@ impl Scheduler {
         for _ in 0..count {
             self.work.notify_one();
         }
+    }
+
+    fn wait_for_work<'a>(
+        &'a self,
+        mut lanes: MutexGuard<'a, Lanes>,
+        idle: std::time::Duration,
+    ) -> MutexGuard<'a, Lanes> {
+        // Only a worker with large buffers needs a timer. Once trimmed,
+        // it goes back to sleeping until notified.
+        lanes.idle_workers += 1;
+        if !has_large_scratch() {
+            let mut lanes = self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.idle_workers -= 1;
+            return lanes;
+        }
+        let (mut lanes, timeout) = self.work.wait_timeout(lanes, idle).unwrap_or_else(|e| e.into_inner());
+        lanes.idle_workers -= 1;
+        if !timeout.timed_out() {
+            return lanes;
+        }
+        let empty = lanes.staged == 0;
+        // Free memory outside the scheduler lock. The worker retries
+        // start() under the lock even if work arrived while trimming.
+        drop(lanes);
+        visit_scratch(|buf| {
+            if buf.capacity() > IDLE_SCRATCH_CAP {
+                *buf = Vec::new();
+            }
+        });
+        if empty {
+            buffer_pool::drain_idle();
+        }
+        self.lock()
     }
 }
 
@@ -2740,19 +2790,7 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
-            lanes.idle_workers += 1;
-            let (guard, timeout) = scheduler
-                .work
-                .wait_timeout(lanes, Duration::from_secs(30))
-                .unwrap_or_else(|e| e.into_inner());
-            lanes = guard;
-            lanes.idle_workers -= 1;
-            if timeout.timed_out() && lanes.staged == 0 {
-                drop(lanes);
-                ScratchSlot::clear_current_thread();
-                buffer_pool::drain_idle();
-                lanes = scheduler.lock();
-            }
+            lanes = scheduler.wait_for_work(lanes, SCRATCH_IDLE);
             continue;
         };
         drop(lanes);
@@ -3833,8 +3871,8 @@ fn execute(
             Ok(n)
         })
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
+    if let Some(kept) = kept {
+        kept.put();
     }
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -4237,6 +4275,110 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450 / `0x5AA`): transient kernel pool or
+/// MDL exhaustion during a large or concurrent file read.
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+/// Smallest chunk `read_whole` splits down to after
+/// [`ERROR_NO_SYSTEM_RESOURCES`]: small enough to satisfy fragmented kernel I/O
+/// mappings while keeping the syscall count bounded on multi-MiB requests.
+const MIN_READ_CHUNK: usize = 64 << 10;
+
+/// Backoff delays between [`ERROR_NO_SYSTEM_RESOURCES`] retries once the read
+/// chunk is already at or below [`MIN_READ_CHUNK`] (260 ms total sleep budget).
+const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(200),
+];
+
+/// Hard ceiling on cumulative retry and backoff time spent recovering from
+/// [`ERROR_NO_SYSTEM_RESOURCES`] within one request.
+const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Fills `out` starting at `offset` using `read`.
+///
+/// A failed DirectStorage request stops the title, so transient
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450) errors recover in place from the first
+/// unread byte: reads larger than [`MIN_READ_CHUNK`] halve their chunk limit
+/// first, and reads already at or below [`MIN_READ_CHUNK`] retry with bounded
+/// backoff ([`RESOURCE_RETRY_BACKOFFS`]) capped by [`RESOURCE_RETRY_DEADLINE`].
+/// Any other OS error, premature EOF (`Ok(0)`), or exhausted retry budget fails
+/// closed immediately.
+fn read_whole(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut wait: impl FnMut(std::time::Duration),
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), HRESULT> {
+    let mut done = 0usize;
+    let mut chunk_cap = out.len();
+    let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
+    let mut retry_spent = std::time::Duration::ZERO;
+    let mut in_retry = false;
+    let mut splits = 0u32;
+    let mut retries = 0u32;
+
+    while done < out.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(chunk_cap);
+        let attempt_start = in_retry.then(&mut now);
+        match read(&mut out[done..done + want], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                if n > want {
+                    return Err(E_FAIL);
+                }
+                done += n;
+                in_retry = false;
+            }
+            Err(error) => {
+                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(start) = attempt_start {
+                    retry_spent =
+                        retry_spent.saturating_add(now().saturating_duration_since(start));
+                }
+                if retry_spent >= RESOURCE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                in_retry = true;
+                if want > MIN_READ_CHUNK {
+                    chunk_cap = (want / 2).max(MIN_READ_CHUNK);
+                    splits += 1;
+                    continue;
+                }
+                let Some(delay) = backoffs.next() else {
+                    return Err(from_win32(&error));
+                };
+                let remaining_budget = RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent);
+                let sleep_for = delay.min(remaining_budget);
+                let sleep_start = now();
+                wait(sleep_for);
+                let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
+                retry_spent = retry_spent.saturating_add(waited);
+                retries += 1;
+            }
+        }
+    }
+
+    if splits > 0 || retries > 0 {
+        tracing::debug!(
+            offset,
+            size_bytes = out.len(),
+            chunk_bytes = chunk_cap,
+            splits,
+            retries,
+            "dstorage: recovered file read after ERROR_NO_SYSTEM_RESOURCES"
+        );
+    }
+    Ok(())
+}
+
 struct OverlappedEvent(windows_sys::Win32::Foundation::HANDLE);
 
 impl OverlappedEvent {
@@ -4345,22 +4487,19 @@ fn read_file_range(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRES
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
     let file = reader.as_ref().map_or(&state.file, |r| &r.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        let res = if use_overlapped {
-            read_overlapped(file, &mut out[done..], offset + done as u64)
-        } else {
-            file.seek_read(&mut out[done..], offset + done as u64)
-        };
-        match res {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_whole(
+        out,
+        offset,
+        |buf, at| {
+            if use_overlapped {
+                read_overlapped(file, buf, at)
+            } else {
+                file.seek_read(buf, at)
+            }
+        },
+        std::thread::sleep,
+        std::time::Instant::now,
+    );
     if let Some(reader) = reader {
         state.return_reader(reader);
     }
@@ -4827,6 +4966,355 @@ mod queue_tests {
         );
         // On Windows, deleting the file also proves no unclosed handle remains on it.
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn test_pattern_byte(at: u64) -> u8 {
+        (at.wrapping_mul(31) ^ (at >> 8)) as u8
+    }
+
+    const NO_SYSTEM_RESOURCES_HR: HRESULT = 0x8007_05AA_u32 as i32;
+
+    #[test]
+    fn transient_no_system_resources_retries_and_resumes_at_unread_offset() {
+        let run = |refused: std::ops::Range<usize>, out: &mut [u8]| {
+            let clock = std::cell::Cell::new(std::time::Instant::now());
+            let mut calls = 0usize;
+            let mut retry_offsets = Vec::new();
+            let mut sleeps = Vec::new();
+            let result = read_whole(
+                out,
+                40,
+                |buf, at| {
+                    let index = calls;
+                    calls += 1;
+                    if refused.contains(&index) {
+                        retry_offsets.push(at);
+                        return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+                    }
+                    buf[0] = at as u8;
+                    buf[1] = at.wrapping_add(1) as u8;
+                    Ok(2)
+                },
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || clock.get(),
+            );
+            (result, calls, retry_offsets, sleeps)
+        };
+
+        let mut clean = [0u8; 6];
+        assert_eq!(run(0..0, &mut clean), (Ok(()), 3, Vec::new(), Vec::new()));
+        assert_eq!(clean, [40, 41, 42, 43, 44, 45]);
+
+        let mut recovered = [0u8; 6];
+        assert_eq!(
+            run(1..4, &mut recovered),
+            (
+                Ok(()),
+                6,
+                vec![42, 42, 42],
+                RESOURCE_RETRY_BACKOFFS.to_vec(),
+            )
+        );
+        assert_eq!(recovered, [40, 41, 42, 43, 44, 45]);
+
+        let mut empty = [];
+        assert_eq!(run(0..0, &mut empty), (Ok(()), 0, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn large_no_system_resources_splits_chunk_size_and_preserves_offsets() {
+        // Subcase A: splits 512 KiB -> 256 KiB -> 128 KiB and reads all four chunks without sleeping.
+        let mut out = vec![0u8; 512 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            0x10_0000,
+            |buf, at| {
+                calls.push((at, buf.len()));
+                if buf.len() > (128 << 10) {
+                    return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+                }
+                for (i, byte) in buf.iter_mut().enumerate() {
+                    *byte = test_pattern_byte(at + i as u64);
+                }
+                Ok(buf.len())
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(sleeps.is_empty());
+        assert_eq!(
+            calls,
+            vec![
+                (0x10_0000, 512 << 10),
+                (0x10_0000, 256 << 10),
+                (0x10_0000, 128 << 10),
+                (0x12_0000, 128 << 10),
+                (0x14_0000, 128 << 10),
+                (0x16_0000, 128 << 10),
+            ]
+        );
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &b)| b == test_pattern_byte(0x10_0000 + i as u64))
+        );
+
+        // Subcase B: short read + unaligned remainder + split down to MIN_READ_CHUNK + transient floor retry.
+        let total = 204_837usize;
+        let base_offset = 777u64;
+        let mut out = vec![0u8; total];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut step = 0usize;
+        let result = read_whole(
+            &mut out,
+            base_offset,
+            |buf, at| {
+                let idx = step;
+                step += 1;
+                calls.push((at, buf.len()));
+                match idx {
+                    0 => {
+                        let partial = 30_000;
+                        for (i, byte) in buf[..partial].iter_mut().enumerate() {
+                            *byte = test_pattern_byte(at + i as u64);
+                        }
+                        Ok(partial)
+                    }
+                    1..=3 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    _ => {
+                        for (i, byte) in buf.iter_mut().enumerate() {
+                            *byte = test_pattern_byte(at + i as u64);
+                        }
+                        Ok(buf.len())
+                    }
+                }
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(10)]);
+        assert_eq!(
+            calls,
+            vec![
+                (777, 204_837),
+                (30_777, 174_837),
+                (30_777, 87_418),
+                (30_777, MIN_READ_CHUNK),
+                (30_777, MIN_READ_CHUNK),
+                (96_313, MIN_READ_CHUNK),
+                (161_849, 43_765),
+            ]
+        );
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &b)| b == test_pattern_byte(base_offset + i as u64))
+        );
+    }
+
+    #[test]
+    fn persistent_no_system_resources_fails_closed_on_attempt_and_deadline_bounds() {
+        // Subcase A: small read exhausts retry backoffs and fails closed.
+        let mut small = [0u8; 16];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
+
+        // Subcase B: large read splits down to MIN_READ_CHUNK, then exhausts retry backoffs.
+        let mut large = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut lengths = Vec::new();
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut large,
+            0,
+            |buf, _| {
+                lengths.push(buf.len());
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(
+            lengths,
+            vec![
+                256 << 10,
+                128 << 10,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+                MIN_READ_CHUNK,
+            ]
+        );
+        assert_eq!(sleeps, RESOURCE_RETRY_BACKOFFS);
+
+        // Subcase C: slow failing reads hit RESOURCE_RETRY_DEADLINE before exhausting backoffs.
+        let mut slow = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut slow,
+            0,
+            |_, _| {
+                calls += 1;
+                clock.set(clock.get() + std::time::Duration::from_millis(200));
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        );
+        assert_eq!(result, Err(NO_SYSTEM_RESOURCES_HR));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(10)]);
+    }
+
+    #[test]
+    fn non_1450_io_error_and_eof_fail_immediately_without_retry_or_split() {
+        // ERROR_ACCESS_DENIED (5) after a 2-byte partial read fails immediately.
+        let mut out = vec![0u8; 256 << 10];
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            10,
+            |buf, at| {
+                calls += 1;
+                if calls == 1 {
+                    buf[..2].copy_from_slice(&[at as u8, (at + 1) as u8]);
+                    return Ok(2);
+                }
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(0x8007_0005_u32 as i32));
+        assert_eq!(calls, 2);
+        assert!(sleeps.is_empty());
+        assert_eq!(&out[..2], &[10, 11]);
+
+        // Initial 1450 splits, then ERROR_CRC (23) fails immediately without sleeping.
+        let mut out = vec![0u8; 256 << 10];
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut out,
+            0,
+            |_, _| {
+                calls += 1;
+                let code = if calls == 1 { ERROR_NO_SYSTEM_RESOURCES } else { 23 };
+                Err(std::io::Error::from_raw_os_error(code))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(0x8007_0017_u32 as i32));
+        assert_eq!(calls, 2);
+        assert!(sleeps.is_empty());
+
+        // Error without a raw OS code maps to E_INVALIDARG immediately.
+        let mut small = [0u8; 4];
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::other("synthetic"))
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(E_INVALIDARG));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+
+        // Premature EOF (Ok(0)) fails immediately.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let result = read_whole(
+            &mut small,
+            0,
+            |_, _| {
+                calls += 1;
+                Ok(0)
+            },
+            |d| sleeps.push(d),
+            || clock.get(),
+        );
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn offset_overflow_and_oversized_read_count_fail_closed() {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut out = [0u8; 8];
+        let mut calls = 0usize;
+        let result = read_whole(
+            &mut out,
+            u64::MAX - 3,
+            |_, _| {
+                calls += 1;
+                Ok(4)
+            },
+            |_| {},
+            || clock.get(),
+        );
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, 1);
+
+        let result = read_whole(
+            &mut out,
+            0,
+            |buf, _| Ok(buf.len() + 1),
+            |_| {},
+            || clock.get(),
+        );
+        assert_eq!(result, Err(E_FAIL));
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -6422,6 +6910,34 @@ mod queue_tests {
     #[test]
     fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
         check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn idle_worker_releases_large_scratch_and_keeps_small_buffers() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes_with_staging(32 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers: AtomicUsize::new(1),
+        };
+        let large = 1 << 20;
+        drop(ScratchBuf::take(ScratchSlot::Read, large));
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        store::with_reader_scratch(|buf| *buf = vec![0; large]);
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert!(!has_large_scratch());
+        visit_scratch(|buf| assert_eq!(buf.capacity(), 0));
+
+        let small = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let ptr = small.as_ptr();
+        drop(small);
+        assert!(!has_large_scratch());
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).as_ptr(), ptr);
+        assert!(!has_large_scratch());
     }
 
     #[test]

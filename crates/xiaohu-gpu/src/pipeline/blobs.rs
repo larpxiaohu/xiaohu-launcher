@@ -411,13 +411,114 @@ pub(crate) fn commit_driver_stamp() {
 }
 
 // ---------------------------------------------------------------------------
-// Warm-skip manifest (`dir()/warm-map.bin`)
+// Warm-skip manifest (`dir()/warm-map-<16hex>.bin`, fallback `warm-map.bin`)
 // ---------------------------------------------------------------------------
 
 const WARM_MAP_FILE: &str = "warm-map.bin";
+const WARM_MAP_IDENTITY_PREFIX: &str = "warm-map-";
+const WARM_MAP_IDENTITY_SUFFIX: &str = ".bin";
+const WARM_MAP_IDENTITY_HEX_BYTES: usize = 8;
+/// Maximum number of per-identity warm-skip manifests retained on disk
+/// (including the active run's manifest).
+const MAX_WARM_MAPS: usize = 16;
 const WARM_MAP_TAG: &[u8; 8] = b"VICWMAP1";
 const WARM_MAP_HEADER: usize = 8 + 32;
 const WARM_MAP_REC_SIZE: usize = 32;
+
+/// Per-identity warm-map path under `dir` using the 64-bit prefix of `fp`.
+/// The file header still verifies all 32 bytes of `fp`.
+fn warm_map_identity_path(dir: &Path, fp: &[u8; 32]) -> PathBuf {
+    use std::fmt::Write;
+    let mut name = String::with_capacity(
+        WARM_MAP_IDENTITY_PREFIX.len()
+            + WARM_MAP_IDENTITY_HEX_BYTES * 2
+            + WARM_MAP_IDENTITY_SUFFIX.len(),
+    );
+    name.push_str(WARM_MAP_IDENTITY_PREFIX);
+    for b in &fp[..WARM_MAP_IDENTITY_HEX_BYTES] {
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(WARM_MAP_IDENTITY_SUFFIX);
+    dir.join(name)
+}
+
+fn is_identity_warm_map_name(name: &str) -> bool {
+    let Some(hex) = name
+        .strip_prefix(WARM_MAP_IDENTITY_PREFIX)
+        .and_then(|rest| rest.strip_suffix(WARM_MAP_IDENTITY_SUFFIX))
+    else {
+        return false;
+    };
+    hex.len() == WARM_MAP_IDENTITY_HEX_BYTES * 2
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn touch_warm_map_modified(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+fn prune_identity_warm_maps(dir: &Path, own: &Path, max_keep: usize) {
+    let own_name = own.file_name();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in read.filter_map(Result::ok) {
+        let file_name = entry.file_name();
+        if Some(file_name.as_os_str()) == own_name {
+            continue;
+        }
+        let Some(name_str) = file_name.to_str().filter(|s| is_identity_warm_map_name(s)) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        others.push((modified, name_str.to_owned(), entry.path()));
+    }
+    let keep_others = max_keep.saturating_sub(1);
+    if others.len() <= keep_others {
+        return;
+    }
+    others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let drop_count = others.len() - keep_others;
+    for (_, _, path) in others.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn read_warm_map_into(
+    path: &Path,
+    fingerprint: &[u8; 32],
+    shards: &mut [RwLock<HashMap<[u8; 16], [u8; 16]>>; INDEX_SHARDS],
+) -> Option<usize> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < WARM_MAP_HEADER || &bytes[..8] != WARM_MAP_TAG {
+        return None;
+    }
+    if &bytes[8..WARM_MAP_HEADER] != fingerprint {
+        return None;
+    }
+    let mut loaded = 0usize;
+    for rec in bytes[WARM_MAP_HEADER..].chunks_exact(WARM_MAP_REC_SIZE) {
+        let mut pk = [0u8; 16];
+        let mut bk = [0u8; 16];
+        pk.copy_from_slice(&rec[..16]);
+        bk.copy_from_slice(&rec[16..32]);
+        shards[index_shard(&pk)]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pk, bk);
+        loaded += 1;
+    }
+    Some(loaded)
+}
 
 struct WarmMap {
     path: PathBuf,
@@ -431,25 +532,11 @@ impl WarmMap {
     fn load(path: PathBuf, fingerprint: [u8; 32], accept_existing: bool) -> Self {
         let mut shards: [RwLock<HashMap<[u8; 16], [u8; 16]>>; INDEX_SHARDS] =
             std::array::from_fn(|_| RwLock::new(HashMap::new()));
-        let mut loaded = 0usize;
-        if accept_existing
-            && let Ok(bytes) = std::fs::read(&path)
-            && bytes.len() >= WARM_MAP_HEADER
-            && &bytes[..8] == WARM_MAP_TAG
-            && bytes[8..WARM_MAP_HEADER] == fingerprint
-        {
-            for rec in bytes[WARM_MAP_HEADER..].chunks_exact(WARM_MAP_REC_SIZE) {
-                let mut pk = [0u8; 16];
-                let mut bk = [0u8; 16];
-                pk.copy_from_slice(&rec[..16]);
-                bk.copy_from_slice(&rec[16..32]);
-                shards[index_shard(&pk)]
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(pk, bk);
-                loaded += 1;
-            }
-        }
+        let loaded = if accept_existing {
+            read_warm_map_into(&path, &fingerprint, &mut shards).unwrap_or(0)
+        } else {
+            0
+        };
         if loaded > 0 {
             tracing::debug!(entries = loaded, path = %path.display(), "pipeline blobs: loaded warm-skip manifest");
         }
@@ -458,6 +545,45 @@ impl WarmMap {
             fingerprint,
             shards,
             dirty: AtomicBool::new(false),
+            save_lock: Mutex::new(()),
+        }
+    }
+
+    /// Loads per-identity `warm-map-<16hex>.bin` under `dir`, falling back
+    /// read-only to legacy `warm-map.bin` when no per-identity file exists yet
+    /// (marking non-empty legacy loads dirty so the next save migrates to the
+    /// per-identity file without overwriting `warm-map.bin`).
+    fn load_for_dir(dir: &Path, fingerprint: [u8; 32], accept_existing: bool) -> Self {
+        let path = warm_map_identity_path(dir, &fingerprint);
+        let mut shards: [RwLock<HashMap<[u8; 16], [u8; 16]>>; INDEX_SHARDS] =
+            std::array::from_fn(|_| RwLock::new(HashMap::new()));
+        let mut dirty = false;
+        let mut loaded = 0usize;
+        if accept_existing {
+            if let Some(n) = read_warm_map_into(&path, &fingerprint, &mut shards) {
+                touch_warm_map_modified(&path);
+                loaded = n;
+            } else {
+                let legacy = dir.join(WARM_MAP_FILE);
+                if let Some(n) = read_warm_map_into(&legacy, &fingerprint, &mut shards) {
+                    loaded = n;
+                    dirty = n > 0;
+                }
+            }
+        }
+        if loaded > 0 {
+            tracing::debug!(
+                entries = loaded,
+                path = %path.display(),
+                from_legacy = dirty,
+                "pipeline blobs: loaded warm-skip manifest"
+            );
+        }
+        Self {
+            path,
+            fingerprint,
+            shards,
+            dirty: AtomicBool::new(dirty),
             save_lock: Mutex::new(()),
         }
     }
@@ -531,6 +657,15 @@ impl WarmMap {
         if let Err(e) = write_atomic(&self.path, &buf) {
             self.dirty.store(true, Release);
             return Err(e);
+        }
+        if let Some(parent) = self.path.parent()
+            && self
+                .path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(is_identity_warm_map_name)
+        {
+            prune_identity_warm_maps(parent, &self.path, MAX_WARM_MAPS);
         }
         Ok(pairs.len())
     }
@@ -770,9 +905,8 @@ fn warm_map() -> Option<&'static WarmMap> {
     WARM_MAP
         .get_or_init(|| {
             let dir = DIR.get()?;
-            let path = dir.join(WARM_MAP_FILE);
             let fp = warm_map_fingerprint();
-            Some(WarmMap::load(path, fp, !driver_changed()))
+            Some(WarmMap::load_for_dir(dir, fp, !driver_changed()))
         })
         .as_ref()
 }
@@ -2879,19 +3013,22 @@ fn probe_driver_changed_in(pipelines_dir: &Path, current_stamp: &[u8; 32]) -> bo
     saw_stamp && !any_match
 }
 
-/// Counts valid records in `<pipelines_dir>/warm-map.bin` whose header matches
-/// `expected_fp` (returns 0 if absent, corrupt, or fingerprint-mismatched).
+/// Counts valid records in `<pipelines_dir>/warm-map-<16hex>.bin` (falling
+/// back to legacy `warm-map.bin`) whose header matches `expected_fp`.
 fn probe_warm_map_count(pipelines_dir: &Path, expected_fp: &[u8; 32]) -> usize {
-    let Ok(bytes) = std::fs::read(pipelines_dir.join(WARM_MAP_FILE)) else {
-        return 0;
+    let check = |path: PathBuf| -> Option<usize> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < WARM_MAP_HEADER || &bytes[..8] != WARM_MAP_TAG {
+            return None;
+        }
+        if &bytes[8..WARM_MAP_HEADER] != expected_fp {
+            return None;
+        }
+        Some((bytes.len() - WARM_MAP_HEADER) / WARM_MAP_REC_SIZE)
     };
-    if bytes.len() < WARM_MAP_HEADER || &bytes[..8] != WARM_MAP_TAG {
-        return 0;
-    }
-    if &bytes[8..WARM_MAP_HEADER] != expected_fp {
-        return 0;
-    }
-    (bytes.len() - WARM_MAP_HEADER) / WARM_MAP_REC_SIZE
+    check(warm_map_identity_path(pipelines_dir, expected_fp))
+        .or_else(|| check(pipelines_dir.join(WARM_MAP_FILE)))
+        .unwrap_or(0)
 }
 
 /// Probes `<pipelines_dir>` for offline cache status without modifying files:
@@ -3352,6 +3489,54 @@ pub(super) mod tests {
         // Driver-changed mode (`accept_existing = false`) discards cached entries.
         let driver_changed_map = WarmMap::load(path.clone(), fp1, false);
         assert_eq!(driver_changed_map.lookup(&pairs[0].0), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_identity_warm_maps_preserve_siblings_migrate_legacy_and_prune_oldest() {
+        let dir = unique_temp_dir("warm-map-per-id");
+        let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+        let fp_a = *blake3::hash(b"id-A").as_bytes();
+        let fp_b = *blake3::hash(b"id-B").as_bytes();
+        let (pk_a, bk_a) = (key_for(1), key_for(101));
+        let (pk_b, bk_b) = (key_for(2), key_for(102));
+
+        // Seed legacy warm-map.bin with identity A; load_for_dir reads it and marks dirty.
+        let legacy = WarmMap::load(dir.join(WARM_MAP_FILE), fp_a, true);
+        legacy.note(pk_a, bk_a);
+        legacy.save().expect("save legacy");
+        let migrated = WarmMap::load_for_dir(&dir, fp_a, true);
+        assert_eq!(migrated.lookup(&pk_a), Some(bk_a));
+        assert!(migrated.is_dirty(), "legacy load must mark dirty to write per-identity file");
+        migrated.save().expect("save per-identity A");
+        assert!(warm_map_identity_path(&dir, &fp_a).is_file());
+        assert!(dir.join(WARM_MAP_FILE).is_file(), "legacy file is not clobbered");
+
+        // Switch to identity B and back to A: both per-identity manifests stay intact.
+        let map_b = WarmMap::load_for_dir(&dir, fp_b, true);
+        assert_eq!(map_b.lookup(&pk_a), None);
+        map_b.note(pk_b, bk_b);
+        map_b.save().expect("save per-identity B");
+        let back_to_a = WarmMap::load_for_dir(&dir, fp_a, true);
+        assert_eq!(back_to_a.lookup(&pk_a), Some(bk_a));
+        assert!(!back_to_a.is_dirty());
+        assert_eq!(probe_warm_map_count(&dir, &fp_a), 1);
+        assert_eq!(probe_warm_map_count(&dir, &fp_b), 1);
+
+        // Saving > MAX_WARM_MAPS identities prunes excess per-identity files to MAX_WARM_MAPS.
+        for i in 0..(MAX_WARM_MAPS + 4) {
+            let fp = *blake3::hash(format!("prune-id-{i}").as_bytes()).as_bytes();
+            let m = WarmMap::load_for_dir(&dir, fp, true);
+            m.note(key_for(500 + i as u32), key_for(600 + i as u32));
+            m.save().expect("save pruned");
+        }
+        let identity_files = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().is_some_and(is_identity_warm_map_name))
+            .count();
+        assert_eq!(identity_files, MAX_WARM_MAPS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

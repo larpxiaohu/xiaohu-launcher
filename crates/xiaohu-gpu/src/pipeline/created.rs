@@ -60,6 +60,9 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The keys of the compute pipelines a dispatch actually used, a line each
+/// ([`note_dispatched`]; `XIAOHU_KEEP_COMPUTE=dispatched`, `make::keep_compute`).
+const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -269,6 +272,9 @@ struct Noted {
     drawn: HashSet<[u8; 16]>,
     fresh_drawn: Vec<String>,
     seeded_drawn: bool,
+
+    dispatched: HashSet<String>,
+    fresh_dispatched: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -329,6 +335,19 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// A dispatch asked for the compute pipeline with `key` (called at most once
+/// per pipeline per run from `make::ready`).
+pub(crate) fn note_dispatched(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched.insert(key.to_owned()) {
+        noted.fresh_dispatched.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -340,6 +359,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_dispatched.is_empty()
         })
 }
 
@@ -351,6 +371,8 @@ struct Disk {
     shaders_whole: u64,
     drawn: HashSet<String>,
     drawn_whole: u64,
+    dispatched: HashSet<String>,
+    dispatched_loaded: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -385,6 +407,52 @@ impl Disk {
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
         self.drawn_whole += batch.len() as u64;
+        Ok(())
+    }
+
+    fn save_dispatched(&mut self, path: &Path, pending: &[String]) -> std::io::Result<()> {
+        let already_loaded = self.dispatched_loaded;
+        if !already_loaded {
+            let existing = match std::fs::read(path) {
+                Ok(bytes) => dispatched_index(&bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                Err(e) => return Err(e),
+            };
+            self.dispatched = existing;
+            self.dispatched_loaded = true;
+        }
+        if !pending
+            .iter()
+            .any(|key| is_valid_dispatched_key(key) && !self.dispatched.contains(key))
+        {
+            return Ok(());
+        }
+        let mut merged = if already_loaded {
+            let on_disk = match std::fs::read(path) {
+                Ok(bytes) => dispatched_index(&bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                Err(e) => return Err(e),
+            };
+            let mut combined = on_disk;
+            combined.extend(self.dispatched.iter().cloned());
+            combined
+        } else {
+            self.dispatched.clone()
+        };
+        for key in pending {
+            if is_valid_dispatched_key(key) {
+                merged.insert(key.clone());
+            }
+        }
+        let mut sorted: Vec<&str> = merged.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let mut payload = String::with_capacity(sorted.len().saturating_mul(33));
+        for key in sorted {
+            payload.push_str(key);
+            payload.push('\n');
+        }
+        write_dispatched_atomic(path, payload.as_bytes())?;
+        self.dispatched = merged;
         Ok(())
     }
 }
@@ -560,7 +628,8 @@ fn save_to(
         let has_work = !noted.fresh.is_empty()
             || !noted.fresh_shaders.is_empty()
             || !noted.fresh_quads.is_empty()
-            || !noted.fresh_drawn.is_empty();
+            || !noted.fresh_drawn.is_empty()
+            || !noted.fresh_dispatched.is_empty();
         (
             has_work,
             !noted.seeded_pipelines,
@@ -634,7 +703,16 @@ fn save_to(
         seed_drawn_in(noted_lock, &read_key_file(dir, DRAWN_FILE));
     }
 
-    let (new, new_shaders, new_quads, mut new_drawn, seeded_whole, seeded_count, seeded_shaders_whole) = {
+    let (
+        new,
+        new_shaders,
+        new_quads,
+        mut new_drawn,
+        new_dispatched,
+        seeded_whole,
+        seeded_count,
+        seeded_shaders_whole,
+    ) = {
         let mut guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
         let noted = guard.as_mut()?;
         (
@@ -642,6 +720,7 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_dispatched),
             noted.seeded_whole,
             noted.seeded_pipeline_count,
             noted.seeded_shaders_whole,
@@ -653,27 +732,36 @@ fn save_to(
         shaders_whole: seeded_shaders_whole,
         drawn: HashSet::new(),
         drawn_whole: 0,
+        dispatched: HashSet::new(),
+        dispatched_loaded: false,
     });
-    if new.is_empty() && new_shaders.is_empty() && new_quads.is_empty() && new_drawn.is_empty() {
+    if new.is_empty()
+        && new_shaders.is_empty()
+        && new_quads.is_empty()
+        && new_drawn.is_empty()
+        && new_dispatched.is_empty()
+    {
         return None;
     }
 
     let put_back = |new_shaders: Vec<(u64, Vec<u8>)>,
                     new: Vec<([u8; 16], Vec<u8>)>,
                     new_quads: Vec<String>,
-                    new_drawn: Vec<String>| {
+                    new_drawn: Vec<String>,
+                    new_dispatched: Vec<String>| {
         if let Some(noted) = noted_lock.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend(new_shaders);
             noted.fresh.extend(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_dispatched.extend(new_dispatched);
         }
     };
     if !new_shaders.is_empty() {
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
             Ok(whole) => disk.shaders_whole = whole,
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
+                put_back(new_shaders, new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
@@ -685,7 +773,7 @@ fn save_to(
                 disk.pipeline_count += new.len();
             }
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                put_back(Vec::new(), new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
@@ -693,16 +781,26 @@ fn save_to(
     let count = new.len();
     if !new_quads.is_empty() {
         if let Err(e) = append_quads(&dir.join(QUADS_FILE), &new_quads) {
-            put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+            put_back(Vec::new(), Vec::new(), new_quads, new_drawn, new_dispatched);
             return Some(Err(e));
         }
     }
     if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
         if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
-            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, new_dispatched);
             return Some(Err(e));
         }
         disk.drawn.extend(new_drawn);
+    }
+    if !new_dispatched.is_empty()
+        && (!disk.dispatched_loaded
+            || new_dispatched
+                .iter()
+                .any(|key| is_valid_dispatched_key(key) && !disk.dispatched.contains(key)))
+        && let Err(e) = disk.save_dispatched(&dir.join(DISPATCHED_FILE), &new_dispatched)
+    {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), new_dispatched);
+        return Some(Err(e));
     }
     Some(Ok((count, disk.pipeline_count)))
 }
@@ -1030,6 +1128,50 @@ pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+}
+
+/// Writes `bytes` to a temporary file beside `path`, synced and renamed over
+/// it so `dispatched-pipelines.txt` is always whole on disk.
+fn write_dispatched_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("dispatched-pipelines.{}.{seq}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn is_valid_dispatched_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The keys of the compute pipelines dispatches of earlier runs asked for
+/// (a torn last line, cut short by a stop, is left out).
+pub(crate) fn dispatched() -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| dispatched_in(&dir))
+}
+
+fn dispatched_in(dir: &Path) -> HashSet<String> {
+    std::fs::read(dir.join(DISPATCHED_FILE))
+        .map_or_else(|_| HashSet::new(), |bytes| dispatched_index(&bytes))
+}
+
+fn dispatched_index(bytes: &[u8]) -> HashSet<String> {
+    let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|key| is_valid_dispatched_key(key))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
@@ -1601,6 +1743,8 @@ mod tests {
             shaders_whole: 0,
             drawn: HashSet::new(),
             drawn_whole: 0,
+            dispatched: HashSet::new(),
+            dispatched_loaded: false,
         });
         let mut new_drawn: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
         if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
@@ -2030,6 +2174,105 @@ mod tests {
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
             assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
         }
+    }
+
+    #[test]
+    fn dispatched_keys_leave_out_a_torn_last_line_and_other_records() {
+        let keys = dispatched_index(b"aa11\nbb22\r\n\nnot a key\naa11\n\xff\xfe\ncc3");
+        assert_eq!(keys, HashSet::from(["aa11".to_owned(), "bb22".to_owned()]));
+        assert!(dispatched_index(b"").is_empty());
+        assert!(dispatched_index(b"dd44").is_empty(), "no line ended: torn");
+        assert!(dispatched_index(b"not-hex\n\x80\x81\n").is_empty());
+    }
+
+    #[test]
+    fn dispatched_in_returns_empty_for_missing_empty_corrupt_or_unreadable_history() {
+        let scratch = DrawnTestDir::new();
+        let dir = &scratch.0;
+        assert!(dispatched_in(dir).is_empty(), "missing file");
+
+        let path = dir.join(DISPATCHED_FILE);
+        std::fs::write(&path, b"").unwrap();
+        assert!(dispatched_in(dir).is_empty(), "empty file");
+
+        std::fs::write(&path, b"\x00\xffcorrupt-not-hex\npartial_without_nl").unwrap();
+        assert!(dispatched_in(dir).is_empty(), "corrupt file");
+
+        std::fs::write(&path, b"0123456789abcdef0123456789abcdef").unwrap();
+        assert!(dispatched_in(dir).is_empty(), "torn single line without newline");
+
+        let key_a = "0123456789abcdef0123456789abcdef";
+        let key_b = "fedcba9876543210fedcba9876543210";
+        std::fs::write(&path, format!("{key_a}\n{key_b}\n")).unwrap();
+        assert_eq!(
+            dispatched_in(dir),
+            HashSet::from([key_a.to_owned(), key_b.to_owned()])
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(dispatched_in(dir).is_empty(), "unreadable path");
+    }
+
+    #[test]
+    fn dispatched_compute_keys_save_atomically_deduplicate_merge_and_retry() {
+        let scratch = DrawnTestDir::new();
+        let dir = &scratch.0;
+        let path = dir.join(DISPATCHED_FILE);
+        let key_a = "a".repeat(32);
+        let key_b = "b".repeat(32);
+        let key_c = "c".repeat(32);
+        let key_d = "d".repeat(32);
+
+        std::fs::write(&path, format!("{key_c}\n1234")).unwrap();
+
+        let noted = Mutex::new(Some(Noted {
+            dispatched: HashSet::from([key_b.clone(), key_a.clone()]),
+            fresh_dispatched: vec![key_b.clone(), key_a.clone()],
+            ..Noted::default()
+        }));
+        let mut disk = None;
+        assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{key_a}\n{key_b}\n{key_c}\n"),
+            "atomic write must merge existing valid keys, drop torn tail, and sort deterministically"
+        );
+        let dir_entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec![DISPATCHED_FILE], "no leftover temporary files");
+
+        {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.fresh_dispatched.push(key_a.clone());
+            n.fresh_dispatched.push(key_d.clone());
+        }
+        assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{key_a}\n{key_b}\n{key_c}\n{key_d}\n")
+        );
+
+        let key_e = "e".repeat(32);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        {
+            let mut guard = noted.lock().unwrap();
+            guard.as_mut().unwrap().fresh_dispatched.push(key_e.clone());
+        }
+        assert!(matches!(save_to(dir, &mut disk, &noted), Some(Err(_))));
+        assert_eq!(
+            noted.lock().unwrap().as_ref().unwrap().fresh_dispatched,
+            vec![key_e.clone()],
+            "failed save must restore pending dispatched keys for retry"
+        );
+
+        std::fs::remove_dir(&path).unwrap();
+        assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))));
+        assert!(dispatched_in(dir).contains(&key_e));
     }
 
     #[test]

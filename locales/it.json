@@ -6,11 +6,15 @@
     "it-CH"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Il commit di memoria di Windows è al limite: {0} MiB in uso su un limite di {1} MiB, {2} MiB ancora liberi contando la crescita del file di paging; una sessione richiede circa {3} GiB, quindi il gioco può andare in crash quando Windows li esaurisce.",
+    "advisor.commit_low_fix": "[advisor] Per fare spazio, lascia che Windows gestisca la dimensione del file di paging o aumentane il massimo di almeno {0} GiB (impostazioni della memoria virtuale di Windows), e chiudi le app che usano molta memoria prima di avviare.",
+    "advisor.commit_low_fix_disk": "[advisor] Liberare spazio sull\u0027unità {0}: permette al file di paging di crescere e alza il limite; nel frattempo, chiudi le app che usano molta memoria prima di avviare.",
     "advisor.nv_heap_existing_profile": "[advisor] Questo eseguibile è nel profilo NVIDIA di un altro programma, \"{0}\" (può capitare a un victory.exe rinominato), dove victory nv-profile non cambia nulla se non richiesto.",
     "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: {0}",
     "advisor.nv_heap_fix_existing": "[advisor] Oppure aumentalo in \"{0}\" stesso, per tutti i programmi di quel profilo (`victory nv-profile --remove` non lo annullerà), una volta da un PowerShell come amministratore: {1}",
     "advisor.nv_heap_fix_reassign": "[advisor] Puoi togliere questo eseguibile da quel profilo in NVIDIA Profile Inspector e poi eseguire una volta da un PowerShell come amministratore: {0}",
     "advisor.nv_heap_warn": "[advisor] La memoria shader di NVIDIA è al valore predefinito di 512 MiB (può causare crash 0x887A0005 Device Lost).",
+    "advisor.page_file_disk_low": "[advisor] L\u0027unità {0}: ha solo {1} MiB liberi (meno di {2} GiB), quindi Windows potrebbe non riuscire a ingrandire lì il file di paging; libera spazio su quell\u0027unità.",
     "advisor.ram_below_rated": "[advisor] La RAM del desktop funziona a {0} MT/s (nominali {1} MT/s: XMP/EXPO sembra disattivato nel BIOS).",
     "controls.about.enabled": "Attiva mouse e tastiera. I controller restano disponibili. XIAOHU_CONTROLS=pad blocca questa opzione.",
     "controls.about.invert_wheel": "Inverte il verso della rotellina quando cambi arma o stazione radio.",

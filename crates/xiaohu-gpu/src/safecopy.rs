@@ -845,6 +845,30 @@ fn install() {
     });
 }
 
+/// Returns `true` when `rip` lies inside the in-place copy routines whose
+/// page faults are intentionally caught and redirected by [`on_fault`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_fault_rip(rip: usize) -> bool {
+    let start = std::ptr::addr_of!(xiaohu_read_in_place_small_start) as usize;
+    let end = std::ptr::addr_of!(xiaohu_read_in_place_small_end) as usize;
+    let sse_begin = std::ptr::addr_of!(xiaohu_read_in_place_sse2_begin) as usize;
+    let sse_end = std::ptr::addr_of!(xiaohu_read_in_place_sse2_end) as usize;
+    let avx_begin = std::ptr::addr_of!(xiaohu_read_in_place_avx2_begin) as usize;
+    let avx_end = std::ptr::addr_of!(xiaohu_read_in_place_avx2_end) as usize;
+    let avx512_begin = std::ptr::addr_of!(xiaohu_read_in_place_avx512_begin) as usize;
+    let avx512_end = std::ptr::addr_of!(xiaohu_read_in_place_avx512_end) as usize;
+    (start..end).contains(&rip)
+        || rip == std::ptr::addr_of!(xiaohu_read_in_place_at) as usize
+        || (sse_begin..sse_end).contains(&rip)
+        || (avx_begin..avx_end).contains(&rip)
+        || (avx512_begin..avx512_end).contains(&rip)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn is_fault_rip(_rip: usize) -> bool {
+    false
+}
+
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
 /// buffer copy), 1 unused, 2 the runtime was changing the

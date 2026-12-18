@@ -2136,6 +2136,11 @@ struct Built {
     /// Whether any word in [`Self::words`] carries non-zero 2-bit packed
     /// raw-view shift bits in bits `28..29` (`XIAOHU_DIRECT_BINDINGS`).
     has_packed_shifts: bool,
+    /// Bitmask of resolved [`Lasts`] kinds still present (`HAS_COUNTS` /
+    /// `HAS_OPENING` / `HAS_DUP_OWED`) for `XIAOHU_OPT_DRAW_BIND=1`.
+    has_lasts: u8,
+    /// Whether any slot appears multiple times in `entries`.
+    has_dups: bool,
 }
 
 /// Packs a 2-bit raw-view shift (`0, 4, 8, 12`) into bits `28..29` of a
@@ -2282,6 +2287,10 @@ fn reuse_built_vec_fast<T>(v: &mut Vec<T>) {
     }
 }
 
+const HAS_COUNTS: u8 = 1;
+const HAS_OPENING: u8 = 2;
+const HAS_DUP_OWED: u8 = 4;
+
 impl Built {
     #[inline(always)]
     fn push_byte_slot(&mut self, slot: TableSlot) {
@@ -2312,6 +2321,8 @@ impl Built {
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
         self.has_packed_shifts = false;
+        self.has_lasts = 0;
+        self.has_dups = false;
     }
 
     #[inline]
@@ -2333,6 +2344,8 @@ impl Built {
         reuse_built_vec_fast(&mut self.before_bytes);
         reuse_built_vec_fast(&mut self.found);
         self.has_packed_shifts = false;
+        self.has_lasts = 0;
+        self.has_dups = false;
     }
 
     /// Empties the built list and drops oversized per-vector capacities so
@@ -3208,29 +3221,47 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// the list's scratch memory now, and the view reads them there. A piece's
 /// system copy is final while the piece lives (a placed buffer's from its
 /// place to its release; a vertex copy is not filled again after a bind).
-/// None where a program was declared to write it (the card's bytes are not
-/// the system copy's) or with no scratch memory: the copy on the card is
-/// kept.
+/// Keep the copy on the card unless the same unwritten piece supplies
+/// the whole view and the list has scratch memory for it.
 fn piece_constants<'a>(list: &'a HostList, address: u64, size: u32) -> Option<Constants<'a>> {
-    let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
-    // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
-        return None;
-    }
+    let (buffer, offset) = copy_piece_constants(address, size, || {
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        // SAFETY: the list owns these fresh scratch bytes until reset.
+        let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
+        Some(((buffer, offset), into))
+    })?;
     if crate::perf_flags::raw_at_list_held() {
         Some(Constants::AtScratchRef(buffer, offset))
     } else {
         Some(Constants::AtScratchOwned(buffer.to_owned(), offset))
     }
+}
+
+fn copy_piece_constants<'a, T>(
+    address: u64,
+    size: u32,
+    scratch: impl FnOnce() -> Option<(T, &'a mut [u8])>,
+) -> Option<T> {
+    let (from, piece) = crate::pieces::readable_piece(address, u64::from(size), crate::pieces::Reader::Constants);
+    let piece = piece?;
+    // Scratch allocation can call D3D12. Recheck the owner after it returns.
+    let Some((view, into)) = scratch() else {
+        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let from = usize::try_from(from).ok()?;
+    let len = size as usize;
+    let into = into.get_mut(..len)?;
+    // Hold the mapping before STATE, as for rectangle reads. A remap in
+    // progress or a fault leaves the copy to the card.
+    let mapped = crate::watch::title_memory_reading_now(from, len)?;
+    piece.with_source(from, len, || {
+        crate::safecopy::copy_known(from as *const u8, into.as_mut_ptr(), len).then_some(())
+    })?;
+    drop(mapped);
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(from, len);
+    Some(view)
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -3462,29 +3493,51 @@ fn table_constants<'a>(
     {
         return Some(at);
     }
-    if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
+    let len = u64::from(size);
+    let card = if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, len))
         && let Some(shadow) = if memo.mask_fast() {
-            memo.find_ref(address, u64::from(size), Asker::Constants).map(std::borrow::Cow::Borrowed)
+            memo.find_ref(address, len, Asker::Constants).map(std::borrow::Cow::Borrowed)
         } else {
-            memo.find(address, u64::from(size), Asker::Constants).map(std::borrow::Cow::Owned)
+            memo.find(address, len, Asker::Constants).map(std::borrow::Cow::Owned)
         }
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
     {
-        return Some(at);
-    }
-    if crate::regions::touches_owned(address as usize, size as usize) {
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
-    }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
-    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-    #[cfg(feature = "diagnostics")]
-    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(if crate::perf_flags::raw_at_list_held() {
-        Constants::AtScratchRef(buffer, offset)
+        on_card(&shadow, 3)
     } else {
-        Constants::AtScratchOwned(buffer.to_owned(), offset)
+        None
+    };
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, || {
+        if crate::regions::touches_owned(address as usize, size as usize) {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
+        }
+        let (buffer, offset, _, to) = list.scratch_view(len)?;
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+        let view = if crate::perf_flags::raw_at_list_held() {
+            Constants::AtScratchRef(buffer, offset)
+        } else {
+            Constants::AtScratchOwned(buffer.to_owned(), offset)
+        };
+        Some((view, to))
     })
+}
+
+/// A deferred fill remembers only the system pointer. Never queue one for
+/// a piece, even if the shadow lookup or the copy on the card failed.
+fn constants_or_fill<T>(
+    list: &HostList,
+    address: u64,
+    len: u64,
+    from: crate::host::StepFrom,
+    card: Option<T>,
+    scratch: impl FnOnce() -> Option<(T, *mut u8)>,
+) -> Option<T> {
+    if card.is_some() || crate::pieces::holds(address, len) {
+        return card;
+    }
+    let (view, to) = scratch()?;
+    list.defer_fill(to, address as *const u8, len as usize, from);
+    Some(view)
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -5237,6 +5290,66 @@ mod stale_taken_slot_tests {
     }
 
     #[test]
+    #[ignore = "requires a D3D12 device and private piece and buffer registries"]
+    fn piece_views_never_defer_after_card_copy_failure() {
+        use super::{Constants, Memo, RefreshCache, root_view, table_constants};
+        use crate::host::pix_test_support::{mock_host_list, submit_deferred};
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        if !isolated("piece_views_never_defer_after_card_copy_failure") {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        };
+        const CAPACITY: u64 = 1 << 20;
+        const AT: u64 = ADDRESS + 16;
+        let piece = [0x33u8; 32];
+        let range = PieceRange::new();
+        range.back_on_card(CAPACITY);
+        range.place(&piece);
+        crate::pieces::gpu_written(ADDRESS, 32);
+        let heap = crate::descriptor::host::HostHeap::new(false, 1).expect("a view heap");
+        let mut memo = Memo::default();
+        let mut fed_held_list = 0u64;
+        let mut refresh_cache = RefreshCache::default();
+        let shadow = crate::shadow::find(AT, 16).expect("the piece has a card buffer");
+        assert!(shadow.owned() && shadow.pieces_buffer());
+        assert!(!shadow.gpu(AT).is_multiple_of(256));
+        // Fill the real list's card buffer without submitting it. The mock
+        // cannot record barriers or CopyBufferRegion.
+        let list = host.new_list().expect("an open list");
+        assert!(list.card_constants_at(&shadow, ADDRESS, CAPACITY).is_some());
+        assert!(list.card_constants_at(&shadow, AT, 16).is_none());
+        assert!(table_constants(&list, &heap, &mut memo, &mut fed_held_list, None, AT, 16).is_none());
+        assert_eq!(range.fill_reads(), 0, "no FillTable for a piece");
+        assert_eq!(root_view(&list, &mut memo, &mut fed_held_list, &mut refresh_cache, AT, 16, None), None);
+        assert_eq!(range.fill_reads(), 0, "no FillRoot for a piece");
+        assert_eq!(list.scratch_kept(), 0, "no fill destinations");
+        list.close();
+        list.release();
+
+        let ordinary = [0x44u8; 32];
+        let base = ordinary.as_ptr() as u64;
+        crate::shadow::register(1, base, 32);
+        let (table, _) = mock_host_list();
+        let (root, _) = mock_host_list();
+        assert!(matches!(
+            table_constants(&table, &heap, &mut memo, &mut fed_held_list, None, base + 16, 16),
+            Some(Constants::AtScratchRef(..) | Constants::AtScratchOwned(..))
+        ));
+        assert_eq!(range.fill_reads(), 1, "one ordinary table fill");
+        assert!(root_view(&root, &mut memo, &mut fed_held_list, &mut refresh_cache, base + 16, 16, None).is_some());
+        assert_eq!(range.fill_reads(), 2, "one more ordinary root fill");
+        assert!(!table.untouched(), "ordinary memory needs FillTable");
+        assert!(!root.untouched(), "ordinary memory needs FillRoot");
+        submit_deferred(&table);
+        submit_deferred(&root);
+        crate::shadow::unregister(1, base);
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 device and a private buffer registry"]
     fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
         if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
@@ -6819,17 +6932,19 @@ fn root_view(
         if let Some(steady) = steady_out {
             *steady = false;
         }
-        if shadow.owned() {
+        let card = if shadow.owned() {
             shadow.refresh(list, address, len, ask);
-            if let Some(gpu) = list.card_constants(shadow, address, len) {
+            let card = list.card_constants(shadow, address, len);
+            if card.is_some() {
                 crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-                return Some(gpu);
+            } else {
+                crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
             }
-            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-        }
-        let (gpu, to) = list.scratch(len)?;
-        list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-        return Some(gpu);
+            card
+        } else {
+            None
+        };
+        return constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len));
     }
     if setup_mode.is_verify() {
         let new_ptr_gpu = memo.find_ref(address, 1, Asker::RootCbv).map(|s| (std::sync::Arc::as_ptr(s) as usize, s.gpu(address)));
@@ -6858,17 +6973,19 @@ fn root_view(
         if let Some(steady) = steady_out {
             *steady = false;
         }
-        if shadow.owned() {
+        let card = if shadow.owned() {
             shadow.refresh(list, address, len, ask);
-            if let Some(gpu) = list.card_constants(&shadow, address, len) {
+            let card = list.card_constants(&shadow, address, len);
+            if card.is_some() {
                 crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-                return Some(gpu);
+            } else {
+                crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
             }
-            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-        }
-        let (gpu, to) = list.scratch(len)?;
-        list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-        return Some(gpu);
+            card
+        } else {
+            None
+        };
+        return constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len));
     }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
     let len = shadow.left(address).min(1 << 16);
@@ -6884,17 +7001,19 @@ fn root_view(
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
-    if shadow.owned() {
+    let card = if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        let card = list.card_constants(&shadow, address, len);
+        if card.is_some() {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(gpu);
+        } else {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
         }
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-    }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+        card
+    } else {
+        None
+    };
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -9557,17 +9676,16 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
+            let count = (32 - slots.leading_zeros()) as usize;
+            let mut views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+            for slot in 0..count {
+                let v = self.vertex[slot];
+                if slots & (1 << slot) == 0 || v.address == 0 || v.size == 0 {
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     continue;
                 }
                 let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     whole = false;
                     continue;
                 };
@@ -9578,6 +9696,7 @@ impl State {
                     once!(
                         "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
                     );
+                    views[slot].write(D3D12_VERTEX_BUFFER_VIEW::default());
                     whole = false;
                     continue;
                 }
@@ -9590,18 +9709,20 @@ impl State {
                     u64::from(size),
                     Ask::sized(Who::Vertex, u64::from(size)),
                 );
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                views[slot].write(D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: size,
                     StrideInBytes: v.stride,
-                };
+                });
                 self.input_copies
                     .push((false, shadow, v.address, u64::from(size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
+            // SAFETY: an open list; every slot in `0..count` was initialized above,
+            // and non-zero views name live host buffers.
             unsafe {
                 if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
+                    l.IASetVertexBuffers(0, Some(slice));
                 }
             }
             if whole {
@@ -11478,27 +11599,17 @@ impl State {
             }
             if !gpu.is_multiple_of(256) && shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(from) =
-                    crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants)
-                {
-                    if let Some((scratch_gpu, to)) = list.scratch(aligned) {
-                        // SAFETY: `aligned >= size` writable bytes owned by `list` until reset.
-                        let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-                        if crate::host::read_title(from as *const u8, into) {
-                            if (size as usize) < (aligned as usize) {
-                                // SAFETY: tail within `aligned` bytes of `to`.
-                                unsafe {
-                                    std::ptr::write_bytes(to.add(size as usize), 0, aligned as usize - size as usize);
-                                }
-                            }
-                            crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
-                            return Some(scratch_gpu);
-                        }
-                    } else {
-                        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+                if let Some(scratch_gpu) = copy_piece_constants(address, size, || {
+                    let (scratch_gpu, to) = list.scratch(aligned)?;
+                    // SAFETY: `aligned >= size` writable bytes owned by `list` until reset.
+                    let into = unsafe { std::slice::from_raw_parts_mut(to, aligned as usize) };
+                    if (size as usize) < (aligned as usize) {
+                        into[size as usize..].fill(0);
                     }
-                } else {
-                    crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
+                    Some((scratch_gpu, &mut into[..size as usize]))
+                }) {
+                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    return Some(scratch_gpu);
                 }
             }
             if !gpu.is_multiple_of(256) {
@@ -11532,6 +11643,9 @@ impl State {
             && let Some(gpu) = on_card(&shadow, 3)
         {
             return (Some(gpu), false, true);
+        }
+        if crate::pieces::holds(address, u64::from(size)) {
+            return (None, false, true);
         }
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
@@ -13246,6 +13360,21 @@ impl State {
         if threads {
             crate::list::note_dispatch_x(dispatch_extent_product(asked), dispatch_extent_product([x, y, z]));
         }
+        let groups = [x, y, z];
+        let has_group_base = if static_meta_on {
+            p.static_meta.group_base.is_some()
+        } else {
+            group_base(p).is_some()
+        };
+        let ([x, y, z], cut) = clamp_direct_dispatch(groups, has_group_base);
+        if cut {
+            once!(
+                asked = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
+                sent = format_args!("{x}x{y}x{z}"),
+                pipeline = %p.name,
+                "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
+            );
+        }
         // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
         if !static_meta_on || p.static_meta.needs_exposure_check {
             for stage in &p.stages {
@@ -13285,6 +13414,7 @@ impl State {
             // SAFETY: an open list with everything set.
             None => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_compute_output(list, p);
         if let Some(tok) = replay_token {
             crate::replay::after(list, tok);
         }
@@ -16103,6 +16233,7 @@ impl State {
                 built.has_packed_shifts = false;
                 built.at.clear();
                 built.at.resize(word_len, 0);
+                built.has_dups = false;
                 if !keep_records {
                     // XIAOHU_VEC_PRESIZE_FAST: a layout-0 table keeps no records.
                     built.records.clear();
@@ -16194,8 +16325,8 @@ impl State {
                         if !stand_fast || !in_place_entries || updated != raw_e {
                             built.entries[i] = updated;
                         }
-                        if incremental_owe && updated & OWED != 0 {
-                            built.mark_owed(k as usize);
+                        if incremental_owe {
+                            built.note_owed(updated);
                         }
                         if was_bytes {
                             built.push_byte_slot(slot);
@@ -16313,14 +16444,14 @@ impl State {
                 {
                     built.has_packed_shifts = true;
                 }
-                built.at[k as usize] = i as u16 + 1;
+                built.set_slot_index(k as usize, i, from_before);
                 if keep_records {
                     built.records[i] = record;
                 }
                 let final_e = walked(e, &entry);
                 built.entries[i] = final_e;
-                if incremental_owe && final_e & OWED != 0 {
-                    built.mark_owed(k as usize);
+                if incremental_owe {
+                    built.note_owed(final_e);
                 }
             }
             if incremental_owe {
@@ -16439,45 +16570,28 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            if stand_fast {
-                built.reset_owing(built.words.len(), inline_owing);
-                for e in &mut built.entries {
-                    let mut ent = *e;
-                    match Lasts::of(ent) {
-                        Lasts::Counts if emptied => {
-                            ent |= OWED;
-                            *e = ent;
+            let opt_bind = crate::perf_flags::opt_draw_bind();
+            if !(opt_bind && !built.counts_stale(emptied, opened)) {
+                if stand_fast {
+                    built.reset_owing(built.words.len(), inline_owing);
+                    for i in 0..built.entries.len() {
+                        let mut ent = built.entries[i];
+                        match Lasts::of(ent) {
+                            Lasts::Counts if emptied => {
+                                ent |= OWED;
+                                built.entries[i] = ent;
+                            }
+                            Lasts::Opening if opened => {
+                                ent |= OWED;
+                                built.entries[i] = ent;
+                            }
+                            _ => {}
                         }
-                        Lasts::Opening if opened => {
-                            ent |= OWED;
-                            *e = ent;
-                        }
-                        _ => {}
+                        built.note_owed(ent);
                     }
-                    if ent & OWED != 0 {
-                        let k = (ent & tablefill::INDEX) as usize;
-                        let w = k / 64;
-                        let bit = 1u64 << (k % 64);
-                        if w == 0 {
-                            built.owing0 |= bit;
-                        } else {
-                            built.owing_high = true;
-                        }
-                        if let Some(slot) = built.owing.get_mut(w) {
-                            *slot |= bit;
-                        }
-                        built.owed += 1;
-                    }
+                } else {
+                    built.invalidate_counts(emptied, opened, opt_bind);
                 }
-            } else {
-                for e in &mut built.entries {
-                    match Lasts::of(*e) {
-                        Lasts::Counts if emptied => *e |= OWED,
-                        Lasts::Opening if opened => *e |= OWED,
-                        _ => {}
-                    }
-                }
-                built.owe();
             }
             built.counts = now;
         }
@@ -16490,6 +16604,15 @@ impl State {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
                 self.stat(bindstat::B::TableReuseSkipped, 1);
+            }
+            return Some(());
+        }
+        if crate::perf_flags::opt_draw_bind() && !built.reads_owed(reads.bits, reads.picks) {
+            if !built.found.is_empty() {
+                built.found.clear();
+            }
+            if stands {
+                tablefill::add(N::Found, 1);
             }
             return Some(());
         }
@@ -16509,8 +16632,7 @@ impl State {
                     None
                 };
                 if let Some(lasts) = state.read_entry(list, title(k), unpack_table_slot(built.words[k as usize]), handle(k), entry_kind(e), Own::of(e), cached) {
-                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                    built.clear_owed(k as usize);
+                    built.apply_resolved(k, lasts);
                 }
             };
             if inline_owing {
@@ -18501,9 +18623,14 @@ impl State {
                     let (exempt, parts) = if let Some(m) = compute_meta && max == 1 && count.is_none() {
                         let based = m.group_base;
                         let exempt = m.bounded_indirect;
-                        let parts = based
+                        let out_size = crate::host::output_size().map_or((0, 0), |[w, h]| (w, h));
+                        let plan = based
                             .filter(|_| exempt.is_none())
-                            .and_then(|b| host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|s| (b, s)));
+                            .and(p.stages.first())
+                            .and_then(|s| crate::indirect::split_plan(s.shader.hash.as_str(), out_size));
+                        let parts = based
+                            .zip(plan)
+                            .and_then(|(b, pl)| split_signature().map(|s| (b, pl, s)));
                         (exempt, parts)
                     } else {
                         (None, None)
@@ -18552,8 +18679,8 @@ impl State {
                             p.stages.iter().any(|s| s.shader.is_tess_domain_mesh())
                         }
                         && tess_mesh_fix_enabled();
-                    let (owned_bounded, at, sanitized) = if parts.is_some() {
-                        let Some((b, a)) = crate::indirect::bound_split(list, (&args_arc.buffer, offset)) else {
+                    let (owned_bounded, at, sanitized) = if let Some((_, plan, _)) = &parts {
+                        let Some((b, a)) = crate::indirect::bound_split(list, (&args_arc.buffer, offset), *plan) else {
                             why("not bounded (no clamp, or arguments not 4-byte aligned)");
                             return false;
                         };
@@ -18673,11 +18800,9 @@ impl State {
                     // host copies are kept alive by the list, and the signature is cached.
                     crate::barriers::drop_covered::work(list);
                     unsafe {
-                        if let Some(((param, dword), signature)) = &parts {
-                            self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
-                                let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                                list.list.ExecuteIndirect(signature, 1, bounded_ref, at, None, 0);
-                            });
+                        if let Some((base, plan, signature)) = &parts {
+                            crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
+                            self.sent.forget(true, base.0);
                         } else {
                             list.list.ExecuteIndirect(
                                 sig_ref,
@@ -18692,6 +18817,9 @@ impl State {
                 }
                 if let Some(t0) = first_mesh_t0 {
                     crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
+                }
+                if kind == DISPATCH {
+                    order_compute_output(list, p);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::passrec::after(list, recorded);
@@ -18765,9 +18893,14 @@ impl State {
             let (exempt, parts) = if let Some(m) = compute_meta && max == 1 && count.is_none() {
                 let based = m.group_base;
                 let exempt = m.bounded_indirect;
-                let parts = based
+                let out_size = crate::host::output_size().map_or((0, 0), |[w, h]| (w, h));
+                let plan = based
                     .filter(|_| exempt.is_none())
-                    .and_then(|b| host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|s| (b, s)));
+                    .and(p.stages.first())
+                    .and_then(|s| crate::indirect::split_plan(s.shader.hash.as_str(), out_size));
+                let parts = based
+                    .zip(plan)
+                    .and_then(|(b, pl)| split_signature().map(|s| (b, pl, s)));
                 (exempt, parts)
             } else {
                 (None, None)
@@ -18810,8 +18943,8 @@ impl State {
                 } else {
                     p.stages.iter().any(|s| s.shader.is_tess_domain_mesh())
                 };
-            let (owned_bounded, at, sanitized) = if parts.is_some() {
-                let Some((b, a)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+            let (owned_bounded, at, sanitized) = if let Some((_, plan, _)) = &parts {
+                let Some((b, a)) = crate::indirect::bound_split(list, (&args.buffer, offset), *plan) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -18911,11 +19044,9 @@ impl State {
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             crate::barriers::drop_covered::work(list);
             unsafe {
-                if let Some(((param, dword), signature)) = &parts {
-                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
-                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                        list.list.ExecuteIndirect(signature, 1, bounded_ref, at, None, 0);
-                    });
+                if let Some((base, plan, signature)) = &parts {
+                    crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
+                    self.sent.forget(true, base.0);
                 } else {
                     list.list.ExecuteIndirect(
                         sig_ref,
@@ -18929,6 +19060,9 @@ impl State {
             };
             if let Some(t0) = first_mesh_t0 {
                 crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
+            }
+            if kind == DISPATCH {
+                order_compute_output(list, p);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -18997,9 +19131,14 @@ impl State {
             let exempt = based
                 .and(p.stages.first())
                 .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-            let parts = based
+            let out_size = crate::host::output_size().map_or((0, 0), |[w, h]| (w, h));
+            let plan = based
                 .filter(|_| exempt.is_none())
-                .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+                .and(p.stages.first())
+                .and_then(|stage| crate::indirect::split_plan(stage.shader.hash.as_str(), out_size));
+            let parts = based
+                .zip(plan)
+                .and_then(|(b, pl)| split_signature().map(|s| (b, pl, s)));
             (args, counter, signature, offset, exempt, parts)
         };
         if mode == crate::perf_flags::SwitchMode::Verify {
@@ -19038,7 +19177,7 @@ impl State {
                         && m.ambient_role == old_role
                         && m.group_base == old_gb
                         && m.bounded_indirect == old_bound
-                        && fast_parts == parts.as_ref().map(|(b, _)| *b)
+                        && fast_parts == parts.as_ref().map(|(b, _, _)| *b)
                 }
                 None => true,
             };
@@ -19095,8 +19234,8 @@ impl State {
                 && max > 0
                 && tess_mesh_fix_enabled()
                 && p.stages.iter().any(|s| s.shader.is_tess_domain_mesh());
-            let (bounded, at, sanitized) = if parts.is_some() {
-                let Some((b, a)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+            let (bounded, at, sanitized) = if let Some((_, plan, _)) = &parts {
+                let Some((b, a)) = crate::indirect::bound_split(list, (&args.buffer, offset), *plan) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -19201,11 +19340,9 @@ impl State {
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             crate::barriers::drop_covered::work(list);
             unsafe {
-                if let Some(((param, dword), signature)) = &parts {
-                    self.sent.dispatch_parts(list, *param, *dword, crate::indirect::split_parts(), |part, _| {
-                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                        list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
-                    });
+                if let Some((base, plan, signature)) = &parts {
+                    crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
+                    self.sent.forget(true, base.0);
                 } else {
                     list.list.ExecuteIndirect(
                         &signature,
@@ -19220,6 +19357,9 @@ impl State {
             if let Some(t0) = first_mesh_t0 {
                 crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
             }
+        }
+        if kind == DISPATCH {
+            order_compute_output(list, p);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -19246,6 +19386,14 @@ impl State {
             list.draw_counts.drew();
         }
         true
+    }
+}
+
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    if let Some(wait) = pipeline.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU"));
     }
 }
 
@@ -19627,6 +19775,18 @@ fn sanitize_mesh_indirect(
     Some((dst, dst_at))
 }
 
+/// A direct dispatch's groups cut to D3D12's limit of 65,535 per dimension:
+/// more is undefined on the host (the driver may drop the dispatch or stop
+/// the device), as for mesh dispatches. With a group base `x` is left as
+/// asked, for the caller runs it in parts; `y` and `z` are always cut. Says
+/// whether anything was cut.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let max = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(max) };
+    let out = [x, groups[1].min(max), groups[2].min(max)];
+    (out, out != groups)
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -19711,6 +19871,11 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(xiaohu_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// The signature shared by all parts of a clamped dispatch.
+pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
+    host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, crate::indirect::PART_BYTES as u32)
 }
 
 /// The host command signature for one argument of `kind` with records
@@ -20194,7 +20359,9 @@ fn bytes_word(
     handle: u64,
     kind: ResourceType,
 ) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
+    let crate::descriptor::SlotKind::Staged(r) = crate::descriptor::read_slot(handle).kind else {
+        return None;
+    };
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     // Translated shaders read the place of a heap word's bytes at raw SRVs only.
     let named = if kind == ResourceType::Srv { host.heap_bytes(at, len)? } else { host.heap_view(at, len)? };
@@ -20519,7 +20686,7 @@ impl Built {
             let entry = resolve(self, i, entry)?;
             debug_assert_eq!(self.words.len(), word_count);
             self.entries[i] = entry;
-            if entry & OWED != 0 { self.mark_owed((entry & crate::tablefill::INDEX) as usize); }
+            self.note_owed(entry);
         }
         #[cfg(debug_assertions)]
         self.assert_owing_matches_rescan();
@@ -20530,16 +20697,88 @@ impl Built {
     fn assert_owing_matches_rescan(&self) {
         let mut owing = vec![0; self.words.len().div_ceil(64)];
         let mut owed = 0;
+        let mut has_lasts = 0u8;
         for &entry in &self.entries {
             if entry & OWED != 0 {
                 let slot = (entry & crate::tablefill::INDEX) as usize;
-                owing[slot / 64] |= 1 << (slot % 64);
+                let bit = 1u64 << (slot % 64);
+                if owing[slot / 64] & bit != 0 {
+                    has_lasts |= HAS_DUP_OWED;
+                }
+                owing[slot / 64] |= bit;
                 owed += 1;
+            } else {
+                match Lasts::of(entry) {
+                    Lasts::Counts => has_lasts |= HAS_COUNTS,
+                    Lasts::Opening => has_lasts |= HAS_OPENING,
+                    Lasts::List => {}
+                }
             }
         }
         debug_assert_eq!(self.owed, owed);
         if !self.owing.is_empty() { debug_assert_eq!(self.owing, owing); }
         debug_assert_eq!(self.owing0, owing.first().copied().unwrap_or(0));
+        debug_assert_eq!(self.has_lasts, has_lasts);
+    }
+
+    #[inline]
+    fn set_slot_index(&mut self, k: usize, i: usize, from_before: bool) {
+        if !from_before && self.at[k] != 0 {
+            self.has_dups = true;
+        }
+        self.at[k] = i as u16 + 1;
+    }
+
+    #[inline]
+    fn apply_resolved(&mut self, k: u32, lasts: Lasts) {
+        let i = usize::from(self.at[k as usize]) - 1;
+        let e = self.entries[i];
+        self.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+        self.clear_owed(k as usize);
+        self.note_resolved_lasts(lasts);
+    }
+
+    #[inline]
+    fn note_resolved_lasts(&mut self, lasts: Lasts) {
+        match lasts {
+            Lasts::Counts => self.has_lasts |= HAS_COUNTS,
+            Lasts::Opening => self.has_lasts |= HAS_OPENING,
+            Lasts::List => {}
+        }
+    }
+
+    #[inline]
+    fn counts_stale(&self, emptied: bool, opened: bool) -> bool {
+        self.has_dups
+            || (self.has_lasts & HAS_DUP_OWED != 0)
+            || (emptied && self.has_lasts & HAS_COUNTS != 0)
+            || (opened && self.has_lasts & HAS_OPENING != 0)
+    }
+
+    fn invalidate_counts(&mut self, emptied: bool, opened: bool, fast: bool) -> bool {
+        if fast && !self.counts_stale(emptied, opened) {
+            return false;
+        }
+        for e in &mut self.entries {
+            match Lasts::of(*e) {
+                Lasts::Counts if emptied => *e |= OWED,
+                Lasts::Opening if opened => *e |= OWED,
+                _ => {}
+            }
+        }
+        self.owe();
+        true
+    }
+
+    #[inline]
+    fn reads_owed(&self, bits: &[u64], picks: &[u32]) -> bool {
+        if !bits.is_empty() && (self.owing0 & bits[0]) != 0 {
+            return true;
+        }
+        if self.owing_high && (1..self.owing.len().min(bits.len())).any(|at| self.owing[at] & bits[at] != 0) {
+            return true;
+        }
+        picks.iter().any(|&k| self.owes(k))
     }
 
     #[inline]
@@ -20547,6 +20786,7 @@ impl Built {
         self.owed = 0;
         self.owing0 = 0;
         self.owing_high = false;
+        self.has_lasts = 0;
         self.owing.clear();
         if !inline_only || word_len > 64 {
             self.owing.resize(word_len.div_ceil(64), 0);
@@ -20554,18 +20794,35 @@ impl Built {
     }
 
     #[inline(always)]
-    fn mark_owed(&mut self, k: usize) {
-        let w = k / 64;
-        let bit = 1u64 << (k % 64);
-        if w == 0 {
-            self.owing0 |= bit;
+    fn note_owed(&mut self, e: u32) {
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            let w = k / 64;
+            let bit = 1u64 << (k % 64);
+            let dup = if w == 0 {
+                let prev = self.owing0;
+                self.owing0 = prev | bit;
+                prev & bit != 0
+            } else {
+                self.owing_high = true;
+                self.owing.get(w).is_some_and(|&slot| slot & bit != 0)
+            };
+            if dup {
+                self.has_lasts |= HAS_DUP_OWED;
+            }
+            if let Some(slot) = self.owing.get_mut(w) {
+                *slot |= bit;
+            }
+            self.owed += 1;
         } else {
-            self.owing_high = true;
+            self.note_resolved_lasts(Lasts::of(e));
         }
-        if let Some(slot) = self.owing.get_mut(w) {
-            *slot |= bit;
-        }
-        self.owed += 1;
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn mark_owed(&mut self, k: usize) {
+        self.note_owed((k as u32) | OWED);
     }
 
     #[inline(always)]
@@ -20588,21 +20845,9 @@ impl Built {
     fn owe(&mut self) {
         let inline_only = crate::perf_flags::bind_owing_inline();
         self.reset_owing(self.words.len(), inline_only);
-        for &e in &self.entries {
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                let w = k / 64;
-                let bit = 1u64 << (k % 64);
-                if w == 0 {
-                    self.owing0 |= bit;
-                } else {
-                    self.owing_high = true;
-                }
-                if let Some(slot) = self.owing.get_mut(w) {
-                    *slot |= bit;
-                }
-                self.owed += 1;
-            }
+        for i in 0..self.entries.len() {
+            let e = self.entries[i];
+            self.note_owed(e);
         }
     }
 
@@ -21568,6 +21813,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_dispatches_are_cut_to_the_group_limit() {
+        const MAX: u32 = 65_535;
+        // Within the limit nothing changes, with or without a group base.
+        for base in [false, true] {
+            assert_eq!(clamp_direct_dispatch([MAX, MAX, MAX], base), ([MAX, MAX, MAX], false));
+            assert_eq!(clamp_direct_dispatch([1, 1, 1], base), ([1, 1, 1], false));
+        }
+        // Without a group base every dimension is cut.
+        assert_eq!(clamp_direct_dispatch([MAX + 1, 1, 1], false), ([MAX, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([u32::MAX, MAX + 1, 2], false), ([MAX, MAX, 2], true));
+        assert_eq!(clamp_direct_dispatch([1, 1, MAX + 1], false), ([1, 1, MAX], true));
+        // With one, x is left for the caller to run in parts; y and z are cut.
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, MAX + 1, 2], true), ([131_072, MAX, 2], true));
+        assert_eq!(crate::indirect::PART, MAX, "the limit is D3D12's");
+    }
+
+    #[test]
     #[ignore = "requires native D3D12, XIAOHU_BYTE_VIEWS=0 and its own process"]
     fn refused_constants_keep_the_draw_and_reuse_the_null_slot() {
         let Some(host) = crate::host::host() else {
@@ -21614,6 +21877,174 @@ mod tests {
         for (_, first, n) in state.dynamic.drain(..) {
             heap.release(first, n);
         }
+    }
+
+    fn check_piece_fill(from: crate::host::StepFrom) {
+        use crate::host::pix_test_support::{mock_host_list, submit_deferred};
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let piece = [0x33u8; 32];
+        let mut ordinary = [0x44u8; 16];
+        let mut rejected = [0xaau8; 16];
+        let mut filled = [0xbbu8; 16];
+        let range = PieceRange::new();
+        range.place(&piece);
+        let (list, _log) = mock_host_list();
+        let view = constants_or_fill(&list, ADDRESS + 16, 16, from, None, || {
+            Some((1, rejected.as_mut_ptr()))
+        });
+        assert_eq!(view, None, "no card copy for a piece");
+        assert_eq!(constants_or_fill(&list, ADDRESS + 16, 16, from, Some(2), || panic!("already on card")), Some(2));
+        let view = constants_or_fill(&list, ordinary.as_ptr() as u64, 16, from, None, || {
+            Some((3, filled.as_mut_ptr()))
+        });
+        assert_eq!(view, Some(3));
+        ordinary.fill(0x55);
+        submit_deferred(&list);
+        assert_eq!(filled, [0x55; 16], "{from:?} reads ordinary memory at submission");
+        assert_eq!(rejected, [0xaa; 16], "{from:?} must never read a piece at submission");
+    }
+
+    #[test]
+    fn table_constants_without_card_copy_never_defer_a_piece() {
+        check_piece_fill(crate::host::StepFrom::FillTable);
+    }
+
+    #[test]
+    fn root_view_without_card_copy_never_defers_a_piece() {
+        check_piece_fill(crate::host::StepFrom::FillRoot);
+    }
+
+    /// cargo test --release -p xiaohu-gpu --lib piece_constants_contention -- --ignored --nocapture
+    /// Only the other piece churns: even the single-lookup baseline can
+    /// safely copy. Both paths take the same mapping lease and copy bytes.
+    #[test]
+    #[ignore = "CPU benchmark with concurrent piece release and placement"]
+    fn piece_constants_contention() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        const READERS: usize = 8;
+        const COPIES: usize = 50_000;
+        const LEN: usize = 256;
+        const AT: u64 = ADDRESS + 16;
+        const OTHER: u64 = ADDRESS + 4096;
+
+        let measure = |checked: bool| {
+            let src = [0x37u8; LEN + 16];
+            let other = [0xabu8; LEN];
+            let range = PieceRange::new();
+            range.place(&src);
+            range.place_at(OTHER, &other);
+            let start = Barrier::new(READERS + 1);
+            std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(|| {
+                    let mut dst = [0u8; LEN];
+                    start.wait();
+                    for _ in 0..COPIES {
+                        if checked {
+                            copy_piece_constants(AT, LEN as u32, || Some(((), &mut dst))).unwrap();
+                        } else {
+                            let (from, piece) = crate::pieces::readable_piece(AT, LEN as u64, crate::pieces::Reader::Constants);
+                            assert!(piece.is_some());
+                            let _mapped = crate::watch::title_memory_reading_now(from as usize, LEN).unwrap();
+                            assert!(crate::safecopy::copy_known(from as *const u8, dst.as_mut_ptr(), LEN));
+                        }
+                        std::hint::black_box(&dst);
+                    }
+                    assert_eq!(dst, [0x37; LEN]);
+                })).collect();
+                let mut churn = 0;
+                let begin = Instant::now();
+                start.wait();
+                while readers.iter().any(|r| !r.is_finished()) {
+                    crate::pieces::released(other.as_ptr() as usize, other.len());
+                    range.place_at(OTHER, &other);
+                    churn += 1;
+                }
+                (begin.elapsed(), churn)
+            })
+        };
+        // Alternate order to distribute warm-up and clock changes.
+        let mut elapsed = [Duration::ZERO; 2];
+        let mut churn = [0usize; 2];
+        for checked in [false, true, true, false, false, true, true, false] {
+            // Timing out inside the scope would still join stuck readers.
+            // Bound the entire sample, including the writer's lock waits.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(measure(checked));
+            });
+            let (time, releases) = rx.recv_timeout(Duration::from_secs(30))
+                .expect("piece reader/writer sample stalled or failed");
+            worker.join().expect("sample finished");
+            elapsed[checked as usize] += time;
+            churn[checked as usize] += releases;
+        }
+        let ops = READERS * COPIES * 4;
+        for (i, label) in ["single", "checked"].iter().enumerate() {
+            let seconds = elapsed[i].as_secs_f64();
+            eprintln!("{label} readers={READERS} bytes={LEN} copies={ops} ns/op={:.2} copies/s={:.2} churn/s={:.2}",
+                seconds * 1e9 / ops as f64, ops as f64 / seconds, churn[i] as f64 / seconds);
+        }
+    }
+
+    #[test]
+    fn piece_constants_reject_reuse_during_scratch_allocation() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let mut src = [0x11; 32];
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src);
+        let result = copy_piece_constants(ADDRESS + 16, 16, || {
+            crate::pieces::released(src.as_ptr() as usize, src.len());
+            src.fill(0x55);
+            range.place(&src);
+            Some(((), &mut dst))
+        });
+        assert_eq!(result, None, "both addresses now belong to another generation");
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x55; 16]);
+        crate::pieces::released(src.as_ptr() as usize, src.len());
+        assert_eq!(copy_piece_constants::<()>(ADDRESS + 16, 16, || panic!("no live piece")), None);
+    }
+
+    #[test]
+    fn piece_constants_reject_a_view_ending_in_alignment_padding() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let mut src = [0x11; 48];
+        src[16..32].fill(0x33);
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src[..32]);
+        assert_eq!(copy_piece_constants(ADDRESS + 17, 16, || Some(((), &mut dst))), None);
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x33; 16]);
+    }
+
+    #[test]
+    fn piece_constants_recheck_gpu_writes_after_scratch_allocation() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let src = [0x11; 32];
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x11; 16]);
+        dst.fill(0xaa);
+        let result = copy_piece_constants(ADDRESS + 16, 16, || {
+            crate::pieces::gpu_written(ADDRESS, 32);
+            Some(((), &mut dst))
+        });
+        assert_eq!(result, None);
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants::<()>(ADDRESS + 16, 16, || panic!("already written")), None);
     }
 
     /// A view the copy backs whole keeps its size; one the copy ends inside
@@ -26244,4 +26675,166 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+#[cfg(test)]
+mod draw_bind_tests {
+    use super::{Built, LASTS_SHIFT, Lasts, OWED};
+
+    #[test]
+    fn counts_stale_tracks_resolved_lasts_and_ignores_owed_entries() {
+        let mut b = Built {
+            words: vec![0; 4],
+            entries: vec![
+                0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                1 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                2 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+            ],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.counts_stale(true, true), "already-OWED counts/opening entries need no rescan");
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.clear_owed(1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(!b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.entries[1] |= OWED;
+        b.entries[2] = 2 | ((Lasts::Opening as u32) << LASTS_SHIFT);
+        b.owe();
+        assert_eq!(b.owed, 1);
+        assert!(!b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.clear_owed(1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.reuse();
+        assert!(!b.counts_stale(true, true));
+    }
+
+    #[test]
+    fn reads_owed_detects_disjoint_and_overlapping_bits_and_picks() {
+        let mut b = Built {
+            words: vec![0; 130],
+            entries: vec![3 | OWED, 65 | OWED],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.reads_owed(&[], &[]));
+        assert!(!b.reads_owed(&[1 << 2, 1 << 0], &[0, 64, 66]));
+        assert!(b.reads_owed(&[1 << 3, 0], &[]), "low word bit 3 overlaps");
+        assert!(b.reads_owed(&[0, 1 << (65 - 64)], &[]), "high word bit 65 overlaps");
+        assert!(b.reads_owed(&[0, 0], &[65]), "pick slot 65 overlaps");
+        assert!(b.reads_owed(&[0], &[65]), "shorter read bits still checks all picks");
+    }
+
+    #[test]
+    fn invalidate_counts_fast_path_matches_full_rescan_across_all_combinations() {
+        let make = || {
+            let mut b = Built {
+                words: vec![0; 8],
+                entries: vec![
+                    0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                    1 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    2 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                    4 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                ],
+                ..Default::default()
+            };
+            b.owe();
+            b
+        };
+        for resolved_counts in [false, true] {
+            for resolved_opening in [false, true] {
+                for emptied in [false, true] {
+                    for opened in [false, true] {
+                        let mut fast = make();
+                        let mut full = make();
+                        if !resolved_counts {
+                            fast.entries[1] |= OWED;
+                            full.entries[1] |= OWED;
+                        }
+                        if !resolved_opening {
+                            fast.entries[3] |= OWED;
+                            full.entries[3] |= OWED;
+                        }
+                        fast.owe();
+                        full.owe();
+
+                        let ran_fast = fast.invalidate_counts(emptied, opened, true);
+                        full.invalidate_counts(emptied, opened, false);
+                        assert_eq!(fast.entries, full.entries);
+                        assert_eq!(fast.owed, full.owed);
+                        assert_eq!(fast.owing, full.owing);
+                        assert_eq!(
+                            ran_fast,
+                            (emptied && resolved_counts) || (opened && resolved_opening)
+                        );
+                        #[cfg(debug_assertions)]
+                        {
+                            fast.assert_owing_matches_rescan();
+                            full.assert_owing_matches_rescan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_slot_build_resolve_invalidate_read_matches_full_rescan() {
+        let run_case = |entries: Vec<u32>, resolve_lasts: Lasts, fast_path: bool| {
+            let mut b = Built {
+                words: vec![0; 4],
+                at: vec![0; 4],
+                entries,
+                ..Default::default()
+            };
+            b.rebuild_entries(|built, i, e| {
+                let k = (e & 0xFFFF) as usize;
+                built.set_slot_index(k, i, false);
+                Some(e)
+            })
+            .unwrap();
+            assert_eq!(b.at[1], 2);
+            b.apply_resolved(1, resolve_lasts);
+            assert!(
+                !b.reads_owed(&[1 << 1], &[]),
+                "clearing shared owing bit after resolving last entry matches work() loop"
+            );
+            b.invalidate_counts(false, true, fast_path);
+            (
+                b.entries.clone(),
+                b.owed,
+                b.owing.clone(),
+                b.owing0,
+                b.reads_owed(&[1 << 1], &[]),
+            )
+        };
+        let entries = vec![
+            1 | OWED | ((Lasts::List as u32) << LASTS_SHIFT),
+            1 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+        ];
+        assert_eq!(
+            run_case(entries.clone(), Lasts::Counts, true),
+            run_case(entries, Lasts::Counts, false)
+        );
+    }
 }

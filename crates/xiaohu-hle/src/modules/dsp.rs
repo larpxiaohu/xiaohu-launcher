@@ -434,6 +434,15 @@ impl FastFft {
                 im.swap(i, j);
             }
         }
+        self.run_1024_presorted(re, im, inverse);
+    }
+
+    fn run_1024_presorted(
+        &self,
+        re: &mut [f32; REAL_FFT_M],
+        im: &mut [f32; REAL_FFT_M],
+        inverse: bool,
+    ) {
         // Stage 0 (len = 2): twiddle is (1, 0).
         for start in (0..REAL_FFT_M).step_by(2) {
             let (a, b) = (start, start + 1);
@@ -561,6 +570,39 @@ impl FastFft {
         }
     }
 
+    /// Packs Hermitian-symmetric lower bins `0..1024` (Nyquist = 0) directly
+    /// into bit-reversed order for [`Self::run_1024_presorted`], avoiding a
+    /// separate bit-reversal swap pass.
+    fn pack_inverse_bitrev(
+        &self,
+        yr: &[f32; HALF_BINS],
+        yi: &[f32; HALF_BINS],
+        z_re: &mut [f32; REAL_FFT_M],
+        z_im: &mut [f32; REAL_FFT_M],
+    ) {
+        z_re[0] = 0.5 * yr[0];
+        z_im[0] = 0.5 * yr[0];
+        z_re[1] = yr[REAL_FFT_HALF];
+        z_im[1] = -yi[REAL_FFT_HALF];
+        for k in 1..REAL_FFT_HALF {
+            let j = REAL_FFT_M - k;
+            let (rk, ik, rj, ij) = (yr[k], yi[k], yr[j], yi[j]);
+            let er = 0.5 * (rk + rj);
+            let ei = 0.5 * (ik - ij);
+            let dr = 0.5 * (rk - rj);
+            let di = 0.5 * (ik + ij);
+            let (wr, wi) = (self.r_cos[k], self.r_sin[k]);
+            let or = dr * wr + di * wi;
+            let oi = di * wr - dr * wi;
+            let dst_k = self.rev[k] as usize;
+            let dst_j = self.rev[j] as usize;
+            z_re[dst_k] = er - oi;
+            z_im[dst_k] = ei + or;
+            z_re[dst_j] = er + oi;
+            z_im[dst_j] = or - ei;
+        }
+    }
+
     /// Inverse 2048-point real FFT from Hermitian-symmetric lower bins `0..1024` (Nyquist = 0),
     /// writing the second half (`1024..2048`) with `IFFT_SCALE` and linear `gains` ramp.
     fn real_inverse_2048_second_half(
@@ -573,26 +615,8 @@ impl FastFft {
         gains: [f32; 2],
         scale_mul: f32,
     ) {
-        z_re[0] = 0.5 * yr[0];
-        z_im[0] = 0.5 * yr[0];
-        z_re[REAL_FFT_HALF] = yr[REAL_FFT_HALF];
-        z_im[REAL_FFT_HALF] = -yi[REAL_FFT_HALF];
-        for k in 1..REAL_FFT_HALF {
-            let j = REAL_FFT_M - k;
-            let (rk, ik, rj, ij) = (yr[k], yi[k], yr[j], yi[j]);
-            let er = 0.5 * (rk + rj);
-            let ei = 0.5 * (ik - ij);
-            let dr = 0.5 * (rk - rj);
-            let di = 0.5 * (ik + ij);
-            let (wr, wi) = (self.r_cos[k], self.r_sin[k]);
-            let or = dr * wr + di * wi;
-            let oi = di * wr - dr * wi;
-            z_re[k] = er - oi;
-            z_im[k] = ei + or;
-            z_re[j] = er + oi;
-            z_im[j] = or - ei;
-        }
-        self.run_1024(z_re, z_im, true);
+        self.pack_inverse_bitrev(yr, yi, z_re, z_im);
+        self.run_1024_presorted(z_re, z_im, true);
         // Half-size 1024-pt IFFT produces half the unnormalized 2048-pt sum;
         // multiply by 2.0 * IFFT_SCALE to match the exact 2048-pt IFFT output.
         let base_scale = 2.0 * IFFT_SCALE * scale_mul;
@@ -1232,18 +1256,16 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
         {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
+            // SAFETY: the title supplies a readable, aligned mono block. Copy it
+            // before borrowing the output, which may overlap any part of it.
+            let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
+            // SAFETY: the title supplies a writable, aligned mono block for the
+            // command. No borrow of the guest input survives the copy.
+            let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
             if reverb_enabled() {
-                conv.process(input, output, command.gains);
+                conv.process(&input, output, command.gains);
             } else {
-                dry_passthrough(input, output, command.gains);
+                dry_passthrough(&input, output, command.gains);
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -1577,6 +1599,75 @@ mod tests {
         for (actual, expected) in outputs.iter().flatten().zip(expected.iter().flatten()) {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
+    }
+
+    #[test]
+    fn overlapping_mono_buffers_match_disjoint_output() {
+        let mut input = [0.0; BLOCK_SIZE];
+        input[0] = 1.0;
+        input[BLOCK_SIZE - 1] = -0.5;
+        let mut reference = [0.0; BLOCK_SIZE];
+        submit_mono_block(input.as_ptr(), reference.as_mut_ptr());
+        assert!(reference.iter().any(|&sample| sample != 0.0));
+
+        for (src, dst) in [(0, 0), (0, 1), (1, 0)] {
+            let mut samples = [0.0; BLOCK_SIZE + 1];
+            samples[src..src + BLOCK_SIZE].copy_from_slice(&input);
+            let base = samples.as_mut_ptr();
+            submit_mono_block(base.wrapping_add(src), base.wrapping_add(dst));
+            assert_eq!(
+                samples[dst..dst + BLOCK_SIZE],
+                reference,
+                "input offset {src}, output offset {dst}"
+            );
+        }
+    }
+
+    // Each layout needs a fresh stream so the convolution history starts empty.
+    fn submit_mono_block(input: *const f32, output: *mut f32) {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                1,
+                1,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let cmd = Command {
+            gains: [0.25, 0.75],
+            input,
+            output,
+            reserved: 0,
+        };
+        let mut ticket = 0u32;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+
+        // SAFETY: `status_ptr` belongs to the active stream.
+        let status = unsafe { &*status_ptr };
+        assert_eq!(
+            (
+                status.submitted.load(Ordering::Relaxed),
+                status.completed.load(Ordering::Acquire),
+                status.result,
+            ),
+            (1, 1, S_OK)
+        );
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
     #[test]
@@ -2023,6 +2114,60 @@ mod tests {
                 dt_new.as_nanos() as f64 / (iters as f64 * 1000.0),
                 dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
             );
+        }
+    }
+
+    #[test]
+    fn fused_inverse_pack_bitrev_matches_two_pass_bits_for_every_bin() {
+        let fft = fast_fft();
+        let mut yr = [0.0f32; HALF_BINS];
+        let mut yi = [0.0f32; HALF_BINS];
+        for bin in 0..HALF_BINS {
+            yr[bin] = -0.75;
+            yi[bin] = 0.125;
+
+            let mut two_re = [0.0f32; REAL_FFT_M];
+            let mut two_im = [0.0f32; REAL_FFT_M];
+            two_re[0] = 0.5 * yr[0];
+            two_im[0] = 0.5 * yr[0];
+            two_re[REAL_FFT_HALF] = yr[REAL_FFT_HALF];
+            two_im[REAL_FFT_HALF] = -yi[REAL_FFT_HALF];
+            for k in 1..REAL_FFT_HALF {
+                let j = REAL_FFT_M - k;
+                let (rk, ik, rj, ij) = (yr[k], yi[k], yr[j], yi[j]);
+                let er = 0.5 * (rk + rj);
+                let ei = 0.5 * (ik - ij);
+                let dr = 0.5 * (rk - rj);
+                let di = 0.5 * (ik + ij);
+                let (wr, wi) = (fft.r_cos[k], fft.r_sin[k]);
+                let or = dr * wr + di * wi;
+                let oi = di * wr - dr * wi;
+                two_re[k] = er - oi;
+                two_im[k] = ei + or;
+                two_re[j] = er + oi;
+                two_im[j] = or - ei;
+            }
+            for i in 0..REAL_FFT_M {
+                let j = fft.rev[i] as usize;
+                if i < j {
+                    two_re.swap(i, j);
+                    two_im.swap(i, j);
+                }
+            }
+
+            let mut fused_re = [f32::NAN; REAL_FFT_M];
+            let mut fused_im = [f32::NAN; REAL_FFT_M];
+            fft.pack_inverse_bitrev(&yr, &yi, &mut fused_re, &mut fused_im);
+            for i in 0..REAL_FFT_M {
+                assert_eq!(
+                    (fused_re[i].to_bits(), fused_im[i].to_bits()),
+                    (two_re[i].to_bits(), two_im[i].to_bits()),
+                    "bin {bin}, slot {i}"
+                );
+            }
+
+            yr[bin] = 0.0;
+            yi[bin] = 0.0;
         }
     }
 }

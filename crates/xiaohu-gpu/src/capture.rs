@@ -642,6 +642,49 @@ fn resolve_capture_plan(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelEncoding {
+    Rgba8,
+    Bgra8,
+    Rgb10A2Pq,
+    Rgb10A2Sdr,
+    Rgba16F,
+}
+
+impl PixelEncoding {
+    // DXGI_FORMAT_R10G10B10A2_UNORM is also used for SDR; the format alone
+    // does not say whether the swap chain is presenting PQ or G22.
+    fn from_dxgi(format: DXGI_FORMAT, hdr10_active: bool) -> Option<Self> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS => Some(Self::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS => Some(Self::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS if hdr10_active => {
+                Some(Self::Rgb10A2Pq)
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+                Some(Self::Rgb10A2Sdr)
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Self::Rgba16F),
+            _ => None,
+        }
+    }
+
+    fn from_bgra(bgra: bool) -> Self {
+        if bgra { Self::Bgra8 } else { Self::Rgba8 }
+    }
+
+    fn bpp(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2Pq | Self::Rgb10A2Sdr => 4,
+            Self::Rgba16F => 8,
+        }
+    }
+}
+
 fn rows_cover_capture_pixels(
     width: u32,
     height: u32,
@@ -652,18 +695,45 @@ fn rows_cover_capture_pixels(
     pixel_read_bytes: usize,
     rows_len: usize,
 ) -> bool {
-    if width == 0 || height == 0 || saved_w == 0 || saved_h == 0 {
+    rows_cover_capture_stride(width, height, pitch, saved_w, saved_h, step, 4, pixel_read_bytes, rows_len)
+}
+
+fn rows_cover_capture_stride(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    saved_w: u32,
+    saved_h: u32,
+    step: usize,
+    bpp: usize,
+    pixel_read_bytes: usize,
+    rows_len: usize,
+) -> bool {
+    if width == 0 || height == 0 || saved_w == 0 || saved_h == 0 || bpp == 0 {
         return false;
     }
     let max_y = step.saturating_mul(saved_h as usize - 1).min(height as usize - 1);
     let max_x = step.saturating_mul(saved_w as usize - 1).min(width as usize - 1);
     let Some(needed) = max_y
         .checked_mul(pitch)
-        .and_then(|row_off| max_x.checked_mul(4)?.checked_add(pixel_read_bytes)?.checked_add(row_off))
+        .and_then(|row_off| max_x.checked_mul(bpp)?.checked_add(pixel_read_bytes)?.checked_add(row_off))
     else {
         return false;
     };
     rows_len >= needed
+}
+
+fn rows_cover_capture_bpp(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    saved_w: u32,
+    saved_h: u32,
+    step: usize,
+    bpp: usize,
+    rows_len: usize,
+) -> bool {
+    rows_cover_capture_stride(width, height, pitch, saved_w, saved_h, step, bpp, bpp, rows_len)
 }
 
 fn rows_cover_capture(
@@ -691,9 +761,27 @@ fn png_rows(
     rows: &[u8],
     full: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    png_rows_encoded(width, height, pitch, PixelEncoding::from_bgra(bgra), rows, full)
+}
+
+fn png_rows_encoded(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    encoding: PixelEncoding,
+    rows: &[u8],
+    full: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, step) = saved_size(width, height, full)?;
     let raw_len = raw_byte_len(w, h)?;
-    if !rows_cover_capture(width, height, pitch, w, h, step, rows.len()) {
+    let bpp = encoding.bpp();
+    let covered = match encoding {
+        PixelEncoding::Rgba8 | PixelEncoding::Bgra8 => {
+            rows_cover_capture(width, height, pitch, w, h, step, rows.len())
+        }
+        _ => rows_cover_capture_bpp(width, height, pitch, w, h, step, bpp, rows.len()),
+    };
+    if !covered {
         return None;
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -701,15 +789,107 @@ fn png_rows(
         raw.push(0);
         let row = &rows[step.saturating_mul(y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[step.saturating_mul(x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
+            let off = step.saturating_mul(x).min(width as usize - 1) * bpp;
+            match encoding {
+                PixelEncoding::Rgba8 => raw.extend_from_slice(&row[off..off + 3]),
+                PixelEncoding::Bgra8 => raw.extend([row[off + 2], row[off + 1], row[off]]),
+                PixelEncoding::Rgb10A2Pq => {
+                    let word = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    raw.extend(hdr10_pq_to_srgb(word));
+                }
+                PixelEncoding::Rgb10A2Sdr => {
+                    let word =
+                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    raw.extend(rgb10a2_g22_to_srgb(word));
+                }
+                PixelEncoding::Rgba16F => {
+                    let ch = |i: usize| {
+                        let bits = u16::from_le_bytes([row[off + i * 2], row[off + i * 2 + 1]]);
+                        f16_to_f32(bits)
+                    };
+                    raw.extend(linear_to_srgb([ch(0), ch(1), ch(2)]));
+                }
             }
         }
     }
     Some((w, h, raw))
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn hdr10_pq_to_srgb(word: u32) -> [u8; 3] {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    const SDR_WHITE_NITS: f32 = 203.0;
+
+    let pq_to_sdr = |code: u32| -> f32 {
+        let pq = (code as f32 / 1023.0).clamp(0.0, 1.0);
+        let p = pq.powf(1.0 / M2);
+        let num = (p - C1).max(0.0);
+        let den = (C2 - C3 * p).max(1e-6);
+        (num / den).powf(1.0 / M1) * (10000.0 / SDR_WHITE_NITS)
+    };
+    let r20 = pq_to_sdr(word & 0x3ff);
+    let g20 = pq_to_sdr((word >> 10) & 0x3ff);
+    let b20 = pq_to_sdr((word >> 20) & 0x3ff);
+
+    // BT.2020 -> Rec.709 linear matrix
+    let r709 = 1.6605 * r20 - 0.5876 * g20 - 0.0728 * b20;
+    let g709 = -0.1246 * r20 + 1.1329 * g20 - 0.0083 * b20;
+    let b709 = -0.0182 * r20 - 0.1006 * g20 + 1.1187 * b20;
+    linear_to_srgb([r709, g709, b709])
+}
+
+fn rgb10a2_g22_to_srgb(word: u32) -> [u8; 3] {
+    let channel = |shift: u32| {
+        let encoded = ((word >> shift) & 0x3ff) as f32 / 1023.0;
+        let linear = encoded.powf(2.2);
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [channel(0), channel(10), channel(20)]
+}
+
+fn linear_to_srgb(rgb: [f32; 3]) -> [u8; 3] {
+    rgb.map(|c| {
+        let x = if c.is_finite() { c.max(0.0) } else { 0.0 };
+        let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+        let srgb = if mapped <= 0.0031308 {
+            12.92 * mapped
+        } else {
+            1.055 * mapped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    })
 }
 
 struct CaptureFrame<'a> {
@@ -767,6 +947,18 @@ fn save_as_with<'a>(
     build_rows: impl FnOnce(u32, u32, usize, bool, &[u8], bool) -> Option<(u32, u32, Vec<u8>)>,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
 ) -> bool {
+    save_as_with_bpp(folder, name, frame, 4, policy, build_rows, spawn)
+}
+
+fn save_as_with_bpp<'a>(
+    folder: &std::path::Path,
+    name: &str,
+    frame: CaptureFrame<'_>,
+    bpp: usize,
+    policy: CapturePolicy<'a>,
+    build_rows: impl FnOnce(u32, u32, usize, bool, &[u8], bool) -> Option<(u32, u32, Vec<u8>)>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
+) -> bool {
     let Some(plan) = resolve_capture_plan(
         frame.width,
         frame.height,
@@ -776,15 +968,29 @@ fn save_as_with<'a>(
     ) else {
         return false;
     };
-    if !rows_cover_capture(
-        frame.width,
-        frame.height,
-        frame.pitch,
-        plan.width,
-        plan.height,
-        plan.step,
-        frame.rows.len(),
-    ) {
+    let covered = if bpp == 4 {
+        rows_cover_capture(
+            frame.width,
+            frame.height,
+            frame.pitch,
+            plan.width,
+            plan.height,
+            plan.step,
+            frame.rows.len(),
+        )
+    } else {
+        rows_cover_capture_bpp(
+            frame.width,
+            frame.height,
+            frame.pitch,
+            plan.width,
+            plan.height,
+            plan.step,
+            bpp,
+            frame.rows.len(),
+        )
+    };
+    if !covered {
         warn_once!(
             name,
             width = frame.width,
@@ -1084,33 +1290,16 @@ fn read_back_of(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScreenshotFormat {
-    Rgba8,
-    Bgra8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenshotSkip {
-    HdrActive,
     UnsupportedFormat(i32),
 }
 
 fn classify_screenshot_format(
     format: DXGI_FORMAT,
     hdr_active: bool,
-) -> Result<ScreenshotFormat, ScreenshotSkip> {
-    if hdr_active {
-        return Err(ScreenshotSkip::HdrActive);
-    }
-    match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM
-        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        | DXGI_FORMAT_R8G8B8A8_TYPELESS => Ok(ScreenshotFormat::Rgba8),
-        DXGI_FORMAT_B8G8R8A8_UNORM
-        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-        | DXGI_FORMAT_B8G8R8A8_TYPELESS => Ok(ScreenshotFormat::Bgra8),
-        other => Err(ScreenshotSkip::UnsupportedFormat(other.0)),
-    }
+) -> Result<PixelEncoding, ScreenshotSkip> {
+    PixelEncoding::from_dxgi(format, hdr_active)
+        .ok_or(ScreenshotSkip::UnsupportedFormat(format.0))
 }
 
 pub(crate) fn check_screenshot_supported(
@@ -1122,39 +1311,34 @@ pub(crate) fn check_screenshot_supported(
 
 pub(crate) fn log_screenshot_skip(path: &std::path::Path, skip: ScreenshotSkip) {
     match skip {
-        ScreenshotSkip::HdrActive => {
-            tracing::warn!(
-                path = %path.display(),
-                "screenshot: not saved; HDR output is active (only 8-bit SDR frames are supported)"
-            );
-        }
         ScreenshotSkip::UnsupportedFormat(format) => {
             tracing::warn!(
                 format,
                 path = %path.display(),
-                "screenshot: not saved; format is not 8-bit SDR"
+                "screenshot: not saved; unsupported colour format"
             );
         }
     }
 }
 
-fn screenshot_copy_len(width: u32, height: u32, pitch: usize) -> Option<usize> {
-    if width == 0 || height == 0 {
+fn screenshot_copy_len(width: u32, height: u32, pitch: usize, bpp: usize) -> Option<usize> {
+    if width == 0 || height == 0 || bpp == 0 {
         return None;
     }
     let last_row = usize::try_from(height - 1).ok()?.checked_mul(pitch)?;
     let last_px = usize::try_from(width - 1)
         .ok()?
-        .checked_mul(4)?
-        .checked_add(3)?;
+        .checked_mul(bpp)?
+        .checked_add(bpp)?;
     let total = last_row.checked_add(last_px)?;
     isize::try_from(total).ok()?;
     Some(total)
 }
 
-/// Copies the mapped 8-bit SDR rows and dispatches scanline packing, PNG
-/// encoding, and disk I/O onto `spawn` (off the render thread). Refuses HDR
-/// and non-8-bit formats with a warning and writes nothing.
+/// Copies the mapped rows (8-bit SDR, 10-bit SDR/HDR10 PQ, or scRGB f16) and
+/// dispatches scanline packing / tonemapping, PNG encoding, and disk I/O onto
+/// `spawn` (off the render thread). Refuses unsupported formats with a warning
+/// and writes nothing.
 #[allow(clippy::too_many_arguments)]
 fn save_screenshot_with<'a>(
     path: PathBuf,
@@ -1167,14 +1351,14 @@ fn save_screenshot_with<'a>(
     budget: &'a WriterBudget,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
 ) -> bool {
-    let bgra = match classify_screenshot_format(format, hdr_active) {
-        Ok(ScreenshotFormat::Rgba8) => false,
-        Ok(ScreenshotFormat::Bgra8) => true,
+    let encoding = match classify_screenshot_format(format, hdr_active) {
+        Ok(encoding) => encoding,
         Err(skip) => {
             log_screenshot_skip(&path, skip);
             return false;
         }
     };
+    let bpp = encoding.bpp();
     if saved_size(width, height, true).is_none() || raw_byte_len(width, height).is_none() {
         tracing::warn!(
             width,
@@ -1184,7 +1368,7 @@ fn save_screenshot_with<'a>(
         );
         return false;
     }
-    let Some(copy_len) = screenshot_copy_len(width, height, pitch) else {
+    let Some(copy_len) = screenshot_copy_len(width, height, pitch, bpp) else {
         tracing::warn!(
             width,
             height,
@@ -1194,7 +1378,7 @@ fn save_screenshot_with<'a>(
         );
         return false;
     };
-    if !rows_cover_capture(width, height, pitch, width, height, 1, rows.len())
+    if !rows_cover_capture_bpp(width, height, pitch, width, height, 1, bpp, rows.len())
         || rows.len() < copy_len
     {
         tracing::warn!(
@@ -1220,7 +1404,8 @@ fn save_screenshot_with<'a>(
     let pixels = rows[..copy_len].to_vec();
     let write = Box::new(move || {
         let _permit = permit;
-        let Some((w, h, raw)) = png_rows(width, height, pitch, bgra, &pixels, true) else {
+        let Some((w, h, raw)) = png_rows_encoded(width, height, pitch, encoding, &pixels, true)
+        else {
             tracing::warn!(
                 path = %path.display(),
                 "screenshot: not saved; could not pack PNG scanlines"
@@ -1264,7 +1449,7 @@ fn save_screenshot_with<'a>(
 }
 
 /// Saves a Photo Mode screenshot read back by [`read_back`] as a full-size
-/// 8-bit PNG on a background thread. Refuses HDR and non-8-bit frames.
+/// 8-bit sRGB PNG on a background thread, tonemapping HDR10 PQ and scRGB f16.
 pub(crate) fn save_screenshot_read_back(
     path: PathBuf,
     buffer: &ID3D12Resource,
@@ -1309,23 +1494,18 @@ pub(crate) fn save_screenshot_read_back(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit colour, or 10-bit:
-/// an HDR10 swap chain's, tone-mapped to sRGB, or a 10-bit SDR one's).
+/// Saves a frame read back by [`read_back`] as an 8-bit sRGB PNG, converting
+/// 8-bit SDR, 10-bit SDR/HDR10 PQ (with `XIAOHU_CAPTURE_HDR_RAW`), and scRGB f16.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let ten_bit = matches!(f.Format, DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM);
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        _ if ten_bit => false,
-        other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
-        }
+    let hdr_active = crate::hdr::hdr_active();
+    let Some(encoding) = PixelEncoding::from_dxgi(f.Format, hdr_active) else {
+        tracing::warn!(format = f.Format.0, "capture: picture not saved; unsupported colour format");
+        return;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
@@ -1336,11 +1516,41 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        if ten_bit {
-            let name = format!("frame-{frame}");
-            save_1010102_as(&name, f.Width, f.Height, f.RowPitch as usize, crate::hdr::hdr_active(), rows);
-        } else {
-            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        match encoding {
+            PixelEncoding::Rgb10A2Pq | PixelEncoding::Rgb10A2Sdr => {
+                let name = format!("frame-{frame}");
+                save_1010102_as(&name, f.Width, f.Height, f.RowPitch as usize, hdr_active, rows);
+            }
+            PixelEncoding::Rgba8 => save(frame, f.Width, f.Height, f.RowPitch as usize, false, rows),
+            PixelEncoding::Bgra8 => save(frame, f.Width, f.Height, f.RowPitch as usize, true, rows),
+            PixelEncoding::Rgba16F => {
+                if let Some(folder) = folder() {
+                    save_as_with_bpp(
+                        folder,
+                        &format!("frame-{frame}"),
+                        CaptureFrame {
+                            width: f.Width,
+                            height: f.Height,
+                            pitch: f.RowPitch as usize,
+                            bgra: false,
+                            rows,
+                        },
+                        encoding.bpp(),
+                        CapturePolicy {
+                            full: full_size() || with_overlay(),
+                            max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                            budget: &WRITER_BUDGET,
+                        },
+                        |w, h, p, _, r, full| png_rows_encoded(w, h, p, encoding, r, full),
+                        |write| {
+                            std::thread::Builder::new()
+                                .name("capture".into())
+                                .spawn(write)
+                                .map(|_| ())
+                        },
+                    );
+                }
+            }
         }
         buffer.Unmap(0, None);
     }
@@ -3350,90 +3560,155 @@ mod photo_screenshot_tests {
     }
 
     #[test]
-    fn classify_screenshot_format_accepts_8bit_sdr_and_refuses_hdr() {
+    fn classify_screenshot_format_accepts_sdr_hdr10_and_scrgb() {
         for fmt in [
             DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             DXGI_FORMAT_R8G8B8A8_TYPELESS,
         ] {
-            assert_eq!(classify_screenshot_format(fmt, false), Ok(ScreenshotFormat::Rgba8));
-            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+            assert_eq!(classify_screenshot_format(fmt, false), Ok(PixelEncoding::Rgba8));
+            assert_eq!(classify_screenshot_format(fmt, true), Ok(PixelEncoding::Rgba8));
         }
         for fmt in [
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
             DXGI_FORMAT_B8G8R8A8_TYPELESS,
         ] {
-            assert_eq!(classify_screenshot_format(fmt, false), Ok(ScreenshotFormat::Bgra8));
-            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+            assert_eq!(classify_screenshot_format(fmt, false), Ok(PixelEncoding::Bgra8));
+            assert_eq!(classify_screenshot_format(fmt, true), Ok(PixelEncoding::Bgra8));
         }
-        for fmt in [
-            DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R10G10B10A2_TYPELESS,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
-        ] {
-            assert_eq!(
-                classify_screenshot_format(fmt, false),
-                Err(ScreenshotSkip::UnsupportedFormat(fmt.0))
-            );
-            assert_eq!(classify_screenshot_format(fmt, true), Err(ScreenshotSkip::HdrActive));
+        for fmt in [DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS] {
+            assert_eq!(classify_screenshot_format(fmt, false), Ok(PixelEncoding::Rgb10A2Sdr));
+            assert_eq!(classify_screenshot_format(fmt, true), Ok(PixelEncoding::Rgb10A2Pq));
         }
+        assert_eq!(
+            classify_screenshot_format(DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            Ok(PixelEncoding::Rgba16F)
+        );
+        assert_eq!(
+            classify_screenshot_format(DXGI_FORMAT_R16G16B16A16_FLOAT, true),
+            Ok(PixelEncoding::Rgba16F)
+        );
+        assert_eq!(
+            classify_screenshot_format(DXGI_FORMAT_R32G32B32A32_FLOAT, false),
+            Err(ScreenshotSkip::UnsupportedFormat(DXGI_FORMAT_R32G32B32A32_FLOAT.0))
+        );
     }
 
     #[test]
-    fn hdr_refusal_logs_warning_and_writes_no_file() {
+    fn unsupported_format_logs_warning_and_writes_no_file() {
         let dir = std::env::temp_dir().join(format!(
-            "xiaohu-photo-hdr-refusal-{}",
+            "xiaohu-photo-unsupported-format-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let hdr_path = dir.join("hdr.png");
-        let tenbit_path = dir.join("tenbit.png");
+        let bad_path = dir.join("bad.png");
         let pixels = sample_bgra(4, 3, 20);
         let budget = WriterBudget::new(2, 1024 * 1024);
         let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         tracing::subscriber::with_default(WarnCollector(Arc::clone(&warnings)), || {
-            let hdr_ok = save_screenshot_with(
-                hdr_path.clone(),
-                DXGI_FORMAT_R10G10B10A2_UNORM,
-                true,
-                4,
-                3,
-                20,
-                &pixels,
-                &budget,
-                |_| panic!("HDR screenshot must not spawn a writer"),
-            );
-            assert!(!hdr_ok);
-
-            let tenbit_ok = save_screenshot_with(
-                tenbit_path.clone(),
-                DXGI_FORMAT_R10G10B10A2_UNORM,
+            let ok = save_screenshot_with(
+                bad_path.clone(),
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
                 false,
                 4,
                 3,
                 20,
                 &pixels,
                 &budget,
-                |_| panic!("10-bit screenshot must not spawn a writer"),
+                |_| panic!("unsupported format screenshot must not spawn a writer"),
             );
-            assert!(!tenbit_ok);
+            assert!(!ok);
         });
 
-        assert!(!hdr_path.exists());
-        assert!(!tenbit_path.exists());
+        assert!(!bad_path.exists());
         assert!(!dir.exists());
         assert_eq!(budget.snapshot(), (0, 0));
 
         let logged = warnings.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(logged.len(), 2, "expected 2 warnings, got {logged:?}");
-        assert!(logged[0].contains("HDR"), "unexpected HDR warning: {:?}", logged[0]);
+        assert_eq!(logged.len(), 1, "expected 1 warning, got {logged:?}");
         assert!(
-            logged[1].contains("8-bit"),
+            logged[0].contains("unsupported"),
             "unexpected format warning: {:?}",
-            logged[1]
+            logged[0]
         );
+    }
+
+    #[test]
+    fn hdr10_and_scrgb_photo_mode_screenshots_write_tonemapped_png_off_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-photo-hdr-save-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let budget = WriterBudget::new(2, 1024 * 1024);
+
+        // HDR10 PQ 4x2 (pitch 20)
+        let hdr_path = dir.join("hdr10.png");
+        let pq_word: u32 = 370 | (370 << 10) | (370 << 20) | (3 << 30);
+        let mut hdr_rows = vec![0u8; 20 * 2];
+        for y in 0..2 {
+            for x in 0..4 {
+                hdr_rows[y * 20 + x * 4..y * 20 + x * 4 + 4].copy_from_slice(&pq_word.to_le_bytes());
+            }
+        }
+        let mut job = None;
+        assert!(save_screenshot_with(
+            hdr_path.clone(),
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            true,
+            4,
+            2,
+            20,
+            &hdr_rows,
+            &budget,
+            |j| {
+                job = Some(j);
+                Ok(())
+            },
+        ));
+        job.take().expect("hdr10 writer job")();
+        let hdr_bytes = std::fs::read(&hdr_path).expect("hdr10 PNG written");
+        assert_eq!(&hdr_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(hdr_bytes[16..20].try_into().unwrap()), 4);
+        assert_eq!(u32::from_be_bytes(hdr_bytes[20..24].try_into().unwrap()), 2);
+
+        // scRGB f16 3x2 (bpp 8, pitch 32)
+        let f16_path = dir.join("scrgb.png");
+        let one_f16: [u8; 2] = 0x3c00u16.to_le_bytes();
+        let mut f16_rows = vec![0u8; 32 * 2];
+        for y in 0..2 {
+            for x in 0..3 {
+                let off = y * 32 + x * 8;
+                f16_rows[off..off + 2].copy_from_slice(&one_f16);
+                f16_rows[off + 2..off + 4].copy_from_slice(&one_f16);
+                f16_rows[off + 4..off + 6].copy_from_slice(&one_f16);
+                f16_rows[off + 6..off + 8].copy_from_slice(&one_f16);
+            }
+        }
+        assert!(save_screenshot_with(
+            f16_path.clone(),
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            true,
+            3,
+            2,
+            32,
+            &f16_rows,
+            &budget,
+            |j| {
+                job = Some(j);
+                Ok(())
+            },
+        ));
+        job.take().expect("scrgb writer job")();
+        let f16_bytes = std::fs::read(&f16_path).expect("scrgb PNG written");
+        assert_eq!(&f16_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(f16_bytes[16..20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(f16_bytes[20..24].try_into().unwrap()), 2);
+        assert_eq!(budget.snapshot(), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3481,5 +3756,63 @@ mod photo_screenshot_tests {
         assert_eq!(bytes[25], 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    fn pack_pq10(r: u32, g: u32, b: u32) -> [u8; 4] {
+        ((r & 0x3ff) | ((g & 0x3ff) << 10) | ((b & 0x3ff) << 20) | (3 << 30)).to_le_bytes()
+    }
+
+    #[test]
+    fn ten_bit_sdr_readback_uses_g22_instead_of_the_hdr10_pq_transfer() {
+        let encoding = PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, false).unwrap();
+        let px = pack_pq10(512, 512, 512);
+        let rows = [px, px, px, px].concat();
+        let (_, _, raw) = png_rows_encoded(2, 2, 8, encoding, &rows, false).unwrap();
+        assert_eq!(raw, [0, 129, 129, 129]);
+        assert_ne!(
+            rgb10a2_g22_to_srgb(u32::from_le_bytes(px)),
+            hdr10_pq_to_srgb(u32::from_le_bytes(px)),
+            "10-bit SDR must not be interpreted as PQ",
+        );
+    }
+
+    #[test]
+    fn hdr10_pq_and_scrgb_formats_are_accepted_and_tonemapped_to_srgb() {
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            Some(PixelEncoding::Rgb10A2Pq)
+        );
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, false),
+            Some(PixelEncoding::Rgb10A2Sdr)
+        );
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            Some(PixelEncoding::Rgba16F)
+        );
+
+        // 0 nits -> black; ~20 nits (18% grey, PQ ~370/1023) -> mid-tone sRGB; 10000 nits -> near white
+        let black = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(0, 0, 0)));
+        let mid = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(370, 370, 370)));
+        let peak = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(1023, 1023, 1023)));
+        assert_eq!(black, [0, 0, 0]);
+        assert!(mid[0] > 70 && mid[0] < 160, "mid-grey PQ should tonemap to mid sRGB, got {mid:?}");
+        assert!(peak[0] >= 250, "peak HDR10 white should tonemap near 255, got {peak:?}");
+
+        let px = pack_pq10(370, 370, 370);
+        let rows = [px, px, px, px].concat();
+        let (_, _, raw) = png_rows_encoded(2, 2, 8, PixelEncoding::Rgb10A2Pq, &rows, false).unwrap();
+        assert_eq!(raw, [0, mid[0], mid[1], mid[2]]);
+
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert!((f16_to_f32(0x3c00) - 1.0).abs() < 1e-6);
+        let sdr_white = linear_to_srgb([f16_to_f32(0x3c00); 3]);
+        assert!(sdr_white[0] > 180 && sdr_white[0] <= 240, "1.0 linear should ACES-tonemap cleanly, got {sdr_white:?}");
+        assert_eq!(linear_to_srgb([f16_to_f32(0x7e00), f16_to_f32(0xbc00), 0.0]), [0, 0, 0]);
     }
 }

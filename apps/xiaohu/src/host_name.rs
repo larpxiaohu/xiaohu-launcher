@@ -315,9 +315,38 @@ mod tests {
     }
 
     /// What a mod reads in `DllMain`, while renamed and after.
+    ///
+    /// The rename is the whole process': while it lasted, tests on other
+    /// threads that read the module's file name or `current_exe()` failed
+    /// (`mods::module_file_name_tests` read two names, `own_log` and
+    /// `safe_mode` copied or started a `xiaohu-host-test.exe` that is not
+    /// there). So it is done in a process that runs nothing else: this test
+    /// starts the test binary again for itself alone, and only that child,
+    /// which the variable tells apart, renames.
     #[cfg(windows)]
     #[test]
     fn module_file_name_follows_and_comes_back() {
+        const ALONE: &str = "TEST_HOST_NAME_RENAMES";
+        if std::env::var_os(ALONE).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host_name::tests::module_file_name_follows_and_comes_back",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            // (a filter that matches no test passes with nothing checked)
+            assert!(
+                child.status.success() && out.contains("1 passed;"),
+                "{out}\n{err}"
+            );
+            return;
+        }
         let before = module_file_name();
         let profile = crate::nvprofile::own_name();
         let folder = &before[..before.rfind('\\').map_or(0, |i| i + 1)];

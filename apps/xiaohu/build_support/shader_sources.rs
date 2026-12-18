@@ -95,7 +95,7 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
         .ok_or_else(|| format!("{}: invalid sidecar filename", to.display()))?;
     let staging_dir = parent.join(".sync-tmp");
 
-    let (tmp_path, mut tmp_file) = {
+    let (tmp_path, mut tmp_file, seq) = {
         let mut attempt = 0u32;
         loop {
             if let Err(e) = std::fs::create_dir_all(&staging_dir) {
@@ -125,7 +125,7 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
                 .create_new(true)
                 .open(&candidate)
             {
-                Ok(file) => break (candidate, file),
+                Ok(file) => break (candidate, file, seq),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e)
                     if attempt < 32
@@ -149,7 +149,17 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
     }
     drop(tmp_file);
 
-    for attempt in 0..8u64 {
+    // The replace is refused while another writer has `to` open or is
+    // replacing it itself. Eight tries with fixed pauses (56 ms in all) were
+    // over before that ended on a starved machine: eight writers begun
+    // together paused for the same times and kept meeting, and one of them
+    // failed with "Access denied. (os error 5)" (under Wine). So it is tried
+    // until a deadline, with a pause that grows to a small limit and differs
+    // from one call to the next (by the call's sequence number, up to nearly
+    // twice as long), so that writers begun together drift apart.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
         match std::fs::rename(&tmp_path, to) {
             Ok(()) => {
                 let _ = std::fs::remove_dir(&staging_dir);
@@ -167,8 +177,9 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
                     e.kind(),
                     ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
                 ) || matches!(e.raw_os_error(), Some(5 | 32 | 183));
-                if attempt < 7 && transient {
-                    std::thread::sleep(std::time::Duration::from_millis(2 * (attempt + 1)));
+                if transient && std::time::Instant::now() < deadline {
+                    std::thread::sleep(pause * (8 + (seq % 8) as u32) / 8);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(50));
                     continue;
                 }
                 let _ = std::fs::remove_file(&tmp_path);
@@ -177,5 +188,4 @@ pub(crate) fn sync_sidecar(from: &Path, to: &Path) -> Result<bool, String> {
             }
         }
     }
-    unreachable!("rename loop returns on success or terminal error")
 }

@@ -80,7 +80,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -100,7 +100,7 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if !self.desc.shader_visible() {
             return None;
@@ -118,9 +118,9 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
-                Some(h)
+                Some(std::sync::Arc::new(h))
             })
-            .as_ref();
+            .as_deref();
         drop(pending);
         if created
             && !self.samplers()
@@ -625,6 +625,348 @@ fn mirror(handle: u64, by: host::By) {
 pub(crate) fn mirror_now(handle: u64) {
     let _ = crate::texevents::take_filled_remake(handle);
     remake_now(handle, host::By::Drain);
+}
+
+/// Makes the host slot for the record at `handle` ahead of the submission's
+/// drain that would, on the slot-upkeep worker ([`upkeep`]), if it can be made
+/// now ([`host::By::Ahead`]). Whether it was made; one that was not is as it
+/// was. A handle in no heap, as one whose heap the title dropped since, and a
+/// heap whose host heap is not there yet are left too.
+///
+/// Holds [`SHADER_HEAPS`] (read) through the source-record read and slot
+/// reservation (`begin_make_ahead`) so `Heap::drop` cannot free the source
+/// descriptor memory before `read_record` completes, then releases both
+/// [`SHADER_HEAPS`] and the slot stripe before any host D3D12 call or wait.
+fn make_ahead(handle: u64) -> bool {
+    let work = loop {
+        let step = {
+            let _live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let Some((heap, index)) = shader_slot(handle) else {
+                return false;
+            };
+            let Some(Some(host)) = heap.host.get() else {
+                return false;
+            };
+            host.begin_make_ahead(index, handle)
+        };
+        match step {
+            host::BeginAhead::Skip => return false,
+            host::BeginAhead::Wait(host, wait) => host.wait_ahead(wait),
+            host::BeginAhead::Ready(work) => break work,
+        }
+    };
+    work.finish().is_some()
+}
+
+/// Worker-side returning-slot cleanup (`crate::slotfree::send_landed`): ends
+/// any buffer-slot hold and reads/reserves the cleared slot under
+/// [`SHADER_HEAPS`] (read) + `made_locks`, then drops both locks before any
+/// host D3D12 null-view write or wait.
+pub(crate) fn clear_returning_slot_alive(handle: u64, had_freed_hold: bool) {
+    let work = loop {
+        let step = {
+            let _live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            let Some((heap, index)) = shader_slot(handle) else {
+                return;
+            };
+            let Some(Some(host)) = heap.host.get() else {
+                return;
+            };
+            host.buffer_slot_returning(index);
+            if !had_freed_hold && !host.keeps(index) {
+                return;
+            }
+            host.begin_clear_returning_ahead(index, handle)
+        };
+        match step {
+            host::BeginReturning::Done => return,
+            host::BeginReturning::Wait(host, wait) => host.wait_ahead(wait),
+            host::BeginReturning::Clear(work) => break work,
+            host::BeginReturning::MakeAhead(work) => {
+                let _ = work.finish();
+                return;
+            }
+        }
+    };
+    work.finish();
+}
+
+/// A submission has finished, or a freed slot became ready with none
+/// finishing: wakes the slot-upkeep worker ([`upkeep`]) if a slot is held for
+/// a texture's copy or waits to go back to the title's pool. Takes no lock,
+/// waits for nothing and does none of that work here: the relay calls it, and
+/// the title's fences wait behind the relay.
+pub(crate) fn wake_slot_upkeep_after_landing() {
+    if crate::texevents::any_held() || crate::slotfree::any_waiting() {
+        upkeep::landed();
+    }
+}
+
+/// Whether the slot-upkeep worker runs ([`upkeep`]): without it
+/// `crate::slotfree` leaves nothing to it.
+pub(crate) fn slot_upkeep_serving() -> bool {
+    upkeep::serving()
+}
+
+/// The slot-upkeep worker: one thread that makes title slots of streamed
+/// textures ahead of the submitting thread's drain, and gives freed slots back
+/// to the title's pool.
+///
+/// It is told of two things ([`upkeep::post`]): a slot's record was written
+/// ([`event_record`]), and a submission landed
+/// ([`wake_slot_upkeep_after_landing`]), upon which a slot held for a
+/// texture's copy may show it (`crate::texevents::held_copied`) and a freed one
+/// may go back (`crate::slotfree::send_landed`). It is never waited for, and
+/// what it does not come to, or may not do yet, is done as without it: the
+/// drain (`Host::texture_send`) goes over every written and every held slot,
+/// and finds those made here made.
+///
+/// Lock order: [`SHADER_HEAPS`] (read) -> `made_locks[stripe]` -> registry ->
+/// holds -> `AheadSlot::state` (leaf). [`SHADER_HEAPS`] (read) pins the source
+/// heap memory through `read_record` and slot reservation, and both
+/// [`SHADER_HEAPS`] and `made_locks[stripe]` are released before any host D3D12
+/// call or condvar wait; only `made_locks[stripe]` is re-acquired briefly to
+/// publish while `Arc<HostHeap>` pins the destination descriptor heap.
+/// [`upkeep::HANDED`]'s lock is held over none of them.
+mod upkeep {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::Thread;
+
+    /// Slots handed over ([`written`]).
+    pub(super) const WRITTEN: u32 = 1;
+    /// A submission landed ([`landed`]).
+    pub(super) const LANDED: u32 = 2;
+    /// The worker sleeps, or is about to: the one that posts next wakes it.
+    pub(super) const ASLEEP: u32 = 4;
+
+    /// The word the worker and those that post to it share, abstracted so
+    /// `loom` can model [`post`] and [`next`].
+    pub(super) trait Word {
+        /// Adds `what`; the word as it was.
+        fn post(&self, what: u32) -> u32;
+        /// Empties the word; the word as it was.
+        fn take(&self) -> u32;
+        /// Marks an empty word [`ASLEEP`]; false if it was not empty.
+        fn lie_down(&self) -> bool;
+        /// Whether nothing was posted since [`Word::lie_down`].
+        fn sleeps(&self) -> bool;
+    }
+
+    impl Word for AtomicU32 {
+        fn post(&self, what: u32) -> u32 {
+            // Release: pairs with the Acquire swap in `take`, so the round
+            // that takes the post sees what it was posted for.
+            self.fetch_or(what, Release)
+        }
+
+        fn take(&self) -> u32 {
+            // Acquire: pairs with the Release in `post`.
+            self.swap(0, Acquire)
+        }
+
+        fn lie_down(&self) -> bool {
+            // Relaxed: carries no data. One word's changes have one order, so
+            // a post comes before this, which then fails, or after it and
+            // finds the mark.
+            self.compare_exchange(0, ASLEEP, Relaxed, Relaxed).is_ok()
+        }
+
+        fn sleeps(&self) -> bool {
+            // Relaxed: `take` follows for what was posted. A stale look only
+            // parks again, and the post's wake-up ends that at once.
+            self.load(Relaxed) == ASLEEP
+        }
+    }
+
+    /// Posts `what` and, if the worker sleeps with nothing posted yet, has
+    /// `wake` wake it: one wake-up for all that is posted while it is awake or
+    /// on its way up.
+    pub(super) fn post(word: &impl Word, what: u32, wake: impl FnOnce()) {
+        if word.post(what) == ASLEEP {
+            wake();
+        }
+    }
+
+    /// Waits until something is posted and takes it. `park` returns after a
+    /// wake-up made since its last return, or for no reason.
+    pub(super) fn next(word: &impl Word, mut park: impl FnMut()) -> u32 {
+        loop {
+            let posted = word.take() & !ASLEEP;
+            if posted != 0 {
+                return posted;
+            }
+            if word.lie_down() {
+                while word.sleeps() {
+                    park();
+                }
+            }
+        }
+    }
+
+    /// Slots handed over at most between two rounds of the worker; one past
+    /// them is left to the drain.
+    pub(super) const PLACES: usize = 4096;
+
+    /// The slots written since the worker last took them, and how many were
+    /// handed over and turned away since the last line.
+    pub(super) struct Handed {
+        slots: Vec<u64>,
+        pub(super) taken_in: u64,
+        pub(super) no_place: u64,
+    }
+
+    impl Handed {
+        pub(super) const fn new() -> Self {
+            Self { slots: Vec::new(), taken_in: 0, no_place: 0 }
+        }
+
+        /// Takes `handle` in, or counts it as turned away when full.
+        pub(super) fn push(&mut self, handle: u64) -> bool {
+            if self.slots.len() >= PLACES {
+                self.no_place += 1;
+                return false;
+            }
+            self.slots.push(handle);
+            self.taken_in += 1;
+            true
+        }
+
+        /// Swaps the slots out into `into`, emptied first, whose memory takes
+        /// the next ones.
+        pub(super) fn take(&mut self, into: &mut Vec<u64>) {
+            into.clear();
+            std::mem::swap(&mut self.slots, into);
+        }
+    }
+
+    static HANDED: Mutex<Handed> = Mutex::new(Handed::new());
+
+    /// A cache line of its own: every recording thread posts to the word, and
+    /// nothing read on their paths is to share its line.
+    #[repr(align(128))]
+    struct Line(AtomicU32);
+    static WORD: Line = Line(AtomicU32::new(0));
+
+    /// The worker, started by the first slot handed over; `None` in it if it
+    /// could not be started.
+    static WORKER: OnceLock<Option<Thread>> = OnceLock::new();
+    /// Whether the worker's loop runs. Relaxed throughout: a hint that carries
+    /// no data, for who does work either thread may do.
+    static SERVING: AtomicBool = AtomicBool::new(false);
+
+    /// Slots the worker made since the last line: written ones, and held ones
+    /// after a landing.
+    static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// Opt-in gate for the slot-upkeep worker thread (`XIAOHU_SLOT_UPKEEP=1`, default OFF).
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_SLOT_UPKEEP", "VICTORY_SLOT_UPKEEP"))
+    }
+
+    pub(super) fn serving() -> bool {
+        SERVING.load(Relaxed)
+    }
+
+    /// The record at `handle`, in a heap with a host heap, was written: hands
+    /// its slot to the worker.
+    pub(super) fn written(handle: u64) {
+        if !enabled() {
+            return;
+        }
+        let worker = WORKER.get_or_init(|| {
+            HANDED.lock().unwrap_or_else(|e| e.into_inner()).slots.reserve(PLACES);
+            match std::thread::Builder::new().name("xiaohu-slot-upkeep".into()).spawn(serve) {
+                Ok(worker) => Some(worker.thread().clone()),
+                Err(error) => {
+                    tracing::warn!(
+                        "slot upkeep: the worker thread did not start ({error}); the submitting thread does its work \
+                         (said once)"
+                    );
+                    None
+                }
+            }
+        });
+        let Some(worker) = worker else { return };
+        if HANDED.lock().unwrap_or_else(|e| e.into_inner()).push(handle) {
+            post(&WORD.0, WRITTEN, || worker.unpark());
+        }
+    }
+
+    /// The landings passed on by [`landed`], for the test of which are.
+    #[cfg(test)]
+    pub(super) static LANDINGS: AtomicU64 = AtomicU64::new(0);
+
+    /// Posts a landing to the worker, if there is one: a landing starts none.
+    pub(super) fn landed() {
+        #[cfg(test)]
+        LANDINGS.fetch_add(1, Relaxed);
+        if let Some(Some(worker)) = WORKER.get() {
+            post(&WORD.0, LANDED, || worker.unpark());
+        }
+    }
+
+    /// The worker's life.
+    fn serve() {
+        /// Says the loop has ended, also when a panic ends it.
+        struct Serving;
+        impl Drop for Serving {
+            fn drop(&mut self) {
+                SERVING.store(false, Relaxed);
+            }
+        }
+        crate::host::frame_thread();
+        SERVING.store(true, Relaxed);
+        let _serving = Serving;
+        let mut slots = Vec::with_capacity(PLACES);
+        loop {
+            round(next(&WORD.0, std::thread::park), &mut slots);
+        }
+    }
+
+    /// Does what was `posted`, with `slots` as room. The freed slots go last:
+    /// nothing waits for them.
+    fn round(posted: u32, slots: &mut Vec<u64>) {
+        let _zone = xiaohu_tracy::zone_fine!("views: a round of the slot-upkeep worker");
+        let make = |slots: &[u64], made: &AtomicU64| {
+            let n = slots.iter().filter(|&&handle| super::make_ahead(handle)).count();
+            made.fetch_add(n as u64, Relaxed);
+        };
+        if posted & LANDED != 0 {
+            crate::texevents::held_copied(slots);
+            make(slots, &MADE[1]);
+        }
+        if posted & WRITTEN != 0 {
+            HANDED.lock().unwrap_or_else(|e| e.into_inner()).take(slots);
+            make(slots, &MADE[0]);
+        }
+        if posted & LANDED != 0 {
+            crate::slotfree::send_landed();
+        }
+    }
+
+    /// The worker's part of [`super::fill_line`]: what it did since the last
+    /// one. `None` before its first slot.
+    pub(super) fn line() -> Option<String> {
+        WORKER.get()?;
+        let [taken_in, no_place] = {
+            let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+            [std::mem::take(&mut handed.taken_in), std::mem::take(&mut handed.no_place)]
+        };
+        let made = MADE.each_ref().map(|made| made.swap(0, Relaxed));
+        Some(text(taken_in, no_place, made, crate::slotfree::take_pushed_at_submit()))
+    }
+
+    /// The text of [`line`].
+    pub(super) fn text(taken_in: u64, no_place: u64, [written, held]: [u64; 2], pushed_at_submit: u64) -> String {
+        format!(
+            "slot upkeep since the last line: {taken_in} written slots handed to the worker, {written} of them made \
+             ahead of the drain; {held} held slots made after a landing; left to the submitting thread: {no_place} \
+             written slots past the queue's {PLACES} places, {pushed_at_submit} freed slots pushed late"
+        )
+    }
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
@@ -1454,12 +1796,18 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     Some(kind_words(CONSTANT, code << CONSTANT_ADDRESS_BITS | address))
 }
 
-/// The constant buffer view [`constant_words`] named.
-fn constant_of(i: u32, generation: u32) -> View {
+/// The address and size of the constant buffer view [`constant_words`] named.
+fn constant_parts(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// The constant buffer view [`constant_words`] named.
+fn constant_of(i: u32, generation: u32) -> View {
+    let (address, size) = constant_parts(i, generation);
+    View::Constant(address, size)
 }
 
 const _: () = {
@@ -1629,7 +1977,8 @@ fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
 
 /// One line every five minutes (all builds) on how full the views' table
 /// is: a long session slows as the shapes of placed views fill and new
-/// placed views then become entries under [`VIEWS`]' lock.
+/// placed views then become entries under [`VIEWS`]' lock. With it, one on
+/// what the slot-upkeep worker did, once it runs ([`upkeep`]).
 pub(crate) fn fill_line() {
     use std::sync::atomic::Ordering::Relaxed;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1638,6 +1987,9 @@ pub(crate) fn fill_line() {
     }
     let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
     tracing::info!("{text}");
+    if let Some(text) = upkeep::line() {
+        tracing::info!("{text}");
+    }
 }
 
 impl Views {
@@ -2396,6 +2748,64 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Decoded classification of a 32-byte view descriptor slot snapshot
+/// ([`read_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    /// A constant buffer view encoded whole in the record (`address`, `size`).
+    Constant(u64, u32),
+    /// Any valid non-constant view record (staged, placed, mip, or table entry).
+    Staged(Record),
+    /// No valid view record (`tag != VIEW_TAG`, or a null handle).
+    Other,
+}
+
+/// One torn-free 32-byte snapshot of a view descriptor slot ([`read_slot`]):
+/// its raw words (for carry comparison) and its decoded [`SlotKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotRead {
+    pub(crate) raw: [u64; 4],
+    pub(crate) kind: SlotKind,
+}
+
+/// Decodes an 8-word view slot snapshot into its raw `[u64; 4]` words and
+/// [`SlotKind`].
+fn decode_slot(words: [u32; 8]) -> SlotRead {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    let [tag, i, generation, a, b, c, d, e] = words;
+    let raw = [
+        u64::from(tag) | u64::from(i) << 32,
+        u64::from(generation) | u64::from(a) << 32,
+        u64::from(b) | u64::from(c) << 32,
+        u64::from(d) | u64::from(e) << 32,
+    ];
+    let kind = if tag != VIEW_TAG {
+        SlotKind::Other
+    } else if generation >> KIND_SHIFT == CONSTANT {
+        let (address, size) = constant_parts(i, generation);
+        SlotKind::Constant(address, size)
+    } else {
+        SlotKind::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+    };
+    SlotRead { raw, kind }
+}
+
+/// Reads a view descriptor slot in one [`read_record`] seqlock snapshot,
+/// returning both its raw 32 bytes (`[u64; 4]`) and its decoded [`SlotKind`].
+pub(crate) fn read_slot(handle: u64) -> SlotRead {
+    if handle == 0 {
+        return SlotRead { raw: [0; 4], kind: SlotKind::Other };
+    }
+    decode_slot(read_record::<8>(handle))
+}
+
+/// The view named by a previously read [`Record`], without re-reading
+/// descriptor memory.
+#[cfg(test)]
+pub(crate) fn record_view(record: Record) -> Option<View> {
+    view_at(record.i, record.generation)
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
@@ -2692,7 +3102,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// The record of a texture event's `view` (a placed texture of
 /// `crate::texevents`, [`create_placed_srv`], or a view of a mip handle,
 /// [`write_mip_view`]) written at the title slot `handle`, its slot made at
-/// the next drain after the texture's copies.
+/// the next drain after the texture's copies, or before that by the
+/// slot-upkeep worker if those have run already ([`upkeep`]).
 ///
 /// The record is the slot's own (`crate::texevents::slot_writing`): a
 /// making judges a record of the registry by whether it is the slot's own
@@ -2720,7 +3131,13 @@ fn event_record(handle: u64, view: View) {
     // unconditional remake after the texture's copies run so a newly placed
     // streamed texture sharing a normalized record key with a lingering
     // released texture is never skipped (matching `placed_record`).
+    // (The drain first: the worker's making is in addition to its.)
     crate::texevents::slot_written(handle);
+    // Only with a host heap there: before it nothing can be made ahead, and no
+    // worker is started for it.
+    if shader_slot(handle).is_some_and(|(heap, _)| matches!(heap.host.get(), Some(Some(_)))) {
+        upkeep::written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -3085,6 +3502,135 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// The slot-upkeep worker's word, its queue and its line.
+#[cfg(test)]
+mod upkeep_tests {
+    use super::upkeep::{Handed, LANDED, LANDINGS, PLACES, WRITTEN, next, post, text};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Bounds a failure only: a test that passes waits for nothing this long.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// What is posted while the worker is awake is taken together, with no
+    /// wake-up; asleep, the first post wakes it and the next ones do not.
+    #[test]
+    fn a_sleeping_worker_is_woken_once_and_an_awake_one_never() {
+        let word = AtomicU32::new(0);
+        let wakes = Cell::new(0);
+        let wake = || wakes.set(wakes.get() + 1);
+        post(&word, WRITTEN, wake);
+        post(&word, LANDED, wake);
+        post(&word, WRITTEN, wake);
+        assert_eq!(next(&word, || panic!("something is posted: no sleep")), WRITTEN | LANDED);
+        assert_eq!(wakes.get(), 0, "awake");
+
+        // Asleep: woken for nothing once, then posted to.
+        let mut parks = 0;
+        let taken = next(&word, || {
+            parks += 1;
+            if parks == 2 {
+                post(&word, LANDED, wake);
+                post(&word, WRITTEN, wake);
+                post(&word, LANDED, wake);
+            }
+        });
+        assert_eq!((taken, parks, wakes.get()), (WRITTEN | LANDED, 2, 1));
+        // Taken whole: the next post finds a worker that has to be awake.
+        post(&word, LANDED, wake);
+        assert_eq!((next(&word, || panic!("posted")), wakes.get()), (LANDED, 1));
+    }
+
+    /// Threads that hand slots over as fast as they can, with the operating
+    /// system's park: the worker gets each slot that was taken in.
+    #[test]
+    fn every_slot_taken_in_reaches_the_worker() {
+        const THREADS: u64 = 3;
+        const EACH: u64 = 1000;
+        let shared = Arc::new((AtomicU32::new(0), Mutex::new(Handed::new())));
+        let (got, gets) = mpsc::channel();
+        let worker = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let (mut slots, mut all) = (Vec::new(), Vec::new());
+                while all.len() < (THREADS * EACH) as usize {
+                    assert_eq!(next(&shared.0, std::thread::park), WRITTEN);
+                    shared.1.lock().unwrap().take(&mut slots);
+                    all.extend_from_slice(&slots);
+                }
+                got.send(all).unwrap();
+            })
+        };
+        // (They all fit: none is turned away, however slow the worker.)
+        assert!((THREADS * EACH) as usize <= PLACES);
+        for n in 0..THREADS {
+            let (shared, worker) = (Arc::clone(&shared), worker.thread().clone());
+            std::thread::spawn(move || {
+                for i in 0..EACH {
+                    assert!(shared.1.lock().unwrap().push(n * EACH + i));
+                    post(&shared.0, WRITTEN, || worker.unpark());
+                }
+            });
+        }
+        let mut all = gets.recv_timeout(BOUND).expect("the worker gets every slot");
+        all.sort_unstable();
+        assert!(all.iter().copied().eq(0..THREADS * EACH));
+    }
+
+    /// A full queue turns a slot away and counts it, and takes slots in again
+    /// once the worker has taken what is there.
+    #[test]
+    fn a_slot_past_the_places_is_left_to_the_drain_and_counted() {
+        let mut handed = Handed::new();
+        assert!((0..PLACES as u64).all(|handle| handed.push(handle)));
+        assert!(!handed.push(7) && !handed.push(8));
+        assert_eq!((handed.taken_in, handed.no_place), (PLACES as u64, 2));
+        let mut slots = vec![99];
+        handed.take(&mut slots);
+        assert!(slots.iter().copied().eq(0..PLACES as u64), "those taken in, and no others");
+        assert!(handed.push(9));
+        handed.take(&mut slots);
+        assert_eq!(slots, [9]);
+        assert_eq!((handed.taken_in, handed.no_place), (PLACES as u64 + 1, 2));
+    }
+
+    #[test]
+    fn the_line_tells_what_was_left_to_the_submitting_thread() {
+        let text = text(50, 3, [40, 6], 2);
+        assert!(text.contains("50 written slots handed to the worker, 40 of them made ahead of the drain"), "{text}");
+        assert!(text.contains("6 held slots made after a landing"), "{text}");
+        assert!(text.ends_with("3 written slots past the queue's 4096 places, 2 freed slots pushed late"), "{text}");
+    }
+
+    /// A landing wakes the worker for a held slot or a freed one that waits,
+    /// and for nothing else. (Both are the run's: no other test has any while
+    /// this one has the lock.)
+    #[test]
+    fn a_landing_with_nothing_held_or_waiting_wakes_nobody() {
+        let _holds = crate::texevents::HOLDS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let passed_on = || {
+            let before = LANDINGS.load(Relaxed);
+            super::wake_slot_upkeep_after_landing();
+            LANDINGS.load(Relaxed) - before
+        };
+        assert!(!crate::texevents::any_held() && !crate::slotfree::any_waiting());
+        assert_eq!(passed_on(), 0);
+        crate::texevents::test_holding(|| assert_eq!(passed_on(), 1, "a slot is held"));
+        assert_eq!(passed_on(), 0);
+        crate::slotfree::test_waiting(|| assert_eq!(passed_on(), 1, "a freed slot waits"));
+        assert_eq!(passed_on(), 0);
+    }
+
+    /// A slot in no heap, as one whose heap is gone, is not made, and its
+    /// memory is not looked at (there is none at this address).
+    #[test]
+    fn a_slot_in_no_heap_is_skipped() {
+        assert!(!super::make_ahead(0x10));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3637,5 +4183,110 @@ mod tests {
             dt_st_new.as_nanos() as f64 / st_total as f64,
             dt_st_old.as_secs_f64() / dt_st_new.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn read_slot_matches_staged_record_view_and_raw_bytes_across_record_kinds() {
+        use super::{
+            Record, SlotKind, SlotRead, VIEW_TAG, constant_words, read_slot, record_view, staged_record, view,
+            write_record, write_words,
+        };
+
+        // Null handle produces zeroed raw words and SlotKind::Other.
+        assert_eq!(read_slot(0), SlotRead { raw: [0; 4], kind: SlotKind::Other });
+        assert_eq!(view(0), None);
+
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
+        let mut slot = AlignedSlot([0xDEAD_BEEF, 1, 2, 3, 4, 5, 6, 7]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // 1. Non-VIEW_TAG / freed slot -> Other, matching staged_record == None and view == None.
+        // SAFETY: `slot` is an aligned 32-byte local owned by this test.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Other);
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), None);
+
+        // 2. Inline Constant (< 16 KiB exact size) -> Constant(addr, size).
+        let small_addr = 0x0000_1234_5678_9AB0u64;
+        let small_size = 512u32;
+        assert!(write_record(handle, View::Constant(small_addr, small_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Constant(small_addr, small_size));
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), Some(View::Constant(small_addr, small_size)));
+
+        // 3. Inline Constant (>= 16 KiB, 256-byte multiple) -> Constant(addr, size).
+        let large_addr = 0x0000_00AB_CDEF_0100u64;
+        let large_size = 65_536u32;
+        assert!(constant_words(large_addr, large_size).is_some());
+        assert!(write_record(handle, View::Constant(large_addr, large_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Constant(large_addr, large_size));
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), Some(View::Constant(large_addr, large_size)));
+
+        // 4. Staged record with non-zero carried payload -> Staged(Record) matching staged_record.
+        let carried = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888, 0x9999_AAAA];
+        write_words(handle, 42, 7, Some(carried));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let expected_rec = Record { i: 42, generation: 7, carried };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Staged(expected_rec));
+        assert_eq!(staged_record(handle), Some(expected_rec));
+        assert_eq!(got.raw[0] as u32, VIEW_TAG);
+
+        // 5. Fallback table-entry Constant (size >= 16 KiB, not multiple of 256) -> Staged(r)
+        // whose `record_view(r)` resolves to the exact same `View::Constant` as `view(handle)`.
+        let odd_addr = 0x0000_0010_2030_4000u64;
+        let odd_size = 16_385u32;
+        assert!(constant_words(odd_addr, odd_size).is_none());
+        assert!(write_record(handle, View::Constant(odd_addr, odd_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        let SlotKind::Staged(rec) = got.kind else {
+            panic!("expected fallback table-entry constant to decode as SlotKind::Staged, got {:?}", got.kind);
+        };
+        assert_eq!(staged_record(handle), Some(rec));
+        assert_eq!(record_view(rec), Some(View::Constant(odd_addr, odd_size)));
+        assert_eq!(record_view(rec), view(handle));
+    }
+
+    #[test]
+    fn read_slot_retries_torn_stripe_writes_and_observes_only_complete_records() {
+        use super::read_tests::read_across_writes;
+        use super::{Record, SlotKind, VIEW_TAG, constant_words, decode_slot, read_slot};
+
+        let [const_i, const_gen] = constant_words(0x1_0000_4000, 1024).expect("inline constant fits");
+        let rec_a = [VIEW_TAG, const_i, const_gen, 0, 0, 0, 0, 0];
+        let rec_b = [VIEW_TAG, 99, 5, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let expected_a = decode_slot(rec_a);
+        let expected_b = decode_slot(rec_b);
+        assert_eq!(expected_a.kind, SlotKind::Constant(0x1_0000_4000, 1024));
+        assert_eq!(
+            expected_b.kind,
+            SlotKind::Staged(Record { i: 99, generation: 5, carried: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE] })
+        );
+
+        // A reader blocked on the partial staged record sees the entire published slot.
+        assert_eq!(read_across_writes(rec_b, &[], read_slot), expected_b);
+
+        // Change kind between copying and validation in both directions. The retry
+        // must return the new raw words and their matching decoded kind.
+        assert_eq!(read_across_writes(rec_a, &[rec_b, rec_a, rec_b], read_slot), expected_b);
+        assert_eq!(read_across_writes(rec_b, &[rec_a], read_slot), expected_a);
     }
 }

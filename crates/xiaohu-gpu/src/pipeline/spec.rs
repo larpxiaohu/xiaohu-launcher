@@ -757,7 +757,9 @@ fn compile_job(job: SpecJob) {
         );
         return;
     }
-    if spec_host.dxil == generic_translated.host.dxil {
+    if let Ok(generic_code) = spec.shader.dxil(generic_translated, false, false)
+        && spec_host.dxil == &generic_code[..]
+    {
         tracing::debug!(
             shader = %spec.shader.hash,
             constants = %state_label,
@@ -828,7 +830,7 @@ fn compile_job(job: SpecJob) {
     tracing::info!(
         shader = %spec.shader.hash,
         constants = %state_label,
-        generic_dxil = generic_translated.host.dxil.len(),
+        generic_dxil = generic_translated.code.len(),
         spec_dxil = spec_host.dxil.len(),
         variants = used_variants,
         memory_kb = used_bytes / 1024,

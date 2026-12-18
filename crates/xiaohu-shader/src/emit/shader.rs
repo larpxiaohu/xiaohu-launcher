@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, FxHashMap, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -251,6 +251,7 @@ pub const USER_PROMOTED_SHIFTS: u32 = 0x10b;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -258,6 +259,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -389,6 +391,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    // A definition in one arm need not dominate a sample in another.
+    sampler_handles: FxHashMap<(usize, u32, bool), V>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Promoted table CBVs (`b<reg>` in [`super::PROMOTED_SPACE`]), with their handles.
@@ -492,6 +496,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: FxHashMap::default(),
             root_cbvs: Vec::new(),
             promoted_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -564,6 +569,45 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let i32t = self.t.i32;
+        let iu = self.m.undef(i32t);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp_offset: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -583,7 +627,7 @@ impl Shader {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp_offset => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
@@ -925,6 +969,11 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let comparison = self.cmp_samplers >> n & 1 != 0;
+        let key = (block, n, comparison);
+        if let Some(&handle) = self.sampler_handles.get(&key) {
+            return handle;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -941,12 +990,10 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if comparison { 0x8000 } else { 0 };
+        let handle = self.annotate(block, h, 14 | cmp, 0);
+        self.sampler_handles.insert(key, handle);
+        handle
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1168,9 +1215,10 @@ impl Shader {
             passes |= super::bitcode::opt::FLOAT_BITCAST_OPT;
         }
         let dxil_opt = super::dxil_opt_effective();
+        let d2 = super::shader_d2();
         if passes != 0 || dxil_opt != 0 {
-            if dxil_opt != 0 {
-                self.m.optimise_with_dxil(passes, dxil_opt, self.pixel);
+            if dxil_opt != 0 || d2 {
+                self.m.optimise_shader_with_dxil(passes, dxil_opt, self.pixel, self.mesh.is_some(), d2);
             } else {
                 self.m.optimise(passes);
             }
@@ -1181,6 +1229,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1191,6 +1240,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
@@ -1634,6 +1690,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1735,6 +1794,22 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    fn micro_sampler_reuse_is_local_to_block_index_and_comparison_kind() {
+        let mut s = Shader::new(true);
+        let e = s.entry;
+        let other = s.m.new_block();
+        let a = s.sampler_handle(e, 2);
+        let b = s.sampler_handle(e, 3);
+        assert_ne!(a, b);
+        assert_ne!(s.sampler_handle(other, 2), a);
+        assert_eq!(s.sampler_handle(e, 2), a);
+        s.cmp_samplers |= 1 << 2;
+        let cmp = s.sampler_handle(e, 2);
+        assert_ne!(a, cmp);
+        assert_eq!(s.sampler_handle(e, 2), cmp);
+    }
 
     fn slow_op(
         s: &mut Shader,

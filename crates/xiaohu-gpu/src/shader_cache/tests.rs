@@ -39,9 +39,11 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         intel_forms: 0,
         table_atomics_scope: None,
         shader_opt: 255,
+        shader_d2: false,
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        native_f16: false,
         barycentrics_emulated: false,
         early_depth_recover: false,
         extra_shader_fixes: false,
@@ -60,6 +62,7 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_SHADER_OPT",
         "XIAOHU_LOOP_REPORT",
         "XIAOHU_MESH_EDGE_FLAGS",
+        "XIAOHU_HOST_NATIVE16",
         "XIAOHU_DEFER_DISCARDS",
         "XIAOHU_DIRECT_BINDINGS",
         "VICTORY_DIRECT_BINDINGS",
@@ -74,10 +77,12 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_NVIDIA_USER_ZERO",
         "XIAOHU_NAN_SCRUB",
         "XIAOHU_TESS_MESH_FIX",
+        "XIAOHU_WIDE_JOINS_ANY_GROUP",
     ];
     let got = collect_extra_switches(&names, |name| match name {
         "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
         "XIAOHU_MESH_EDGE_FLAGS" => Some(OsString::from("1")),
+        "XIAOHU_HOST_NATIVE16" => Some(OsString::from("1")),
         "XIAOHU_DIRECT_BINDINGS" => Some(OsString::from("a")),
         "VICTORY_DIRECT_BINDINGS" => Some(OsString::from("a")),
         "XIAOHU_DXIL_OPT" => Some(OsString::from("barriers")),
@@ -88,14 +93,18 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "VICTORY_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
         "XIAOHU_SUN_TILE_PACK" => Some(OsString::from("1")),
         "VICTORY_SUN_TILE_PACK" => Some(OsString::from("1")),
+        "XIAOHU_WIDE_JOINS_ANY_GROUP" => Some(OsString::from("1")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
     });
+    assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_WIDE_JOINS_ANY_GROUP"));
     assert_eq!(got.len(), 1);
     assert_eq!(got.get("XIAOHU_NAN_SCRUB").map(Vec::as_slice), Some(&[][..]));
+    assert!(!got.contains_key("XIAOHU_WIDE_JOINS_ANY_GROUP"));
     assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
     assert!(!got.contains_key("XIAOHU_SHADER_OPT"));
     assert!(!got.contains_key("XIAOHU_MESH_EDGE_FLAGS"));
+    assert!(!got.contains_key("XIAOHU_HOST_NATIVE16"));
     assert!(!got.contains_key("XIAOHU_DIRECT_BINDINGS"));
     assert!(!got.contains_key("VICTORY_DIRECT_BINDINGS"));
     assert!(!got.contains_key("XIAOHU_DXIL_OPT"));
@@ -511,4 +520,34 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[test]
+fn shader_d2_keys_only_when_active() {
+    let extra = BTreeMap::new();
+    let off = base_settings(&extra);
+    let mut on = base_settings(&extra);
+    on.shader_d2 = true;
+    assert_ne!(settings_digest_from(&off), settings_digest_from(&on));
+    let raw = collect_extra_switches(
+        &["XIAOHU_SHADER_D2", "VICTORY_SHADER_D2"],
+        |_| Some(OsString::from("1")),
+    );
+    assert!(raw.is_empty());
+}
+
+#[test]
+fn native_f16_changes_both_translation_digests() {
+    let extra = BTreeMap::new();
+    let off = base_settings(&extra);
+    let mut on = base_settings(&extra);
+    on.native_f16 = true;
+    assert_ne!(settings_digest_from(&off), settings_digest_from(&on));
+    let sources_digest = [0x22u8; 32];
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs { sources_digest, settings: off }),
+        build_digest_from(&BuildKeyInputs { sources_digest, settings: on }),
+    );
+    let raw = collect_extra_switches(&["XIAOHU_HOST_NATIVE16"], |_| Some(OsString::from("1")));
+    assert!(raw.is_empty());
 }

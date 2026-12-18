@@ -96,6 +96,19 @@ pub fn toggle() {
     set_stats_open(!stats_open());
 }
 
+/// Whether the foreground window is one of ours.
+pub(crate) fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window.
+    unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid()
+            && GetWindowThreadProcessId(window, Some(&mut pid)) != 0
+            && pid == std::process::id()
+    }
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);

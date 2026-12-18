@@ -230,9 +230,34 @@ pub(super) mod gpu {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// SOPC `op ssrc0, ssrc1`.
+    const fn sopc(op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0xBF00_0000 | (op as u32 & 0x7F) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    /// SOPP `op simm16` (signed branch offset in 32-bit words from PC+4).
+    const fn sopp(op: u8, simm16: i16) -> u32 {
+        0xBF80_0000 | (op as u32 & 0x7F) << 16 | (simm16 as u16) as u32
+    }
+
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    fn validate_dxil(dxil: &[u8], what: &str) {
+        match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                let mut copy = dxil.to_vec();
+                if let Err(e) = v.validate(&mut copy) {
+                    panic!("{what}: DXIL validation failed: {e}");
+                }
+            }
+            Err(e) => assert!(
+                std::env::var_os("XIAOHU_DXIL").is_none(),
+                "{what}: XIAOHU_DXIL is set but its validator does not load: {e}"
+            ),
+        }
     }
 
     /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0` (soffset = null).
@@ -511,7 +536,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
+    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -583,18 +608,31 @@ pub(super) mod gpu {
     }
 
     /// What the view heap holds besides the raw view of the buffer at slot
-    /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
+    /// 0: at `slot`, a view of `format` (`view` says which), and the host's
     /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// `stride` there.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
-        read: Option<[u32; 2]>,
+        view: TestView,
+    }
+
+    /// The view at [`Typed::slot`].
+    #[derive(Clone, Copy)]
+    enum TestView {
+        /// An unordered view of 4 elements of the buffer from byte 64 (for
+        /// stores; the translation reads a view the program picks from the
+        /// heap and does not write as a shader resource).
+        Store,
+        /// A shader resource view of 4 elements of other memory whose first
+        /// two dwords are these.
+        Read([u32; 2]),
+        /// A shader resource view of a one-row texture `width` wide at level
+        /// 0, with `levels` levels, whose texel x holds x at every level (so a
+        /// sample tells which texel it read).
+        Texture { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -731,12 +769,72 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
-                match t.read {
-                    None => {
+                match t.view {
+                    TestView::Texture { width, levels } => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        for mip in 0..levels {
+                            let width = (width >> mip).max(1);
+                            let pitch = (4 * width).next_multiple_of(256);
+                            let up = buffer(device, u64::from(pitch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                            let mut q = std::ptr::null_mut();
+                            up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                            for x in 0..width {
+                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            }
+                            up.Unmap(0, None);
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: width,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: borrowed pointers the copy never releases.
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: as above.
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                            _source.push(up);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
+                    }
+                    TestView::Store => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -746,7 +844,7 @@ pub(super) mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    Some(words) => {
+                    TestView::Read(words) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
@@ -762,7 +860,7 @@ pub(super) mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -1085,11 +1183,11 @@ pub(super) mod gpu {
         let mut wrong = Vec::new();
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
+                for (what, slot, access, out, view) in [
+                    ("stored", 1u32, store, stores[k], TestView::Store),
+                    ("loaded", 2, load, loads[k], TestView::Read(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, view };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -1105,6 +1203,69 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    #[test]
+    fn gather4_l_honors_border_address_mode_and_clamps_mip() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 2 },
+        };
+        // (address_xy_bits, border_type, dmask, lod, u, expected_v0_x)
+        let cases_spec = [
+            // BORDER transparent black (0.0) out-of-bounds left & right
+            (0x36u32, 0u32, 0x1u32, 0.0f32, -0.25f32, 0.0f32),
+            (0x36, 0, 0x1, 0.0, 1.25, 0.0),
+            // BORDER opaque white (1.0) out-of-bounds
+            (0x36, 2, 0x1, 0.0, 1.25, 1.0),
+            // BORDER opaque black: R=0.0, A(ch=3, dmask=0x8)=1.0
+            (0x36, 1, 0x1, 0.0, 1.25, 0.0),
+            (0x36, 1, 0x8, 0.0, 1.25, 1.0),
+            // CLAMP inversion: out-of-bounds right clamps to texel 7 (mip 0) or 3 (mip 1, lod=20.0 clamped)
+            (0x12, 0, 0x1, 0.0, 1.25, 7.0),
+            (0x12, 0, 0x1, 20.0, 1.25, 3.0),
+        ];
+        for (addr, border, dmask, lod, u, expected) in cases_spec {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [
+                (20, addr),
+                (21, 12u32 << 20), // min_lod=0, max_lod=12
+                (22, 1 << 26),     // mip point filter
+                (23, border << 30),
+            ];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
+            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
+            body.extend([
+                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
+                1 | (4 << 8) | (3 << 16) | (5 << 21),
+                0xBF8C_0F70, // s_waitcnt vmcnt(0)
+                0x7E00_0304, // v_mov_b32 v0, v4
+            ]);
+            let shader = build_cs_full(
+                &body,
+                true,
+                test_cs_io([1, 1, 1]),
+                false,
+                true,
+                None,
+                0,
+                |_| {},
+            );
+            let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
+            run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
+                assert_eq!(
+                    got,
+                    expected.to_bits(),
+                    "{backend}: addr={addr:#x} border={border} dmask={dmask:#x} lod={lod} u={u}: got {}, expected {expected}",
+                    f32::from_bits(got)
+                );
+            });
+        }
+    }
     mod host_float_tests {
         use super::*;
 
@@ -1877,6 +2038,105 @@ pub(super) mod gpu {
         }
     }
 
+    /// Exercise the real process-wide switch and the same program hash at emission and cache lookup.
+    #[test]
+    fn wide_joins_any_group() {
+        use super::super::{WIDENED, WIDEN_PASSES, by_hash, shader::HEAP_HANDLES, translate_structured};
+        const EXPECT: &str = "TEST_WIDE_JOINS_EXPECT";
+        const SWITCH: &str = "XIAOHU_WIDE_JOINS_ANY_GROUP";
+        let Ok(expected) = std::env::var(EXPECT) else {
+            for value in [None, Some("0"), Some("all"), Some("1")] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+                cmd.args(["--exact", "emit::buffer_tests::gpu::wide_joins_any_group"])
+                    .env(EXPECT, if value == Some("1") { "on" } else { "off" })
+                    .env_remove(SWITCH);
+                if let Some(value) = value {
+                    cmd.env(SWITCH, value);
+                }
+                let out = cmd.output().expect("run the isolated switch test");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{SWITCH}={value:?}: {stdout}{}", String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        let enabled = expected == "on";
+        let check = |hash, body: &[u32], wave64, host_wave32, wide: bool| {
+            let native = cs_native(body, false, test_cs_io([128, 1, 1]), wave64, None, 0);
+            let p = ir::build(&native.code, wave64, native.vgprs).expect("build join");
+            lower::TEST_HOST_WAVE32.set(Some(host_wave32));
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+            let prev_hash = by_hash::TEST_HASH.replace(Some(hash));
+            let shader = translate_structured(&no_container(), &native, &p).expect("translate join");
+            by_hash::TEST_HASH.set(prev_hash);
+            let handles = HEAP_HANDLES.take();
+            let case = format!("{hash:016x}, wave64 {wave64}, host_wave32 {host_wave32}");
+            assert_eq!(WIDENED.get(), usize::from(wide), "{case}: {handles:?}");
+            assert!(!handles.is_empty(), "{case}: no handle");
+            assert!(if wide { all_uniform(&handles) } else { all_non_uniform(&handles) }, "{case}: {handles:?}");
+            validate_dxil(&shader.dxil, &case);
+        };
+        const SKY: u64 = 0x5451_38fd_b1d9_4e1b;
+        for hash in [SKY, 0x8cb2_7ccf_2d50_c606, 0xc309_eb1b_2234_e63c, SKY ^ 1] {
+            let wide = enabled && hash != (SKY ^ 1);
+            check(hash, &per_lane_skip(), false, true, wide);
+            check(hash, &per_lane_skip(), false, false, wide);
+            check(hash, &per_lane_skip64(), true, false, wide);
+            let key = if wide { *blake3::hash(&40u64.to_le_bytes()).as_bytes() } else { by_hash::NO_RULES };
+            let plain = cs_native(&per_lane_skip(), false, test_cs_io([128, 1, 1]), false, None, 0);
+            assert_eq!(
+                by_hash::rules_digest(hash, Some(&plain), by_hash::Rules::default(), true, None),
+                key,
+                "{hash:016x}"
+            );
+        }
+        check(SKY, &per_lane_skip64(), true, true, false);
+        assert_eq!(WIDEN_PASSES.get(), 0, "split wave64 must not request widening");
+        // Keep the skip out of the entry block: reconverge_entry_barrier would move
+        // the barrier out of the skipped region before the widening check.
+        for barrier in [false, true] {
+            let mut guarded = vec![
+                sopc(6, 0, 128), sopp(4, 1), vop1(1, 2, 128),
+                v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2 + u32::from(barrier)),
+            ];
+            guarded.extend(s_load_dwordx4(8, 4));
+            if barrier {
+                guarded.push(S_BARRIER);
+            }
+            guarded.push(s_or_exec(20));
+            check(SKY, &guarded, false, true, enabled && !barrier);
+            assert_eq!(WIDEN_PASSES.get() > 0, enabled, "barrier {barrier}: retry attempted");
+        }
+        lower::with_split_joins(|| check(SKY, &per_lane_skip(), false, true, false));
+
+        // An indirect exit itself cannot be emitted. Check the join's request before the
+        // terminator fails, with the same direct exit as a positive control.
+        let _hash = by_hash::enter_hash(SKY);
+        let native = cs_native(&per_lane_skip(), false, test_cs_io([128, 1, 1]), false, None, 0);
+        let p = ir::build(&native.code, false, native.vgprs).expect("build join");
+        let mut st = structure::structure(&p).expect("structure join");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track descriptor");
+        let io = io::raise(&p, &native).expect("raise IO");
+        for indirect in [false, true] {
+            if indirect {
+                *st.exits.last_mut().expect("exit after store") = structure::LaneExit::Indirect;
+            }
+            lower::take_needs();
+            let result = lower::lower(&lower::Parts {
+                native: &native, p: &p, st: &st, io: &io, res: &res,
+                inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+            });
+            assert_eq!(!lower::take_needs().is_empty(), !indirect && enabled);
+            if indirect {
+                assert!(matches!(result, Err(ShaderError::Unsupported { what: "an indirect jump", .. })));
+            }
+        }
+    }
+
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
     /// setting it found: the next program on the thread is widened again, and inside an outer
     /// `with_split_joins` it stays per-lane.
@@ -2208,6 +2468,330 @@ pub(super) mod gpu {
             super::super::lane_pairs(&no_container(), &native, &p, None, None).expect("lane pairs");
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    fn counter_forms_for(body: &[u32], threads: [u32; 3], wave32: bool) -> (HostShader, HostShader) {
+        let build = |emitted| {
+            let mut compute = test_cs_io(threads);
+            if threads[1] > 1 {
+                compute.rsrc2 |= 1 << 11;
+            }
+            let mut native = cs_native(body, false, compute, true, None, 16);
+            if threads[1] > 1 {
+                let clobber_v1 = vop1(0x001, 1, sgpr(0)).to_le_bytes();
+                assert_eq!(&native.code[12..16], &clobber_v1);
+                native.code.drain(12..16);
+            }
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            if emitted {
+                let shader =
+                    super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit");
+                if let Ok(mut v) =
+                    validator::Validator::load(validator::Validator::default_path().as_deref())
+                {
+                    let mut copy = shader.dxil.clone();
+                    v.validate(&mut copy).expect("DXIL validation failed");
+                }
+                return shader;
+            }
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let shader = HostShader {
+                stage: HwStage::Cs,
+                dxil: l.dxil,
+                user_data: l.user_data,
+                static_samplers: Vec::new(),
+                samplers: l.samplers,
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                packed_shifts: l.packed_shifts,
+                promoted_cbvs: l.promoted_cbvs,
+                promoted_srvs: l.promoted_srvs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: l.half_views,
+                half_accesses: l.half_accesses,
+                lds_meetings: l.lds_meetings,
+                constant_reads: l.constant_reads,
+                slot_views: l.slot_views,
+            };
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            shader
+        };
+        let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let forms = (build(false), build(true));
+        lower::TEST_HOST_WAVE32.set(was);
+        forms
+    }
+
+    fn counter_forms(body: &[u32], wave32: bool) -> (HostShader, HostShader) {
+        counter_forms_for(body, [64, 1, 1], wave32)
+    }
+
+    #[test]
+    fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0C_0181, // v_add_nc_u32 v6, 1, v0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD880_000C,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:12
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        let (wide, wide_emitted) = counter_forms(body, false);
+        assert_eq!(wide.dxil, wide_emitted.dxil);
+        assert_ne!(split.dxil, emitted.dxil);
+        let native = cs_native(body, false, test_cs_io([64, 1, 1]), true, None, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let (paired, wave, _) =
+            super::super::lane_pairs(&no_container(), &native, &p, None, None).expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    #[test]
+    fn lane_private_returning_lds_atomics_with_float_min_keep_split_form() {
+        let body = &[
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0 (4 * tid.x)
+            0x7E0A_0280, // v_mov_b32 v5, 0 (unrelated intervening instruction)
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_same_address_returning_lds_atomics_still_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0 (shared counter address)
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD880_0008,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_distinct_high_byte_offset_lds_atomics_still_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0 (shared base)
+            0xD880_0000,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:0
+            0xD880_0100,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn same_address_after_a_register_redefinition_still_takes_lane_pairs() {
+        let body = &[
+            0x7E0A_0200, // v_mov_b32 v5, v0 (lane-private address)
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0x7E0A_0201, // v_mov_b32 v5, v1
+            0xD880_0008,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0307, // v_mov_b32 v0, v7
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_row_strided_counters_in_32x2x1_and_32x1x2_take_lane_pairs() {
+        let body = &[
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0 (4 * tid.x; repeats across rows)
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0080,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:128
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        for threads in [[32, 2, 1], [32, 1, 2]] {
+            let (split, emitted) = counter_forms_for(body, threads, true);
+            assert_ne!(emitted.dxil, split.dxil, "threads={threads:?} must pair shared 4*x counters");
+        }
+    }
+
+    #[test]
+    fn private_y_strided_counters_in_1x64x1_keep_split_form() {
+        let body = &[
+            0x340E_0282, // v_lshlrev_b32 v7, 2, v1 (4 * tid.y)
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(body, [1, 64, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn private_flattened_32x2x1_counters_keep_split_form() {
+        let body = &[
+            0x340A_0285, // v_lshlrev_b32 v5, 5, v1 (32 * tid.y)
+            0x4A0A_0B00, // v_add_nc_u32 v5, v0, v5 (x + 32 * y)
+            0x340E_0A82, // v_lshlrev_b32 v7, 2, v5 (4 * (x + 32 * y))
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(body, [32, 2, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn private_flattened_32x2x1_v_add_lshl_counters_keep_split_form_and_shared_refuses() {
+        // v_add_lshl_u32 v7, v0, v11, 2 with v11 = 32 * tid.y -> 4 * (x + 32 * y).
+        let private_body = &[
+            0x3416_0285, // v_lshlrev_b32 v11, 5, v1 (32 * tid.y)
+            0xD747_0007,
+            (256u32) | (267u32 << 9) | (130u32 << 18), // v_add_lshl_u32 v7, v0, v11, 2
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(private_body, [32, 2, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+
+        // Shared flat index (4 * (x + x) = 8 * x, collides across y=0/1) must still pair and refuse ds_min_f32.
+        let shared_body = &[
+            0xD747_0007,
+            (256u32) | (256u32 << 9) | (130u32 << 18), // v_add_lshl_u32 v7, v0, v0, 2
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let native = cs_native(shared_body, false, test_cs_io([32, 2, 1]), true, None, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shared_res = super::super::emit(&no_container(), &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(matches!(shared_res, Err(ShaderError::Unsupported { .. })));
+    }
+
+    #[test]
+    fn exec_masked_lds_address_and_move_take_lane_pairs() {
+        let v_cmp_lt_u32_vcc_v1_v10 = 0x7C00_0000 | (0xC1 << 17) | (10 << 9) | 257;
+        let s_and_saveexec_s20_vcc = 0xBE80_0000 | (20 << 16) | (0x24 << 8) | 106;
+        let s_mov_exec_s20 = 0xBEFE_0414;
+
+        // Masked v_lshlrev_b32 v7, 2, v1 under y < 32.
+        let masked_shift = &[
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E14_02A0, // v_mov_b32 v10, 32
+            v_cmp_lt_u32_vcc_v1_v10,
+            s_and_saveexec_s20_vcc,
+            0x340E_0282, // v_lshlrev_b32 v7, 2, v1 (guarded 4*y)
+            s_mov_exec_s20,
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0100,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(masked_shift, [1, 64, 1], true);
+        assert_ne!(emitted.dxil, split.dxil, "masked address write must pair");
+
+        // Masked v_mov_b32 v7, v11 after computing v11 = 4*y unconditionally.
+        let masked_move = &[
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x3416_0282, // v_lshlrev_b32 v11, 2, v1 (4*y)
+            0x7E14_02A0, // v_mov_b32 v10, 32
+            v_cmp_lt_u32_vcc_v1_v10,
+            s_and_saveexec_s20_vcc,
+            0x7E0E_030B, // v_mov_b32 v7, v11 (guarded move)
+            s_mov_exec_s20,
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0100,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split_mv, emitted_mv) = counter_forms_for(masked_move, [1, 64, 1], true);
+        assert_ne!(emitted_mv.dxil, split_mv.dxil, "masked address move must pair");
     }
 
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and

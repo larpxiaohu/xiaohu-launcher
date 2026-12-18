@@ -8,11 +8,15 @@
     "zh-CHT"
   ],
   "messages": {
+    "advisor.commit_low": "[advisor] Windows 記憶體認可量吃緊：已用 {0} MiB / 上限 {1} MiB，計入分頁檔可成長部分後仍剩 {2} MiB；執行遊戲約需 {3} GiB，Windows 認可量耗盡時遊戲可能當機。",
+    "advisor.commit_low_fix": "[advisor] 若要騰出空間，請讓 Windows 自動管理分頁檔大小，或將其上限至少調高 {0} GiB（Windows 虛擬記憶體設定），並在啟動前關閉佔用大量記憶體的應用程式。",
+    "advisor.commit_low_fix_disk": "[advisor] 清理磁碟機 {0}: 的空間可讓分頁檔成長並提高上限；在此之前，請在啟動前關閉佔用大量記憶體的應用程式。",
     "advisor.nv_heap_existing_profile": "[advisor] 此執行檔屬於另一個程式的 NVIDIA 設定檔「{0}」（重新命名的 victory.exe 可能如此），除非明確要求，victory nv-profile 不會變更它。",
     "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0}",
     "advisor.nv_heap_fix_existing": "[advisor] 或直接在「{0}」中調高，這會套用到該設定檔中的所有程式（`victory nv-profile --remove` 無法復原），在系統管理員 PowerShell 中執行一次：{1}",
     "advisor.nv_heap_fix_reassign": "[advisor] 可以在 NVIDIA Profile Inspector 中將此執行檔移出該設定檔，然後在系統管理員 PowerShell 中執行一次：{0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
+    "advisor.page_file_disk_low": "[advisor] 磁碟機 {0}: 僅剩 {1} MiB 可用空間（低於 {2} GiB），Windows 可能無法在其上擴大分頁檔；請清理該磁碟機的空間。",
     "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
     "controls.about.enabled": "啟用 PC 滑鼠與鍵盤輸入（手把仍可用；XIAOHU_CONTROLS=pad 會鎖定關閉）。",
     "controls.about.invert_wheel": "反轉滾輪切換武器/電台的方向。",
