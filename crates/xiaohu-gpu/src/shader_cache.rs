@@ -224,6 +224,8 @@ struct SettingsKeyInputs<'a> {
     amd_join_edges: bool,
     shader_cfg_simplify: bool,
     shader_float_bitcast_opt: bool,
+    shader_known_bits: bool,
+    shader_fp_clean: bool,
     defer_pixel_discards: bool,
     amd_no_live_quads: Option<&'a str>,
     intel_forms: u8,
@@ -235,6 +237,9 @@ struct SettingsKeyInputs<'a> {
     ps_keep_waterfall_enabled: bool,
     /// Whether 16-bit float code is native `half` code (`xiaohu_shader::emit::native_f16`).
     native_f16: bool,
+    /// Whether f32 values narrowed toward zero to f16 use the host's conversion
+    /// (`xiaohu_shader::emit::host_f32tof16`).
+    host_f32tof16: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
     early_depth_recover: bool,
@@ -243,6 +248,12 @@ struct SettingsKeyInputs<'a> {
     direct_bindings: u8,
     dxil_opt: Option<&'a str>,
     sampler_sec_bias: Option<&'a str>,
+    /// Whether user data take the dense layout (`XIAOHU_USER_DATA_DENSE`), as
+    /// `xiaohu_shader::emit::user_data_layout` answers it for the process.
+    user_data_dense: bool,
+    /// Whether list words go in the user data (`XIAOHU_USER_TABLE_WORDS`): only
+    /// with [`SettingsKeyInputs::user_data_dense`].
+    user_table_words: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -328,7 +339,14 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_CFG_SIMPLIFY",
     "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
     "VICTORY_SHADER_FLOAT_BITCAST_OPT",
+    "XIAOHU_SHADER_KNOWN_BITS",
+    "VICTORY_SHADER_KNOWN_BITS",
+    "XIAOHU_SHADER_FP_CLEAN",
+    "VICTORY_SHADER_FP_CLEAN",
     "XIAOHU_HOST_NATIVE16",
+    "XIAOHU_HOST_F32TOF16",
+    "XIAOHU_USER_DATA_DENSE",
+    "XIAOHU_USER_TABLE_WORDS",
 ];
 
 /// Canonicalizes `xiaohu_shader::SWITCHES` from `lookup`:
@@ -412,6 +430,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
     }
+    if settings.host_f32tof16 {
+        hash_tagged(hash, b"opt", b"host_f32tof16", &[1]);
+    }
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
     }
@@ -430,9 +451,24 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if let Some(passes) = settings.dxil_opt {
         hash_tagged(hash, b"opt", b"dxil_opt", passes.as_bytes());
     }
+    if settings.shader_known_bits {
+        hash_tagged(hash, b"opt", b"shader_known_bits", &[1]);
+    }
+    if settings.shader_fp_clean {
+        hash_tagged(hash, b"opt", b"shader_fp_clean", &[1]);
+    }
     if let Some(mode) = settings.sampler_sec_bias {
         hash_tagged(hash, b"opt", b"sampler_sec_bias", mode.as_bytes());
     }
+    // The layout's answers, not the switches' text: `0`, an empty value, or
+    // list words without the dense layout keep the default key.
+    if settings.user_data_dense {
+        hash_tagged(hash, b"opt", b"user_data_dense", &[1]);
+        if settings.user_table_words {
+            hash_tagged(hash, b"opt", b"user_table_words", &[1]);
+        }
+    }
+
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
     }
@@ -465,6 +501,10 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
     let quads = xiaohu_shader::emit::amd_no_live_quads_key();
     let table_atomics_scope = xiaohu_shader::emit::table_atomics_scope_key();
     let dxil_opt = xiaohu_shader::emit::dxil_opt_key();
+    // The process's answer, not `user_data_dense()`: that one is off while a
+    // console-layout translation runs (`host_shader_console_layout`), and a key
+    // first made there would be the default key with dense translations under it.
+    let (user_data_dense, user_table_words) = xiaohu_shader::emit::user_data_layout();
     let settings = SettingsKeyInputs {
         loop_limit,
         view_heap_limit: xiaohu_shader::emit::view_heap_limit(),
@@ -486,6 +526,8 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         amd_join_edges: xiaohu_shader::emit::amd_join_edges(),
         shader_cfg_simplify: xiaohu_shader::emit::shader_cfg_simplify(),
         shader_float_bitcast_opt: xiaohu_shader::emit::shader_float_bitcast_opt(),
+        shader_known_bits: xiaohu_shader::emit::shader_known_bits(),
+        shader_fp_clean: xiaohu_shader::emit::shader_fp_clean(),
         defer_pixel_discards: xiaohu_shader::emit::defer_pixel_discards(),
         amd_no_live_quads: quads.as_deref(),
         intel_forms: xiaohu_shader::emit::intel_forms(),
@@ -496,6 +538,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         mesh_edge_flags: xiaohu_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: xiaohu_shader::emit::ps_keep_waterfall_enabled(),
         native_f16: xiaohu_shader::emit::native_f16(),
+        host_f32tof16: xiaohu_shader::emit::host_f32tof16(),
         barycentrics_emulated: xiaohu_shader::emit::barycentrics_emulated(),
         early_depth_recover: xiaohu_shader::emit::early_depth_recover(),
         extra_shader_fixes: xiaohu_shader::emit::extra_shader_fixes(),
@@ -503,6 +546,8 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         direct_bindings: xiaohu_shader::emit::startup_direct_bindings().as_u8(),
         dxil_opt: dxil_opt.as_deref(),
         sampler_sec_bias: crate::sampler::sec_bias_mode().cache_key(),
+        user_data_dense,
+        user_table_words,
         extra_switches: &extra_switches,
     };
     f(&settings)
@@ -573,6 +618,30 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
         (false, false) => "shader-quad-mask-unlifted.dxil",
         (true, true) => "shader-quad-mask-lean.dxil",
         (false, true) => "shader-quad-mask-unlifted-lean.dxil",
+    };
+    translation(container, id, translate)
+}
+
+/// The translation of a program whose code is replaced by our own
+/// (`crate::shader_replace`), with its user data at the console layout's
+/// places (`xiaohu_shader::emit::with_console_layout`), from the cache when
+/// there is one: an entry of its own, so the dense translation of the same
+/// container is never taken for it. Needed only while the dense layout is on
+/// (`XIAOHU_USER_DATA_DENSE`); otherwise this is the program's translation.
+pub(crate) fn host_shader_console_layout(container: &[u8]) -> Result<HostShader, String> {
+    if !xiaohu_shader::emit::user_data_dense() {
+        return host_shader(container);
+    }
+    let translate = |c: &[u8]| {
+        xiaohu_shader::emit::with_console_layout(|| xiaohu_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
+    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean) {
+        (true, false) => "shader-console-layout.dxil",
+        (false, false) => "shader-console-layout-unlifted.dxil",
+        (true, true) => "shader-console-layout-lean.dxil",
+        (false, true) => "shader-console-layout-unlifted-lean.dxil",
     };
     translation(container, id, translate)
 }

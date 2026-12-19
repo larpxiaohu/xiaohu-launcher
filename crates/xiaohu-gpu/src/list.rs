@@ -244,21 +244,26 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 // external upscalers drain them before binding and recording.
 #[inline(always)]
 fn set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_call::<false, false>(this, f);
+    with_state_call::<false, false, false>(this, f);
 }
 
 #[inline(always)]
 fn with_work(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_call::<false, true>(this, f);
+    with_state_call::<false, true, true>(this, f);
+}
+
+#[inline(always)]
+fn with_work_indirect(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_call::<false, true, false>(this, f);
 }
 
 #[inline(always)]
 fn with_work_draw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_call::<true, true>(this, f);
+    with_state_call::<true, true, true>(this, f);
 }
 
 #[inline(always)]
-fn with_state_call<const DRAW: bool, const FLUSH: bool>(
+fn with_state_call<const DRAW: bool, const FLUSH: bool, const FLUSH_INDIRECT: bool>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
@@ -284,6 +289,9 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool>(
         if !DRAW {
             crate::drawpairs::interrupt(host);
         }
+        if FLUSH_INDIRECT {
+            crate::indirect_coalesce::flush(host);
+        }
         if FLUSH {
             crate::barriers::flush(host);
         }
@@ -291,7 +299,7 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool>(
         state.mark_dirty();
         f(host, &mut **state);
     } else {
-        let Some(list) = host_list_for::<DRAW>(this) else { return };
+        let Some(list) = host_list_for_inner::<DRAW, FLUSH_INDIRECT>(this) else { return };
         if FLUSH {
             crate::barriers::flush(list);
         }
@@ -353,16 +361,28 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 
 #[inline]
 fn host_list_for<'a, const DRAW: bool>(this: This) -> Option<&'a crate::host::HostList> {
+    host_list_for_inner::<DRAW, true>(this)
+}
+
+#[inline]
+fn host_list_for_inner<'a, const DRAW: bool, const FLUSH_INDIRECT: bool>(
+    this: This,
+) -> Option<&'a crate::host::HostList> {
     let host = host_for_barriers_inner::<DRAW>(this)?;
     // Even a hook can record commands. Forget adjacency before handing
     // out the list, without inferring which stages the caller will run.
     host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    if FLUSH_INDIRECT {
+        crate::indirect_coalesce::flush(host);
+    }
     Some(host)
 }
 
 /// Only BarrierX can consume the previous command's full synchronization.
 fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    host_for_barriers_inner::<false>(this)
+    let host = host_for_barriers_inner::<false>(this)?;
+    crate::indirect_coalesce::flush(host);
+    Some(host)
 }
 
 #[inline]
@@ -941,6 +961,27 @@ fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     idle.pop(compute)
 }
 
+/// Seeds one pre-created, closed, and driver-primed `HostList` into the idle
+/// pool during loading (`XIAOHU_CMD_PREWARM`). Respects [`IDLE_MOST`] and
+/// returns `false` (dropping `list` outside the pool lock) if the pool is full.
+pub(crate) fn push_prewarmed_idle_list(list: Box<crate::host::HostList>) -> bool {
+    let keep_all = keep_command_memory();
+    let compute = list.is_compute();
+    if crate::perf_flags::thin_pool_split() {
+        if !IDLE_SPLIT.try_reserve(0, keep_all, IDLE_MOST.0, IDLE_MOST.1) {
+            return false;
+        }
+        IDLE_SPLIT.lock_bucket(compute).push((SendHostList(list), 0));
+        return true;
+    }
+    let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
+    if !keep_all && idle.len() >= IDLE_MOST.0 {
+        return false;
+    }
+    idle.push(list, 0);
+    true
+}
+
 /// Thread-local reusable scratch buffers for [`recycle`] so steady-state
 /// landing does zero heap allocations per submission (`XIAOHU_LIST_RECYCLE_FAST`).
 #[derive(Default)]
@@ -1496,6 +1537,20 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+// Linear lookup wins for small wait-cut batches; index only large ones.
+const SEEN_INDEX_THRESHOLD: usize = 128;
+
+fn seen_index<T>(
+    seen: &[(This, T)],
+    by_list: Option<&std::collections::HashMap<This, usize>>,
+    this: This,
+) -> Option<usize> {
+    match by_list {
+        Some(by_list) => by_list.get(&this).copied(),
+        None => seen.iter().position(|(t, _)| *t == this),
+    }
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -1514,11 +1569,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen_by_list = (lists.len() >= SEEN_INDEX_THRESHOLD)
+        .then(|| std::collections::HashMap::with_capacity(lists.len()));
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(index) = seen_index(&seen, seen_by_list.as_ref(), this) {
+            let (_, at) = &seen[index];
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
                 _ => {
@@ -1587,6 +1645,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             places.push(place);
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
+        if let Some(by_list) = &mut seen_by_list {
+            by_list.insert(this, seen.len() - 1);
+        }
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -2063,6 +2124,85 @@ mod take_in_order_tests {
     }
 }
 
+#[cfg(test)]
+mod seen_index_tests {
+    use super::{This, seen_index};
+    use std::{collections::HashMap, hint::black_box, time::Instant};
+
+    fn list(n: usize) -> This {
+        (n * 0x1000) as This
+    }
+
+    #[test]
+    fn linear_and_indexed_paths_find_the_same_first_occurrence() {
+        let seen = [(list(1), ()), (list(2), ()), (list(3), ())];
+        let indexed = HashMap::from([(list(1), 0), (list(2), 1), (list(3), 2)]);
+        for this in [list(1), list(2), list(4)] {
+            assert_eq!(
+                seen_index(&seen, None, this),
+                seen_index(&seen, Some(&indexed), this)
+            );
+        }
+    }
+
+    /// Run with `cargo test --release --locked --offline -p xiaohu-gpu --lib list::seen_index_tests::benchmark_seen_index -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "microbenchmark: compares linear duplicate lookup with an indexed lookup"]
+    fn benchmark_seen_index() {
+        fn linear(lists: &[This]) -> usize {
+            let mut seen = Vec::new();
+            for &this in lists {
+                if seen_index(&seen, None, this).is_none() {
+                    seen.push((this, ()));
+                }
+            }
+            black_box(seen.len())
+        }
+
+        fn indexed(lists: &[This]) -> usize {
+            let mut seen = Vec::new();
+            let mut by_list = HashMap::with_capacity(lists.len());
+            for &this in lists {
+                if seen_index(&seen, Some(&by_list), this).is_none() {
+                    let index = seen.len();
+                    seen.push((this, ()));
+                    by_list.insert(this, index);
+                }
+            }
+            black_box(seen.len())
+        }
+
+        fn measure(mut run: impl FnMut(), rounds: usize) -> f64 {
+            for _ in 0..100 {
+                run();
+            }
+            let start = Instant::now();
+            for _ in 0..rounds {
+                run();
+            }
+            start.elapsed().as_secs_f64() * 1_000.0
+        }
+
+        println!("lists,shape,linear_ms,indexed_ms,rounds");
+        for count in [64usize, 128, 256, 512] {
+            for duplicates in [false, true] {
+                let mut lists: Vec<_> = (1..=count).map(list).collect();
+                if duplicates {
+                    lists.extend((1..=count).step_by(2).map(list));
+                }
+                let rounds = (2_000_000 / lists.len()).clamp(2_000, 100_000);
+                let linear_ms = measure(|| { black_box(linear(black_box(&lists))); }, rounds);
+                let indexed_ms = measure(|| { black_box(indexed(black_box(&lists))); }, rounds);
+                println!(
+                    "{},{},{linear_ms:.3},{indexed_ms:.3},{rounds}",
+                    lists.len(),
+                    if duplicates { "duplicates" } else { "unique" }
+                );
+            }
+        }
+    }
+}
+
 pub(crate) extern "system" fn create_allocator(
     _: This,
     kind: u32,
@@ -2151,6 +2291,7 @@ fn new_list(
         }),
         state: {
             let mut state = Box::new(crate::draw::State::default());
+            state.set_list_kind(kind);
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -2214,6 +2355,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     xiaohu_tracy::title_thread_name("title: records lists");
+    xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::Recorder);
     recording_priority();
     let _zone = xiaohu_tracy::zone!("list: reset");
     if crate::perf_flags::list_hot_inline() && crate::perf_flags::list_state_unlocked() {
@@ -2249,6 +2391,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                 let _z = xiaohu_tracy::zone!("reset: card mark");
                 crate::cardzones::own(host, crate::cardzones::START);
             }
+            state.set_list_kind(list.kind);
             state.reset(pipeline);
             #[cfg(feature = "diagnostics")]
             crate::copystat::recorded(started);
@@ -2310,6 +2453,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                 let _z = xiaohu_tracy::zone!("reset: card mark");
                 crate::cardzones::own(host, crate::cardzones::START);
             }
+            state.set_list_kind(list.kind);
             state.reset(pipeline);
             #[cfg(feature = "diagnostics")]
             crate::copystat::recorded(started);
@@ -2318,6 +2462,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the title passes one of our lists.
+        let list_kind = unsafe { (*this.cast::<List>()).kind };
         let state_lock = unsafe { &(*this.cast::<List>()).state };
         let mut state = crate::lockzone::lock_zone!(state_lock, "wait: list state", "hold: list state");
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -2326,6 +2471,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             let _z = xiaohu_tracy::zone!("reset: card mark");
             crate::cardzones::own(host, crate::cardzones::START);
         }
+        state.set_list_kind(list_kind);
         state.reset(pipeline);
         drop(state);
         #[cfg(feature = "diagnostics")]
@@ -2682,6 +2828,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
             crate::barriers::drop_covered::opaque(list);
+            crate::barriers::dirty_stages::mark_all(list);
         }
     }
     0
@@ -2810,6 +2957,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 )]);
             }
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_copy(list);
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -2818,10 +2966,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             )]);
             crate::barriers::copy_buffer_between(list, &from.buffer);
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_copy(list);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_copy(list);
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
@@ -3108,6 +3258,7 @@ fn stage_same_subresource_copy(
     list.leave_mesh();
     uses(list, resource, COPY_SOURCE);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     // SAFETY: open list and live resources; `scratch` starts and ends in COMMON.
     unsafe {
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -3131,6 +3282,7 @@ fn stage_same_subresource_copy(
     uses(list, resource, COPY_DEST);
     crate::texture::host_written(resource);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     // SAFETY: open list and live resources.
     unsafe {
         list.list.CopyTextureRegion(&sub_loc, x, y, z, &buf_loc, None);
@@ -3209,6 +3361,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures of identical layout.
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_copy(list);
             unsafe { list.list.CopyResource(to, from) };
             return;
         }
@@ -3274,6 +3427,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                         };
                         // SAFETY: open list, live textures, matching extents.
                         crate::barriers::drop_covered::work(list);
+                        crate::barriers::dirty_stages::mark_copy(list);
                         unsafe {
                             list.list
                                 .CopyTextureRegion(&loc(to, sub_to), 0, 0, 0, &loc(from, sub_from), None);
@@ -4160,6 +4314,7 @@ extern "system" fn copy_texture_region(
     };
     list.leave_mesh();
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     if let Some(src_sub) = same_host_legacy_src {
         let to_src = subresource_transition(to, src_sub, COPY_DEST, COPY_SOURCE);
         let to_dst = subresource_transition(to, src_sub, COPY_SOURCE, COPY_DEST);
@@ -4226,6 +4381,7 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
@@ -4305,6 +4461,7 @@ fn read_back(
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::copy_buffers_before(list, &[], &[&buffer]);
         crate::barriers::drop_covered::work(list);
+        crate::barriers::dirty_stages::mark_copy(list);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -4340,6 +4497,7 @@ fn read_back(
     // the list keeps until it is reset; the box is the title's.
     list.leave_mesh();
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -4442,6 +4600,7 @@ pub(crate) fn copy_into_block(
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -4607,6 +4766,7 @@ extern "system" fn resolve(
         // SAFETY: the open list holds both textures. resolve_dispatch checked
         // the subresources and bounded any region by both selected mips.
         crate::barriers::drop_covered::work(list);
+        crate::barriers::dirty_stages::mark_resolve(list);
         unsafe {
             match dispatch {
                 ResolveDispatch::Full => list
@@ -4721,6 +4881,7 @@ fn clear_rtv_with(
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     list.leave_mesh();
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_clear_rtv(list);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -4808,6 +4969,7 @@ fn clear_dsv_with(
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_clear_dsv(list);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
@@ -5009,7 +5171,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = xiaohu_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    set_state(this, |_, state| state.set_pipeline(pipeline));
+    set_state(this, |list, state| state.set_pipeline_on(list, pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -5130,21 +5292,21 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state(this, |list, s| s.set_quad_mask_on(list, mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| s.set_heaps_on(list, items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state(this, |list, s| s.set_table_on(list, true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state(this, |list, s| s.set_table_on(list, false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state(this, |list, s| s.set_constants_on(list, true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -5152,7 +5314,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state(this, |list, s| s.set_constants_on(list, false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -5162,8 +5324,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = xiaohu_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(true, slot, items(values, count), offset)
+        with_state(this, |list, s| {
+            s.set_constants_on(list, true, slot, items(values, count), offset)
         });
     }
     pub(super) extern "system" fn graphics_constants(
@@ -5174,8 +5336,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = xiaohu_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
+        with_state(this, |list, s| {
+            s.set_constants_on(list, false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
@@ -5183,13 +5345,13 @@ mod state {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state(this, |list, s| s.set_view_on(list, true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state(this, |list, s| s.set_view_on(list, false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -5212,22 +5374,22 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, |list, s| s.set_view_on(list, true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, |list, s| s.set_view_on(list, false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, |list, s| s.set_view_on(list, true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, |list, s| s.set_view_on(list, false, slot, address, size));
     }
     /// [`root_size`], for a call written down (`super::thin`): taken at the
     /// call, on the title's thread.
@@ -5238,12 +5400,12 @@ mod state {
     /// at its call (`super::thin`), as [`compute_srv`] and the others bind it.
     pub(super) fn root_view_sized(this: This, compute: bool, slot: u32, address: u64, size: u64) {
         let _zone = xiaohu_tracy::zone_fine!("list: root view");
-        with_state(this, |_, s| s.set_view(compute, slot, address, size));
+        with_state(this, |list, s| s.set_view_on(list, compute, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = xiaohu_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state(this, |list, s| s.set_index_buffer_on(list, unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -5252,11 +5414,11 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = xiaohu_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        with_state(this, |list, s| {
             if views.is_null() {
-                s.clear_vertex_buffers(start, count);
+                s.clear_vertex_buffers_on(list, start, count);
             } else {
-                s.set_vertex_buffers(start, items(views, count));
+                s.set_vertex_buffers_on(list, start, items(views, count));
             }
         });
     }
@@ -5264,11 +5426,11 @@ mod state {
     /// they are (`super::thin`: a copy of none may be no place at all).
     pub(super) fn vertex_buffers_given(this: This, start: u32, count: u32, views: *const VertexView, given: bool) {
         let _zone = xiaohu_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        with_state(this, |list, s| {
             if given {
-                s.set_vertex_buffers(start, items(views, count));
+                s.set_vertex_buffers_on(list, start, items(views, count));
             } else {
-                s.clear_vertex_buffers(start, count);
+                s.clear_vertex_buffers_on(list, start, count);
             }
         });
     }
@@ -5581,7 +5743,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
             } else if crate::intelgen::intel_indirect_cut() {
                 maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
             }
-            with_state(this, |list, s| {
+            with_work_indirect(this, |list, s| {
                 ran = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, Some(sig_cell));
             });
         }
@@ -5612,7 +5774,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
-        with_work(this, |list, s| {
+        with_work_indirect(this, |list, s| {
             ran = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, None);
         });
     } else {
@@ -5979,6 +6141,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
         return;
     };
     crate::drawpairs::interrupt(host);
+    crate::indirect_coalesce::flush(host);
     match marker.kind {
         crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
         crate::pix::EventKind::BeginEvent => {

@@ -93,7 +93,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/dxil_passes.rs"),
+        include_str!("emit/bitcode/opt/fp_clean.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/known_bits.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/direct.rs"),
@@ -141,13 +143,14 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, and the synthetic geometry shaders `rect_list_gs`
-/// and `barycentric_gs`.
+/// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
+/// `barycentric_gs`, and the tests in `emit/lower_tests.rs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         BARY_GS_SOURCE,
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/lower_tests.rs"),
         include_str!("emit/rayquery_tests.rs"),
         RECT_SOURCE,
         include_str!("emit/structural_tests.rs"),
@@ -228,6 +231,8 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_EARLY_DEPTH_RECOVER",
     "XIAOHU_EXTRA_SHADER_FIXES",
     "VICTORY_EXTRA_SHADER_FIXES",
+    "XIAOHU_FAST_MED3",
+    "XIAOHU_HOST_F32TOF16",
     "XIAOHU_HOST_NATIVE16",
     "XIAOHU_SUN_TILE_PACK",
     "VICTORY_SUN_TILE_PACK",
@@ -241,6 +246,10 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_SHADER_CFG_SIMPLIFY",
     "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
     "VICTORY_SHADER_FLOAT_BITCAST_OPT",
+    "XIAOHU_SHADER_KNOWN_BITS",
+    "VICTORY_SHADER_KNOWN_BITS",
+    "XIAOHU_SHADER_FP_CLEAN",
+    "VICTORY_SHADER_FP_CLEAN",
     "XIAOHU_PS_KEEP_WATERFALL",
     "VICTORY_PS_KEEP_WATERFALL",
     "XIAOHU_SHADER_LOOP_LIMIT",
@@ -255,5 +264,7 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_SHIFT_MAX",
     "XIAOHU_NATIVE_BFE",
     "VICTORY_NATIVE_BFE",
+    "XIAOHU_USER_DATA_DENSE",
+    "XIAOHU_USER_TABLE_WORDS",
     "XIAOHU_WIDE_JOINS_ANY_GROUP",
 ];

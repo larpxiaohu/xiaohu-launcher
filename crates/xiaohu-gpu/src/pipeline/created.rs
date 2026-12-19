@@ -63,6 +63,9 @@ const DRAWN_FILE: &str = "drawn-pipelines.txt";
 /// The keys of the compute pipelines a dispatch actually used, a line each
 /// ([`note_dispatched`]; `XIAOHU_KEEP_COMPUTE=dispatched`, `make::keep_compute`).
 const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
+/// The keys of the earliest non-quad mesh pipelines drawn in a session, in
+/// first-draw order (`XIAOHU_MESH_WARM_EARLY`).
+const EARLY_MESH_FILE: &str = "early-mesh-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -350,7 +353,7 @@ pub(crate) fn note_dispatched(key: &str) {
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
+    let base = NOTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -360,7 +363,8 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
                 || !n.fresh_dispatched.is_empty()
-        })
+        });
+    base || early_mesh_waiting()
 }
 
 /// File offsets and on-disk pipeline count for [`save`] (held across disk
@@ -606,7 +610,16 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time. Lock order is always `DISK -> NOTED`.
     let mut disk_guard = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    save_to(&dir, &mut disk_guard, &NOTED)
+    let res = save_to(&dir, &mut disk_guard, &NOTED);
+    if early_mesh_waiting() {
+        if let Err(e) = save_early_mesh_in(&dir) {
+            return Some(Err(e));
+        }
+        if res.is_none() {
+            return Some(Ok((0, disk_guard.as_ref().map_or(0, |d| d.pipeline_count))));
+        }
+    }
+    res
 }
 
 fn save_to(
@@ -999,6 +1012,40 @@ impl ShaderDiskIndex {
         }
         Some(super::shader_hashed(stage, &buf, full))
     }
+
+    /// Like [`Self::resolve_lazy`], but resolves into a caller-scoped cache
+    /// via [`super::shader_ephemeral`] so Tier-2 shader containers are never
+    /// pinned in permanent `SHADERS`.
+    pub(crate) fn resolve_ephemeral(
+        &self,
+        file: &mut Option<std::fs::File>,
+        stage: &'static str,
+        short: u64,
+        local_cache: &mut HashMap<u64, Arc<Shader>>,
+    ) -> Option<Arc<Shader>> {
+        if let Some(existing) = local_cache.get(&short) {
+            return Some(Arc::clone(existing));
+        }
+        let &(full, offset, len) = self.entries.get(&short)?;
+        if let Some(existing) = super::find_shader(full) {
+            local_cache.insert(short, Arc::clone(&existing));
+            return Some(existing);
+        }
+        if file.is_none() {
+            let path = super::blobs::dir()?.join(SHADERS_FILE);
+            *file = Some(std::fs::File::open(path).ok()?);
+        }
+        let f = file.as_mut()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact(&mut buf).ok()?;
+        if blake3::hash(&buf) != full {
+            return None;
+        }
+        let shader = super::shader_ephemeral(stage, &buf, full);
+        local_cache.insert(short, Arc::clone(&shader));
+        Some(shader)
+    }
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
@@ -1128,6 +1175,117 @@ pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+}
+
+/// The keys of the graphics pipelines draws of earlier runs asked for, in
+/// chronological first-draw order (deduplicated, preserving first occurrence).
+pub(crate) fn drawn_ordered() -> Vec<String> {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
+        .map_or_else(Vec::new, |bytes| drawn_ordered_from_bytes(&bytes))
+}
+
+#[derive(Default)]
+struct EarlyMeshNoted {
+    seen: HashSet<[u8; 16]>,
+    fresh: Vec<String>,
+}
+
+static EARLY_MESH_NOTED: Mutex<Option<EarlyMeshNoted>> = Mutex::new(None);
+
+fn early_mesh_waiting() -> bool {
+    EARLY_MESH_NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|n| !n.fresh.is_empty())
+}
+
+/// Records one non-quad mesh pipeline key drawn early in the session (called
+/// at most once per pipeline per run from `make::ready` when
+/// `XIAOHU_MESH_WARM_EARLY` is active). Bounded to `MESH_WARM_EARLY_MAX_CAP`.
+pub(crate) fn note_early_mesh(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let Some(key16) = parse_hex16(key) else {
+        return;
+    };
+    let mut guard = EARLY_MESH_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = guard.get_or_insert_with(EarlyMeshNoted::default);
+    if noted.seen.len() >= crate::perf_flags::MESH_WARM_EARLY_MAX_CAP {
+        return;
+    }
+    if noted.seen.insert(key16) {
+        noted.fresh.push(key.to_owned());
+    }
+}
+
+/// The keys of the earliest non-quad mesh pipelines drawn in earlier runs
+/// (`early-mesh-pipelines.txt`), in chronological first-draw order.
+pub(crate) fn early_mesh_ordered() -> Vec<String> {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(EARLY_MESH_FILE)).ok())
+        .map_or_else(Vec::new, |bytes| drawn_ordered_from_bytes(&bytes))
+}
+
+fn save_early_mesh_in(dir: &Path) -> std::io::Result<usize> {
+    let mut pending = {
+        let mut guard = EARLY_MESH_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(noted) = guard.as_mut() else {
+            return Ok(0);
+        };
+        if noted.fresh.is_empty() {
+            return Ok(0);
+        }
+        std::mem::take(&mut noted.fresh)
+    };
+    let path = dir.join(EARLY_MESH_FILE);
+    let existing = std::fs::read(&path)
+        .ok()
+        .map_or_else(Vec::new, |bytes| drawn_ordered_from_bytes(&bytes));
+    let mut on_disk: HashSet<[u8; 16]> = existing
+        .iter()
+        .filter_map(|k| parse_hex16(k))
+        .collect();
+    let room = crate::perf_flags::MESH_WARM_EARLY_MAX_CAP.saturating_sub(on_disk.len());
+    if room == 0 {
+        return Ok(0);
+    }
+    pending.retain(|k| parse_hex16(k).is_some_and(|k16| on_disk.insert(k16)));
+    if pending.len() > room {
+        pending.truncate(room);
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    if let Err(e) = append_quads(&path, &pending) {
+        let mut guard = EARLY_MESH_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = guard.get_or_insert_with(EarlyMeshNoted::default);
+        pending.extend(std::mem::take(&mut noted.fresh));
+        noted.fresh = pending;
+        return Err(e);
+    }
+    Ok(pending.len())
+}
+
+fn drawn_ordered_from_bytes(bytes: &[u8]) -> Vec<String> {
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = &bytes[start..];
+    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    let whole = if partial { start } else { bytes.len() };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in bytes[..whole].split(|&b| b == b'\n') {
+        let Ok(s) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let key = s.trim();
+        if !key.is_empty() && seen.insert(key.to_owned()) {
+            out.push(key.to_owned());
+        }
+    }
+    out
 }
 
 /// Writes `bytes` to a temporary file beside `path`, synced and renamed over
@@ -2273,6 +2431,15 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))));
         assert!(dispatched_in(dir).contains(&key_e));
+    }
+
+    #[test]
+    fn drawn_ordered_preserves_first_use_dedups_and_drops_torn_tail() {
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        let raw = format!("{c}\n{a}\n{c}\n\n{b}\n0123456789ab");
+        assert_eq!(drawn_ordered_from_bytes(raw.as_bytes()), vec![c, a, b]);
     }
 
     #[test]

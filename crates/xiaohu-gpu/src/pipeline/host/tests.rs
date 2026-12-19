@@ -347,3 +347,181 @@ fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
         assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
     }
 }
+
+/// A translation of `stage` in the dense layout whose user data take places 0 to
+/// `n - 1`, in an order a program might first read them: a root constant, the
+/// base of the table at root parameter 1, then (`n` past 2) list words of that
+/// table (`USER_TABLE_WORD`) and a host word last.
+fn dense(stage: xiaohu_shader::HwStage, n: u32) -> xiaohu_shader::emit::HostShader {
+    use xiaohu_shader::RootType;
+    use xiaohu_shader::emit::{USER_GROUP_BASE, USER_TABLE_WORD, USER_ZERO, UserData};
+    let host_word = if stage == xiaohu_shader::HwStage::Cs { USER_GROUP_BASE } else { USER_ZERO };
+    let user_data = (0..n)
+        .map(|index| {
+            let (root, slot, dword) = match index {
+                0 => (RootType::Constants, 0, 6),
+                1 => (RootType::Table, 1, 0),
+                i if i + 1 == n => (RootType::Other(host_word), 0, 0),
+                i => (RootType::Other(USER_TABLE_WORD), 1, i - 2),
+            };
+            UserData { index, slot, root, dword }
+        })
+        .collect();
+    xiaohu_shader::emit::HostShader {
+        stage,
+        dxil: Vec::new(),
+        user_data,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+    }
+}
+
+/// The stages a pipeline is made of, with their root parameters' visibility: a
+/// graphics pipeline has two at most, vertex or mesh and pixel.
+const STAGES: [(xiaohu_shader::HwStage, windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY); 4] = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    [
+        (xiaohu_shader::HwStage::Vs, D3D12_SHADER_VISIBILITY_VERTEX),
+        (xiaohu_shader::HwStage::Ms, D3D12_SHADER_VISIBILITY_MESH),
+        (xiaohu_shader::HwStage::Ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        (xiaohu_shader::HwStage::Cs, D3D12_SHADER_VISIBILITY_ALL),
+    ]
+};
+
+#[test]
+fn dense_user_data_at_the_cap_fit_their_root_constants() {
+    // Draws, mesh draws and dispatches set a stage's user data at their places
+    // (`UserData::index`) in root constants of `user_data_dwords()` dwords, which also
+    // size the buffer the shader declares. A program with list words stops at its
+    // stage's cap (`user_words_cap`).
+    for (stage, visibility) in STAGES {
+        let cap = xiaohu_shader::emit::user_words_cap(stage);
+        let host = dense(stage, cap);
+        assert_eq!(host.user_data_dwords(), cap, "{stage:?}");
+        let mut params = Vec::new();
+        let placed = super::hoist_user_data(&mut params, &[(host.user_data_dwords(), visibility)]);
+        let (param, dwords) = placed[0].expect("user data");
+        // SAFETY: `hoist_user_data` makes root constants.
+        assert_eq!(unsafe { params[param as usize].Anonymous.Constants.Num32BitValues }, dwords);
+        assert!(host.user_data.iter().all(|u| u.index < dwords), "{stage:?}");
+    }
+}
+
+#[test]
+fn the_largest_root_signatures_stay_within_their_budget() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use xiaohu_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+        sites::{SLOT_RT_COUNTS, SLOT_RTAS},
+    };
+    use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
+
+    // The most a stage's root parameters take: its user data at its cap (or 20 for VS),
+    // and every view a stage declares (the most of the layer's own a stage reads), each
+    // a one-view table or a root descriptor as a pipeline makes it (`tabled`). Budget:
+    // 56 dwords for a graphics pair (40 constants, two tables and seven descriptors),
+    // 49 for compute; D3D12 allows 64.
+    let range = D3D12_DESCRIPTOR_RANGE1::default();
+    let most = |stage, visibility| {
+        let cap = xiaohu_shader::emit::user_words_cap(stage);
+        let (words, srvs, uavs): (u32, &[u8], &[u8]) = match visibility {
+            D3D12_SHADER_VISIBILITY_ALL => (
+                24,
+                &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, SLOT_MEMORY, 3, SLOT_RTAS, SLOT_RTAS + 1, SLOT_RTAS + 2],
+                &[SLOT_FAULTS, SLOT_INSTANCES, SLOT_INSTANCES + 1, SLOT_RT_COUNTS, SLOT_POOL],
+            ),
+            D3D12_SHADER_VISIBILITY_VERTEX => (20, &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3, 0], &[]),
+            D3D12_SHADER_VISIBILITY_MESH => (20, &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3], &[]),
+            D3D12_SHADER_VISIBILITY_PIXEL => (20, &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES], &[]),
+            _ => unreachable!(),
+        };
+        let mut params = vec![super::user_data_param(words.max(cap), visibility)];
+        for (slots, kind) in [(srvs, D3D12_ROOT_PARAMETER_TYPE_SRV), (uavs, D3D12_ROOT_PARAMETER_TYPE_UAV)] {
+            for &slot in slots {
+                params.push(if super::tabled(kind, slot) {
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: &range,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    }
+                } else {
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: kind,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(slot),
+                                RegisterSpace: xiaohu_shader::emit::ROOT_CBV_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    }
+                });
+            }
+        }
+        params
+    };
+    let [vs, ms, ps, cs] = STAGES.map(|(stage, visibility)| most(stage, visibility));
+    let mut largest = 0;
+    for first in [&vs, &ms] {
+        let pair: Vec<_> = first.iter().chain(&ps).copied().collect();
+        let (total, _) = super::root_cost(&pair);
+        assert!(total <= 56, "a graphics pair takes {total} root dwords, past its budget of 56");
+        largest = largest.max(total);
+    }
+    let (compute, _) = super::root_cost(&cs);
+    assert!(compute <= 49, "compute takes {compute} root dwords, past its budget of 49");
+    assert!(largest.max(compute) <= D3D12_MAX_ROOT_COST);
+    // The vertex and pixel pair is the largest: 20 + 20 constants, two tables, seven
+    // descriptors.
+    assert_eq!((largest, compute), (56, 49));
+}
+
+#[test]
+fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
+    use xiaohu_shader::emit::SLOT_TABLES;
+
+    // A bind fills list words (`USER_TABLE_WORD`) from the lists it builds for the
+    // program's tables (`State::bind`): a program that reads its list words alone,
+    // without `t<SLOT_TABLES>`, still has them built.
+    let meta = super::super::NativeMeta {
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+    };
+    let translated = |mut host: xiaohu_shader::emit::HostShader| super::super::Translated {
+        code: super::super::Code::take(&mut host),
+        host,
+        replaced: false,
+        plan: std::sync::OnceLock::new(),
+    };
+    for (stage, _) in STAGES {
+        let words = super::Plan::of(&translated(dense(stage, 8)), &meta);
+        assert!(words.words && words.lists, "{stage:?}");
+        let mut listed = dense(stage, 2);
+        listed.root_srvs.push(SLOT_TABLES);
+        let listed = super::Plan::of(&translated(listed), &meta);
+        assert!(!listed.words && listed.lists, "{stage:?}");
+        let neither = super::Plan::of(&translated(dense(stage, 2)), &meta);
+        assert!(!neither.words && !neither.lists, "{stage:?}");
+    }
+}

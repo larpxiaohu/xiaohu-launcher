@@ -1020,6 +1020,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
     Ok(dest)
 }

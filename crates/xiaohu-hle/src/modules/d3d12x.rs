@@ -48,7 +48,7 @@ pub use xiaohu_gpu::pipeline::{
     CacheProbe, PreloadOptions, PreloadReport, common_key_count,
     configure_graphics_pipeline_residency, configure_preload_threads, count_blobs_in_cache, export_common_pipelines,
     holding_input, is_two_tier_enabled, preload as preload_pipelines, probe_cache, run_preload_child, intel_preload_enabled,
-    render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made, warming_up,
+    render_phases_begin, render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made, warming_up,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

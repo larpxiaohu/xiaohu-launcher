@@ -203,6 +203,20 @@ enum Command {
         #[arg(long = "out", value_name = "FILE")]
         out: PathBuf,
     },
+    /// Build a chronological shipped `first-use-pipelines.txt` manifest from one or
+    /// more session cache folders (`drawn-pipelines.txt`, `dispatched-pipelines.txt`,
+    /// `quad-pipelines.txt`) preserving exact first-use order.
+    ExportFirstUse {
+        /// Cache folder(s) containing `pipelines/drawn-pipelines.txt` etc. (repeatable; defaults to active cache).
+        #[arg(long = "cache", value_name = "DIR")]
+        caches: Vec<PathBuf>,
+        /// Optional existing first-use manifest file(s) to seed ahead of caches (repeatable).
+        #[arg(long = "include", value_name = "FILE")]
+        includes: Vec<PathBuf>,
+        /// Destination file path (e.g. `shaders/first-use-pipelines.txt`).
+        #[arg(long = "out", value_name = "FILE")]
+        out: PathBuf,
+    },
     /// Print the deterministic 64-hex shader cache key (and optional v3 cache probe)
     /// for the launcher's Preload Shaders status badge.
     ShaderKey {
@@ -1197,6 +1211,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_full_view_clear();
     xiaohu_gpu::init_scoped_barriers();
     xiaohu_gpu::init_barrier_drop_covered();
+    xiaohu_gpu::init_indirect_coalesce();
+    xiaohu_gpu::init_barrier_dirty_stages();
     xiaohu_gpu::init_thin_pool_split();
     xiaohu_gpu::init_table_word_intern();
     xiaohu_gpu::init_vram_governor();
@@ -1220,6 +1236,10 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_hitch_subphase();
     xiaohu_gpu::init_shared_buf_pool();
     xiaohu_gpu::init_cardmap_buf_pool();
+    xiaohu_gpu::init_dlss_precreate();
+    xiaohu_gpu::init_scratch_prewarm();
+    xiaohu_gpu::init_cmd_prewarm();
+    xiaohu_gpu::init_mesh_warm_early();
     xiaohu_gpu::init_hitch_waits();
     xiaohu_gpu::init_submit_sweep_budget();
     xiaohu_gpu::init_cmd_alloc_spare();
@@ -1228,12 +1248,14 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_card_staging_32mb();
     xiaohu_gpu::init_scratch_on_card();
     xiaohu_gpu::init_tex_worker_pools();
+    xiaohu_gpu::init_discard_zero();
     xiaohu_hle::modules::dstorage::init_staging_warm();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();
         }
         process_priority::apply_once();
+        xiaohu_core::threads::init_critical_threads();
     }
     xiaohu_tracy::thread_name("xiaohu-main");
     xiaohu_tracy::wait_for_profiler();
@@ -1301,6 +1323,11 @@ fn run_cli() -> Result<()> {
             includes,
             out,
         } => preload::export_common(caches, includes, &out),
+        Command::ExportFirstUse {
+            caches,
+            includes,
+            out,
+        } => preload::export_first_use(caches, includes, &out),
         Command::ShaderKey {
             settings,
             probe_cache,
@@ -1352,6 +1379,8 @@ fn run_cli() -> Result<()> {
             };
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
+            xiaohu_gpu::present_trace::init();
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1409,6 +1438,8 @@ fn run_cli() -> Result<()> {
             mods::load_all(host);
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
+            xiaohu_gpu::present_trace::init();
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1934,6 +1965,18 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(export.command, Command::ExportCommon { .. }));
+        let export_fu = Cli::try_parse_from([
+            "xiaohu",
+            "export-first-use",
+            "--cache",
+            "c1",
+            "--include",
+            "seed.txt",
+            "--out",
+            "shaders/first-use-pipelines.txt",
+        ])
+        .unwrap();
+        assert!(matches!(export_fu.command, Command::ExportFirstUse { .. }));
     }
 
     #[test]
@@ -2545,6 +2588,7 @@ mod budget_tests {
             &["xiaohu", "lib-exports", "foo.lib"],
             &["xiaohu", "shader-info"],
             &["xiaohu", "export-common", "--out", "common.txt"],
+            &["xiaohu", "export-first-use", "--out", "first-use.txt"],
             &["xiaohu", "config"],
             &["xiaohu", "settings-schema"],
             &["xiaohu", "zip-logs"],

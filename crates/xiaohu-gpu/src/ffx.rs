@@ -17,9 +17,9 @@
 //! Provider semver selection (`pick_provider`) and bounded version queries
 //! incorporate improvements ported from Darner contributors (`GPL-3.0-or-later`).
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::Interface;
 
@@ -273,6 +273,78 @@ pub struct Api {
 
 static API: OnceLock<Api> = OnceLock::new();
 static LOADER_DIR: OnceLock<PathBuf> = OnceLock::new();
+static SAFE_SWITCH: OnceLock<bool> = OnceLock::new();
+/// Serializes FidelityFX context creation and destruction across FSR upscaler
+/// (`crate::fsr`) and FSR frame generation (`crate::fsrfg`) when
+/// `XIAOHU_FSR_SAFE_SWITCH` is enabled so background `xiaohu-land`/`xiaohu-drop`/
+/// `xiaohu-frame-pacer` teardowns can never overlap `ffxCreateContext`.
+///
+/// Lock order: `dlssfg::PRESENTING` -> `LIFECYCLE_LOCK` -> `intelgen::IGC_LOCK`.
+/// Never acquired while holding `host::LINE` or `fsr::RETIRE_TRACKER`.
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Parses `XIAOHU_FSR_SAFE_SWITCH` (alias `VICTORY_FSR_SAFE_SWITCH`, default ON).
+/// `0` / `off` / `false` / `no` disables it; unset or empty keeps it ON.
+pub(crate) fn parse_safe_switch(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    fn non_empty<'a>(v: Option<&'a OsStr>) -> Option<&'a OsStr> {
+        v.filter(|raw| raw.to_str().is_none_or(|s| !s.trim().is_empty()))
+    }
+    let Some(raw) = non_empty(primary).or_else(|| non_empty(alias)) else {
+        return true;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("XIAOHU_FSR_SAFE_SWITCH: {raw:?} is not Unicode text, read as off; use 1 or 0");
+        return false;
+    };
+    let trimmed = text.trim();
+    let word = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if word.is_empty()
+        || word == "1"
+        || word.eq_ignore_ascii_case("on")
+        || word.eq_ignore_ascii_case("true")
+        || word.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else if word == "0"
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("false")
+        || word.eq_ignore_ascii_case("no")
+    {
+        false
+    } else {
+        tracing::warn!("XIAOHU_FSR_SAFE_SWITCH: {raw:?} is not a switch word, read as on; use 1 or 0");
+        true
+    }
+}
+
+/// Whether the safe FSR quality-change teardown and FidelityFX lifecycle lock
+/// are active (`XIAOHU_FSR_SAFE_SWITCH`, alias `VICTORY_FSR_SAFE_SWITCH`,
+/// default ON; `=0` restores exact previous behaviour).
+#[inline]
+pub(crate) fn safe_switch() -> bool {
+    *SAFE_SWITCH.get_or_init(|| {
+        let on = parse_safe_switch(
+            std::env::var_os("XIAOHU_FSR_SAFE_SWITCH").as_deref(),
+            std::env::var_os("VICTORY_FSR_SAFE_SWITCH").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "FSR: safe quality-switch teardown and FidelityFX lifecycle serialization (XIAOHU_FSR_SAFE_SWITCH)"
+        );
+        on
+    })
+}
+
+/// Acquires the process-wide FidelityFX context lifecycle lock (`create` /
+/// `destroy`) when `XIAOHU_FSR_SAFE_SWITCH` is enabled; `None` when disabled.
+#[inline]
+pub(crate) fn lifecycle_lock() -> Option<MutexGuard<'static, ()>> {
+    safe_switch().then(|| LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api() -> Option<&'static Api> {
@@ -602,5 +674,27 @@ mod tests {
         assert_eq!(resolve_loader_in_dir(&root), Some(bin.clone()));
         assert_eq!(resolve_loader_in_dir(&bin), Some(bin));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_safe_switch_defaults_on_and_respects_alias_and_off_words() {
+        fn s(v: &str) -> Option<&OsStr> {
+            Some(OsStr::new(v))
+        }
+        assert!(parse_safe_switch(None, None));
+        assert!(parse_safe_switch(s(""), s("   ")));
+        for on in ["1", "on", "ON", "true", "yes", "\"1\""] {
+            assert!(parse_safe_switch(s(on), None), "{on}");
+            assert!(parse_safe_switch(None, s(on)), "alias {on}");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " \"0\" "] {
+            assert!(!parse_safe_switch(s(off), None), "{off}");
+            assert!(!parse_safe_switch(None, s(off)), "alias {off}");
+        }
+        // Primary XIAOHU_FSR_SAFE_SWITCH takes precedence over VICTORY_FSR_SAFE_SWITCH.
+        assert!(!parse_safe_switch(s("0"), s("1")));
+        assert!(parse_safe_switch(s("1"), s("0")));
+        // Empty primary falls back to non-empty alias.
+        assert!(!parse_safe_switch(s("  "), s("0")));
     }
 }

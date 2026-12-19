@@ -334,7 +334,9 @@ pub(crate) fn before_target_draw(
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
+    crate::indirect_coalesce::flush(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_copy(list);
     // Draw preparation already bound the graphics pipeline. Only change the
     // target layout around the copy, leaving its bindings ready for the draw.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);

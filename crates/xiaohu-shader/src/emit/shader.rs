@@ -248,6 +248,13 @@ pub const USER_ZERO: u32 = 0x10a;
 /// bytes), with raw SRV slot `k` in bits `2*k .. 2*k+1`.
 pub const USER_PROMOTED_SHIFTS: u32 = 0x10b;
 
+/// A user-data dword the host computes (`root` `Other`): the word of the
+/// list of the view table at root parameter `slot` at entry `dword`, the
+/// word the program would otherwise read from `t<SLOT_TABLES>`
+/// (`XIAOHU_USER_TABLE_WORDS`, `lower.rs` `heap_index`). The host takes it from
+/// the list it builds for the bind, so the program reads it from its root
+/// constants instead of a buffer.
+pub const USER_TABLE_WORD: u32 = 0x110;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -1213,6 +1220,12 @@ impl Shader {
         }
         if passes & super::bitcode::opt::FOLD != 0 && super::shader_float_bitcast_opt() {
             passes |= super::bitcode::opt::FLOAT_BITCAST_OPT;
+        }
+        if passes & super::bitcode::opt::FOLD != 0 && super::shader_known_bits() {
+            passes |= super::bitcode::opt::KNOWN_BITS;
+        }
+        if passes & super::bitcode::opt::FOLD != 0 && super::shader_fp_clean() {
+            passes |= super::bitcode::opt::FP_CLEAN;
         }
         let dxil_opt = super::dxil_opt_effective();
         let d2 = super::shader_d2();

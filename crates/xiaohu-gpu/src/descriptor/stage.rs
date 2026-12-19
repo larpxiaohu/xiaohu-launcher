@@ -977,6 +977,10 @@ pub(crate) struct Kept {
     /// Precomputed `super::host::is_texture_view(&view)` in cache line 0 so
     /// `State::list_entry_decoded` avoids touching cold `view` (`XIAOHU_LIST_ENTRY_FAST`).
     is_texture: bool,
+    /// Precomputed flag in cache line 0 (`XIAOHU_RECORDER_FAST`): a staged
+    /// texture view with no host-tracked copy, alias, twin, or placed target,
+    /// for which `draw::readable` performs zero host-side work.
+    is_noop_texture: bool,
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -1994,12 +1998,72 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
 
 /// Cache-line-0 summary of a [`Taken`] view for `draw::readable`
 /// (`XIAOHU_STAGE_KEPT_LAYOUT`): avoids touching the cold 128-byte `View` field
-/// on staged buffer views and null views.
+/// on staged buffer views, null views, and no-op texture views.
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 pub(crate) enum FastBuffer<'a> {
     Nothing,
+    NoopTexture,
     Buffer(&'a Arc<crate::shadow::Shadow>, u64, u64),
     Fallback,
+}
+
+/// Lock-free handle to a [`Found::Fallback`] staged view cached per live
+/// command list (`XIAOHU_RECORDER_FAST`).
+///
+/// Valid only while the [`Live`] that observed it remains live (`live.serial()`
+/// unchanged): by [`Live`]'s contract, neither a `Kept` nor a `Framed`
+/// retired after `live.serial()` can be dropped or have its slot reused until
+/// after `live` ends.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedHandle {
+    ptr: *const (),
+    /// `0` for `Kept`, non-zero owner set serial for `Framed`.
+    serial: u64,
+    /// Staging `slot` for `Framed` (unused for `Kept`).
+    slot: u32,
+}
+
+impl PlacedHandle {
+    pub(crate) const fn empty() -> Self {
+        Self { ptr: std::ptr::null(), serial: 0, slot: 0 }
+    }
+}
+
+/// Validates and reconstructs a [`Taken`] from a cached [`PlacedHandle`]
+/// without locking `SHARED` or `MINE` (`XIAOHU_RECORDER_FAST`).
+///
+/// # Safety
+/// `handle` must have been produced by [`Taken::placed_handle`] while `live`
+/// was already live with the same `live.serial()`, and `live` must still be
+/// live (not ended).
+#[inline]
+pub(crate) unsafe fn resolve_placed_handle(
+    handle: PlacedHandle,
+    live: &Live,
+    touch_used: bool,
+) -> Option<Taken> {
+    debug_assert!(live.serial() != 0, "resolve_placed_handle requires a live list");
+    if handle.ptr.is_null() {
+        return None;
+    }
+    if handle.serial == 0 {
+        let ptr = handle.ptr.cast::<Kept>();
+        let k: &Kept = live_ref(ptr);
+        if k.met.load(Acquire) {
+            return None;
+        }
+        if touch_used {
+            touch(&k.used, now());
+        }
+        Some(Taken { shows: Shows::Kept(ptr), found: Found::Fallback, made: false })
+    } else {
+        let heap = heap()?;
+        if heap.owner.get(handle.slot as usize)?.load(Acquire) != handle.serial {
+            return None;
+        }
+        let ptr = handle.ptr.cast::<Framed>();
+        Some(Taken { shows: Shows::Framed(ptr), found: Found::Fallback, made: false })
+    }
 }
 
 impl Taken {
@@ -2020,6 +2084,9 @@ impl Taken {
                 let k: &Kept = live_ref(*k);
                 if k.is_nothing {
                     return FastBuffer::Nothing;
+                }
+                if k.is_noop_texture {
+                    return FastBuffer::NoopTexture;
                 }
                 if k.is_buffer_only
                     && let Some((copy, at, len)) = &k.resolved
@@ -2046,6 +2113,43 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).is_texture,
             Shows::Framed(_) => false,
+        }
+    }
+
+    /// Cache-line-0 check for staged texture views with no host-tracked copy,
+    /// alias, twin, or placed target (`XIAOHU_RECORDER_FAST`).
+    #[inline]
+    pub(crate) fn is_noop_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_noop_texture,
+            Shows::Framed(_) => false,
+        }
+    }
+
+    /// Extracts a lock-free [`PlacedHandle`] for caching in per-`draw::State`
+    /// `PlacedCache` (`XIAOHU_RECORDER_FAST`) when this view came from
+    /// [`Found::Fallback`] (`SHARED` or `Mine::fallback`).
+    #[inline]
+    pub(crate) fn placed_handle(&self) -> Option<PlacedHandle> {
+        if !matches!(self.found, Found::Fallback) {
+            return None;
+        }
+        match self.shows {
+            Shows::Kept(ptr) => {
+                let k = live_ref(ptr);
+                if k.met.load(Acquire) {
+                    return None;
+                }
+                Some(PlacedHandle { ptr: ptr.cast(), serial: 0, slot: 0 })
+            }
+            Shows::Framed(ptr) => {
+                let f = live_ref(ptr);
+                let serial = heap()?.owner.get(f.slot as usize)?.load(Acquire);
+                if serial == 0 {
+                    return None;
+                }
+                Some(PlacedHandle { ptr: ptr.cast(), serial, slot: f.slot })
+            }
         }
     }
 
@@ -2099,6 +2203,50 @@ impl Taken {
             Shows::Kept(k) => live_ref(*k).staged.why,
             Shows::Framed(f) => live_ref(*f).why,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_kept(
+        key: u64,
+        index: u32,
+        is_texture: bool,
+        is_noop_texture: bool,
+        view: View,
+    ) -> Arc<Kept> {
+        Arc::new(Kept {
+            key,
+            staged: Staged {
+                slot: 0,
+                index,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            resolved: None,
+            is_nothing: false,
+            is_buffer_only: false,
+            is_texture,
+            is_noop_texture,
+            texture: is_noop_texture.then(|| super::host::TextureUse {
+                placed: None,
+                side: super::host::TextureSide::default(),
+            }),
+            range: None,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            used: AtomicU64::new(0),
+            view,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_kept(kept: &Arc<Kept>, found: Found) -> Self {
+        Self::kept(kept, found, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_test_kept_met(kept: &Kept) {
+        kept.met.store(true, Release);
     }
 }
 
@@ -2701,6 +2849,14 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         && resolved.is_some()
         && texture.is_none()
         && (matches!(&view, View::Placed(_, r, _) if r[0] == BUFFER) || !is_texture);
+    let is_noop_texture = !is_nothing
+        && is_texture
+        && texture.as_ref().is_some_and(|t| {
+            t.placed.is_none()
+                && t.side.copy.is_none()
+                && t.side.alias.is_none()
+                && t.side.twin.is_none()
+        });
     Ok(Arc::new(Kept {
         key,
         staged,
@@ -2708,6 +2864,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         is_nothing,
         is_buffer_only,
         is_texture,
+        is_noop_texture,
         texture,
         range,
         stamp,
@@ -4085,6 +4242,7 @@ mod tests {
             is_nothing: false,
             is_buffer_only: false,
             is_texture: false,
+            is_noop_texture: false,
             texture: None,
             range,
             stamp: 0,
@@ -4655,6 +4813,7 @@ mod tests {
         assert!(offset_of!(Kept, resolved) < 64);
         assert!(offset_of!(Kept, is_buffer_only) < 64);
         assert!(offset_of!(Kept, is_texture) < 64);
+        assert!(offset_of!(Kept, is_noop_texture) < 64);
         // Framed: slot, index, resolved must sit in cache line 0 ahead of cold View.
         assert_eq!(offset_of!(Framed, slot), 0);
         assert_eq!(offset_of!(Framed, index), 4);
@@ -4678,6 +4837,34 @@ mod tests {
             kept_answering_probed(&entry, good_key | 1, 7, None),
             kept_answering(&entry, good_key | 1, 7, None)
         );
+    }
+
+    #[test]
+    fn recorder_fast_placed_handle_validates_fallback_and_met() {
+        let mut live = Live::default();
+        live.begin();
+
+        let kept = Taken::test_kept((1u64 << 32) | 9, 321, true, true, View::Constant(0, 256));
+        assert!(Taken::from_test_kept(&kept, Found::Table).placed_handle().is_none());
+        assert!(Taken::from_test_kept(&kept, Found::Carried).placed_handle().is_none());
+
+        let fallback = Taken::from_test_kept(&kept, Found::Fallback);
+        let handle = fallback.placed_handle().expect("Fallback Kept produces a PlacedHandle");
+
+        // SAFETY: `kept` outlives `live`, and `live` is live with the same serial.
+        let resolved = unsafe { resolve_placed_handle(handle, &live, true) }
+            .expect("un-met Kept resolves lock-free");
+        assert_eq!(resolved.index(), 321);
+        assert!(resolved.is_texture());
+        assert!(resolved.is_noop_texture());
+        assert_ne!(kept.used.load(Relaxed), 0, "touch_used stamps Kept::used");
+
+        Taken::mark_test_kept_met(&kept);
+        assert!(fallback.placed_handle().is_none());
+        // SAFETY: `kept` is still alive; `met == true` must reject lock-free resolution.
+        assert!(unsafe { resolve_placed_handle(handle, &live, false) }.is_none());
+
+        live.end();
     }
 
     #[cfg(feature = "diagnostics")]
@@ -4801,6 +4988,9 @@ mod tests {
         }
         let dt_l_new = t_l_new.elapsed();
         assert_eq!(l_old, l_new);
+        // Synthetic serial was never registered via `begin()`; clear before drop so
+        // `Live::drop` never removes an unrelated parallel test's serial from `ORDER`.
+        live.0 = 0;
         eprintln!(
             "BENCH_CPUD stage_live_begin ({l_iters} calls): old_ool={:.2} ns/call new_inline={:.2} ns/call speedup={:.2}x",
             dt_l_old.as_nanos() as f64 / l_iters as f64,

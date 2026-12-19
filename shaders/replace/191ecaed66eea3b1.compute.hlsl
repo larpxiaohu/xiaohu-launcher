@@ -185,6 +185,7 @@ uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i,
 // The tile list is R32_UINT; its coordinates and flags are packed bits.
 uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
 void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }
+void typed_rw_or(uint e, uint i, uint w) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], w); }
 
 // Textures from a table, and from the heap at a byte offset the code computes (s_load from s[6:7] at
 // 0x30f0, 0x6774: a constant of table 0 +0x880 shifted left 5 at 0x30ec, 0x6770): one bound on the slot.
@@ -6544,7 +6545,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;      // 0x7e08, 0x7e1c, 0x7e24
         uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;      // 0x7e0c, 0x7e20, 0x7e28
         uint i = (nx * (s86 >> 4u) + (s87 >> 4u)) + ((ny * nx) << 1u);  // 0x7df0-0x7e3c
-        uint w = typed_rw_x(e_0_780, i) | 0x4000u;                   // 0x7e44, 0x7e54
-        typed_rw_store(e_0_780, i, w);                               // 0x7e68
+        typed_rw_or(e_0_780, i, 0x4000u);                            // 0x7e44-0x7e68
     }
 }

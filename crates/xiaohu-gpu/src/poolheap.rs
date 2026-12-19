@@ -2013,6 +2013,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     let mut dropped_ids: Vec<u64> = Vec::new();
     let mut due: Vec<Heaps> = Vec::new();
     let mut precreate_pool: Vec<usize> = Vec::new();
+    let mut laid_out_new_pool = false;
     let result = {
         let mut g = state();
         let Some(s) = g.as_mut() else {
@@ -2032,6 +2033,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
             } else {
                 match lay_out(&s.members, range, placement) {
                     Ok(layout) => {
+                        laid_out_new_pool = true;
                         if crate::perf_flags::tex_obj_ahead().is_enabled() {
                             precreate_pool =
                                 collect_placed_texture_objects(&layout, &s.members, range, address);
@@ -2067,6 +2069,12 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     retire(due);
     if !precreate_pool.is_empty() {
         crate::alloc_bg::enqueue_tex_objs_pool(&precreate_pool);
+    }
+    if laid_out_new_pool && crate::perf_flags::scratch_prewarm() {
+        crate::alloc_bg::enqueue_scratch_prewarm_once();
+    }
+    if laid_out_new_pool && crate::perf_flags::cmd_prewarm() {
+        crate::alloc_bg::enqueue_cmd_prewarm_once();
     }
     result
 }

@@ -1,5 +1,9 @@
 #![cfg(feature = "host")]
 
+// A test program of its own, so it needs its own exports; not in dispatch.rs,
+// which xiaohu-gpu's tests include beside theirs.
+xiaohu_core::agility_for_tests!();
+
 #[path = "page_boundaries/dispatch.rs"]
 mod dispatch;
 

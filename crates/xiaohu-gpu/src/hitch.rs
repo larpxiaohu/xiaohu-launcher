@@ -175,6 +175,77 @@ impl Drop for PagingGuard {
     }
 }
 
+/// Per-frame committed `GPU_UPLOAD` (`card_mapped_buffer_inner`) request size
+/// histogram for `XIAOHU_HITCH_EXPLAIN`.
+///
+/// Non-UAV foreground buckets:
+/// - `0`: `<= 256 KiB` (`SCRATCH_FIRST`)
+/// - `1`: `<= 1 MiB` (`SCRATCH_MIDDLE`)
+/// - `2`: `<= 4 MiB` (`SCRATCH_CHUNK`)
+/// - `3`: `<= 8 MiB` (stride/shift tables)
+/// - `4`: `<= 16 MiB` (page directory)
+/// - `5`: `<= 32 MiB` (card-mapped staging arenas)
+/// - `6`: `> 32 MiB` (oversized one-shots)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardMapSizes {
+    fg_buckets: [u64; 7],
+    fg_uav: u64,
+    bg_count: u64,
+    fg_total_bytes: u64,
+    fg_max_bytes: u64,
+}
+
+impl CardMapSizes {
+    const fn new() -> Self {
+        Self {
+            fg_buckets: [0; 7],
+            fg_uav: 0,
+            bg_count: 0,
+            fg_total_bytes: 0,
+            fg_max_bytes: 0,
+        }
+    }
+
+    fn bucket_of(size: u64) -> usize {
+        if size <= (256 << 10) {
+            0
+        } else if size <= (1 << 20) {
+            1
+        } else if size <= (4 << 20) {
+            2
+        } else if size <= (8 << 20) {
+            3
+        } else if size <= (16 << 20) {
+            4
+        } else if size <= (32 << 20) {
+            5
+        } else {
+            6
+        }
+    }
+
+    fn record(&mut self, size: u64, uav: bool, bg: bool) {
+        if bg {
+            self.bg_count = self.bg_count.saturating_add(1);
+            return;
+        }
+        if uav {
+            self.fg_uav = self.fg_uav.saturating_add(1);
+        } else {
+            let b = Self::bucket_of(size);
+            self.fg_buckets[b] = self.fg_buckets[b].saturating_add(1);
+        }
+        self.fg_total_bytes = self.fg_total_bytes.saturating_add(size);
+        if size > self.fg_max_bytes {
+            self.fg_max_bytes = size;
+        }
+    }
+
+    fn any(self) -> bool {
+        self.fg_uav > 0 || self.bg_count > 0 || self.fg_buckets.iter().any(|&c| c > 0)
+    }
+}
+
 struct Window {
     since: Option<Instant>,
     totals: [Total; KINDS],
@@ -184,6 +255,7 @@ struct Window {
     file_calls: [u64; FILE_READ_SOURCES],
     file_max_ns: u64,
     paging_subs: [Total; PAGING_SUBS],
+    cardmap_sizes: CardMapSizes,
 }
 
 struct Sample {
@@ -195,6 +267,7 @@ struct Sample {
     file_calls: [u64; FILE_READ_SOURCES],
     file_max_us: u64,
     paging_us: [u64; PAGING_SUBS],
+    cardmap_sizes: CardMapSizes,
 }
 
 impl Window {
@@ -208,6 +281,7 @@ impl Window {
             file_calls: [0; FILE_READ_SOURCES],
             file_max_ns: 0,
             paging_subs: [const { Total::new() }; PAGING_SUBS],
+            cardmap_sizes: CardMapSizes::new(),
         }
     }
 
@@ -235,6 +309,7 @@ impl Window {
             total.advance(now);
             std::mem::take(&mut total.ns) / 1000
         });
+        let cardmap_sizes = std::mem::take(&mut self.cardmap_sizes);
         elapsed
             .filter(|dt| *dt > threshold)
             .map(|elapsed| Sample {
@@ -246,6 +321,7 @@ impl Window {
                 file_calls,
                 file_max_us,
                 paging_us,
+                cardmap_sizes,
             })
     }
 }
@@ -356,6 +432,19 @@ pub(crate) fn alloc(kind: AllocKind) -> Option<AllocGuard> {
     Some(AllocGuard { kind, lane })
 }
 
+/// Records the requested size and UAV flag of a synchronous committed
+/// `GPU_UPLOAD` (`card_mapped_buffer_inner`) allocation for `XIAOHU_HITCH_EXPLAIN`.
+/// No-op (one relaxed atomic load) when `XIAOHU_HITCH_EXPLAIN` is off.
+#[inline]
+pub(crate) fn note_cardmap_commit(size: u64, uav: bool) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let bg = in_bg_alloc();
+    let mut window = WINDOW.lock().unwrap();
+    window.cardmap_sizes.record(size, uav, bg);
+}
+
 /// Keep the returned guard across the host-side file read.
 #[inline]
 #[must_use]
@@ -437,6 +526,7 @@ pub(crate) fn present(frame: u64) {
             budget_us,
             budget_bg_us,
         ],
+        cardmap_sizes,
     }) = sample
     {
         let buf_commit_us = buf_shared_us
@@ -554,6 +644,23 @@ pub(crate) fn present(frame: u64) {
                     );
                 }
             }
+        }
+        if buf_cardmap_us > 0 && cardmap_sizes.any() {
+            tracing::info!(
+                frame,
+                fg_256k = cardmap_sizes.fg_buckets[0],
+                fg_1m = cardmap_sizes.fg_buckets[1],
+                fg_4m = cardmap_sizes.fg_buckets[2],
+                fg_8m = cardmap_sizes.fg_buckets[3],
+                fg_16m = cardmap_sizes.fg_buckets[4],
+                fg_32m = cardmap_sizes.fg_buckets[5],
+                fg_gt32m = cardmap_sizes.fg_buckets[6],
+                fg_uav = cardmap_sizes.fg_uav,
+                bg_n = cardmap_sizes.bg_count,
+                fg_total_kb = cardmap_sizes.fg_total_bytes.div_ceil(1024),
+                fg_max_kb = cardmap_sizes.fg_max_bytes.div_ceil(1024),
+                "hitch explainer cardmap: committed GPU_UPLOAD sizes"
+            );
         }
         if file_read_us > 0 {
             tracing::info!(
@@ -869,5 +976,35 @@ mod tests {
         assert_eq!(next.us[Kind::Submit as usize], 0);
         assert_eq!(next.us[Kind::Audio as usize], 0);
         assert_eq!(next.alloc_us[AllocKind::BufCommitUav as usize], 0);
+    }
+
+    #[test]
+    fn hitch_window_tracks_and_resets_cardmap_size_buckets() {
+        let mut window = Window::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cutoff = Duration::from_millis(DEFAULT_THRESHOLD_MS);
+        assert!(window.finish(start, cutoff).is_none());
+
+        window.cardmap_sizes.record(256 << 10, false, false);
+        window.cardmap_sizes.record(1 << 20, false, false);
+        window.cardmap_sizes.record(4 << 20, false, false);
+        window.cardmap_sizes.record(8 << 20, false, false);
+        window.cardmap_sizes.record(16 << 20, false, false);
+        window.cardmap_sizes.record(32 << 20, false, false);
+        window.cardmap_sizes.record(64 << 20, false, false);
+        window.cardmap_sizes.record(2 << 20, true, false);
+        window.cardmap_sizes.record(4 << 20, false, true);
+
+        let sample = window.finish(at(40), cutoff).unwrap();
+        assert_eq!(sample.cardmap_sizes.fg_buckets, [1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(sample.cardmap_sizes.fg_uav, 1);
+        assert_eq!(sample.cardmap_sizes.bg_count, 1);
+        assert_eq!(sample.cardmap_sizes.fg_max_bytes, 64 << 20);
+        assert!(sample.cardmap_sizes.any());
+
+        let next = window.finish(at(80), cutoff).unwrap();
+        assert!(!next.cardmap_sizes.any());
+        assert_eq!(next.cardmap_sizes.fg_total_bytes, 0);
     }
 }

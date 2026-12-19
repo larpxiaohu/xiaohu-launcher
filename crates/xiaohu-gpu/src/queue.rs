@@ -1432,8 +1432,10 @@ extern "system" fn present<const MODS: bool>(
     // present" (the first 16) and "a queue still held a submission at a
     // present" (once).
     release_held_at_present(this, crate::host::late());
+    xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::hitch::present(frame);
+    crate::devloss::note_present();
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -1456,6 +1458,34 @@ extern "system" fn present<const MODS: bool>(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
+        }
+    }
+    {
+        static LOGGED_XLATE_PASSES: AtomicBool = AtomicBool::new(false);
+        let kb_on = xiaohu_shader::emit::shader_known_bits();
+        let fp_on = xiaohu_shader::emit::shader_fp_clean();
+        if (kb_on || fp_on) && !LOGGED_XLATE_PASSES.load(Ordering::Relaxed) {
+            let (kb_shaders, kb_saved) = xiaohu_shader::emit::known_bits_stats();
+            let (fp_shaders, fp_saved) = xiaohu_shader::emit::fp_clean_stats();
+            if (kb_shaders > 0 || fp_shaders > 0 || frame >= 60)
+                && !LOGGED_XLATE_PASSES.swap(true, Ordering::Relaxed)
+            {
+                tracing::info!(
+                    known_bits = kb_on,
+                    known_bits_shaders = kb_shaders,
+                    known_bits_insts = kb_saved,
+                    fp_clean = fp_on,
+                    fp_clean_shaders = fp_shaders,
+                    fp_clean_insts = fp_saved,
+                    "shader opt passes: known_bits={} ({} shaders, {} insts), fp_clean={} ({} shaders, {} insts)",
+                    if kb_on { "on" } else { "off" },
+                    kb_shaders,
+                    kb_saved,
+                    if fp_on { "on" } else { "off" },
+                    fp_shaders,
+                    fp_saved,
+                );
+            }
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());

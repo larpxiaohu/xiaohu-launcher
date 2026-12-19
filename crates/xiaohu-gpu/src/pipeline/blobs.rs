@@ -520,6 +520,69 @@ fn read_warm_map_into(
     Some(loaded)
 }
 
+/// Hint `pending_key`s carried over from the newest valid previous warm-skip
+/// manifest when the current fingerprint's manifest is missing
+/// (`XIAOHU_WARM_MAP_CARRY=1`). Stores only title `pending_key`s and never
+/// trusts stale `blob_key`s from a prior build or translator configuration.
+pub(super) struct WarmMapCarryHints {
+    pub(super) source: PathBuf,
+    pub(super) keys: HashSet<[u8; 16]>,
+}
+
+/// Reads unique `pending_key`s from any valid `VICWMAP1` manifest regardless of
+/// its build fingerprint, discarding all stored `blob_key`s so nothing stale
+/// can be trusted.
+fn read_warm_map_pending_keys(path: &Path) -> Option<HashSet<[u8; 16]>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < WARM_MAP_HEADER + WARM_MAP_REC_SIZE || &bytes[..8] != WARM_MAP_TAG {
+        return None;
+    }
+    let count = (bytes.len() - WARM_MAP_HEADER) / WARM_MAP_REC_SIZE;
+    let mut keys = HashSet::with_capacity(count);
+    for rec in bytes[WARM_MAP_HEADER..].chunks_exact(WARM_MAP_REC_SIZE) {
+        let mut pk = [0u8; 16];
+        pk.copy_from_slice(&rec[..16]);
+        keys.insert(pk);
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// Scans `dir` for the newest valid non-empty previous warm-skip manifest
+/// (excluding `own`) and extracts its `pending_key` set as carry-over hints.
+fn find_newest_previous_warm_map_hints(dir: &Path, own: &Path) -> Option<WarmMapCarryHints> {
+    let own_name = own.file_name();
+    let read = std::fs::read_dir(dir).ok()?;
+    let min_bytes = (WARM_MAP_HEADER + WARM_MAP_REC_SIZE) as u64;
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in read.filter_map(Result::ok) {
+        let file_name = entry.file_name();
+        if Some(file_name.as_os_str()) == own_name {
+            continue;
+        }
+        let Some(name_str) = file_name
+            .to_str()
+            .filter(|s| is_identity_warm_map_name(s) || *s == WARM_MAP_FILE)
+        else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < min_bytes {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((modified, name_str.to_owned(), entry.path()));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in candidates {
+        if let Some(keys) = read_warm_map_pending_keys(&path) {
+            return Some(WarmMapCarryHints { source: path, keys });
+        }
+    }
+    None
+}
+
 struct WarmMap {
     path: PathBuf,
     fingerprint: [u8; 32],
@@ -553,24 +616,47 @@ impl WarmMap {
     /// read-only to legacy `warm-map.bin` when no per-identity file exists yet
     /// (marking non-empty legacy loads dirty so the next save migrates to the
     /// per-identity file without overwriting `warm-map.bin`).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn load_for_dir(dir: &Path, fingerprint: [u8; 32], accept_existing: bool) -> Self {
+        Self::load_for_dir_with_carry(dir, fingerprint, accept_existing, false).0
+    }
+
+    /// Like [`Self::load_for_dir`], and when `allow_carry` is true and no
+    /// manifest matches `fingerprint` (while `accept_existing` is true),
+    /// extracts `pending_key` hints from the newest valid previous manifest
+    /// while leaving the active `WarmMap` shards completely empty until each
+    /// entry is re-resolved against content-keyed `blobs-*.pak`.
+    fn load_for_dir_with_carry(
+        dir: &Path,
+        fingerprint: [u8; 32],
+        accept_existing: bool,
+        allow_carry: bool,
+    ) -> (Self, Option<WarmMapCarryHints>) {
         let path = warm_map_identity_path(dir, &fingerprint);
         let mut shards: [RwLock<HashMap<[u8; 16], [u8; 16]>>; INDEX_SHARDS] =
             std::array::from_fn(|_| RwLock::new(HashMap::new()));
         let mut dirty = false;
         let mut loaded = 0usize;
+        let mut matched_current = false;
         if accept_existing {
             if let Some(n) = read_warm_map_into(&path, &fingerprint, &mut shards) {
                 touch_warm_map_modified(&path);
                 loaded = n;
+                matched_current = n > 0;
             } else {
                 let legacy = dir.join(WARM_MAP_FILE);
                 if let Some(n) = read_warm_map_into(&legacy, &fingerprint, &mut shards) {
                     loaded = n;
                     dirty = n > 0;
+                    matched_current = n > 0;
                 }
             }
         }
+        let carry = if accept_existing && allow_carry && !matched_current {
+            find_newest_previous_warm_map_hints(dir, &path)
+        } else {
+            None
+        };
         if loaded > 0 {
             tracing::debug!(
                 entries = loaded,
@@ -578,14 +664,24 @@ impl WarmMap {
                 from_legacy = dirty,
                 "pipeline blobs: loaded warm-skip manifest"
             );
+        } else if let Some(ref hints) = carry {
+            tracing::debug!(
+                carried = hints.keys.len(),
+                source = %hints.source.display(),
+                target = %path.display(),
+                "pipeline blobs: loaded previous warm-skip manifest as carry-over hints"
+            );
         }
-        Self {
-            path,
-            fingerprint,
-            shards,
-            dirty: AtomicBool::new(dirty),
-            save_lock: Mutex::new(()),
-        }
+        (
+            Self {
+                path,
+                fingerprint,
+                shards,
+                dirty: AtomicBool::new(dirty),
+                save_lock: Mutex::new(()),
+            },
+            carry,
+        )
     }
 
     fn lookup(&self, pk: &[u8; 16]) -> Option<[u8; 16]> {
@@ -776,10 +872,12 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/drive.rs", include_str!("drive.rs")),
+    ("pipeline/first_use.rs", include_str!("first_use.rs")),
     ("pipeline/hitch_detail.rs", include_str!("hitch_detail.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/known.rs", include_str!("known.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/permits.rs", include_str!("permits.rs")),
     ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
     ("pipeline/pso_first.rs", include_str!("pso_first.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
@@ -897,6 +995,7 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
 }
 
 static WARM_MAP: OnceLock<Option<WarmMap>> = OnceLock::new();
+static WARM_MAP_CARRY: OnceLock<Option<WarmMapCarryHints>> = OnceLock::new();
 
 fn warm_map() -> Option<&'static WarmMap> {
     if !warm_manifest_on() {
@@ -906,9 +1005,32 @@ fn warm_map() -> Option<&'static WarmMap> {
         .get_or_init(|| {
             let dir = DIR.get()?;
             let fp = warm_map_fingerprint();
-            Some(WarmMap::load_for_dir(dir, fp, !driver_changed()))
+            let (wm, carry) = WarmMap::load_for_dir_with_carry(
+                dir,
+                fp,
+                !driver_changed(),
+                crate::perf_flags::warm_map_carry(),
+            );
+            let _ = WARM_MAP_CARRY.set(carry);
+            Some(wm)
         })
         .as_ref()
+}
+
+/// Returns carry-over `pending_key` hints from the newest valid previous warm
+/// map when `XIAOHU_WARM_MAP_CARRY=1`, the current build's warm map was
+/// missing, and the GPU driver has not changed.
+pub(super) fn warm_map_carry_hints() -> Option<&'static WarmMapCarryHints> {
+    if !crate::perf_flags::warm_map_carry()
+        || !blobs_on()
+        || !warm_manifest_on()
+        || driver_changed()
+    {
+        return None;
+    }
+    let _ = entries()?;
+    let _ = warm_map()?;
+    WARM_MAP_CARRY.get().and_then(Option::as_ref)
 }
 
 fn warm_map_dirty() -> bool {
@@ -1951,6 +2073,18 @@ struct WarmMode {
     active: bool,
     skip_compute: bool,
     passed: bool,
+    blob_only: bool,
+    quiet_pass: bool,
+    blob_missed: bool,
+    from_blob: bool,
+}
+
+/// Per-call pipeline creation outcome reported by [`run_with_mode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlobMakeOutcome {
+    pub(crate) passed: bool,
+    pub(crate) blob_missed: bool,
+    pub(crate) from_blob: bool,
 }
 
 thread_local! {
@@ -1961,6 +2095,10 @@ thread_local! {
         active: false,
         skip_compute: false,
         passed: false,
+        blob_only: false,
+        quiet_pass: false,
+        blob_missed: false,
+        from_blob: false,
     }) };
     /// The last pipeline this thread created ([`pipeline_in`]): from its
     /// blob or compiled without one, and the time in the driver's creation
@@ -1974,20 +2112,45 @@ pub(crate) fn is_warming() -> bool {
     WARMING.get().active
 }
 
+/// Runs `make` under an explicit warming / blob-only mode and reports whether
+/// `pipeline_inner` passed the pipeline over on disk, aborted on a blob-only
+/// miss without compiling, or loaded it from a cached blob.
+pub(crate) fn run_with_mode<T>(
+    warming: bool,
+    skip_compute: bool,
+    blob_only: bool,
+    quiet_pass: bool,
+    make: impl FnOnce() -> T,
+) -> (T, BlobMakeOutcome) {
+    let prev = WARMING.replace(WarmMode {
+        active: warming,
+        skip_compute,
+        passed: false,
+        blob_only,
+        quiet_pass,
+        blob_missed: false,
+        from_blob: false,
+    });
+    let made = make();
+    let done = WARMING.replace(prev);
+    (
+        made,
+        BlobMakeOutcome {
+            passed: done.passed,
+            blob_missed: done.blob_missed,
+            from_blob: done.from_blob,
+        },
+    )
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, any
 /// pipeline [`pipeline`] is asked for on this thread meanwhile (including
 /// compute when `skip_compute` is `true`, else graphics and mesh only) is not
 /// created if the driver has not changed and its entry is already queued or on
 /// disk ([`on_disk`]).
 pub(crate) fn unless_on_disk_all<T>(warming: bool, skip_compute: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    let prev = WARMING.replace(WarmMode {
-        active: warming,
-        skip_compute,
-        passed: false,
-    });
-    let made = make();
-    let done = WARMING.replace(prev);
-    (made, done.passed)
+    let (made, outcome) = run_with_mode(warming, skip_compute, false, false, make);
+    (made, outcome.passed)
 }
 
 /// Graphics and mesh variant of [`unless_on_disk_all`] (`skip_compute = false`).
@@ -2000,6 +2163,20 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// and not to be tried another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().passed
+}
+
+/// Whether [`pipeline`] aborted on this thread because `blob_only` was set and
+/// the content-keyed blob was missing or refused (not a failure; leave for
+/// normal on-demand compilation).
+pub(crate) fn blob_only_missed() -> bool {
+    WARMING.get().blob_missed
+}
+
+/// Notes that this thread satisfied a pipeline from an already-cached blob
+/// (e.g. via live `shared_pso_get` deduplication when the blob is on disk).
+pub(crate) fn note_resolved_from_blob() {
+    let mode = WARMING.get();
+    WARMING.set(WarmMode { from_blob: true, ..mode });
 }
 
 // ---------------------------------------------------------------------------
@@ -2307,10 +2484,24 @@ pub(crate) fn pipeline(
 
 /// Like [`pipeline`], taking the compact 16-byte `key` directly without hex
 /// formatting or parsing on the hot path.
+#[allow(dead_code)]
 pub(crate) fn pipeline_key(
     device: &ID3D12Device,
     key: [u8; 16],
     kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_key_with_ir(device, key, kind, 0, create)
+}
+
+/// Like [`pipeline_key`], also passing the combined translated DXIL IR byte
+/// size (`ir_bytes`) so `XIAOHU_COMPILE_PERMITS=1` can weight cold driver
+/// compiles accurately.
+pub(crate) fn pipeline_key_with_ir(
+    device: &ID3D12Device,
+    key: [u8; 16],
+    kind: &str,
+    ir_bytes: usize,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let checked = |blob: Option<&[u8]>| {
@@ -2320,7 +2511,14 @@ pub(crate) fn pipeline_key(
     if super::make::preload_process::child_active() {
         return super::make::preload_process::child_create(key, checked);
     }
-    pipeline_inner(Some(key), kind, || read_key(&key, None), checked, persist_d3d12_blob)
+    pipeline_inner_with_ir(
+        Some(key),
+        kind,
+        ir_bytes,
+        || read_key(&key, None),
+        checked,
+        persist_d3d12_blob,
+    )
 }
 
 fn persist_d3d12_blob(pso: &ID3D12PipelineState, key: [u8; 16], replace: bool) {
@@ -2362,12 +2560,35 @@ fn pipeline_inner<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     persist: impl FnOnce(&T, [u8; 16], bool),
 ) -> windows::core::Result<T> {
+    pipeline_inner_with_ir(key_opt, kind, 0, read_entry, create, persist)
+}
+
+fn pipeline_inner_with_ir<T>(
+    key_opt: Option<[u8; 16]>,
+    kind: &str,
+    ir_bytes: usize,
+    read_entry: impl Fn() -> Found,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    persist: impl FnOnce(&T, [u8; 16], bool),
+) -> windows::core::Result<T> {
     let mode = WARMING.get();
     let skip_kind = mode.skip_compute || kind != "compute";
-    if mode.active && skip_kind && !driver_changed() && key_opt.is_some_and(|k| on_disk_key(&k)) {
-        WARMING.set(WarmMode { passed: true, ..mode });
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if mode.blob_only && driver_changed() {
+        WARMING.set(WarmMode { blob_missed: true, ..mode });
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
+    if mode.active && skip_kind && !driver_changed() {
+        if key_opt.is_some_and(|k| on_disk_key(&k)) {
+            WARMING.set(WarmMode { passed: true, ..mode });
+            if !mode.quiet_pass {
+                PASSED_OVER.fetch_add(1, Relaxed);
+            }
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        }
+        if mode.blob_only {
+            WARMING.set(WarmMode { blob_missed: true, ..mode });
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        }
     }
 
     let create = |blob: Option<&[u8]>| {
@@ -2416,6 +2637,7 @@ fn pipeline_inner<T>(
                     note_created(true, driver);
                     COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    WARMING.set(WarmMode { from_blob: true, ..WARMING.get() });
                     if !is_warming() {
                         crate::host::trail(|| {
                             format!(
@@ -2459,6 +2681,11 @@ fn pipeline_inner<T>(
             }
         }
     };
+
+    if mode.blob_only {
+        WARMING.set(WarmMode { blob_missed: true, ..WARMING.get() });
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
 
     // In-flight singleflight deduplication: if another worker is actively
     // compiling this exact blob key, wait for it to finish and then try a
@@ -2593,6 +2820,7 @@ fn pipeline_inner<T>(
 
     let created = Instant::now();
     let pso = {
+        let _compile_permit = super::permits::acquire(kind, ir_bytes);
         let _call = call(CALL_MAKE, &call_key);
         create(None)?
     };
@@ -3764,6 +3992,20 @@ pub(super) mod tests {
             "XIAOHU_PAGER_WARM_POOL",
             "XIAOHU_MESH_WARM_HOLD",
             "VICTORY_MESH_WARM_HOLD",
+            "XIAOHU_DLSS_PRECREATE",
+            "VICTORY_DLSS_PRECREATE",
+            "XIAOHU_SCRATCH_PREWARM",
+            "VICTORY_SCRATCH_PREWARM",
+            "XIAOHU_CMD_PREWARM",
+            "VICTORY_CMD_PREWARM",
+            "XIAOHU_MESH_WARM_EARLY",
+            "VICTORY_MESH_WARM_EARLY",
+            "XIAOHU_WARM_MAP_CARRY",
+            "VICTORY_WARM_MAP_CARRY",
+            "XIAOHU_REFLEX_SLEEP",
+            "VICTORY_REFLEX_SLEEP",
+            "XIAOHU_REFLEX_MIN_QUEUE",
+            "VICTORY_REFLEX_MIN_QUEUE",
         ] {
             assert!(!affects_warm_manifest(key), "{key} must keep the warm manifest");
             assert!(!fp_body.contains(key), "warm_map_fingerprint must not read {key}");
@@ -4024,5 +4266,165 @@ pub(super) mod tests {
         assert_eq!(calls.into_inner(), [true, false]);
         assert_eq!(result.unwrap(), 7);
         assert_eq!(saved.into_inner(), Some((7, key, true)));
+    }
+
+    #[test]
+    fn warm_map_carry_picks_newest_previous_as_hint_without_trusting_stale_blobs() {
+        let dir = unique_temp_dir("warm-map-carry");
+        let fp_old = *blake3::hash(b"build-old").as_bytes();
+        let fp_prev = *blake3::hash(b"build-prev").as_bytes();
+        let fp_new = *blake3::hash(b"build-new").as_bytes();
+        let fp_corrupt = *blake3::hash(b"build-corrupt").as_bytes();
+        let fp_empty = *blake3::hash(b"build-empty").as_bytes();
+
+        let (pk_old, bk_old) = (key_for(11), key_for(111));
+        let (pk_keep, bk_keep) = (key_for(12), key_for(112));
+        let (pk_changed, bk_changed_old) = (key_for(13), key_for(113));
+
+        let m_old = WarmMap::load_for_dir(&dir, fp_old, true);
+        m_old.note(pk_old, bk_old);
+        m_old.save().expect("save old warm map");
+        let old_path = warm_map_identity_path(&dir, &fp_old);
+
+        let m_prev = WarmMap::load_for_dir(&dir, fp_prev, true);
+        m_prev.note(pk_keep, bk_keep);
+        m_prev.note(pk_changed, bk_changed_old);
+        m_prev.save().expect("save prev warm map");
+        let prev_path = warm_map_identity_path(&dir, &fp_prev);
+
+        // Even newer corrupt and header-only manifests must be skipped cleanly.
+        let corrupt_path = warm_map_identity_path(&dir, &fp_corrupt);
+        std::fs::write(&corrupt_path, [b'B'; WARM_MAP_HEADER + WARM_MAP_REC_SIZE]).unwrap();
+        let empty_path = warm_map_identity_path(&dir, &fp_empty);
+        let mut empty_hdr = Vec::with_capacity(WARM_MAP_HEADER);
+        empty_hdr.extend_from_slice(WARM_MAP_TAG);
+        empty_hdr.extend_from_slice(&fp_empty);
+        std::fs::write(&empty_path, &empty_hdr).unwrap();
+
+        let base_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let set_mtime = |p: &Path, secs: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(base_time + Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_mtime(&old_path, 10);
+        set_mtime(&prev_path, 20);
+        set_mtime(&corrupt_path, 30);
+        set_mtime(&empty_path, 40);
+
+        // Switch OFF: no carry hints, empty active map.
+        let (wm_off, carry_off) = WarmMap::load_for_dir_with_carry(&dir, fp_new, true, false);
+        assert!(carry_off.is_none());
+        assert_eq!(wm_off.lookup(&pk_keep), None);
+
+        // Driver changed (accept_existing=false): no carry hints even when switch is ON.
+        let (wm_drv, carry_drv) = WarmMap::load_for_dir_with_carry(&dir, fp_new, false, true);
+        assert!(carry_drv.is_none());
+        assert_eq!(wm_drv.lookup(&pk_keep), None);
+
+        // Switch ON + current map missing + driver unchanged: carries newest valid prev as hints.
+        let (wm_new, carry_new) = WarmMap::load_for_dir_with_carry(&dir, fp_new, true, true);
+        let hints = carry_new.expect("expected carry hints from newest valid previous warm map");
+        assert_eq!(hints.source, prev_path);
+        assert_eq!(hints.keys.len(), 2);
+        assert!(hints.keys.contains(&pk_keep));
+        assert!(hints.keys.contains(&pk_changed));
+        assert!(!hints.keys.contains(&pk_old));
+        // Critical safety invariant: active map starts EMPTY (stale blob keys never trusted).
+        assert_eq!(wm_new.lookup(&pk_keep), None);
+        assert_eq!(wm_new.lookup(&pk_changed), None);
+        assert!(!wm_new.is_dirty());
+
+        // Simulate content-keyed re-resolution: pk_keep hits blobs-*.pak, pk_changed misses.
+        wm_new.note(pk_keep, bk_keep);
+        assert_eq!(wm_new.lookup(&pk_keep), Some(bk_keep));
+        assert_eq!(wm_new.lookup(&pk_changed), None);
+        wm_new.save().expect("save verified new warm map");
+
+        // Next start with fp_new finds its own warm map directly and does NOT carry over.
+        let (wm_reload, carry_reload) = WarmMap::load_for_dir_with_carry(&dir, fp_new, true, true);
+        assert!(carry_reload.is_none());
+        assert_eq!(wm_reload.lookup(&pk_keep), Some(bk_keep));
+        assert_eq!(wm_reload.lookup(&pk_changed), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_only_mode_resolves_hits_and_skips_cold_compile_on_miss() {
+        use std::cell::RefCell;
+        use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+
+        let blob_a = b"carried-pso-blob-hit";
+        let record_a = build_record(blob_a);
+        let key_hit = key_for(0x5501);
+        let key_miss = key_for(0x5502);
+
+        // 1) Content-keyed hit: loads from blob, sets from_blob=true, never calls create(None).
+        let calls_hit = RefCell::new(Vec::new());
+        let persisted_hit = RefCell::new(false);
+        let (res_hit, out_hit) = run_with_mode(false, true, true, true, || {
+            pipeline_inner(
+                Some(key_hit),
+                "graphics",
+                || Found::Disk(record_a.to_vec()),
+                |cached| {
+                    calls_hit.borrow_mut().push(cached.is_some());
+                    assert_eq!(cached, Some(blob_a.as_slice()));
+                    Ok(42u32)
+                },
+                |_, _, _| *persisted_hit.borrow_mut() = true,
+            )
+        });
+        assert_eq!(res_hit.unwrap(), 42);
+        assert_eq!(calls_hit.into_inner(), [true]);
+        assert!(!*persisted_hit.borrow());
+        assert!(out_hit.from_blob);
+        assert!(!out_hit.blob_missed);
+        assert!(!out_hit.passed);
+
+        // 2) Content-keyed miss (DXIL changed): aborts cleanly without invoking cold compile.
+        let calls_miss = RefCell::new(Vec::new());
+        let persisted_miss = RefCell::new(false);
+        let (res_miss, out_miss) = run_with_mode(false, true, true, true, || {
+            pipeline_inner(
+                Some(key_miss),
+                "graphics",
+                || Found::Absent,
+                |cached| -> windows::core::Result<u32> {
+                    calls_miss.borrow_mut().push(cached.is_some());
+                    Ok(99)
+                },
+                |_, _, _| *persisted_miss.borrow_mut() = true,
+            )
+        });
+        assert_eq!(res_miss.unwrap_err().code(), E_ABORT);
+        assert!(calls_miss.into_inner().is_empty(), "blob_only miss must never call create()");
+        assert!(!*persisted_miss.borrow());
+        assert!(out_miss.blob_missed);
+        assert!(!out_miss.from_blob);
+        assert!(!out_miss.passed);
+
+        // 3) Driver refusal of cached blob: aborts cleanly without cold compile fallback.
+        let calls_refuse = RefCell::new(Vec::new());
+        let (res_refuse, out_refuse) = run_with_mode(false, true, true, true, || {
+            pipeline_inner(
+                Some(key_hit),
+                "graphics",
+                || Found::Disk(record_a.to_vec()),
+                |cached| -> windows::core::Result<u32> {
+                    calls_refuse.borrow_mut().push(cached.is_some());
+                    Err(creation_failure(E_INVALIDARG.into(), || Ok(())))
+                },
+                |_, _, _| panic!("refused blob_only must not persist"),
+            )
+        });
+        assert_eq!(res_refuse.unwrap_err().code(), E_ABORT);
+        assert_eq!(calls_refuse.into_inner(), [true], "must not retry create(None)");
+        assert!(out_refuse.blob_missed);
+        assert!(!out_refuse.from_blob);
     }
 }

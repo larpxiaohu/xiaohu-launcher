@@ -1,5 +1,7 @@
 //! Shared plumbing for every xiaohu crate and tool.
 //!
+//! * [`agility`]: Direct3D 12 runtimes, the Agility SDK's and Windows' own,
+//!   and the one a test program that makes devices runs on.
 //! * [`commit`]: Windows' commit limit: refusals recorded for the crash
 //!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
@@ -10,8 +12,10 @@
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 
+pub mod agility;
 pub mod commit;
 pub mod config;
+pub mod critical_threads;
 pub mod host_call;
 pub mod i18n;
 pub mod logging;

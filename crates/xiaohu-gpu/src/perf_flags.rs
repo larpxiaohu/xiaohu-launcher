@@ -565,6 +565,52 @@ pub fn barrier_drop_covered() -> bool {
     BARRIER_DROP_COVERED.get().copied().unwrap_or(false)
 }
 
+static INDIRECT_COALESCE: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_INDIRECT_COALESCE` (alias `VICTORY_INDIRECT_COALESCE`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, coalesces consecutive compatible uncounted indirect mesh draws
+/// (`ExecuteIndirect` with `DISPATCH_MESH`, `pCountBuffer == NULL`) over a
+/// contiguous argument range in the same host buffer when no effective pipeline
+/// or binding state changed between them into one multi-draw `ExecuteIndirect`.
+pub fn init_indirect_coalesce() {
+    env_bool_default_off_with_alias(
+        &INDIRECT_COALESCE,
+        "XIAOHU_INDIRECT_COALESCE",
+        "VICTORY_INDIRECT_COALESCE",
+        "coalesce adjacent compatible uncounted indirect mesh draws into one ExecuteIndirect",
+    );
+}
+
+#[inline]
+pub fn indirect_coalesce() -> bool {
+    INDIRECT_COALESCE.get().copied().unwrap_or(false)
+}
+
+static BARRIER_DIRTY_STAGES: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_BARRIER_DIRTY_STAGES` (alias `VICTORY_BARRIER_DIRTY_STAGES`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, tracks which pipeline stages actually executed on each host
+/// command list since the last global barrier flush, narrowing redundant
+/// `SyncBefore` scopes on enhanced global and texture barriers and dropping
+/// global barriers already satisfied since the last write.
+pub fn init_barrier_dirty_stages() {
+    env_bool_default_off_with_alias(
+        &BARRIER_DIRTY_STAGES,
+        "XIAOHU_BARRIER_DIRTY_STAGES",
+        "VICTORY_BARRIER_DIRTY_STAGES",
+        "prune enhanced barrier source stages using per-list dirty stage tracking",
+    );
+}
+
+#[inline]
+pub fn barrier_dirty_stages() -> bool {
+    BARRIER_DIRTY_STAGES.get().copied().unwrap_or(false)
+}
+
 static THIN_POOL_SPLIT_INIT: OnceLock<bool> = OnceLock::new();
 static THIN_POOL_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1622,6 +1668,100 @@ fn barrier_drop_covered_victory_alias() {
     assert!(!std::thread::spawn(barrier_drop_covered).join().unwrap());
     init_barrier_drop_covered();
     assert_eq!(std::thread::spawn(barrier_drop_covered).join().unwrap(), expect);
+}
+
+#[test]
+fn indirect_coalesce_startup_thread() {
+    startup_test::check(
+        "XIAOHU_INDIRECT_COALESCE",
+        init_indirect_coalesce,
+        indirect_coalesce,
+    );
+}
+
+#[test]
+fn indirect_coalesce_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_INDIRECT_COALESCE_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_INDIRECT_COALESCE_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_INDIRECT_COALESCE")
+                .env_remove("VICTORY_INDIRECT_COALESCE");
+            if let Some(v) = primary {
+                child.env("XIAOHU_INDIRECT_COALESCE", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_INDIRECT_COALESCE", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(indirect_coalesce).join().unwrap());
+    init_indirect_coalesce();
+    assert_eq!(std::thread::spawn(indirect_coalesce).join().unwrap(), expect);
+}
+
+#[test]
+fn barrier_dirty_stages_startup_thread() {
+    startup_test::check(
+        "XIAOHU_BARRIER_DIRTY_STAGES",
+        init_barrier_dirty_stages,
+        barrier_dirty_stages,
+    );
+}
+
+#[test]
+fn barrier_dirty_stages_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_BARRIER_DIRTY_STAGES_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_BARRIER_DIRTY_STAGES_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_BARRIER_DIRTY_STAGES")
+                .env_remove("VICTORY_BARRIER_DIRTY_STAGES");
+            if let Some(v) = primary {
+                child.env("XIAOHU_BARRIER_DIRTY_STAGES", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_BARRIER_DIRTY_STAGES", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(barrier_dirty_stages).join().unwrap());
+    init_barrier_dirty_stages();
+    assert_eq!(std::thread::spawn(barrier_dirty_stages).join().unwrap(), expect);
 }
 
 #[test]
@@ -4651,6 +4791,265 @@ pub(crate) fn mesh_warm_hold() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORDER_FAST_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_recorder_fast_for_test(value: Option<bool>) {
+    RECORDER_FAST_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+/// Opt-in per-draw command-list recorder fast path (`XIAOHU_RECORDER_FAST` /
+/// `VICTORY_RECORDER_FAST`, default OFF; `1` turns it on):
+/// 1. Marks staged texture SRVs with no host-tracked copy, alias, twin, or
+///    placed target (`Kept::is_noop_texture`) steady (`Steady::Texture`) in
+///    cache line 0 so repeated material-table binds hit `Seen` / `ro_hit`
+///    instead of re-entering `stand()` -> `read_entry()` -> `readable()`.
+/// 2. Adds a lazily allocated per-`draw::State` lock-free cache of
+///    `Found::Fallback` placed views (`SHARED` / `Mine::fallback`) validated
+///    against `Live` and `stage::moved()`, avoiding repeated `SHARED` shard
+///    mutex locks, TLS fallback lookups, and `read_entry` `BUFFERS` re-resolves.
+/// Identical recorded commands and zero extra steady-state memory when off.
+#[inline]
+pub(crate) fn recorder_fast() -> bool {
+    #[cfg(test)]
+    if let Some(v) = RECORDER_FAST_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_RECORDER_FAST").ok();
+        let v = std::env::var("VICTORY_RECORDER_FAST").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_RECORDER_FAST",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPY_PRE_SEND_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FED_MAPPED_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_copy_pre_send_for_test(value: Option<bool>) {
+    COPY_PRE_SEND_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+#[cfg(test)]
+pub(crate) fn set_fed_mapped_for_test(value: Option<bool>) {
+    FED_MAPPED_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+/// Opt-in copy-queue pre-send (`XIAOHU_COPY_PRE_SEND` / `VICTORY_COPY_PRE_SEND`,
+/// default OFF; `1` turns it on): drains already-queued fed-heap uploads,
+/// non-readback buffer/taken-buffer uploads, and open-write-lock buffer objects
+/// to `copy_queue` and signals `copy_fence` immediately after `advance_started()`
+/// in async `Host::submit`, overlapping PCIe DMA with CPU submission preparation
+/// (`object_send`, `ask_once`, `run_deferred`, `preludes`, `texture_send`) and
+/// prior graphics execution. Any remaining `pieces`, readback sends, or
+/// concurrently arrived uploads still drain at the original `small_and_heap_send`
+/// point in strict FIFO order.
+#[inline]
+pub(crate) fn copy_pre_send() -> bool {
+    #[cfg(test)]
+    if let Some(v) = COPY_PRE_SEND_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_COPY_PRE_SEND").ok();
+        let v = std::env::var("VICTORY_COPY_PRE_SEND").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_COPY_PRE_SEND",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Opt-in ReBAR / `D3D12_HEAP_TYPE_GPU_UPLOAD` direct-mapped fed graphics heap
+/// (`XIAOHU_FED_MAPPED` / `VICTORY_FED_MAPPED`, default OFF; `1` turns it on):
+/// backs the fed graphics heap with a persistently mapped `GPU_UPLOAD` heap
+/// (same VRAM size, falling back to `DEFAULT` + copy queue if unsupported) and
+/// writes announced ranges directly to BAR VRAM (clipped against `cards_own`
+/// and fenced with `_mm_sfence()`), eliminating fed-heap copy-queue commands
+/// and staging traffic.
+#[inline]
+pub(crate) fn fed_mapped() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FED_MAPPED_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_FED_MAPPED").ok();
+        let v = std::env::var("VICTORY_FED_MAPPED").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_FED_MAPPED",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Cold-start pipeline smoothing (`XIAOHU_COLD_SMOOTH` / `VICTORY_COLD_SMOOTH`,
+/// default OFF): prioritizes boot/menu graphics and first-use draw order ahead
+/// of heavy compute warmup, prewarms shipped common quad-mask variants on fresh
+/// installs before world entry, skips blocking 16 ms compile-drop probes on
+/// cold/untranslated Tier-2 pipelines, and reserves one urgent worker plus
+/// front-of-queue bumping for blocking in-play waits.
+#[inline]
+pub(crate) fn cold_smooth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_COLD_SMOOTH").ok();
+        let v = std::env::var("VICTORY_COLD_SMOOTH").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_COLD_SMOOTH",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        if on {
+            tracing::info!(
+                "pipelines (XIAOHU_COLD_SMOOTH): cold-start smoothing active (first-use startup priority, fresh-install common quad prewarm, zero-stall cold compile-drop, reserved urgent waiter lane)"
+            );
+        }
+        on
+    })
+}
+
+/// Cross-update warm-map hint carry-over (`XIAOHU_WARM_MAP_CARRY` /
+/// `VICTORY_WARM_MAP_CARRY`, default OFF): when the current build's
+/// `warm-map-<16hex>.bin` is missing and the GPU driver has not changed,
+/// carries over the newest previous warm map as a hint and re-resolves each
+/// entry through the content-keyed `blobs-*.pak` lookup during the loading hold
+/// without trusting stale blob keys.
+#[inline]
+pub(crate) fn warm_map_carry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_WARM_MAP_CARRY").ok();
+        let v = std::env::var("VICTORY_WARM_MAP_CARRY").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_WARM_MAP_CARRY",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Weighted shader-compile permits (`XIAOHU_COMPILE_PERMITS` /
+/// `VICTORY_COMPILE_PERMITS`, default OFF): gates cold driver PSO compiles by
+/// DXIL IR byte size and live available physical/commit memory, caps concurrent
+/// heavy-shader and live-play background compiles, and yields background
+/// compilers immediately whenever an urgent or inline title compile waits.
+#[inline]
+pub(crate) fn compile_permits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_COMPILE_PERMITS").ok();
+        let v = std::env::var("VICTORY_COMPILE_PERMITS").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_COMPILE_PERMITS",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        if on {
+            tracing::info!(
+                "pipelines (XIAOHU_COMPILE_PERMITS): weighted IR-size + available-memory compile permits active (urgent/inline priority, heavy-shader & live-play concurrency caps)"
+            );
+        }
+        on
+    })
+}
+
+/// Source mode for `XIAOHU_FIRST_USE_MANIFEST` (alias `VICTORY_FIRST_USE_MANIFEST`,
+/// default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FirstUseManifestMode {
+    Off,
+    Default,
+    File(std::path::PathBuf),
+}
+
+pub(crate) fn parse_first_use_manifest_mode(
+    primary: Option<&str>,
+    alias: Option<&str>,
+) -> FirstUseManifestMode {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(v) = raw else {
+        return FirstUseManifestMode::Off;
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" | "none" => FirstUseManifestMode::Off,
+        "1" | "on" | "true" | "yes" | "default" => FirstUseManifestMode::Default,
+        _ => FirstUseManifestMode::File(std::path::PathBuf::from(v)),
+    }
+}
+
+/// Shipped chronological first-use pipeline manifest mode
+/// (`XIAOHU_FIRST_USE_MANIFEST` / `VICTORY_FIRST_USE_MANIFEST`, default OFF).
+#[inline]
+pub(crate) fn first_use_manifest_mode() -> &'static FirstUseManifestMode {
+    static MODE: OnceLock<FirstUseManifestMode> = OnceLock::new();
+    MODE.get_or_init(|| {
+        let x = std::env::var("XIAOHU_FIRST_USE_MANIFEST").ok();
+        let v = std::env::var("VICTORY_FIRST_USE_MANIFEST").ok();
+        let mode = parse_first_use_manifest_mode(x.as_deref(), v.as_deref());
+        match &mode {
+            FirstUseManifestMode::Off => {}
+            FirstUseManifestMode::Default => {
+                tracing::info!(
+                    "pipelines (XIAOHU_FIRST_USE_MANIFEST): shipped first-use manifest active (chronological boot/draw/compute/quad startup ordering on fresh or cold caches)"
+                );
+            }
+            FirstUseManifestMode::File(path) => {
+                tracing::info!(
+                    path = %path.display(),
+                    "pipelines (XIAOHU_FIRST_USE_MANIFEST): explicit first-use manifest active"
+                );
+            }
+        }
+        mode
+    })
+}
+
+/// Whether `XIAOHU_FIRST_USE_MANIFEST` is enabled (built-in or explicit path).
+#[inline]
+pub(crate) fn first_use_manifest() -> bool {
+    !matches!(first_use_manifest_mode(), FirstUseManifestMode::Off)
+}
 /// Skip the allocator budget query when its result cannot affect mip eviction.
 pub(crate) fn trim_budget_on_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5062,6 +5461,9 @@ pub(crate) fn log_warm_switches() {
         buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
+        tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
+        tracing::info!(enabled = copy_pre_send(), "XIAOHU_COPY_PRE_SEND");
+        tracing::info!(enabled = fed_mapped(), "XIAOHU_FED_MAPPED");
         tracing::info!(
             "warm switches: XIAOHU_MESH_WARM={} XIAOHU_MESH_WARM_HOLD={} XIAOHU_TEX_AHEAD={}",
             if mesh_warm() { "on" } else { "off" },
@@ -5420,6 +5822,28 @@ mod tests {
         assert_eq!(parse_default_off_bool(Some("1"), Some("0")), (true, None));
         assert_eq!(parse_default_off_bool(Some("bogus"), None), (false, Some("bogus")));
         assert!(!super::mesh_warm_hold());
+        assert!(!super::recorder_fast());
+        assert!(!super::copy_pre_send());
+        assert!(!super::fed_mapped());
+        assert!(!super::cold_smooth());
+        assert!(!super::compile_permits());
+        assert!(!super::first_use_manifest());
+        assert_eq!(
+            super::parse_first_use_manifest_mode(None, None),
+            super::FirstUseManifestMode::Off
+        );
+        assert_eq!(
+            super::parse_first_use_manifest_mode(Some("0"), Some("1")),
+            super::FirstUseManifestMode::Off
+        );
+        assert_eq!(
+            super::parse_first_use_manifest_mode(None, Some("on")),
+            super::FirstUseManifestMode::Default
+        );
+        assert_eq!(
+            super::parse_first_use_manifest_mode(Some("shaders/custom.txt"), None),
+            super::FirstUseManifestMode::File(std::path::PathBuf::from("shaders/custom.txt"))
+        );
     }
 
     #[test]
@@ -6528,6 +6952,460 @@ pub fn tex_obj_ahead() -> TexObjAheadMode {
     TexObjAheadMode::from_u8(TEX_OBJ_AHEAD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+// ---------------------------------------------------------------------------
+// XIAOHU_DLSS_PRECREATE (default off)
+// ---------------------------------------------------------------------------
+
+static DLSS_PRECREATE_INIT: OnceLock<bool> = OnceLock::new();
+static DLSS_PRECREATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn parse_dlss_precreate_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_DLSS_PRECREATE",
+        primary,
+        "VICTORY_DLSS_PRECREATE",
+        alias,
+    )
+    .unwrap_or(false)
+}
+
+/// Initializes `XIAOHU_DLSS_PRECREATE` (alias `VICTORY_DLSS_PRECREATE`, default
+/// off) on the startup thread and logs its state once.
+pub fn init_dlss_precreate() {
+    let on = *DLSS_PRECREATE_INIT.get_or_init(|| {
+        let on = parse_dlss_precreate_env(
+            std::env::var_os("XIAOHU_DLSS_PRECREATE").as_deref(),
+            std::env::var_os("VICTORY_DLSS_PRECREATE").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "perf: pre-create DLSS Super Resolution feature during loading on alloc_bg (XIAOHU_DLSS_PRECREATE)"
+        );
+        on
+    });
+    DLSS_PRECREATE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether DLSS Super Resolution feature pre-creation during loading is enabled
+/// (`XIAOHU_DLSS_PRECREATE`, default off).
+#[inline(always)]
+pub fn dlss_precreate() -> bool {
+    DLSS_PRECREATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// XIAOHU_SCRATCH_PREWARM (default off; >= 10 GB dedicated VRAM gated)
+// ---------------------------------------------------------------------------
+
+/// Reason the effective `XIAOHU_SCRATCH_PREWARM` setting was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScratchPrewarmReason {
+    /// Env unset, blank, or invalid: stays off by default.
+    DefaultOff,
+    /// Explicitly disabled via `XIAOHU_SCRATCH_PREWARM` / `VICTORY_SCRATCH_PREWARM`.
+    ForcedOff,
+    /// Explicitly enabled and dedicated VRAM is >= 10 GB (`ALLOC_OFF_FRAME_MIN_VRAM_MB`).
+    EnabledVramAtLeast10Gb,
+    /// Explicitly enabled, but dedicated VRAM is below 10 GB: kept off to respect small-card VRAM limits.
+    GatedOffUnder10Gb,
+    /// Explicitly enabled, but dedicated VRAM size is unknown/zero: kept off conservatively.
+    GatedOffVramUnknown,
+}
+
+impl ScratchPrewarmReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultOff => "default off",
+            Self::ForcedOff => "forced off by env",
+            Self::EnabledVramAtLeast10Gb => "on (>= 10 GB dedicated VRAM)",
+            Self::GatedOffUnder10Gb => "gated off (< 10 GB dedicated VRAM)",
+            Self::GatedOffVramUnknown => "gated off (dedicated VRAM unknown)",
+        }
+    }
+}
+
+/// Pure decision table for `XIAOHU_SCRATCH_PREWARM`:
+/// - `None` (unset / blank / invalid) -> `(false, DefaultOff)`
+/// - `Some(false)` -> `(false, ForcedOff)`
+/// - `Some(true)` + dedicated VRAM `>= 9216 MiB` -> `(true, EnabledVramAtLeast10Gb)`
+/// - `Some(true)` + dedicated VRAM `< 9216 MiB` -> `(false, GatedOffUnder10Gb)`
+/// - `Some(true)` + unknown/zero VRAM -> `(false, GatedOffVramUnknown)`
+pub const fn decide_scratch_prewarm(
+    env_asked: Option<bool>,
+    dedicated_vram_mb: Option<u64>,
+) -> (bool, ScratchPrewarmReason) {
+    match env_asked {
+        None => (false, ScratchPrewarmReason::DefaultOff),
+        Some(false) => (false, ScratchPrewarmReason::ForcedOff),
+        Some(true) => match dedicated_vram_mb {
+            Some(mb) if mb >= ALLOC_OFF_FRAME_MIN_VRAM_MB => {
+                (true, ScratchPrewarmReason::EnabledVramAtLeast10Gb)
+            }
+            Some(mb) if mb > 0 => (false, ScratchPrewarmReason::GatedOffUnder10Gb),
+            _ => (false, ScratchPrewarmReason::GatedOffVramUnknown),
+        },
+    }
+}
+
+fn parse_scratch_prewarm_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Option<bool> {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_SCRATCH_PREWARM",
+        primary,
+        "VICTORY_SCRATCH_PREWARM",
+        alias,
+    )
+}
+
+fn read_scratch_prewarm_env() -> Option<bool> {
+    parse_scratch_prewarm_env(
+        std::env::var_os("XIAOHU_SCRATCH_PREWARM").as_deref(),
+        std::env::var_os("VICTORY_SCRATCH_PREWARM").as_deref(),
+    )
+}
+
+static SCRATCH_PREWARM_ENV: OnceLock<Option<bool>> = OnceLock::new();
+static SCRATCH_PREWARM_RESOLVED: OnceLock<bool> = OnceLock::new();
+static SCRATCH_PREWARM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Reads and latches `XIAOHU_SCRATCH_PREWARM` (alias `VICTORY_SCRATCH_PREWARM`,
+/// default off) on the startup thread before device creation. Effective
+/// activation is decided in [`resolve_scratch_prewarm`] once the host adapter exists.
+pub fn init_scratch_prewarm() {
+    let _ = SCRATCH_PREWARM_ENV.get_or_init(read_scratch_prewarm_env);
+}
+
+/// Latches and logs once per run the effective `XIAOHU_SCRATCH_PREWARM` setting
+/// given the adapter's effective dedicated VRAM in MiB (honouring `XIAOHU_SIMULATE_VRAM_MB`).
+pub fn resolve_scratch_prewarm(dedicated_vram_mb: Option<u64>) -> bool {
+    let on = *SCRATCH_PREWARM_RESOLVED.get_or_init(|| {
+        let env_asked = *SCRATCH_PREWARM_ENV.get_or_init(read_scratch_prewarm_env);
+        let (on, reason) = decide_scratch_prewarm(env_asked, dedicated_vram_mb);
+        tracing::info!(
+            on,
+            reason = reason.as_str(),
+            card_vram_mb = dedicated_vram_mb.unwrap_or(0),
+            min_vram_mb = ALLOC_OFF_FRAME_MIN_VRAM_MB,
+            "perf: pre-warm card-mapped list scratch chunks during loading on alloc_bg (XIAOHU_SCRATCH_PREWARM)"
+        );
+        on
+    });
+    SCRATCH_PREWARM.store(on, std::sync::atomic::Ordering::Release);
+    on
+}
+
+/// Whether card-mapped list scratch chunk pre-warming during loading is active
+/// (`XIAOHU_SCRATCH_PREWARM`, default off).
+#[inline(always)]
+pub fn scratch_prewarm() -> bool {
+    SCRATCH_PREWARM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why a non-NVIDIA stability hardening switch (`XIAOHU_INDIRECT_SEPARATE_COUNT`,
+/// `XIAOHU_BARRIER_KEEP_INDIRECT_READS`) resolved to on or off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonNvidiaHardeningReason {
+    DefaultOnNonNvidia,
+    DefaultOffNvidia,
+    DefaultOffSoftware,
+    DefaultOffUnknown,
+    ForcedOn,
+    ForcedOff,
+}
+
+impl NonNvidiaHardeningReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultOnNonNvidia => "default-on (non-NVIDIA)",
+            Self::DefaultOffNvidia => "default-off (NVIDIA)",
+            Self::DefaultOffSoftware => "default-off (software)",
+            Self::DefaultOffUnknown => "default-off (unknown vendor)",
+            Self::ForcedOn => "forced on",
+            Self::ForcedOff => "forced off",
+        }
+    }
+}
+
+/// Parses an optional boolean environment switch (`XIAOHU_*` taking precedence
+/// over its `VICTORY_*` alias). Returns `(Some(val), None)` on a valid explicit
+/// setting, `(None, None)` when unset/blank, or `(None, Some(bad))` on an
+/// unrecognized token (falling back to the card default).
+pub(crate) fn parse_optional_bool<'a>(
+    xiaohu: Option<&'a str>,
+    victory: Option<&'a str>,
+) -> (Option<bool>, Option<&'a str>) {
+    let raw = xiaohu
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| victory.map(str::trim).filter(|v| !v.is_empty()));
+    let Some(v) = raw else {
+        return (None, None);
+    };
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        (Some(false), None)
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        (Some(true), None)
+    } else {
+        (None, Some(v))
+    }
+}
+
+/// Decides a non-NVIDIA hardening switch given an optional explicit override,
+/// the host adapter PCI vendor ID, and whether the adapter is software (WARP).
+///
+/// Default ON on hardware cards other than NVIDIA (`vendor_id != 0x10DE`,
+/// `vendor_id != 0`, `!is_software`), default OFF on NVIDIA and software/unknown
+/// adapters. An explicit switch value always wins on every card.
+pub fn decide_non_nvidia_hardening(
+    env_override: Option<bool>,
+    vendor_id: u32,
+    is_software: bool,
+) -> (bool, NonNvidiaHardeningReason) {
+    match env_override {
+        Some(true) => (true, NonNvidiaHardeningReason::ForcedOn),
+        Some(false) => (false, NonNvidiaHardeningReason::ForcedOff),
+        None if vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID => {
+            (false, NonNvidiaHardeningReason::DefaultOffNvidia)
+        }
+        None if is_software => (false, NonNvidiaHardeningReason::DefaultOffSoftware),
+        None if vendor_id == 0 => (false, NonNvidiaHardeningReason::DefaultOffUnknown),
+        None => (true, NonNvidiaHardeningReason::DefaultOnNonNvidia),
+    }
+}
+
+static INDIRECT_SEPARATE_COUNT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BARRIER_KEEP_INDIRECT_READS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static NON_NVIDIA_HARDENING_RESOLVED: OnceLock<(bool, bool)> = OnceLock::new();
+
+fn read_optional_env_bool(primary: &str, alias: &str) -> Option<bool> {
+    let p = std::env::var(primary).ok();
+    let a = std::env::var(alias).ok();
+    let (val, bad) = parse_optional_bool(p.as_deref(), a.as_deref());
+    if let Some(token) = bad {
+        tracing::warn!(
+            switch = primary,
+            value = %token,
+            "unrecognized switch value (expected 0/off or 1/on); using card default"
+        );
+    }
+    val
+}
+
+/// Resolves and logs once per run the two non-NVIDIA stability hardening switches:
+/// - `XIAOHU_INDIRECT_SEPARATE_COUNT` (alias `VICTORY_INDIRECT_SEPARATE_COUNT`)
+/// - `XIAOHU_BARRIER_KEEP_INDIRECT_READS` (alias `VICTORY_BARRIER_KEEP_INDIRECT_READS`)
+///
+/// Called from `Host::create` once the host adapter's `vendor_id` and
+/// `is_software` flag are known, before command lists are recorded.
+pub fn resolve_non_nvidia_hardening(vendor_id: u32, is_software: bool) -> (bool, bool) {
+    let (sep, keep) = *NON_NVIDIA_HARDENING_RESOLVED.get_or_init(|| {
+        let sep_override = read_optional_env_bool(
+            "XIAOHU_INDIRECT_SEPARATE_COUNT",
+            "VICTORY_INDIRECT_SEPARATE_COUNT",
+        );
+        let keep_override = read_optional_env_bool(
+            "XIAOHU_BARRIER_KEEP_INDIRECT_READS",
+            "VICTORY_BARRIER_KEEP_INDIRECT_READS",
+        );
+        let (sep, sep_reason) = decide_non_nvidia_hardening(sep_override, vendor_id, is_software);
+        let (keep, keep_reason) =
+            decide_non_nvidia_hardening(keep_override, vendor_id, is_software);
+        tracing::info!(
+            vendor = %format!("0x{vendor_id:04x}"),
+            software = is_software,
+            indirect_separate_count = sep,
+            indirect_separate_count_reason = sep_reason.as_str(),
+            barrier_keep_indirect_reads = keep,
+            barrier_keep_indirect_reads_reason = keep_reason.as_str(),
+            "host device: indirect/barrier hardening (XIAOHU_INDIRECT_SEPARATE_COUNT, XIAOHU_BARRIER_KEEP_INDIRECT_READS)"
+        );
+        (sep, keep)
+    });
+    INDIRECT_SEPARATE_COUNT.store(sep, std::sync::atomic::Ordering::Release);
+    BARRIER_KEEP_INDIRECT_READS.store(keep, std::sync::atomic::Ordering::Release);
+    (sep, keep)
+}
+
+/// Whether split indirect dispatches avoid aliasing `pCountBuffer` with
+/// `pArgumentBuffer` at the same offset (`XIAOHU_INDIRECT_SEPARATE_COUNT`:
+/// default ON on cards other than NVIDIA, default OFF on NVIDIA).
+#[inline(always)]
+pub fn indirect_separate_count() -> bool {
+    INDIRECT_SEPARATE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether barrier elision preserves every transition whose target state feeds
+/// the command processor or copy engine — indirect arguments, index buffers,
+/// copy sources (`XIAOHU_BARRIER_KEEP_INDIRECT_READS`: default ON on cards
+/// other than NVIDIA, default OFF on NVIDIA).
+#[inline(always)]
+pub fn barrier_keep_indirect_reads() -> bool {
+    BARRIER_KEEP_INDIRECT_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// XIAOHU_CMD_PREWARM (default off)
+// ---------------------------------------------------------------------------
+
+static CMD_PREWARM_ONCE: OnceLock<bool> = OnceLock::new();
+static CMD_PREWARM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn parse_cmd_prewarm_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_CMD_PREWARM",
+        primary,
+        "VICTORY_CMD_PREWARM",
+        alias,
+    )
+    .unwrap_or(false)
+}
+
+/// Reads, latches, and logs once per run `XIAOHU_CMD_PREWARM` (alias
+/// `VICTORY_CMD_PREWARM`, default off): pre-creates and primes command
+/// allocators and closed/idle command lists on `alloc_bg` during loading so
+/// the first 3D frame avoids cold `list.Reset` / `CreateCommandAllocator` /
+/// `CreateCommandList1` driver allocations.
+pub fn init_cmd_prewarm() {
+    let on = *CMD_PREWARM_ONCE.get_or_init(|| {
+        let on = parse_cmd_prewarm_env(
+            std::env::var_os("XIAOHU_CMD_PREWARM").as_deref(),
+            std::env::var_os("VICTORY_CMD_PREWARM").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "perf: pre-create and prime command allocators and command lists during loading on alloc_bg (XIAOHU_CMD_PREWARM)"
+        );
+        on
+    });
+    CMD_PREWARM.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether load-time primed command allocator & command list pre-warming is
+/// active (`XIAOHU_CMD_PREWARM`, default off).
+#[inline(always)]
+pub fn cmd_prewarm() -> bool {
+    CMD_PREWARM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// XIAOHU_MESH_WARM_EARLY (default off; cap 64..=2048, default 640 when 1/on)
+// ---------------------------------------------------------------------------
+
+/// Default cap for `XIAOHU_MESH_WARM_EARLY=1` (covers all ~150-160 first-frame
+/// mesh PSOs plus ~550-640 active scene mesh PSOs without materializing ~4,200
+/// unused catalog/quad mesh PSOs into GPU shader-code VRAM).
+pub const MESH_WARM_EARLY_DEFAULT_CAP: usize = 640;
+pub const MESH_WARM_EARLY_MIN_CAP: usize = 64;
+pub const MESH_WARM_EARLY_MAX_CAP: usize = 2048;
+
+static MESH_WARM_EARLY_ONCE: OnceLock<usize> = OnceLock::new();
+static MESH_WARM_EARLY_CAP: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn parse_mesh_warm_early_value(
+    var: &str,
+    raw: &std::ffi::OsStr,
+) -> usize {
+    let s = raw.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        return MESH_WARM_EARLY_DEFAULT_CAP;
+    }
+    if let Ok(n) = trimmed.parse::<usize>() {
+        if n == 0 {
+            return 0;
+        }
+        return n.clamp(MESH_WARM_EARLY_MIN_CAP, MESH_WARM_EARLY_MAX_CAP);
+    }
+    tracing::warn!(
+        var,
+        value = trimmed,
+        "unrecognized switch value; leaving off (use 0, 1, or 64..=2048)"
+    );
+    0
+}
+
+fn parse_mesh_warm_early_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> usize {
+    if let Some(v) = primary.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        return parse_mesh_warm_early_value("XIAOHU_MESH_WARM_EARLY", v);
+    }
+    if let Some(v) = alias.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        return parse_mesh_warm_early_value("VICTORY_MESH_WARM_EARLY", v);
+    }
+    0
+}
+
+/// Reads, latches, and logs once per run `XIAOHU_MESH_WARM_EARLY` (alias
+/// `VICTORY_MESH_WARM_EARLY`, default off): warms only the compact early-drawn
+/// non-quad mesh PSO set sequentially on one thread at startup hold end (with
+/// immediate warm-list teardown and zero steady-state bind timing when
+/// `XIAOHU_HITCH_EXPLAIN=0`).
+pub fn init_mesh_warm_early() {
+    let cap = *MESH_WARM_EARLY_ONCE.get_or_init(|| {
+        let cap = parse_mesh_warm_early_env(
+            std::env::var_os("XIAOHU_MESH_WARM_EARLY").as_deref(),
+            std::env::var_os("VICTORY_MESH_WARM_EARLY").as_deref(),
+        );
+        tracing::info!(
+            on = cap > 0,
+            cap,
+            "perf: compact sequential hold-end mesh pipeline warm-up (XIAOHU_MESH_WARM_EARLY)"
+        );
+        cap
+    });
+    MESH_WARM_EARLY_CAP.store(cap, std::sync::atomic::Ordering::Release);
+}
+
+/// Effective maximum count of early/drawn non-quad mesh PSOs warmed at startup
+/// hold end (`0` = off; `XIAOHU_MESH_WARM_EARLY`, default off).
+#[inline(always)]
+pub fn mesh_warm_early_cap() -> usize {
+    MESH_WARM_EARLY_CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub fn mesh_warm_early() -> bool {
+    mesh_warm_early_cap() > 0
+}
+
 #[cfg(test)]
 #[test]
 fn cardmap_buf_pool_defaults_off_and_gates_on_10gb_vram() {
@@ -6612,4 +7490,178 @@ fn tex_obj_ahead_defaults_on_and_parses_modes_and_alias() {
     assert!(!M::Off.is_enabled() && !M::Off.includes_viewed());
     assert!(M::PoolOnly.is_enabled() && !M::PoolOnly.includes_viewed());
     assert!(M::PoolAndViewed.is_enabled() && M::PoolAndViewed.includes_viewed());
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_precreate_defaults_off_and_parses_alias() {
+    use std::ffi::OsStr;
+
+    assert!(!dlss_precreate());
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_dlss_precreate_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+    assert!(!parse(None, None));
+    assert!(!parse(Some(""), Some("")));
+    assert!(!parse(Some("0"), Some("1")));
+    assert!(!parse(Some("off"), None));
+    assert!(!parse(Some("false"), None));
+    assert!(!parse(Some("no"), None));
+    assert!(!parse(Some("bogus"), Some("1")));
+    assert!(parse(Some("1"), None));
+    assert!(parse(Some(" on "), None));
+    assert!(parse(Some("true"), None));
+    assert!(parse(None, Some("yes")));
+    assert!(parse(None, Some("1")));
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_prewarm_defaults_off_and_gates_on_10gb_vram() {
+    use std::ffi::OsStr;
+    use ScratchPrewarmReason as R;
+
+    assert!(!scratch_prewarm());
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_scratch_prewarm_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+    assert_eq!(parse(None, None), None);
+    assert_eq!(parse(Some(""), Some("")), None);
+    assert_eq!(parse(Some("bogus"), Some("1")), None);
+    assert_eq!(decide_scratch_prewarm(None, Some(12_288)), (false, R::DefaultOff));
+    assert_eq!(decide_scratch_prewarm(None, Some(8_192)), (false, R::DefaultOff));
+    assert_eq!(decide_scratch_prewarm(Some(false), Some(24_576)), (false, R::ForcedOff));
+    assert_eq!(parse(Some("0"), Some("1")), Some(false));
+    assert_eq!(parse(Some("1"), None), Some(true));
+    assert_eq!(parse(None, Some("on")), Some(true));
+    assert_eq!(
+        decide_scratch_prewarm(Some(true), Some(8_192)),
+        (false, R::GatedOffUnder10Gb)
+    );
+    assert_eq!(
+        decide_scratch_prewarm(Some(true), None),
+        (false, R::GatedOffVramUnknown)
+    );
+    assert_eq!(
+        decide_scratch_prewarm(Some(true), Some(0)),
+        (false, R::GatedOffVramUnknown)
+    );
+    assert_eq!(
+        decide_scratch_prewarm(Some(true), Some(ALLOC_OFF_FRAME_MIN_VRAM_MB)),
+        (true, R::EnabledVramAtLeast10Gb)
+    );
+    assert_eq!(
+        decide_scratch_prewarm(Some(true), Some(12_010)),
+        (true, R::EnabledVramAtLeast10Gb)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn non_nvidia_hardening_defaults_on_off_nvidia_and_respects_overrides() {
+    use NonNvidiaHardeningReason as R;
+
+    // Before Host::create, both atomics default to false (matching unit-test baseline).
+    assert!(!indirect_separate_count());
+    assert!(!barrier_keep_indirect_reads());
+
+    // Vendor defaults when env is unset.
+    assert_eq!(
+        decide_non_nvidia_hardening(None, crate::antilag2::PCI_VENDOR_AMD, false),
+        (true, R::DefaultOnNonNvidia)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(None, crate::intelgen::PCI_VENDOR_INTEL, false),
+        (true, R::DefaultOnNonNvidia)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(None, 0x5143, false),
+        (true, R::DefaultOnNonNvidia)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(None, crate::hwrt_policy::NVIDIA_VENDOR_ID, false),
+        (false, R::DefaultOffNvidia)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(None, 0x1414, true),
+        (false, R::DefaultOffSoftware)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(None, 0, false),
+        (false, R::DefaultOffUnknown)
+    );
+
+    // Explicit overrides win on every vendor, including forcing ON on NVIDIA and OFF on AMD.
+    assert_eq!(
+        decide_non_nvidia_hardening(Some(true), crate::hwrt_policy::NVIDIA_VENDOR_ID, false),
+        (true, R::ForcedOn)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(Some(false), crate::antilag2::PCI_VENDOR_AMD, false),
+        (false, R::ForcedOff)
+    );
+    assert_eq!(
+        decide_non_nvidia_hardening(Some(true), 0x1414, true),
+        (true, R::ForcedOn)
+    );
+
+    // Env parsing: XIAOHU_ wins over VICTORY_, blank primary falls back to alias, invalid returns None + token.
+    assert_eq!(parse_optional_bool(None, None), (None, None));
+    assert_eq!(parse_optional_bool(Some("  "), Some("")), (None, None));
+    for off in ["0", " off ", "FALSE", "no"] {
+        assert_eq!(parse_optional_bool(Some(off), None), (Some(false), None), "primary {off:?}");
+        assert_eq!(parse_optional_bool(None, Some(off)), (Some(false), None), "alias {off:?}");
+    }
+    for on in ["1", " on ", "TRUE", "yes"] {
+        assert_eq!(parse_optional_bool(Some(on), None), (Some(true), None), "primary {on:?}");
+        assert_eq!(parse_optional_bool(None, Some(on)), (Some(true), None), "alias {on:?}");
+    }
+    assert_eq!(parse_optional_bool(Some("0"), Some("1")), (Some(false), None));
+    assert_eq!(parse_optional_bool(Some("1"), Some("0")), (Some(true), None));
+    assert_eq!(parse_optional_bool(Some("  "), Some("1")), (Some(true), None));
+    assert_eq!(parse_optional_bool(Some("bogus"), Some("1")), (None, Some("bogus")));
+}
+
+#[cfg(test)]
+#[test]
+fn cmd_prewarm_defaults_off_and_parses_alias() {
+    use std::ffi::OsStr;
+
+    assert!(!cmd_prewarm());
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_cmd_prewarm_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+    assert!(!parse(None, None));
+    assert!(!parse(Some(""), Some("")));
+    assert!(!parse(Some("0"), Some("1")));
+    assert!(!parse(Some("off"), Some("1")));
+    assert!(!parse(Some("bogus"), Some("1")));
+    assert!(parse(Some("1"), None));
+    assert!(parse(Some("on"), None));
+    assert!(parse(None, Some("true")));
+    assert!(parse(Some(""), Some("yes")));
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_warm_early_defaults_off_and_parses_cap_and_alias() {
+    use std::ffi::OsStr;
+
+    assert_eq!(mesh_warm_early_cap(), 0);
+    assert!(!mesh_warm_early());
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_mesh_warm_early_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+    assert_eq!(parse(None, None), 0);
+    assert_eq!(parse(Some(""), Some("")), 0);
+    assert_eq!(parse(Some("0"), Some("1")), 0);
+    assert_eq!(parse(Some("off"), Some("1")), 0);
+    assert_eq!(parse(Some("bogus"), Some("1")), 0);
+    assert_eq!(parse(Some("1"), None), MESH_WARM_EARLY_DEFAULT_CAP);
+    assert_eq!(parse(None, Some("on")), MESH_WARM_EARLY_DEFAULT_CAP);
+    assert_eq!(parse(Some("32"), None), MESH_WARM_EARLY_MIN_CAP);
+    assert_eq!(parse(Some("256"), None), 256);
+    assert_eq!(parse(None, Some("1024")), 1024);
+    assert_eq!(parse(Some("9999"), None), MESH_WARM_EARLY_MAX_CAP);
+    assert_eq!(parse(Some("512"), Some("128")), 512);
 }

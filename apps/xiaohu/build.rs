@@ -389,7 +389,8 @@ fn replacements() {
         }
     }
     files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut publisher =
+        shader_sources::OutputPublisher::open(&repo, &out).unwrap_or_else(|e| panic!("{e}"));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
     // The compiler is an input like an include: an output older than the
@@ -397,16 +398,22 @@ fn replacements() {
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    struct VariantSpec {
+        path: PathBuf,
+        from: Option<SystemTime>,
+        to: PathBuf,
+        profile: &'static str,
+        opt_flag: &'static str,
+        heap_size: Option<u32>,
+        rt_counters: bool,
+        define: Option<&'static str>,
+    }
+
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(
-        PathBuf,
-        PathBuf,
-        &'static str,
-        &'static str,
-        Option<u32>,
-        bool,
-        Option<&'static str>,
-    )> = Vec::new();
+    let mut expected_rel = std::collections::BTreeSet::new();
+    let mut sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut variant_specs: Vec<VariantSpec> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -436,10 +443,9 @@ fn replacements() {
                 ));
                 continue;
             }
-            let to = out.join(format!("{name}.{kind}"));
-            if let Err(e) = shader_sources::sync_sidecar(path, &to) {
-                failed.push(e);
-            }
+            let file_name = format!("{name}.{kind}");
+            expected_rel.insert(PathBuf::from(&file_name));
+            sidecars.push((path.clone(), out.join(file_name)));
             continue;
         }
         let from = modified(path);
@@ -476,12 +482,21 @@ fn replacements() {
             }
         }
         for (dir, opt_flag, heap_size, rt_counters, define) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters, define));
+            let rel_dir = dir
+                .strip_prefix(&out)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let dxil_name = format!("{name}.dxil");
+            expected_rel.insert(rel_dir.join(&dxil_name));
+            variant_specs.push(VariantSpec {
+                path: path.clone(),
+                from,
+                to: dir.join(dxil_name),
+                profile,
+                opt_flag,
+                heap_size,
+                rt_counters,
+                define,
+            });
         }
     }
     // Optional reduced-size `-O3` sidecars in `shaders/replace/nvidia-small/`
@@ -525,12 +540,21 @@ fn replacements() {
                 variants.push((wide_sidecar_out.clone(), "-O3", Some(2_097_152), false));
             }
             for (dir, opt_flag, heap_size, rt_counters) in variants {
-                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                let to = dir.join(format!("{name}.dxil"));
-                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                    continue;
-                }
-                jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters, None));
+                let rel_dir = dir
+                    .strip_prefix(&out)
+                    .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let dxil_name = format!("{name}.dxil");
+                expected_rel.insert(rel_dir.join(&dxil_name));
+                variant_specs.push(VariantSpec {
+                    path: path.clone(),
+                    from,
+                    to: dir.join(dxil_name),
+                    profile,
+                    opt_flag,
+                    heap_size,
+                    rt_counters,
+                    define: None,
+                });
             }
         }
     }
@@ -570,12 +594,12 @@ fn replacements() {
                     ));
                     continue;
                 }
-                std::fs::create_dir_all(&candidates_out)
+                let rel_dir = candidates_out
+                    .strip_prefix(&out)
                     .unwrap_or_else(|e| panic!("{}: {e}", candidates_out.display()));
-                let to = candidates_out.join(format!("{name}.{kind}"));
-                if let Err(e) = shader_sources::sync_sidecar(&path, &to) {
-                    failed.push(e);
-                }
+                let file_name = format!("{name}.{kind}");
+                expected_rel.insert(rel_dir.join(&file_name));
+                sidecars.push((path.clone(), candidates_out.join(file_name)));
                 continue;
             }
             let from = modified(&path);
@@ -590,14 +614,59 @@ fn replacements() {
                 variants.push((wide_candidates_out.clone(), "-O3", Some(2_097_152)));
             }
             for (dir, opt_flag, heap_size) in variants {
-                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                let to = dir.join(format!("{name}.dxil"));
-                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                    continue;
-                }
-                jobs.push((path.clone(), to, profile, opt_flag, heap_size, false, None));
+                let rel_dir = dir
+                    .strip_prefix(&out)
+                    .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let dxil_name = format!("{name}.dxil");
+                expected_rel.insert(rel_dir.join(&dxil_name));
+                variant_specs.push(VariantSpec {
+                    path: path.clone(),
+                    from,
+                    to: dir.join(dxil_name),
+                    profile,
+                    opt_flag,
+                    heap_size,
+                    rt_counters: false,
+                    define: None,
+                });
             }
         }
+    }
+    assert!(
+        failed.is_empty(),
+        "replacement shaders:\n{}",
+        failed.join("\n")
+    );
+    publisher
+        .prepare_targets(&expected_rel)
+        .unwrap_or_else(|e| panic!("{e}"));
+    for (from, to) in sidecars {
+        if let Err(e) = shader_sources::sync_sidecar(&from, &to) {
+            failed.push(e);
+        }
+    }
+    let mut jobs: Vec<(
+        PathBuf,
+        PathBuf,
+        &'static str,
+        &'static str,
+        Option<u32>,
+        bool,
+        Option<&'static str>,
+    )> = Vec::new();
+    for spec in variant_specs {
+        if modified(&spec.to).is_some_and(|made| Some(made) >= spec.from && Some(made) >= include) {
+            continue;
+        }
+        jobs.push((
+            spec.path,
+            spec.to,
+            spec.profile,
+            spec.opt_flag,
+            spec.heap_size,
+            spec.rt_counters,
+            spec.define,
+        ));
     }
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
@@ -625,10 +694,19 @@ fn replacements() {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
-
     assert!(
         failed.is_empty(),
         "replacement shaders:\n{}",
         failed.join("\n")
     );
+    let pruned = publisher
+        .commit(&expected_rel)
+        .unwrap_or_else(|e| panic!("{e}"));
+    if !pruned.is_empty() {
+        let listed: Vec<String> = pruned.iter().map(|p| p.display().to_string()).collect();
+        println!(
+            "cargo:warning=pruned stale replacement shader outputs: {}",
+            listed.join(", ")
+        );
+    }
 }

@@ -2292,11 +2292,13 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_render_phases_create()`: the function, which ends
-/// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
+/// In place of `frame_render_phases_create()`: opens world-load pipeline
+/// retention (`make::render_phases_begin`), runs the function (which ends
+/// with the title's own wait for all its pipeline jobs), then holds for
+/// the host pipelines of what it created
 /// (`xiaohu_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
+    xiaohu_hle::modules::d3d12x::render_phases_begin();
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
@@ -2333,6 +2335,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// that simulation's end (`xiaohu_gpu::reflex`).
 extern "system" fn ingame_ticking<const MOD_EVENTS: bool>(state: usize) -> usize {
     use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
+    xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     hint_critical_frame_role(CriticalFrameRole::Simulation);
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
@@ -2368,6 +2371,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
+    xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     hint_critical_frame_role(CriticalFrameRole::Render);
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };

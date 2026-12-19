@@ -844,6 +844,9 @@ fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZe
                 if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
                     tracing::warn!(worker = i, error = %std::io::Error::last_os_error(), "thin worker priority");
                 }
+                xiaohu_core::threads::promote_critical_thread(
+                    xiaohu_core::threads::CriticalTier::FrameCore,
+                );
             } else if let Some(start) = super::TRANSLATION_THREAD_START.get() {
                 start();
             }
@@ -1557,7 +1560,7 @@ fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: T
         DISPATCH_MESH_X => state::dispatch_mesh_x_mode::<CAMERA>(this, lo(0), w[1], w[2], w[3]),
         SET_PIPELINE => {
             let pipeline = w[0] as This;
-            with_state(this, |_, s| s.set_pipeline(pipeline));
+            with_state(this, |list, s| s.set_pipeline_on(list, pipeline));
         }
         BARRIER => {
             // w: count, given, barriers. (Given with none: an empty slice,

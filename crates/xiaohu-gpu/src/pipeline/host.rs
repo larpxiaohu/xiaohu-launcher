@@ -604,6 +604,8 @@ pub(crate) enum UserDataOp {
     MemoryBase { index: u16 },
     /// `USER_PROMOTED_SHIFTS`: 2-bit raw-buffer view shifts for promoted table SRVs.
     PromotedShifts { index: u16 },
+    /// `USER_TABLE_WORD`: list word `dword` of the view table at root parameter `slot`.
+    TableWord { index: u16, slot: u8, dword: u32 },
     /// Host word that is always 0 at bind time (`USER_GROUP_BASE`, `USER_ZERO`, `USER_RTAS*`).
     Zero { index: u16 },
     /// Other `RootType::Other(kind)` (`USER_VIEW_ADDRESS`, unknown).
@@ -620,6 +622,9 @@ pub(crate) struct Plan {
     /// Its `t<SLOT_TABLES>` words pack 2-bit raw-view shifts in bits `28..29`
     /// (`XIAOHU_DIRECT_BINDINGS` Phase A; false for replacements and lean stages).
     pub(crate) packed_shifts: bool,
+    /// It reads list words from its user data (`USER_TABLE_WORD`), which a
+    /// bind fills from the lists it builds.
+    pub(crate) words: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -701,7 +706,8 @@ impl Plan {
         use xiaohu_shader::RootType;
         use xiaohu_shader::emit::{
             SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_MEMORY_BASE,
-            USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_VIEW_BIAS, USER_ZERO, sites,
+            USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_TABLE_WORD, USER_VIEW_BIAS, USER_ZERO,
+            sites,
         };
         let host = &t.host;
         let mut biased = [0u64; 4];
@@ -742,16 +748,20 @@ impl Plan {
             })
             .copied()
             .collect();
+        let words = host.user_data.iter().any(|u| u.root == RootType::Other(USER_TABLE_WORD));
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
-            .filter(|u| u.root == RootType::Table)
+            .filter(|u| u.root == RootType::Table || u.root == RootType::Other(USER_TABLE_WORD))
             .map(|u| u.slot)
             .chain(table_used.iter().map(|u| u.slot))
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let lists = host.root_srvs.contains(&SLOT_TABLES);
+        // Lists also for a program that reads some of their words only
+        // from its user data (`USER_TABLE_WORD`): building them is what
+        // makes the views they name readable and what the words come from.
+        let lists = host.root_srvs.contains(&SLOT_TABLES) || words;
         let packed_shifts = !t.replaced && host.packed_shifts;
         let tables: Vec<TablePlan> = slots
             .into_iter()
@@ -822,6 +832,9 @@ impl Plan {
                     RootType::Other(USER_QUAD_MASK) => UserDataOp::QuadMask { index },
                     RootType::Other(USER_MEMORY_BASE) => UserDataOp::MemoryBase { index },
                     RootType::Other(USER_PROMOTED_SHIFTS) => UserDataOp::PromotedShifts { index },
+                    RootType::Other(USER_TABLE_WORD) => {
+                        UserDataOp::TableWord { index, slot: u.slot, dword: u.dword }
+                    }
                     RootType::Other(USER_GROUP_BASE | USER_ZERO) => UserDataOp::Zero { index },
                     RootType::Other(kind)
                         if kind == sites::USER_RTAS_HEAP
@@ -853,6 +866,7 @@ impl Plan {
         Plan {
             lists,
             packed_shifts,
+            words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             has_strides: host.root_srvs.contains(&SLOT_STRIDES),
@@ -1169,6 +1183,48 @@ pub(crate) struct HostPipeline {
     /// Optional runtime compute root-constant specialization state
     /// (`XIAOHU_COMPUTE_SPEC`, `None` when off or ineligible).
     pub(crate) compute_spec: Option<Arc<super::spec::ComputeSpec>>,
+    /// 1-based ID in `crate::devloss` for lock-free last-16 bind tracking.
+    pub(crate) bind_id: u32,
+}
+
+fn register_devloss_pipeline(stages: &[Stage], compute: bool, mesh: bool) -> u32 {
+    let primary_stage = if compute {
+        crate::devloss::StageKind::Cs
+    } else if mesh {
+        crate::devloss::StageKind::Ms
+    } else {
+        crate::devloss::StageKind::Vs
+    };
+    let primary_hash = stages
+        .iter()
+        .find(|s| {
+            if compute {
+                s.shader.stage == "compute"
+            } else if mesh {
+                s.shader.stage == "mesh"
+            } else {
+                s.shader.stage == "vertex"
+            }
+        })
+        .or_else(|| stages.first())
+        .map_or(0, |s| s.shader.hash_u64);
+    let secondary_hash = if compute {
+        0
+    } else {
+        stages
+            .iter()
+            .find(|s| s.shader.stage == "pixel")
+            .map_or(0, |s| s.shader.hash_u64)
+    };
+    let replaced = stages
+        .iter()
+        .any(|s| !s.fallback && s.shader.translated().is_some_and(|t| t.replaced));
+    crate::devloss::register_pipeline(crate::devloss::PipelineEntry {
+        primary_hash,
+        secondary_hash,
+        primary_stage,
+        replaced,
+    })
 }
 
 impl HostPipeline {
@@ -1230,6 +1286,7 @@ impl HostPipeline {
             plan,
         }];
         let static_meta = StaticDispatchMeta::of(true, false, &stages);
+        let bind_id = register_devloss_pipeline(&stages, true, false);
         HostPipeline {
             pair_shader_ok: false,
             compute: true,
@@ -1252,6 +1309,7 @@ impl HostPipeline {
             first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
             first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
             compute_spec: None,
+            bind_id,
         }
     }
 }
@@ -1426,14 +1484,7 @@ fn root_for_stages(
         ] {
             for &slot in slots {
                 let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                let tabled = if uav {
-                    !(slot == xiaohu_shader::emit::SLOT_FAULTS
-                        || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
-                        || crate::rt::is_positions_slot(slot))
-                } else {
-                    kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == xiaohu_shader::emit::SLOT_TABLES
-                };
-                if tabled {
+                if tabled(kind, slot) {
                     let range_idx = ranges.len();
                     ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                         RangeType: if uav {
@@ -1570,6 +1621,7 @@ fn root_for_stages(
     if is_amd {
         note_root_cost(&params);
     }
+    note_root_total(&params);
     let deny = if compute || !deny_unused_stages(is_amd) {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -2284,12 +2336,16 @@ impl HostPipeline {
                 && let Some(existing) = shared_pso_get(device_raw, blob_key)
             {
                 PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if super::blobs::on_disk_key_now(&blob_key) {
+                    super::blobs::note_resolved_from_blob();
+                }
                 (existing.0.clone(), Some(existing))
             } else {
-                let made = super::blobs::pipeline_key(
+                let made = super::blobs::pipeline_key_with_ir(
                     &host.device,
                     blob_key,
                     "compute",
+                    c0.BytecodeLength,
                     // SAFETY: the description points at live data; the cached
                     // blob outlives the call.
                     |cached| {
@@ -2309,6 +2365,9 @@ impl HostPipeline {
                     Err(_) if super::blobs::passed_over() => {
                         record_warm_map(blob_key);
                         return (None, true, None);
+                    }
+                    Err(_) if super::blobs::blob_only_missed() => {
+                        return (None, false, None);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -2336,6 +2395,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
             let static_meta = StaticDispatchMeta::of(true, false, &bound);
+            let bind_id = register_devloss_pipeline(&bound, true, false);
             let compute_spec = if crate::perf_flags::compute_spec_active() {
                 let lean = bound.first().is_some_and(|s| s.lean);
                 let fallback = bound.first().is_some_and(|s| s.fallback);
@@ -2374,6 +2434,7 @@ impl HostPipeline {
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec,
+                    bind_id,
                 }),
                 true,
                 None,
@@ -2416,6 +2477,9 @@ impl HostPipeline {
                 && let Some(existing) = shared_pso_get(device_raw, blob_key)
             {
                 PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if super::blobs::on_disk_key_now(&blob_key) {
+                    super::blobs::note_resolved_from_blob();
+                }
                 (existing.0.clone(), Some(existing))
             } else {
                 let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, blob_key, slot_slice) {
@@ -2424,6 +2488,9 @@ impl HostPipeline {
                     Err(_) if super::blobs::passed_over() => {
                         record_warm_map(blob_key);
                         return (None, true, None);
+                    }
+                    Err(_) if super::blobs::blob_only_missed() => {
+                        return (None, false, None);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
@@ -2451,6 +2518,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
             let static_meta = StaticDispatchMeta::of(false, true, &bound);
+            let bind_id = register_devloss_pipeline(&bound, false, true);
             return (
                 Some(HostPipeline {
                     compute: false,
@@ -2474,6 +2542,7 @@ impl HostPipeline {
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec: None,
+                    bind_id,
                 }),
                 true,
                 None,
@@ -2564,10 +2633,16 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(host, &root, desc, g.depth1(), blob_key, slot_slice);
             }
-            super::blobs::pipeline_key(
+            let ir_bytes = desc
+                .VS
+                .BytecodeLength
+                .saturating_add(desc.PS.BytecodeLength)
+                .saturating_add(desc.GS.BytecodeLength);
+            super::blobs::pipeline_key_with_ir(
                 &host.device,
                 blob_key,
                 "graphics",
+                ir_bytes,
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| {
@@ -2593,6 +2668,9 @@ impl HostPipeline {
         {
             blob_key = initial_key;
             PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if super::blobs::on_disk_key_now(&blob_key) {
+                super::blobs::note_resolved_from_blob();
+            }
             (existing.0.clone(), Some(existing))
         } else {
             let rect = rect_gs.is_some();
@@ -2607,7 +2685,7 @@ impl HostPipeline {
                     blob_key = key_for(if rect && !with_gs { None } else { stage_gs });
                     make(&desc, blob_key)
                 },
-                super::blobs::passed_over,
+                || super::blobs::passed_over() || super::blobs::blob_only_missed(),
                 || {
                     tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                     host.log_messages();
@@ -2622,6 +2700,9 @@ impl HostPipeline {
                 }
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Fallback::PassedOver => {
+                    if super::blobs::blob_only_missed() {
+                        return (None, false, None);
+                    }
                     record_warm_map(blob_key);
                     return (None, true, None);
                 }
@@ -2661,6 +2742,7 @@ impl HostPipeline {
         );
         let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
         let static_meta = StaticDispatchMeta::of(false, false, &bound);
+        let bind_id = register_devloss_pipeline(&bound, false, false);
         (
             Some(HostPipeline {
                 compute: false,
@@ -2683,6 +2765,7 @@ impl HostPipeline {
                 first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                 first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 compute_spec: None,
+                bind_id,
                 state_info: Some(StateSummary {
                     depth: g.depth,
                     rasterizer: g.rasterizer,
@@ -2729,6 +2812,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     blob_key: [u8; 16],
     kind: &str,
+    ir_bytes: usize,
     slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<ID3D12PipelineState> {
     /// The stream with a cached pipeline after its subobjects
@@ -2745,10 +2829,11 @@ fn stream_pipeline<S>(
     let device = host
         .device2()
         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
-    super::blobs::pipeline_key(
+    super::blobs::pipeline_key_with_ir(
         &host.device,
         blob_key,
         kind,
+        ir_bytes,
         |cached| {
             create_pso_with_oom_retry(cached.is_some(), || match cached {
                 // SAFETY: the stream holds whole subobjects pointing at live data.
@@ -2828,15 +2913,20 @@ fn graphics_depth_bounds_pipeline(
         dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
     };
+    let ir_bytes = d
+        .VS
+        .BytecodeLength
+        .saturating_add(d.PS.BytecodeLength)
+        .saturating_add(d.GS.BytecodeLength);
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(host, &mut stream, blob_key, "graphics", slot_shaders)
+        stream_pipeline(host, &mut stream, blob_key, "graphics", ir_bytes, slot_shaders)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(host, &mut stream, blob_key, "graphics", slot_shaders)
+        stream_pipeline(host, &mut stream, blob_key, "graphics", ir_bytes, slot_shaders)
     }
 }
 
@@ -2873,6 +2963,7 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    let ir_bytes = ms.BytecodeLength.saturating_add(ps.BytecodeLength);
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
@@ -2890,7 +2981,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(host, &mut stream, blob_key, "mesh", slot_shaders)
+        stream_pipeline(host, &mut stream, blob_key, "mesh", ir_bytes, slot_shaders)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -2909,7 +3000,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(host, &mut stream, blob_key, "mesh", slot_shaders)
+        stream_pipeline(host, &mut stream, blob_key, "mesh", ir_bytes, slot_shaders)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -3450,6 +3541,41 @@ pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
     }
     let most = all + vs.max(ms).max(ps);
     (total, most)
+}
+
+/// Whether a stage's root view `slot` of `kind` is a one-view table (one root
+/// dword) rather than a root descriptor (two). A table: the title's root UAVs,
+/// a view of the buffer's host copy whose size bounds the shader's writes, and
+/// our table lists (`SLOT_TABLES`), which the view of the scratch chunk bounds.
+/// Everything else is a root descriptor: the title's root SRVs and constant
+/// views, at their bytes in the host copy (`crate::draw`), and ours (the tables
+/// of strides and of raw view shifts, the directory of title memory by address
+/// and its fault notes, ray tracing's).
+fn tabled(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
+    if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+        !(slot == xiaohu_shader::emit::SLOT_FAULTS
+            || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
+            || crate::rt::is_positions_slot(slot))
+    } else {
+        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == xiaohu_shader::emit::SLOT_TABLES
+    }
+}
+
+/// The largest root signature made, in dwords, said when it grows past 48;
+/// one past the 64 D3D12 allows (the pipeline then fails) is a warning. The
+/// translator keeps each stage's user data under a cap (`user_words_cap`)
+/// chosen so that this does not happen.
+fn note_root_total(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static MOST: AtomicU32 = AtomicU32::new(48);
+    let (total, _) = root_cost(params);
+    if total > MOST.fetch_max(total, Ordering::Relaxed) {
+        if total > 64 {
+            tracing::warn!(total, "root signature: past the 64 dwords D3D12 allows, the pipeline fails");
+        } else {
+            tracing::info!(total, "root signature: the largest so far, in dwords of 64");
+        }
+    }
 }
 
 fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {

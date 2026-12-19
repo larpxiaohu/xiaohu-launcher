@@ -322,17 +322,22 @@ enum KeyInputs {
     Runtime,
 }
 
+fn parse_warm_map_carry(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
+    let raw = xiaohu
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| victory.map(str::trim).filter(|v| !v.is_empty()));
+    matches!(
+        raw.map(|v| v.to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 fn fingerprint(inputs: KeyInputs) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"xiaohu-v3-shader-key-v2\n");
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(b"\n");
+    fingerprint_with_version(inputs, env!("CARGO_PKG_VERSION"))
+}
 
-    for src in xiaohu_shader::sources() {
-        hasher.update(src.as_bytes());
-        hasher.update(b"\0");
-    }
-
+fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     let file_kv = match &inputs {
         KeyInputs::Requested(settings) => settings.as_ref(),
         KeyInputs::Runtime => None,
@@ -344,6 +349,29 @@ fn fingerprint(inputs: KeyInputs) -> String {
             std::env::var(key).ok().map(|v| v.trim().to_owned())
         }
     };
+    let omit_pkg_version = parse_warm_map_carry(
+        get("XIAOHU_WARM_MAP_CARRY").as_deref(),
+        get("VICTORY_WARM_MAP_CARRY").as_deref(),
+    );
+
+    let mut hasher = blake3::Hasher::new();
+    // Package version does not enter `shaders/` translation keys or
+    // content-keyed `blobs-*.pak` PSO keys; omitting it under
+    // `XIAOHU_WARM_MAP_CARRY=1` avoids spurious launcher "Changed" preload
+    // prompts after non-shader updates while keeping default-off v2 keys
+    // byte-for-byte identical.
+    if omit_pkg_version {
+        hasher.update(b"xiaohu-v3-shader-key-v3-noversion\n");
+    } else {
+        hasher.update(b"xiaohu-v3-shader-key-v2\n");
+        hasher.update(pkg_version.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    for src in xiaohu_shader::sources() {
+        hasher.update(src.as_bytes());
+        hasher.update(b"\0");
+    }
     let bool_on = |x_key: &str, v_key: &str, default_on: bool| -> &'static str {
         let raw = get(x_key)
             .filter(|s| !s.is_empty())
@@ -478,6 +506,28 @@ fn fingerprint(inputs: KeyInputs) -> String {
         hasher.update(b"\n");
     }
 
+    let shader_known_bits = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::shader_known_bits(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
+            get("XIAOHU_SHADER_KNOWN_BITS").as_deref(),
+            get("VICTORY_SHADER_KNOWN_BITS").as_deref(),
+        ),
+    };
+    if shader_known_bits {
+        hasher.update(b"shader_known_bits=1\n");
+    }
+
+    let shader_fp_clean = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::shader_fp_clean(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
+            get("XIAOHU_SHADER_FP_CLEAN").as_deref(),
+            get("VICTORY_SHADER_FP_CLEAN").as_deref(),
+        ),
+    };
+    if shader_fp_clean {
+        hasher.update(b"shader_fp_clean=1\n");
+    }
+
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",
         "VICTORY_LEAVE_OUT",
@@ -504,6 +554,10 @@ fn fingerprint(inputs: KeyInputs) -> String {
         "VICTORY_DIRECT_BINDINGS",
         "XIAOHU_DXIL_OPT",
         "VICTORY_DXIL_OPT",
+        "XIAOHU_SHADER_KNOWN_BITS",
+        "VICTORY_SHADER_KNOWN_BITS",
+        "XIAOHU_SHADER_FP_CLEAN",
+        "VICTORY_SHADER_FP_CLEAN",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -883,6 +937,27 @@ pub fn export_common(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path) -
         ng,
         nq,
         bytes
+    );
+    Ok(())
+}
+
+/// Runs `xiaohu export-first-use`: builds a chronological, deduplicated
+/// `first-use-pipelines.txt` manifest from one or more session cache folders.
+pub fn export_first_use(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path) -> Result<()> {
+    let dirs = if caches.is_empty() {
+        vec![resolve_cache_dir()?]
+    } else {
+        caches
+    };
+    let stats = xiaohu_gpu::pipeline::export_first_use_manifest(&dirs, &includes, out)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "Exported {}: {} draw keys, {} compute keys, {} quad-mask keys ({} bytes).",
+        out.display(),
+        stats.draws,
+        stats.computes,
+        stats.quads,
+        stats.bytes
     );
     Ok(())
 }
@@ -1285,5 +1360,42 @@ mod tests {
         assert!(preload_used_from_env(Some(" 1 "), Some("0")));
         assert!(!preload_used_from_env(None, None));
         assert!(!preload_used_from_env(Some("  "), Some("  ")));
+    }
+
+    #[test]
+    fn warm_map_carry_omits_pkg_version_from_shader_key() {
+        let dir = test_dir("warm-map-carry-version");
+        let file = dir.join("settings.env");
+        let key_for = |settings: &str, pkg_ver: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint_with_version(
+                KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))),
+                pkg_ver,
+            )
+        };
+
+        // Default OFF: package version still changes the v2 shader key (legacy behavior intact).
+        assert_ne!(key_for("", "3.3.9"), key_for("", "3.4.0"));
+        assert_ne!(
+            key_for("XIAOHU_WARM_MAP_CARRY=0", "3.3.9"),
+            key_for("XIAOHU_WARM_MAP_CARRY=0", "3.4.0")
+        );
+        assert_eq!(key_for("", "3.3.9"), key_for("XIAOHU_WARM_MAP_CARRY=0", "3.3.9"));
+        assert_eq!(key_for("", "3.3.9"), key_for("VICTORY_WARM_MAP_CARRY=off", "3.3.9"));
+
+        // Switch ON (either XIAOHU_ or VICTORY_ alias): package version is omitted so
+        // non-shader updates keep the exact same shader key.
+        let v339 = key_for("XIAOHU_WARM_MAP_CARRY=1", "3.3.9");
+        let v340 = key_for("XIAOHU_WARM_MAP_CARRY=1", "3.4.0");
+        let v341_alias = key_for("VICTORY_WARM_MAP_CARRY=yes", "3.4.1");
+        assert_eq!(v339, v340);
+        assert_eq!(v339, v341_alias);
+        // Domain-separated from v2 versioned key.
+        assert_ne!(v339, key_for("", "3.3.9"));
+        // Real shader translation switches still invalidate the key.
+        let hoist_on = key_for("XIAOHU_WARM_MAP_CARRY=1\nXIAOHU_SHADER_HOIST=1", "3.4.0");
+        assert_ne!(v340, hoist_on);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

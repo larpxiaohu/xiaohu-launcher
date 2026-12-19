@@ -1496,6 +1496,7 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::Reflex if text.trim() == "1" => Some(1.0),
         Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::DrawScale => {
             let t = text.trim();
@@ -1592,7 +1593,8 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 3", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::Reflex | Target::Weather | Target::Fov(_) => names(),
+        Target::Reflex => format!("{}, or 1 for on", names()),
+        Target::Weather | Target::Fov(_) => names(),
         Target::DrawScale => format!("{}, or a number from 0.2 to 1.5", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -4744,6 +4746,9 @@ mod tests {
     /// takes, and a blank variable counts as unset.
     #[test]
     fn env_warning_lists_values_the_variable_takes() {
+        let reflex = SETTINGS.iter().find(|s| s.target == Target::Reflex).unwrap();
+        let selected = env_with(reflex, "XIAOHU_REFLEX", &|_| Some(" 1 ".into()), &mut Vec::new());
+        assert_eq!(selected.map(|(_, value)| value), Some(1.0));
         // `resolution` also reads XIAOHU_NATIVE_OUTPUT/XIAOHU_NATIVE_SIZE first.
         for def in SETTINGS
             .iter()

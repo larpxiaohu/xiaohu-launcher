@@ -55,6 +55,12 @@ impl<T> Installed<T> {
         let wanted = wanted.map(Arc::as_ptr);
         self.refused(index, key, wanted) || self.shown.get(&index).map(Arc::as_ptr) == wanted
     }
+
+    /// Whether slot `index` shows exactly `copy` (the same copy, not an
+    /// equal one). A slot that shows nothing shows no copy.
+    fn shows(&self, index: u32, copy: &Arc<T>) -> bool {
+        self.shown.get(&index).is_some_and(|shown| Arc::ptr_eq(shown, copy))
+    }
 }
 
 // A hint only. The pending map is published and drained under its mutex.
@@ -645,10 +651,13 @@ impl AheadSlot {
     #[inline]
     fn is_reserved(&self, index: u32) -> bool {
         // Acquire: pairs with Release in `try_reserve_raw` and `release`.
-        self.slot.load(std::sync::atomic::Ordering::Acquire) == index
+        index != u32::MAX && self.slot.load(std::sync::atomic::Ordering::Acquire) == index
     }
 
     fn try_reserve_raw(&self, index: u32) -> bool {
+        if index == u32::MAX {
+            return false;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != u32::MAX {
             return false;
@@ -660,7 +669,7 @@ impl AheadSlot {
     }
 
     fn try_reserve(&self, index: u32) -> Option<AheadGuard<'_>> {
-        self.try_reserve_raw(index).then_some(AheadGuard { ahead: self, index })
+        self.try_reserve_raw(index).then(|| AheadGuard { ahead: self, index })
     }
 
     fn release(&self, index: u32) {
@@ -674,6 +683,9 @@ impl AheadSlot {
     }
 
     fn wait_not(&self, index: u32) {
+        if index == u32::MAX {
+            return;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while *cur == index {
             #[cfg(test)]
@@ -773,6 +785,10 @@ pub(crate) struct HostHeap {
     /// so all 8 recording threads do not serialize on one global mutex.
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
+    /// Set by the heap's first foreground buffer view pass
+    /// ([`HostHeap::close_preresolve`]): the background pre-resolve worker
+    /// makes no slot of this heap any more.
+    preresolve_closed: AtomicBool,
     ahead_slot: AheadSlot,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
@@ -1663,6 +1679,7 @@ impl HostHeap {
             heap_view_range: HeapViewRange::default(),
             heap_view_tried: Mutex::new(false),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::default())).collect(),
+            preresolve_closed: AtomicBool::new(false),
             ahead_slot: AheadSlot::new(),
             stripes,
             made: (0..count as usize)
@@ -2517,6 +2534,9 @@ impl HostHeap {
 
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
         let _stripe = self.lock_stripe(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             crate::lockzone::lock_zone_fine!(k, "wait: heap kept", "hold: heap kept")
@@ -2714,6 +2734,10 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        if index >= self.count {
+            // No host slot can be made here, but the title write still runs.
+            return f();
+        }
         let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = loop {
             let guard = match lock.try_lock() {
@@ -3915,6 +3939,29 @@ impl HostHeap {
         }
     }
 
+    /// Ends the background pre-resolve worker's part in this heap: called
+    /// by the heap's first foreground buffer view pass (and every later
+    /// one) under `draw`'s `HEAP_PICKS`, before the pass makes any slot.
+    ///
+    /// The worker asks under each slot's making stripe
+    /// ([`HostHeap::make_from_inner`], `preresolve_only`) and makes nothing
+    /// once this is set. So a slot of a chunk it still had in flight is
+    /// either made before the pass's own making of that slot, which takes
+    /// the same stripe after this store and then records what the slot
+    /// shows, or not made by the worker at all: nothing of the worker's
+    /// lands behind the pass. (`SeqCst` on both sides: the argument needs
+    /// the store and the worker's load in one order with the stripe.)
+    pub(crate) fn close_preresolve(&self) {
+        if !self.preresolve_closed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.preresolve_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether [`HostHeap::close_preresolve`] was called.
+    pub(crate) fn preresolve_closed(&self) -> bool {
+        self.preresolve_closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Background-worker variant of [`HostHeap::mirror_heap_slot_batched`]
     /// (`XIAOHU_HEAP_PASS_PRERESOLVE`): must be called on the thread marked
     /// via `shadow::set_preresolve_worker_thread()`. Defers un-mirrored
@@ -3922,12 +3969,27 @@ impl HostHeap {
     /// buffer objects without touching `made[index]` or allocating loose
     /// windows, while fully materializing backed buffer views and nulling
     /// freed (`pool_free`) slots ahead of the frame pass.
+    ///
+    /// Deferred too: every slot once the heap is closed to the worker
+    /// ([`HostHeap::close_preresolve`]), and a slot that does not show the
+    /// copy found for its view. The second is a slot whose record is
+    /// unchanged while the copy of its memory was replaced: this making
+    /// (`Again::No`) leaves such a slot as it is, on the old copy. Handed
+    /// back as resolved, `Picks` recorded the new copy for a slot that
+    /// showed the old one, the change that named the slot was used up, and
+    /// no pass looked at it again: it read a copy nothing refreshed, until
+    /// the title wrote the slot. The foreground pick (`Again::Pick`)
+    /// replaces the copy under admission or queues the rebind, and records
+    /// what the slot shows.
     pub(crate) fn mirror_heap_slot_preresolve(
         &self,
         index: u32,
         handle: u64,
         batch: &mut HeapResolveBatch,
     ) -> PreResolveSlot {
+        if self.preresolve_closed() {
+            return PreResolveSlot::Deferred;
+        }
         let (view, entry, prefound, deferred) = self.make_from_inner(
             index,
             handle,
@@ -3965,6 +4027,13 @@ impl HostHeap {
         // example because the worker guard skipped an unbacked buffer or open
         // write lock), defer rather than recording `copy: None` in `Picks`.
         if view.is_buffer() && watched.as_ref().is_some_and(|(copy, _)| copy.is_none()) {
+            return PreResolveSlot::Deferred;
+        }
+        // Never record a copy the slot does not show (above). Asked under
+        // the slot's stripe, as every making of the slot publishes it.
+        if let Some((Some((copy, ..)), _)) = &watched
+            && !self.lock_stripe(index).shows(index, copy)
+        {
             return PreResolveSlot::Deferred;
         }
         PreResolveSlot::Resolved(HeapSlotMirrored {
@@ -4074,6 +4143,11 @@ impl HostHeap {
             return (self.make_ahead(index, handle), None, None, false);
         }
         let mut installed = self.lock_stripe_for(index, for_draw);
+        // The background worker, after the heap's first foreground pass
+        // began: it makes nothing ([`HostHeap::close_preresolve`]).
+        if preresolve_only && self.preresolve_closed() {
+            return (None, None, None, true);
+        }
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         let entry = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
@@ -4959,6 +5033,9 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+        if index >= self.count {
+            return None;
+        }
         let _stripe = self.lock_stripe(index);
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
@@ -8958,6 +9035,40 @@ fn placed_units(at: u64) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// The background pre-resolve worker's rule
+    /// ([`HostHeap::mirror_heap_slot_preresolve`]): a found copy is
+    /// recorded only for a slot that shows that very copy; any other slot
+    /// is left to the foreground pass.
+    #[test]
+    fn heap_pass_preresolve_records_only_the_copy_the_slot_shows() {
+        let users = BufferUsers::<u32>::default();
+        let mut installed = Installed::<u32>::default();
+        let old = Arc::new(1u32);
+        // (Equal contents, another copy: identity decides.)
+        let replaced = Arc::new(1u32);
+
+        // A slot that shows nothing (never made, made null, refused).
+        assert!(!installed.shows(7, &old));
+
+        // Made on `old`: recorded for that slot, and for no other.
+        users.publish(&mut installed, 7, Some(old.clone()), None, None);
+        assert!(installed.shows(7, &old));
+        assert!(!installed.shows(8, &old));
+
+        // The copy of the slot's memory was replaced, the record unchanged:
+        // the slot still shows `old`, the lookup finds `replaced`. Deferred.
+        assert!(!installed.shows(7, &replaced));
+
+        // After the foreground's rebind the slot shows the new copy.
+        users.publish(&mut installed, 7, Some(replaced.clone()), None, None);
+        assert!(installed.shows(7, &replaced));
+        assert!(!installed.shows(7, &old));
+
+        // Made null since: no copy is recorded for it.
+        users.publish(&mut installed, 7, None, None, None);
+        assert!(!installed.shows(7, &replaced));
+    }
+
     #[test]
     fn heap_pass_slot_bitmap_recovery_keeps_pre_write_membership() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -11860,6 +11971,74 @@ mod tests {
         assert!(fit > 0 && unfit > 0, "{fit} fit, {unfit} do not");
     }
 
+    #[test]
+    fn ahead_slot_rejects_idle_sentinel_without_waiting() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ahead = AheadSlot::new();
+            ahead.wait_not(u32::MAX);
+            assert!(!ahead.is_reserved(u32::MAX));
+            assert!(!ahead.try_reserve_raw(u32::MAX));
+            let _guard = ahead.try_reserve(0).expect("slot zero is valid");
+            assert!(ahead.is_reserved(0));
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("idle sentinel must not park");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn ahead_slot_failed_reservations_preserve_the_owner() {
+        let ahead = Arc::new(AheadSlot::new());
+        let guard = ahead.try_reserve(3).expect("initial reservation");
+        let other = Arc::clone(&ahead);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [4, 3] {
+                assert!(other.try_reserve(index).is_none());
+                assert!(other.is_reserved(3));
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("contender must return");
+        worker.join().unwrap();
+        drop(guard);
+        assert!(ahead.try_reserve(4).is_some());
+    }
+
+    #[test]
+    fn ahead_slot_out_of_range_skips_locked_stripes() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = Arc::new(HostHeap::new(false, 64).expect("a host view heap"));
+        let last = heap.count - 1;
+        heap.apart(last, || {
+            assert!(heap.made_locks[heap.stripes.at(last)].0.try_lock().is_err());
+        });
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(heap.describe_slot(last).as_deref(), Some("null"));
+
+        let texture = streamed_texture();
+        let other = Arc::clone(&heap);
+        let locks: Vec<_> = heap.made_locks.iter().map(|stripe| stripe.0.lock().unwrap()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for index in [u32::MAX, other.count] {
+                #[cfg(feature = "diagnostics")]
+                assert!(other.describe_slot(index).is_none());
+                assert!(!other.unmake_shown(index, 0, &texture));
+                assert_eq!(other.apart(index, || index), index);
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(locks);
+        result.expect("invalid indices must bypass all stripes");
+        worker.join().unwrap();
+    }
+
     /// `AheadSlot` reservation lets sibling slots on the same stripe lock the
     /// stripe mutex without blocking, while a colliding caller on the reserved
     /// slot releases the stripe mutex before parking so it never stalls
@@ -11900,7 +12079,8 @@ mod tests {
                 }
             });
             let mut parked = false;
-            for _ in 0..100_000 {
+            let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < park_deadline {
                 if ahead.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     parked = true;
                     break;
@@ -12041,7 +12221,8 @@ mod tests {
                 });
             });
             let mut parked = false;
-            for _ in 0..100_000 {
+            let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < park_deadline {
                 if host_arc.ahead_slot.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     parked = true;
                     break;

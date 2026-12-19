@@ -6294,6 +6294,7 @@ mod copyable_footprints_tests {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         use windows::core::Interface;
 
+        let mut _warp_lock = None;
         let device: ID3D12Device = {
             let mut hw: Option<ID3D12Device> = None;
             // SAFETY: plain device creation on the default adapter.
@@ -6302,6 +6303,7 @@ mod copyable_footprints_tests {
             {
                 dev
             } else {
+                _warp_lock = Some(crate::warp_test_lock());
                 // SAFETY: plain DXGI query for the WARP software adapter.
                 let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }) else {
                     eprintln!("skipped: no DXGI factory");

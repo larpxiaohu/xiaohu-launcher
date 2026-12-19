@@ -292,12 +292,14 @@ unsafe impl Sync for Context {}
 impl Drop for Context {
     fn drop(&mut self) {
         let Some(api) = ffx::api() else { return };
+        let _ffx = ffx::lifecycle_lock();
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        drop(_ffx);
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
@@ -395,8 +397,10 @@ impl Context {
                 format: ffx::surface_format(format),
             };
             let mut handle: ffx::Context = std::ptr::null_mut();
-            // Serialize FidelityFX compute PSO creation with `igc_lock()` on Intel Arc
-            // so it cannot race with background pipeline workers inside `igc-default64.dll`.
+            // Serialize FidelityFX context lifecycle across threads under
+            // `XIAOHU_FSR_SAFE_SWITCH`, then serialize compute PSO creation with
+            // `igc_lock()` on Intel Arc (`igc-default64.dll`).
+            let _ffx = ffx::lifecycle_lock();
             let _igc = crate::intelgen::igc_lock();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.

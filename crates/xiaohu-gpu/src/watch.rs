@@ -2291,6 +2291,7 @@ mod tests {
 
     #[test]
     fn our_write_tells_texture_uploads_after_the_bytes_are_in() {
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::cell::Cell;
         // New order (default): the uploads are told once, after `write`.
         let written = Cell::new(false);
@@ -2922,6 +2923,9 @@ mod tests {
     }
     #[test]
     fn our_write_updates_journal_while_ask_once_is_active() {
+        // Hold OUR_WRITE_TEST_LOCK across Cleanup::drop (`ask_once_end`) so
+        // sibling `our_write` tests cannot advance the global journal mid-test.
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {

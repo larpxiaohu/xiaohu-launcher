@@ -678,6 +678,86 @@ mod tests {
         assert!(line.contains("total 15 hits, 2 fallbacks, 18 refilled, 4 trimmed"));
         assert!(line.contains("ready [direct=4, copy=2, compute=1]"));
     }
+
+    #[test]
+    fn prewarmed_pool_installs_takes_survives_load_and_trims_on_idle_or_pressure() {
+        use super::{COMPUTE, COPY, DIRECT, PREWARM_IDLE_MS, PrewarmedPool};
+
+        let mut pool = PrewarmedPool::<u32>::new();
+        for id in 1..=3 {
+            assert_eq!(pool.install(DIRECT, 3, id, 10_000), Ok(()));
+        }
+        assert_eq!(pool.install(DIRECT, 3, 4, 10_000), Err(4));
+        assert_eq!(pool.install(COPY, 2, 10, 10_000), Ok(()));
+        assert_eq!(pool.install(COMPUTE, 1, 20, 10_000), Ok(()));
+        assert_eq!(pool.ready_counts(), [3, 1, 1]);
+
+        // Must survive a 60 s loading screen without trimming!
+        assert!(pool.trim(70_000, false).is_empty());
+        assert_eq!(pool.ready_counts(), [3, 1, 1]);
+
+        // LIFO pop updates last_take_ms for DIRECT.
+        assert_eq!(pool.take(DIRECT, 55_000), Some(3));
+        assert_eq!(pool.ready_counts(), [2, 1, 1]);
+
+        // At t = 10_000 + PREWARM_IDLE_MS: COPY and COMPUTE expire, DIRECT kept
+        // because DIRECT was taken at 55_000.
+        let idle_aux = pool.trim(10_000 + PREWARM_IDLE_MS, false);
+        assert_eq!(idle_aux.len(), 2);
+        assert_eq!(pool.ready_counts(), [2, 0, 0]);
+
+        // Under memory pressure: remaining DIRECT spares evict immediately.
+        let pressure = pool.trim(10_000 + PREWARM_IDLE_MS + 1, true);
+        assert_eq!(pressure.len(), 2);
+        assert_eq!(pool.ready_counts(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn prime_closed_list_on_warp_allows_clean_reuse_across_allocators() {
+        use super::{COMPUTE, COPY, DIRECT, KINDS, closed_list, prime_closed_list_on};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+
+        let _warp_lock = crate::warp_test_lock();
+        unsafe {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("CreateDXGIFactory2");
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut device = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+                .expect("D3D12CreateDevice(WARP)");
+            let device: ID3D12Device = device.expect("WARP device");
+
+            for kind in [DIRECT, COPY, COMPUTE] {
+                let primed_alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(KINDS[kind]).expect("primed alloc");
+                let primed_list = closed_list(kind, &device).expect("primed closed list");
+                assert!(
+                    prime_closed_list_on(&primed_alloc, &primed_list, kind),
+                    "priming kind {kind} must succeed"
+                );
+
+                // Reuse the primed allocator with a fresh closed list, and reuse
+                // the primed closed list with a different allocator after dropping
+                // the priming allocator.
+                let second_list = closed_list(kind, &device).expect("second closed list");
+                second_list.Reset(&primed_alloc, None).expect("reset second list onto primed alloc");
+                second_list.Close().expect("close second list");
+                primed_alloc.Reset().expect("reset primed alloc");
+                drop(primed_alloc);
+
+                let other_alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(KINDS[kind]).expect("other alloc");
+                primed_list.Reset(&other_alloc, None).expect("reset primed list onto other alloc");
+                primed_list.Close().expect("close primed list");
+            }
+        }
+    }
 }
 
 impl Taken {
@@ -857,7 +937,11 @@ fn take(
                     return Err(windows::core::Error::empty());
                 };
                 let spare_target = crate::perf_flags::cmd_alloc_spare();
-                let allocator = if spare_target > 0
+                let allocator = if crate::perf_flags::cmd_prewarm()
+                    && let Some(primed) = take_prewarmed_alloc(kind)
+                {
+                    primed
+                } else if spare_target > 0
                     && let Some(ready) = take_spare(kind, &host.device, spare_target)
                 {
                     ready
@@ -1217,22 +1301,26 @@ pub(crate) fn refill_spare_from_bg(device: &ID3D12Device, kind: usize) -> usize 
 
 /// Trims idle or pressure-evicted command-allocator spares, offloading COM
 /// teardown to `xiaohu-drop`. Called from `Host::sweep` at 1 Hz when
-/// `XIAOHU_CMD_ALLOC_SPARE` is enabled.
+/// `XIAOHU_CMD_ALLOC_SPARE` or `XIAOHU_CMD_PREWARM` is enabled.
 pub(crate) fn trim_spares(now_ms: u64, under_pressure: bool) -> usize {
-    if crate::perf_flags::cmd_alloc_spare() == 0 {
-        return 0;
-    }
+    let mut total = 0usize;
     let pressure = under_pressure || !crate::alloc_bg::ram_headroom_allows(SPARE_APPROX_BYTES);
-    let removed = {
-        let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
-        pool.trim(now_ms, pressure)
-    };
-    let n = removed.len();
-    if n > 0 {
-        SPARE_COUNTS[SC_TRIMMED].fetch_add(n as u64, Relaxed);
-        crate::host::drop_later(removed);
+    if crate::perf_flags::cmd_alloc_spare() > 0 {
+        let removed = {
+            let mut pool = SPARE_POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+            pool.trim(now_ms, pressure)
+        };
+        let n = removed.len();
+        if n > 0 {
+            SPARE_COUNTS[SC_TRIMMED].fetch_add(n as u64, Relaxed);
+            crate::host::drop_later(removed);
+            total += n;
+        }
     }
-    n
+    if crate::perf_flags::cmd_prewarm() {
+        total += trim_prewarmed(now_ms, pressure);
+    }
+    total
 }
 
 fn format_spare_status_line(
@@ -1285,6 +1373,364 @@ pub(crate) fn spare_status_line() {
             ready,
         )
     );
+}
+
+// ============================================================================
+// Load-time primed command allocator & list pre-warming (`XIAOHU_CMD_PREWARM`)
+// ============================================================================
+
+/// Pre-created & driver-primed command allocator counts per kind (`DIRECT`,
+/// `COPY`, `COMPUTE`). Matches the first-3D-frame burst across 8 subrender
+/// recorders + render + submit + copy (~40-55 allocators) so zero allocators
+/// pay cold `CreateCommandAllocator` or cold first `list.Reset` on frame 1.
+const PREWARM_ALLOC_TARGETS: [usize; 3] = [48, 8, 4];
+
+/// Pre-created & driver-primed closed side command list counts per kind
+/// (`Host::closed_list`: `prelude_list`, `behind`, `small_list`, `copy_list`).
+const PREWARM_CLOSED_LIST_TARGETS: [usize; 3] = [64, 8, 4];
+
+/// Pre-created & driver-primed closed `DIRECT` `HostList`s seeded into
+/// `crate::list::IDLE` (`IDLE_MOST = 1024`) ahead of the first 3D frame's
+/// ~150-200 list burst.
+const PREWARM_IDLE_LIST_TARGET: usize = 128;
+
+/// Idle retention window before unused pre-warmed command objects are trimmed
+/// (180 s: outlasts any 45-90 s loading screen while still releasing spares in
+/// steady play; memory pressure trims immediately).
+const PREWARM_IDLE_MS: u64 = 180_000;
+
+/// Approximate system RAM footprint of one primed command list (~32 KiB, 0 VRAM).
+const PREWARM_LIST_APPROX_BYTES: u64 = 32 << 10;
+
+/// Bounded one-shot pre-warmed pool of primed D3D12 command objects, generic
+/// over `T` for deterministic unit testing without a live device.
+struct PrewarmedPool<T> {
+    ready: [Vec<T>; 3],
+    created_ms: u64,
+    last_take_ms: [u64; 3],
+}
+
+impl<T> PrewarmedPool<T> {
+    const fn new() -> Self {
+        Self {
+            ready: [Vec::new(), Vec::new(), Vec::new()],
+            created_ms: 0,
+            last_take_ms: [0; 3],
+        }
+    }
+
+    fn install(&mut self, kind: usize, cap: usize, item: T, now_ms: u64) -> Result<(), T> {
+        if kind >= 3 || self.ready[kind].len() >= cap {
+            return Err(item);
+        }
+        if self.created_ms == 0 {
+            self.created_ms = now_ms;
+        }
+        self.ready[kind].push(item);
+        Ok(())
+    }
+
+    fn take(&mut self, kind: usize, now_ms: u64) -> Option<T> {
+        if kind >= 3 {
+            return None;
+        }
+        let item = self.ready[kind].pop()?;
+        self.last_take_ms[kind] = now_ms;
+        Some(item)
+    }
+
+    fn trim(&mut self, now_ms: u64, under_pressure: bool) -> Vec<T> {
+        let mut removed = Vec::new();
+        for kind in 0..3 {
+            if self.ready[kind].is_empty() {
+                continue;
+            }
+            let reference = self.last_take_ms[kind].max(self.created_ms);
+            let idle_expired = reference > 0 && now_ms.saturating_sub(reference) >= PREWARM_IDLE_MS;
+            if under_pressure || idle_expired {
+                removed.append(&mut self.ready[kind]);
+            }
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn ready_counts(&self) -> [usize; 3] {
+        [self.ready[DIRECT].len(), self.ready[COPY].len(), self.ready[COMPUTE].len()]
+    }
+}
+
+// SAFETY: D3D12 command allocators and closed command lists are free-threaded;
+// each pre-warmed COM object is owned exclusively by its pool until popped.
+struct LivePrewarmedAllocs(Mutex<PrewarmedPool<ID3D12CommandAllocator>>);
+unsafe impl Send for LivePrewarmedAllocs {}
+unsafe impl Sync for LivePrewarmedAllocs {}
+
+struct LivePrewarmedLists(Mutex<PrewarmedPool<ID3D12GraphicsCommandList>>);
+unsafe impl Send for LivePrewarmedLists {}
+unsafe impl Sync for LivePrewarmedLists {}
+
+static PREWARMED_ALLOCS: LivePrewarmedAllocs = LivePrewarmedAllocs(Mutex::new(PrewarmedPool::new()));
+static PREWARMED_CLOSED_LISTS: LivePrewarmedLists = LivePrewarmedLists(Mutex::new(PrewarmedPool::new()));
+static CMD_PREWARM_ONCE: Once = Once::new();
+
+static CMD_PREWARM_CREATED_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static CMD_PREWARM_CREATED_IDLE_LISTS: AtomicU64 = AtomicU64::new(0);
+static CMD_PREWARM_CREATED_CLOSED_LISTS: AtomicU64 = AtomicU64::new(0);
+static CMD_PREWARM_ALLOC_HITS: AtomicU64 = AtomicU64::new(0);
+static CMD_PREWARM_CLOSED_LIST_HITS: AtomicU64 = AtomicU64::new(0);
+static CMD_PREWARM_FIRST_CONSUMED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Primes a closed `ID3D12GraphicsCommandList` onto `allocator` once off-frame
+/// without ever submitting it to any GPU queue:
+/// `list.Reset(allocator, None)` -> trivial topology state on `DIRECT` ->
+/// `list.Close()` -> `allocator.Reset()`.
+///
+/// Forces the driver to allocate & map the allocator's initial command-buffer
+/// memory and initialize the list's recording context ahead of the first 3D
+/// frame while leaving `list` closed (no lease) and `allocator` cleanly reset.
+pub(crate) fn prime_closed_list_on(
+    allocator: &ID3D12CommandAllocator,
+    list: &ID3D12GraphicsCommandList,
+    kind: usize,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    // SAFETY: `list` is closed and exclusively owned by this thread; neither
+    // `list` nor `allocator` is ever submitted to any queue, so resetting
+    // `allocator` immediately after `list.Close()` is strictly valid in D3D12.
+    unsafe {
+        if list.Reset(allocator, None).is_err() {
+            return false;
+        }
+        if kind == DIRECT {
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        if list.Close().is_err() {
+            return false;
+        }
+        allocator.Reset().is_ok()
+    }
+}
+
+fn note_cmd_prewarm_consumed(what: &'static str) {
+    if !CMD_PREWARM_FIRST_CONSUMED_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            first_kind = what,
+            alloc_hits = CMD_PREWARM_ALLOC_HITS.load(Relaxed),
+            closed_list_hits = CMD_PREWARM_CLOSED_LIST_HITS.load(Relaxed),
+            precreated_allocs = CMD_PREWARM_CREATED_ALLOCS.load(Relaxed),
+            precreated_idle_lists = CMD_PREWARM_CREATED_IDLE_LISTS.load(Relaxed),
+            precreated_closed_lists = CMD_PREWARM_CREATED_CLOSED_LISTS.load(Relaxed),
+            "cmd_prewarm (XIAOHU_CMD_PREWARM): first pre-warmed command object consumed by title"
+        );
+    }
+}
+
+fn take_prewarmed_alloc(kind: usize) -> Option<ID3D12CommandAllocator> {
+    let now = crate::host::now_ms();
+    let taken = PREWARMED_ALLOCS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(kind, now);
+    if taken.is_some() {
+        CMD_PREWARM_ALLOC_HITS.fetch_add(1, Relaxed);
+        note_cmd_prewarm_consumed("allocator");
+    }
+    taken
+}
+
+/// Pops a pre-created, driver-primed closed `ID3D12GraphicsCommandList` of
+/// `kind` if available (`XIAOHU_CMD_PREWARM=1`).
+pub(crate) fn take_prewarmed_closed_list(kind: usize) -> Option<ID3D12GraphicsCommandList> {
+    let now = crate::host::now_ms();
+    let taken = PREWARMED_CLOSED_LISTS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(kind, now);
+    if taken.is_some() {
+        CMD_PREWARM_CLOSED_LIST_HITS.fetch_add(1, Relaxed);
+        note_cmd_prewarm_consumed("closed_list");
+    }
+    taken
+}
+
+fn trim_prewarmed(now_ms: u64, under_pressure: bool) -> usize {
+    let removed_allocs = PREWARMED_ALLOCS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim(now_ms, under_pressure);
+    let removed_lists = PREWARMED_CLOSED_LISTS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim(now_ms, under_pressure);
+    let n = removed_allocs.len() + removed_lists.len();
+    if !removed_allocs.is_empty() {
+        crate::host::drop_later(removed_allocs);
+    }
+    if !removed_lists.is_empty() {
+        crate::host::drop_later(removed_lists);
+    }
+    n
+}
+
+/// Runs once on `alloc_bg` (`BELOW_NORMAL`, inside `hitch::bg_alloc_scope()`)
+/// during loading when `XIAOHU_CMD_PREWARM=1`:
+/// 1. Pre-creates and primes `48 DIRECT + 8 COPY + 4 COMPUTE` command
+///    allocators into `PREWARMED_ALLOCS`.
+/// 2. Pre-creates and primes `64 DIRECT + 8 COPY + 4 COMPUTE` closed side
+///    command lists into `PREWARMED_CLOSED_LISTS`.
+/// 3. Pre-creates and primes `128` closed `DIRECT` `HostList`s directly into
+///    `crate::list::IDLE`.
+///
+/// Never enters `hitch::Kind::CmdAlloc` and checks RAM headroom before every
+/// creation.
+pub(crate) fn prewarm_cmd_objects_from_bg() {
+    if !crate::perf_flags::cmd_prewarm() {
+        return;
+    }
+    CMD_PREWARM_ONCE.call_once(|| {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let now_ms = crate::host::now_ms().max(1);
+        let mut alloc_counts = [0usize; 3];
+        let mut closed_counts = [0usize; 3];
+        let mut idle_lists = 0usize;
+        let mut stopped_for_headroom = false;
+
+        // 1. Pre-create and prime command allocators using one temporary
+        //    closed command list per kind (dropped immediately after).
+        for kind in [DIRECT, COPY, COMPUTE] {
+            let target = PREWARM_ALLOC_TARGETS[kind];
+            if target == 0 {
+                continue;
+            }
+            let Ok(tmp_list) = closed_list(kind, &host.device) else {
+                continue;
+            };
+            for _ in 0..target {
+                if !crate::alloc_bg::ram_headroom_allows(SPARE_APPROX_BYTES) {
+                    stopped_for_headroom = true;
+                    break;
+                }
+                // SAFETY: free-threaded D3D12 object creation on alloc_bg.
+                let Ok(alloc) = (unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }) else {
+                    break;
+                };
+                if !prime_closed_list_on(&alloc, &tmp_list, kind) {
+                    drop(alloc);
+                    break;
+                }
+                let overflow = PREWARMED_ALLOCS
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .install(kind, target, alloc, now_ms)
+                    .err();
+                if let Some(extra) = overflow {
+                    drop(extra);
+                    break;
+                }
+                alloc_counts[kind] += 1;
+            }
+            if stopped_for_headroom {
+                break;
+            }
+        }
+
+        // 2. Pre-create and prime closed side command lists (`prelude`,
+        //    `behind`, `small_list`, `copy_list`) using one temporary allocator
+        //    per kind (dropped immediately after).
+        if !stopped_for_headroom {
+            for kind in [DIRECT, COPY, COMPUTE] {
+                let target = PREWARM_CLOSED_LIST_TARGETS[kind];
+                if target == 0 {
+                    continue;
+                }
+                // SAFETY: free-threaded D3D12 object creation on alloc_bg.
+                let Ok(tmp_alloc) = (unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }) else {
+                    continue;
+                };
+                for _ in 0..target {
+                    if !crate::alloc_bg::ram_headroom_allows(PREWARM_LIST_APPROX_BYTES) {
+                        stopped_for_headroom = true;
+                        break;
+                    }
+                    let Ok(list) = closed_list(kind, &host.device) else {
+                        break;
+                    };
+                    if !prime_closed_list_on(&tmp_alloc, &list, kind) {
+                        drop(list);
+                        break;
+                    }
+                    let overflow = PREWARMED_CLOSED_LISTS
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .install(kind, target, list, now_ms)
+                        .err();
+                    if let Some(extra) = overflow {
+                        drop(extra);
+                        break;
+                    }
+                    closed_counts[kind] += 1;
+                }
+                if stopped_for_headroom {
+                    break;
+                }
+            }
+        }
+
+        // 3. Pre-create and prime closed DIRECT HostLists directly into
+        //    `list::IDLE` using one temporary DIRECT allocator (dropped right after).
+        if !stopped_for_headroom {
+            // SAFETY: free-threaded D3D12 object creation on alloc_bg.
+            if let Ok(tmp_alloc) = unsafe { host.device.CreateCommandAllocator(KINDS[DIRECT]) } {
+                for _ in 0..PREWARM_IDLE_LIST_TARGET {
+                    if !crate::alloc_bg::ram_headroom_allows(PREWARM_LIST_APPROX_BYTES) {
+                        stopped_for_headroom = true;
+                        break;
+                    }
+                    let Ok(mut hl) = host.new_list_of(false, false) else {
+                        break;
+                    };
+                    hl.mark_title();
+                    if !hl.prime_closed_on(&tmp_alloc) {
+                        drop(hl);
+                        break;
+                    }
+                    if !crate::list::push_prewarmed_idle_list(Box::new(hl)) {
+                        break;
+                    }
+                    idle_lists += 1;
+                }
+            }
+        }
+
+        let total_allocs = (alloc_counts[DIRECT] + alloc_counts[COPY] + alloc_counts[COMPUTE]) as u64;
+        let total_closed = (closed_counts[DIRECT] + closed_counts[COPY] + closed_counts[COMPUTE]) as u64;
+        CMD_PREWARM_CREATED_ALLOCS.store(total_allocs, Relaxed);
+        CMD_PREWARM_CREATED_IDLE_LISTS.store(idle_lists as u64, Relaxed);
+        CMD_PREWARM_CREATED_CLOSED_LISTS.store(total_closed, Relaxed);
+
+        tracing::info!(
+            allocs_direct = alloc_counts[DIRECT],
+            allocs_copy = alloc_counts[COPY],
+            allocs_compute = alloc_counts[COMPUTE],
+            idle_lists,
+            closed_direct = closed_counts[DIRECT],
+            closed_copy = closed_counts[COPY],
+            closed_compute = closed_counts[COMPUTE],
+            ms = started.elapsed().as_millis() as u64,
+            stopped_for_headroom,
+            "cmd_prewarm (XIAOHU_CMD_PREWARM): pre-created and primed command allocators and lists on alloc_bg"
+        );
+    });
 }
 
 #[cfg(test)]

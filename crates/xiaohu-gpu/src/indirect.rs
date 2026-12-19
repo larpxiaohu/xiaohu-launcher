@@ -657,29 +657,86 @@ pub(crate) struct SplitPlan {
     unconditional: u32,
 }
 
+static SEPARATE_COUNT_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SEPARATE_COUNT_TAILS_UNCONDITIONAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SEPARATE_COUNT_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Logs once per run (with counts) when `XIAOHU_INDIRECT_SEPARATE_COUNT` has
+/// actively kept split indirect tails unconditional instead of passing an
+/// aliased `pCountBuffer == pArgumentBuffer`.
+pub(crate) fn report_separate_count_once() {
+    use std::sync::atomic::Ordering;
+    if !crate::perf_flags::indirect_separate_count()
+        || SEPARATE_COUNT_LOGGED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let dispatches = SEPARATE_COUNT_DISPATCHES.load(Ordering::Relaxed);
+    if dispatches == 0 {
+        return;
+    }
+    if !SEPARATE_COUNT_LOGGED.swap(true, Ordering::AcqRel) {
+        let tails = SEPARATE_COUNT_TAILS_UNCONDITIONAL.load(Ordering::Relaxed);
+        tracing::info!(
+            dispatches,
+            tails_unconditional = tails,
+            "indirect: split compute tails kept unconditional without aliased count buffer (XIAOHU_INDIRECT_SEPARATE_COUNT)"
+        );
+    }
+}
+
 /// None for a program executed as made. Even a one-record prefix keeps
 /// the clamp. Output can be smaller than the scene (see `output_mode::resolve`),
 /// so the GPU decides the tail.
 pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
-    split_mode().plan(hash, output)
+    let no_aliased_count = crate::perf_flags::indirect_separate_count();
+    let (plan, avoided) = split_mode().plan_with_avoided(hash, output, no_aliased_count)?;
+    if avoided > 0 {
+        SEPARATE_COUNT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SEPARATE_COUNT_TAILS_UNCONDITIONAL
+            .fetch_add(u64::from(avoided), std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(plan)
 }
 
 impl SplitMode {
-    fn plan(self, hash: &str, (width, height): (u32, u32)) -> Option<SplitPlan> {
+    fn plan_with_avoided(
+        self,
+        hash: &str,
+        (width, height): (u32, u32),
+        no_aliased_count: bool,
+    ) -> Option<(SplitPlan, u32)> {
         let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
-        let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
+        let capacity = self.capacity();
+        let mut plan = SplitPlan { mode: self, unconditional: capacity };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
         // plain dispatches there and for grids we cannot estimate.
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
-            return Some(plan);
+            return Some((plan, 0));
         }
         let groups = match OVER[i].1 {
-            Grid::Content => return Some(plan),
+            Grid::Content => return Some((plan, 0)),
             Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
             Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
         };
-        plan.unconditional = groups.div_ceil(PART).min(self.capacity());
-        Some(plan)
+        let expected_unconditional = groups.div_ceil(PART).min(capacity);
+        // With `XIAOHU_INDIRECT_SEPARATE_COUNT` (default on off NVIDIA), never
+        // pass the same buffer+offset as both `pArgumentBuffer` and `pCountBuffer`
+        // (nor a raw group count > MaxCommandCount=1): run all split parts
+        // unconditionally with `pCountBuffer = None`, where empty tails have X=0.
+        if no_aliased_count {
+            return Some((plan, capacity.saturating_sub(expected_unconditional)));
+        }
+        plan.unconditional = expected_unconditional;
+        Some((plan, 0))
+    }
+
+    #[cfg(test)]
+    fn plan(self, hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+        self.plan_with_avoided(hash, output, false).map(|(plan, _)| plan)
     }
 }
 
@@ -850,6 +907,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
@@ -895,6 +953,7 @@ fn clamp_into_at(
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::drop_covered::work(list);
+        crate::barriers::dirty_stages::mark_compute(list);
         crate::barriers::clamp_after_scoped(list, dst);
     }
     recorded
@@ -1535,6 +1594,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn separate_count_keeps_all_split_parts_unconditional_without_aliasing() {
+        for mode in [SplitMode::Two, SplitMode::Wine, SplitMode::Native, SplitMode::Extended] {
+            for &(hash, grid) in OVER {
+                for size in [(1712, 960), (1920, 1080), (2560, 1440), (3840, 2160), (5120, 1440)] {
+                    let (hardened, avoided) = mode.plan_with_avoided(hash, size, true).unwrap();
+                    let (legacy, legacy_avoided) = mode.plan_with_avoided(hash, size, false).unwrap();
+                    assert_eq!(legacy_avoided, 0);
+                    assert_eq!(
+                        hardened.unconditional,
+                        mode.capacity(),
+                        "{mode:?} {hash} {size:?}"
+                    );
+                    assert_eq!(
+                        avoided,
+                        mode.capacity() - legacy.unconditional,
+                        "{mode:?} {hash} {size:?}"
+                    );
+                    let recs: Vec<_> = split_records(48, hardened).collect();
+                    assert_eq!(recs.len(), mode.capacity() as usize);
+                    assert!(
+                        recs.iter().all(|r| r.count_at.is_none()),
+                        "hardened plan must never alias pCountBuffer with pArgumentBuffer: {mode:?} {hash} {size:?}"
+                    );
+                    if mode == SplitMode::Native && size == (1712, 960) && !matches!(grid, Grid::Content) {
+                        // At 1712x960 (RX 9060 XT report), Native had 3 aliased count-buffered tails.
+                        assert_eq!(legacy.unconditional, 1, "{hash}");
+                        assert_eq!(avoided, 3, "{hash}");
+                    }
+                }
+            }
+            // Exempt and unknown programs remain un-split regardless of the switch.
+            assert!(mode.plan_with_avoided("3b471c122be79b3e", (1920, 1080), true).is_none());
+            assert!(mode.plan_with_avoided("unknown", (1920, 1080), true).is_none());
+        }
+
+        // Unconditional parts still execute every requested group exactly once (empty tails have x == 0).
+        for (mode, given) in [
+            (SplitMode::Native, 0),
+            (SplitMode::Native, 51_360),
+            (SplitMode::Native, 65_536),
+            (SplitMode::Native, 259_200),
+            (SplitMode::Extended, 345_600),
+        ] {
+            let (plan, _) = mode.plan_with_avoided("940c2635dc1312f4", (1712, 960), true).unwrap();
+            let mut groups = 0u32;
+            for (record, x) in split_records(72, plan).zip(parts(mode, given)) {
+                assert!(record.count_at.is_none());
+                if x != 0 {
+                    assert_eq!(record.base, groups);
+                    groups += x;
+                }
+            }
+            assert_eq!(groups, given);
+        }
+    }
+
     /// The groups in x of the records the clamp writes in parts for a
     /// dispatch of `given` groups (one in y and z), as `SOURCE` makes
     /// them: the request whole while the parts hold it, its first
@@ -1691,7 +1807,7 @@ void main(uint3 group : SV_GroupID) {
         }
         let counter = make_from(&host.device, COUNT_GROUPS).expect("group counting pipeline");
         let plan = split_plan("940c2635dc1312f4", (1920, 1080)).unwrap();
-        if !crate::host::on_wine() {
+        if !crate::host::on_wine() && !crate::perf_flags::indirect_separate_count() {
             assert_eq!(plan.unconditional, 1);
         }
         let limit = plan.mode.capacity() * PART;

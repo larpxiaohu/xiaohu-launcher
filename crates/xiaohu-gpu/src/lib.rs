@@ -57,6 +57,8 @@ mod askwhy;
 mod root_sig_fallback;
 mod texheap;
 mod barriers;
+mod discard_zero;
+pub use discard_zero::{DiscardZeroMode, init_discard_zero};
 mod byteviews;
 mod pix;
 mod made;
@@ -99,6 +101,7 @@ pub mod fsr;
 pub mod xell;
 pub mod xess;
 mod fsrfg;
+pub mod present_trace;
 mod presentq;
 mod mvfg;
 mod upscaler_prewarm;
@@ -118,6 +121,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub mod descriptor;
+mod devloss;
 pub mod device;
 pub mod dred_after_hang;
 pub use dred_after_hang::{DredAfterHangOutcome, init as init_dred_after_hang};
@@ -142,7 +146,7 @@ pub use hitch::{
     file_read as hitch_file_read, file_read_of as hitch_file_read_of,
 };
 mod perf_flags;
-pub use perf_flags::{ALLOC_OFF_FRAME_MIN_VRAM_MB, AllocOffFrameReason, CardmapBufPoolReason, SharedBufPoolReason, TexObjAheadMode, alias_init, alias_refresh_epoch, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, barrier_drop_covered, capture_async, capture_full, card_staging_32mb, cardmap_buf_pool, cmd_alloc_spare, compute_spec, critical_ideal_retry, decide_alloc_off_frame, decide_cardmap_buf_pool, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, fence_wake_direct, fg_compact, full_view_clear, heap_pass_preresolve, hitch_subphase, hitch_waits, hybrid_workers_requested, init_alias_init, init_alias_refresh_epoch, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_alloc_off_frame, init_ambient_gather_tile128, init_async_paging, init_barrier_drop_covered, init_block_layout_compare, init_capture_async, init_capture_full, init_card_staging_32mb, init_cardmap_buf_pool, init_cmd_alloc_spare, init_compute_spec, init_defer_sampler_padding, init_direct_bindings_fast, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_full_view_clear, init_hitch_subphase, init_hitch_waits, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mips_wave_barriers, init_pipeline_ahead, init_pool_pack, init_reuse_copy_bounce, init_rt_post_scoped_barriers, init_sampler_sanitize, init_scoped_barriers, init_scratch_on_card, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_submit_sweep_budget, init_table_word_intern, init_tex_obj_ahead, init_tex_refill_dedup, init_tex_worker_pools, init_thin_pool_split, init_twin_scratch, init_vram_watermarks, init_warm_siblings, keep_empty_tex_heaps, lazy_depth_twins, opt_fence_wait, pipeline_ahead, pool_pack, prewarm_xma_codebooks, resolve_alloc_off_frame, resolve_cardmap_buf_pool, rt_post_scoped_barriers, sampler_sanitize, scoped_barriers, scratch_on_card, shared_buf_pool, small_card_stream_guard, submit_sweep_budget_us, table_word_intern, tex_obj_ahead, tex_refill_dedup, tex_worker_pools, thin_pool_split, twin_scratch, vram_watermarks, warm_siblings};
+pub use perf_flags::{ALLOC_OFF_FRAME_MIN_VRAM_MB, AllocOffFrameReason, CardmapBufPoolReason, NonNvidiaHardeningReason, ScratchPrewarmReason, SharedBufPoolReason, TexObjAheadMode, alias_init, alias_refresh_epoch, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, barrier_dirty_stages, barrier_drop_covered, barrier_keep_indirect_reads, capture_async, capture_full, card_staging_32mb, cardmap_buf_pool, cmd_alloc_spare, cmd_prewarm, compute_spec, critical_ideal_retry, decide_alloc_off_frame, decide_cardmap_buf_pool, decide_non_nvidia_hardening, decide_scratch_prewarm, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, dlss_precreate, fence_wake_direct, fg_compact, full_view_clear, heap_pass_preresolve, hitch_subphase, hitch_waits, hybrid_workers_requested, indirect_coalesce, indirect_separate_count, init_alias_init, init_alias_refresh_epoch, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_alloc_off_frame, init_ambient_gather_tile128, init_async_paging, init_barrier_dirty_stages, init_barrier_drop_covered, init_block_layout_compare, init_capture_async, init_capture_full, init_card_staging_32mb, init_cardmap_buf_pool, init_cmd_alloc_spare, init_cmd_prewarm, init_compute_spec, init_defer_sampler_padding, init_direct_bindings_fast, init_dlss_precreate, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_full_view_clear, init_hitch_subphase, init_hitch_waits, init_indirect_coalesce, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mesh_warm_early, init_mips_wave_barriers, init_pipeline_ahead, init_pool_pack, init_reuse_copy_bounce, init_rt_post_scoped_barriers, init_sampler_sanitize, init_scoped_barriers, init_scratch_on_card, init_scratch_prewarm, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_submit_sweep_budget, init_table_word_intern, init_tex_obj_ahead, init_tex_refill_dedup, init_tex_worker_pools, init_thin_pool_split, init_twin_scratch, init_vram_watermarks, init_warm_siblings, keep_empty_tex_heaps, lazy_depth_twins, mesh_warm_early, mesh_warm_early_cap, opt_fence_wait, pipeline_ahead, pool_pack, prewarm_xma_codebooks, resolve_alloc_off_frame, resolve_cardmap_buf_pool, resolve_non_nvidia_hardening, resolve_scratch_prewarm, rt_post_scoped_barriers, sampler_sanitize, scoped_barriers, scratch_on_card, scratch_prewarm, shared_buf_pool, small_card_stream_guard, submit_sweep_budget_us, table_word_intern, tex_obj_ahead, tex_refill_dedup, tex_worker_pools, thin_pool_split, twin_scratch, vram_watermarks, warm_siblings};
 mod resident_words;
 pub mod dxgi;
 pub use dxgi::init_simulate_vram;
@@ -163,6 +167,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 mod indirect_batch;
+mod indirect_coalesce;
 mod indirect_gate;
 mod indirect_prof;
 mod mesh_rest;
@@ -236,13 +241,13 @@ pub use perf_flags::{
     format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
 };
 pub use host::{
-    WindowMessageHandler, alt_enter, apply_host_native16, apply_window_icon, card_mapped_path,
-    dispatch_presenter_message, dxgi_budget_mb, erase_background, forget_title_window,
-    is_borderless, is_noted_title_window, is_title_window, native16_env_override,
-    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_presenter_message, on_report, on_window_close, presentation_hwnd, probe_device_native16,
-    raytracing_tier_current, raytracing_tier_text, report_removed_device, set_borderless,
-    set_startup_borderless, window_destroyed,
+    WindowMessageHandler, alt_enter, apply_host_f32tof16, apply_host_native16, apply_window_icon,
+    card_mapped_path, dispatch_presenter_message, dxgi_budget_mb, erase_background,
+    forget_title_window, is_borderless, is_noted_title_window, is_title_window,
+    native16_env_override, note_title_window, on_alt_enter, on_every_report, on_failure,
+    on_frame_thread, on_presenter_message, on_report, on_window_close, presentation_hwnd,
+    probe_device_f32tof16, probe_device_native16, raytracing_tier_current, raytracing_tier_text,
+    report_removed_device, set_borderless, set_startup_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;
@@ -324,3 +329,18 @@ pub use watch::{
 pub fn editor_view_frame() -> u64 { queue::presented().saturating_add(1) }
 
 pub use draw::camera_override::title_camera_pose;
+
+/// Serializes D3D12 WARP (`D3D10Warp.dll`) device lifetimes across parallel
+/// unit tests in this crate. Concurrent WARP devices in the same process
+/// intermittently access-violate (`0xc0000005`) inside `D3D10Warp.dll`.
+///
+/// Callers must ensure all COM objects created on the WARP device are dropped
+/// before releasing the returned guard.
+#[cfg(test)]
+pub(crate) fn warp_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WARP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WARP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+xiaohu_core::agility_for_tests!();

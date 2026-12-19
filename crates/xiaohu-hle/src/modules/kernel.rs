@@ -561,6 +561,37 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             );
         }
     }
+    if xiaohu_core::threads::critical_threads_enabled()
+        && !matches!(
+            priority,
+            THREAD_PRIORITY_TIME_CRITICAL
+                | THREAD_MODE_BACKGROUND_BEGIN
+                | THREAD_MODE_BACKGROUND_END
+        )
+    {
+        let tid = host::thread_id_of(thread);
+        if tid != 0 && xiaohu_core::threads::is_critical_tid(tid) {
+            xiaohu_core::threads::record_clobber_prevented();
+            return 1;
+        }
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        if priority == THREAD_PRIORITY_HIGHEST && tid != 0 {
+            if tid == host::current_thread_id() {
+                let ok = host::set_thread_priority(thread, given);
+                if ok != 0 {
+                    super::waits::bump_priority_epoch();
+                }
+                xiaohu_core::threads::promote_critical_thread(
+                    xiaohu_core::threads::CriticalTier::JobWorker,
+                );
+                return ok;
+            }
+            xiaohu_core::threads::note_pending_critical_tid(
+                tid,
+                xiaohu_core::threads::CriticalTier::JobWorker,
+            );
+        }
+    }
     let ok = host::set_thread_priority(thread, given);
     if ok != 0 {
         super::waits::bump_priority_epoch();
@@ -900,7 +931,8 @@ mod host {
         GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::{
-        ExitProcess, SetProcessPriorityBoost, SetThreadPriority, TerminateProcess,
+        ExitProcess, GetCurrentThreadId, GetThreadId, SetProcessPriorityBoost, SetThreadPriority,
+        TerminateProcess,
     };
 
     unsafe extern "C" {
@@ -984,6 +1016,19 @@ mod host {
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
         // SAFETY: see above.
         unsafe { SetThreadPriority(thread, priority) }
+    }
+
+    pub(super) fn current_thread_id() -> u32 {
+        // SAFETY: no preconditions.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    pub(super) fn thread_id_of(thread: *mut c_void) -> u32 {
+        if thread.is_null() {
+            return 0;
+        }
+        // SAFETY: forwarding the title's thread handle to `GetThreadId`.
+        unsafe { GetThreadId(thread) }
     }
 
     pub(super) fn set_process_priority_boost(process: *mut c_void, disable_boost: i32) -> i32 {

@@ -9,8 +9,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -40,10 +38,6 @@ const REPLAY_VIEW_HEAP_SIZE: u32 = 4096;
 const REPLAY_SAMPLER_HEAP_SIZE: u32 = 256;
 /// Maximum number of timed runs batched into a single command list.
 const RUNS_PER_BATCH: u32 = 32;
-
-/// Serializes WARP device usage in concurrent unit tests.
-#[cfg(test)]
-static WARP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Options for [`run_replay`].
 #[derive(Debug, Clone)]
@@ -530,10 +524,16 @@ fn compile_program(
 ) -> Result<CompiledProgram> {
     let container = format::read_program(folder, entry)
         .with_context(|| format!("failed to read program {}", entry.hash))?;
-    let mut host_shader = xiaohu_shader::emit::translate(&container)
-        .map_err(|e| anyhow::anyhow!("translate failed for {}: {e}", entry.hash))?;
-    let replaced = if !no_replace && (entry.replaced || std::env::var_os("XIAOHU_SHADER_REPLACE").is_some()) {
-        crate::shader_replace::apply(&entry.hash, "compute", &mut host_shader).is_some()
+    let want_replace = !no_replace && (entry.replaced || std::env::var_os("XIAOHU_SHADER_REPLACE").is_some());
+    let console = want_replace && crate::shader_replace::has(&entry.hash, "compute");
+    let mut host_shader = if console {
+        xiaohu_shader::emit::with_console_layout(|| xiaohu_shader::emit::translate(&container))
+    } else {
+        xiaohu_shader::emit::translate(&container)
+    }
+    .map_err(|e| anyhow::anyhow!("translate failed for {}: {e}", entry.hash))?;
+    let replaced = if want_replace {
+        crate::shader_replace::apply(&entry.hash, "compute", &mut host_shader, console).is_some()
     } else {
         false
     };
@@ -2317,7 +2317,7 @@ mod tests {
 
     #[test]
     fn warp_replay_synthetic_capture_proves_exact_and_detects_single_byte_diff() {
-        let _serial = WARP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = crate::warp_test_lock();
 
         // Check WARP SM 6.6 availability; skip cleanly only if device creation itself fails.
         if let Err(e) = ReplayDevice::open(true) {

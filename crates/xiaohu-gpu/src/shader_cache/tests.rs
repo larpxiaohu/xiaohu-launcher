@@ -34,6 +34,8 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         amd_join_edges: false,
         shader_cfg_simplify: true,
         shader_float_bitcast_opt: true,
+        shader_known_bits: false,
+        shader_fp_clean: false,
         defer_pixel_discards: false,
         amd_no_live_quads: None,
         intel_forms: 0,
@@ -44,6 +46,7 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
         native_f16: false,
+        host_f32tof16: false,
         barycentrics_emulated: false,
         early_depth_recover: false,
         extra_shader_fixes: false,
@@ -51,6 +54,8 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         direct_bindings: 0,
         dxil_opt: None,
         sampler_sec_bias: None,
+        user_data_dense: false,
+        user_table_words: false,
         extra_switches,
     }
 }
@@ -63,6 +68,7 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_LOOP_REPORT",
         "XIAOHU_MESH_EDGE_FLAGS",
         "XIAOHU_HOST_NATIVE16",
+        "XIAOHU_HOST_F32TOF16",
         "XIAOHU_DEFER_DISCARDS",
         "XIAOHU_DIRECT_BINDINGS",
         "VICTORY_DIRECT_BINDINGS",
@@ -77,12 +83,15 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_NVIDIA_USER_ZERO",
         "XIAOHU_NAN_SCRUB",
         "XIAOHU_TESS_MESH_FIX",
+        "XIAOHU_USER_DATA_DENSE",
+        "XIAOHU_USER_TABLE_WORDS",
         "XIAOHU_WIDE_JOINS_ANY_GROUP",
     ];
     let got = collect_extra_switches(&names, |name| match name {
         "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
         "XIAOHU_MESH_EDGE_FLAGS" => Some(OsString::from("1")),
         "XIAOHU_HOST_NATIVE16" => Some(OsString::from("1")),
+        "XIAOHU_HOST_F32TOF16" => Some(OsString::from("1")),
         "XIAOHU_DIRECT_BINDINGS" => Some(OsString::from("a")),
         "VICTORY_DIRECT_BINDINGS" => Some(OsString::from("a")),
         "XIAOHU_DXIL_OPT" => Some(OsString::from("barriers")),
@@ -93,6 +102,8 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "VICTORY_EXTRA_SHADER_FIXES" => Some(OsString::from("1")),
         "XIAOHU_SUN_TILE_PACK" => Some(OsString::from("1")),
         "VICTORY_SUN_TILE_PACK" => Some(OsString::from("1")),
+        "XIAOHU_USER_DATA_DENSE" => Some(OsString::from("1")),
+        "XIAOHU_USER_TABLE_WORDS" => Some(OsString::from("1")),
         "XIAOHU_WIDE_JOINS_ANY_GROUP" => Some(OsString::from("1")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
@@ -102,9 +113,12 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
     assert_eq!(got.get("XIAOHU_NAN_SCRUB").map(Vec::as_slice), Some(&[][..]));
     assert!(!got.contains_key("XIAOHU_WIDE_JOINS_ANY_GROUP"));
     assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
+    assert!(!got.contains_key("XIAOHU_USER_DATA_DENSE"));
+    assert!(!got.contains_key("XIAOHU_USER_TABLE_WORDS"));
     assert!(!got.contains_key("XIAOHU_SHADER_OPT"));
     assert!(!got.contains_key("XIAOHU_MESH_EDGE_FLAGS"));
     assert!(!got.contains_key("XIAOHU_HOST_NATIVE16"));
+    assert!(!got.contains_key("XIAOHU_HOST_F32TOF16"));
     assert!(!got.contains_key("XIAOHU_DIRECT_BINDINGS"));
     assert!(!got.contains_key("VICTORY_DIRECT_BINDINGS"));
     assert!(!got.contains_key("XIAOHU_DXIL_OPT"));
@@ -176,6 +190,25 @@ fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() 
     direct_b.direct_bindings = 2;
     assert_ne!(settings_digest_from(&direct_a), base_digest);
     assert_ne!(settings_digest_from(&direct_b), base_digest);
+
+    let mut kb = base;
+    kb.shader_known_bits = true;
+    let kb_digest = settings_digest_from(&kb);
+    assert_ne!(kb_digest, base_digest);
+
+    let mut fp = base;
+    fp.shader_fp_clean = true;
+    let fp_digest = settings_digest_from(&fp);
+    assert_ne!(fp_digest, base_digest);
+    assert_ne!(fp_digest, kb_digest);
+
+    let mut both = base;
+    both.shader_known_bits = true;
+    both.shader_fp_clean = true;
+    let both_digest = settings_digest_from(&both);
+    assert_ne!(both_digest, base_digest);
+    assert_ne!(both_digest, kb_digest);
+    assert_ne!(both_digest, fp_digest);
     assert_ne!(settings_digest_from(&direct_a), settings_digest_from(&direct_b));
     assert_ne!(
         build_digest_from(&BuildKeyInputs {
@@ -550,4 +583,154 @@ fn native_f16_changes_both_translation_digests() {
     );
     let raw = collect_extra_switches(&["XIAOHU_HOST_NATIVE16"], |_| Some(OsString::from("1")));
     assert!(raw.is_empty());
+}
+
+#[test]
+fn host_f32tof16_changes_both_translation_digests_and_legacy_mul_switches_are_noop() {
+    let extra = BTreeMap::new();
+    let off = base_settings(&extra);
+    let mut on = base_settings(&extra);
+    on.host_f32tof16 = true;
+    assert_ne!(settings_digest_from(&off), settings_digest_from(&on));
+    let sources_digest = [0x22u8; 32];
+    assert_ne!(
+        build_digest_from(&BuildKeyInputs { sources_digest, settings: off }),
+        build_digest_from(&BuildKeyInputs { sources_digest, settings: on }),
+    );
+    let raw = collect_extra_switches(&["XIAOHU_HOST_F32TOF16"], |_| Some(OsString::from("1")));
+    assert!(raw.is_empty());
+    // Legacy no-op variables must not evict translations when users still set them.
+    let legacy_noop_values = std::collections::HashMap::from([
+        ("XIAOHU_IEEE_MUL", OsString::from("1")),
+        ("XIAOHU_IEEE_MUL_KEEP", OsString::from("1")),
+    ]);
+    let legacy_noop_extra = collect_extra_switches(xiaohu_shader::SWITCHES, |name| {
+        legacy_noop_values.get(name).cloned()
+    });
+    assert!(
+        legacy_noop_extra.is_empty(),
+        "legacy no-op float switches must not invalidate the shader cache: {legacy_noop_extra:?}"
+    );
+}
+
+fn user_data_layout_digests(dense: Option<&str>, words: Option<&str>) -> ([u8; 32], [u8; 32]) {
+    let sources_digest = [0x42u8; 32];
+    let (user_data_dense, user_table_words) = xiaohu_shader::emit::user_data_layout_in(
+        dense.map(std::ffi::OsStr::new),
+        words.map(std::ffi::OsStr::new),
+    );
+    let env: std::collections::HashMap<&str, OsString> =
+        [("XIAOHU_USER_DATA_DENSE", dense), ("XIAOHU_USER_TABLE_WORDS", words)]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, OsString::from(value?))))
+            .collect();
+    let extra = collect_extra_switches(xiaohu_shader::SWITCHES, |name| env.get(name).cloned());
+    assert!(extra.is_empty(), "the layout switches' text is not in the key: {extra:?}");
+    let settings = SettingsKeyInputs {
+        user_data_dense,
+        user_table_words,
+        ..base_settings(&extra)
+    };
+    (
+        settings_digest_from(&settings),
+        build_digest_from(&BuildKeyInputs { sources_digest, settings }),
+    )
+}
+
+#[test]
+fn user_data_layout_changes_both_keys_and_list_words_need_the_dense_layout() {
+    let sources_digest = [0x42u8; 32];
+    let empty = BTreeMap::new();
+    let base = base_settings(&empty);
+    let digests = |settings: SettingsKeyInputs<'_>| {
+        (
+            settings_digest_from(&settings),
+            build_digest_from(&BuildKeyInputs { sources_digest, settings }),
+        )
+    };
+    let off = digests(base);
+    let dense = digests(SettingsKeyInputs { user_data_dense: true, ..base });
+    let both = SettingsKeyInputs { user_data_dense: true, user_table_words: true, ..base };
+    let words = digests(both);
+    for (a, b) in [(off, dense), (off, words), (dense, words)] {
+        assert_ne!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+    }
+    // No list word is made without the dense layout: the same translations, the same key.
+    assert_eq!(digests(SettingsKeyInputs { user_table_words: true, ..base }), off);
+}
+
+#[test]
+fn user_data_layout_switches_key_by_their_answer_not_their_text() {
+    let sources_digest = [0x42u8; 32];
+    let empty = BTreeMap::new();
+    let base = base_settings(&empty);
+    let off = user_data_layout_digests(None, None);
+    let default = (
+        settings_digest_from(&base),
+        build_digest_from(&BuildKeyInputs { sources_digest, settings: base }),
+    );
+    assert_eq!(off, default, "unset keeps the default key");
+    // Off however it is spelled, and list words without the dense layout (which make
+    // none), keep the default key: the same translations as with both unset.
+    for (dense, words) in [
+        (Some("0"), None),
+        (Some(""), None),
+        (None, Some("0")),
+        (Some(" OFF "), Some("no")),
+        (Some("\"0\""), Some("false")),
+        (None, Some("1")),
+        (Some("false"), Some("on")),
+    ] {
+        assert_eq!(user_data_layout_digests(dense, words), off, "{dense:?}, {words:?}");
+    }
+    // One key for the dense layout alone, however it is spelled.
+    let dense = user_data_layout_digests(Some("1"), None);
+    assert_ne!(dense.0, off.0);
+    assert_ne!(dense.1, off.1);
+    for (d, w) in [
+        (Some("on"), None),
+        (Some(" Yes "), Some("0")),
+        (Some("TRUE"), Some("")),
+        (Some("\"1\""), Some("off")),
+        // Not a switch word: read as on (with a warning), and keyed as on.
+        (Some("2"), None),
+    ] {
+        assert_eq!(user_data_layout_digests(d, w), dense, "{d:?}, {w:?}");
+    }
+    // And one for the dense layout with list words.
+    let words = user_data_layout_digests(Some("1"), Some("1"));
+    for other in [off, dense] {
+        assert_ne!(words.0, other.0);
+        assert_ne!(words.1, other.1);
+    }
+    for (d, w) in [
+        (Some("on"), Some("yes")),
+        (Some(" 1"), Some("TRUE ")),
+        (Some("\"on\""), Some("\"1\"")),
+    ] {
+        assert_eq!(user_data_layout_digests(d, w), words, "{d:?}, {w:?}");
+    }
+}
+
+/// `host_shader_console_layout` makes the translations of replaced programs
+/// inside `with_console_layout`, where `user_data_dense()` answers no, and the
+/// cache key ([`build`], made once) is taken there when that is the first
+/// translation. The key must still name the process's layout: under a default
+/// key taken there, dense translations would be stored where a process without
+/// the switch, and a replacement in it, would take them for console-layout ones.
+/// With the switches unset both answers are off; the suite run with the
+/// switches on checks the other side.
+#[test]
+fn the_key_records_the_process_layout_inside_a_console_layout_translation() {
+    let read = || {
+        with_current_settings(|s| (s.user_data_dense, s.user_table_words, settings_digest_from(s)))
+    };
+    let outside = read();
+    let inside = xiaohu_shader::emit::with_console_layout(|| {
+        assert!(!xiaohu_shader::emit::user_data_dense(), "the console layout is in force");
+        read()
+    });
+    assert_eq!(inside, outside);
+    assert_eq!((outside.0, outside.1), xiaohu_shader::emit::user_data_layout());
 }

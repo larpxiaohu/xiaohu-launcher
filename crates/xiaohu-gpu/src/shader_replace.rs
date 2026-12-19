@@ -294,6 +294,24 @@ fn select_heap_variant(file: &File) -> Option<&File> {
     Some(file)
 }
 
+/// Whether program `hash` of `stage` has a replacement file (which [`apply`]
+/// may still skip or refuse): its translation then keeps the console
+/// layout's user data (`crate::pipeline`), as the replacement's code reads
+/// them there. False before [`open`] has read the folder (unit tests that
+/// translate without it, for one).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return false;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return false;
+    };
+    FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .is_some_and(|map| map.contains_key(&(hash, stage)))
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -755,13 +773,14 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
     dir.join(NVIDIA_STRUCTURED_SUBDIR).join(fname)
 }
 
-/// The hand-written replacements added in 3.3.6. Each was proven bit-exact
-/// against its translation on NVIDIA's 32-lane waves only, and several rely on
-/// 32-lane masks and quad reads. On an AMD RX 9060 XT (18 Dec 2026) the
-/// G-buffer pixel shader 19acd330 hung the card (device hung at its first
-/// ExecuteIndirect). Off NVIDIA the translation is used instead, as before 3.3.6;
-/// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` loads them on any card (for testing).
-const NVIDIA_ONLY: [&str; 14] = [
+/// The hand-written replacements added in 3.3.6 and 3.3.10. Each was proven
+/// bit-exact against its translation on NVIDIA's 32-lane waves only, and
+/// several rely on 32-lane masks and quad reads. On an AMD RX 9060 XT
+/// (18 Dec 2026) the G-buffer pixel shader 19acd330 hung the card (device hung
+/// at its first ExecuteIndirect). Off NVIDIA the translation is used instead,
+/// as before 3.3.6; `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` loads them on any card
+/// (for testing).
+const NVIDIA_ONLY: [&str; 30] = [
     "915ed81ea580a276",
     "5a51983c7d66607b",
     "8bbcbda6008eaa37",
@@ -776,6 +795,22 @@ const NVIDIA_ONLY: [&str; 14] = [
     "c5d4ff74b695d1f2",
     "1cd9bc634417a981",
     "55679a0547649d0b",
+    "3084ebdc38f9b9ec",
+    "b0e293b1b8fa5a77",
+    "47ec43235084505f",
+    "43e24028d4a1faef",
+    "6539386abadf88c7",
+    "71883e40620a567a",
+    "64ea0f3428db6a24",
+    "3b8e20bfbc47af72",
+    "2dc364df5d3278b8",
+    "940c2635dc1312f4",
+    "6318f669e4f17d65",
+    "f0c91b4d2578f5bf",
+    "34fb51b8a0312e82",
+    "fd08d25a8c755b78",
+    "18bbb989c875c8fb",
+    "da22b2adfd4f76d3",
 ];
 
 /// Whether `hash` is an NVIDIA-only replacement to leave out on a card of
@@ -1989,11 +2024,28 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 ///
+/// `console_layout`: whether `host` was translated with its user data at the
+/// console layout's places (`xiaohu_shader::emit::with_console_layout`), where
+/// the replacement's code reads them. While a switch moves user data
+/// (`xiaohu_shader::emit::moves_user_data`) a translation that was not is
+/// refused here, loudly: a replacement given the moved places reads other
+/// dwords than it means.
+///
 /// RT replacements (`.views` / `heap` / `RaytracingAccelerationStructure`) are
 /// applied only when hardware ray tracing is enabled (`xiaohu_shader::emit::hw_rt()`).
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: bool) -> Option<&'static Path> {
     let file = active_file(hash, stage, true)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
+        return None;
+    }
+    if !console_layout && xiaohu_shader::emit::moves_user_data() {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement refused: its translation moved the user data off the console layout's places \
+             (XIAOHU_USER_DATA_DENSE or another layout switch), which its code reads; the translation is used"
+        );
         return None;
     }
     let with = match with_views(host, &file.views) {
@@ -2664,9 +2716,15 @@ mod tests {
                         Some("mesh") => "ms_6_6",
                         stage => panic!("unexpected stage {stage:?} in {}", path.display()),
                     };
-                    let output = std::process::Command::new(&dxc)
-                        .args(["-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
-                               "-Qstrip_debug", "-DXIAOHU_VIEW_HEAP_SIZE=1000000u"])
+                    let mut cmd = std::process::Command::new(&dxc);
+                    cmd.args(["-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
+                              "-Qstrip_debug", "-DXIAOHU_VIEW_HEAP_SIZE=1000000u"]);
+                    if std::fs::read_to_string(&path)
+                        .is_ok_and(|s| s.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis"))
+                    {
+                        cmd.arg("-Gis");
+                    }
+                    let output = cmd
                         .arg(&path).arg("-Fo").arg(dir.join(path.file_name().unwrap()).with_extension("dxil"))
                         .output().expect("start dxc for shader fixture");
                     assert!(output.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
@@ -2678,7 +2736,7 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 101, "expected all 101 compiled replacement shaders");
+        assert_eq!(loaded.len(), 117, "expected all 117 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
         assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 6);
         for ((hash, stage), f) in &loaded {

@@ -46,6 +46,13 @@ pub fn set_process_priority_raised() {
     PROCESS_PRIORITY_RAISED.store(true, Ordering::Release);
 }
 
+pub use crate::critical_threads::{
+    CriticalThreadsMode, CriticalTier, MAX_JOB_MMCSS_SLOTS, critical_threads_enabled,
+    critical_threads_status_line, init_critical_threads, is_critical_tid,
+    note_pending_critical_tid, promote_critical_thread, promote_pending_critical_thread,
+    record_clobber_prevented,
+};
+
 /// Whether startup raised this process's priority class.
 #[inline]
 pub fn process_priority_raised() -> bool {

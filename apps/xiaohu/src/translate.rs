@@ -227,17 +227,22 @@ pub fn run(
         );
     }
     let asked = xiaohu_gpu::native16_env_override();
-    let checked = if pipelines {
+    let (checked, f32tof16) = if pipelines {
         let host = Host::new().map_err(anyhow::Error::msg)?;
-        Some(xiaohu_gpu::probe_device_native16(&host.device, None, asked))
+        let native16 = xiaohu_gpu::probe_device_native16(&host.device, None, asked);
+        (Some(native16), Some(xiaohu_gpu::probe_device_f32tof16(&host.device, None)))
     } else {
-        None
+        (None, None)
     };
     if !xiaohu_gpu::apply_host_native16(checked, asked)
         && asked == Some(true)
         && xiaohu_shader::emit::native_f16_asked()
     {
         eprintln!("XIAOHU_HOST_NATIVE16=1 ignored: the host device did not pass the check");
+    }
+    // Without a device, `XIAOHU_HOST_F32TOF16=1` alone turns the host's conversion on.
+    if !xiaohu_gpu::apply_host_f32tof16(f32tof16) && xiaohu_shader::emit::host_f32tof16_asked() {
+        eprintln!("XIAOHU_HOST_F32TOF16=1 ignored: the host device did not pass the check");
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -575,7 +580,13 @@ fn translate_program(
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
-                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                            .and_then(|stage| {
+                                // This translation used the switches as set; while they move user
+                                // data, the layer translates a replaced program with the console
+                                // layout instead, and `apply` refuses this one.
+                                let console = !xiaohu_shader::emit::moves_user_data();
+                                shader_replace::apply(hash, stage, &mut shader, console)
+                            });
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {
@@ -603,7 +614,7 @@ fn translate_program(
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            shader_replace::apply(hash, stage, &mut shader, true).map(|file| (shader, file))
         });
         match replaced {
             Some((shader, file)) => {

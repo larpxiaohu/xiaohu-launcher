@@ -777,7 +777,12 @@ fn compile_job(job: SpecJob) {
         return;
     };
     let blob_key = spec_blob_key(&spec.root_blob, &spec_host.dxil, &assumptions);
-    let pso = match super::blobs::pipeline_key(&host.device, blob_key, "compute", |cached| {
+    let pso = match super::blobs::pipeline_key_with_ir(
+        &host.device,
+        blob_key,
+        "compute",
+        spec_host.dxil.len(),
+        |cached| {
         let cached_pso = cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| {
             D3D12_CACHED_PIPELINE_STATE {
                 pCachedBlob: bytes.as_ptr().cast(),

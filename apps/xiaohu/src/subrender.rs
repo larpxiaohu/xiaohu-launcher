@@ -1,5 +1,6 @@
-//! More recording threads than the title's build has: eight, or what
-//! `XIAOHU_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! Recording threads default to the build maximum. `XIAOHU_SUBRENDER_WORKERS=auto`
+//! opts into topology-based sizing.
+//! Scheduling also works with the original five threads.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -874,25 +875,54 @@ fn resolve_asked(
     (most > BUILT).then_some(most)
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `XIAOHU_SUBRENDER_WORKERS` asks for, else native [`BUILT`] when
-/// `XIAOHU_SUBRENDER_WORKERS_AUTO=1` sees <= 6 fast/physical cores, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let explicit = std::env::var("XIAOHU_SUBRENDER_WORKERS").ok();
-    // Default OFF again since 3.1.10 (10 Dec 2026): on 9 Dec it was turned on by default without a measurement; the
-    // bench then showed 5 threads (async compute on) 5-11 % slower with more hitches, and 6-core players reported black
-    // screens and slow starts on 3.1.9. `XIAOHU_SUBRENDER_WORKERS_AUTO=1` turns it on.
-    let on = |k: &str| {
-        std::env::var(k)
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    };
-    let auto_enabled = on("XIAOHU_SUBRENDER_WORKERS_AUTO") || on("VICTORY_SUBRENDER_WORKERS_AUTO");
-    let fast_cores = if explicit.is_none() && auto_enabled {
-        xiaohu_hle::modules::placement::topology().p_core_physical_count
-    } else {
-        0
-    };
-    resolve_asked(most, explicit.as_deref(), auto_enabled, fast_cores)
+fn asked(most: usize, text: Option<&str>, fast: impl FnOnce() -> Option<usize>) -> usize {
+    let Some(text) = text.map(str::trim) else { return most };
+    if text.eq_ignore_ascii_case("auto") {
+        return match fast() {
+            Some(0..=AUTO_NATIVE_MAX_FAST_CORES) => BUILT,
+            Some(n) => n.min(most),
+            None => most,
+        };
+    }
+    match text.parse::<usize>() {
+        Ok(n) if (BUILT..=most).contains(&n) => n,
+        _ => {
+            tracing::warn!(
+                "recording threads: XIAOHU_SUBRENDER_WORKERS={text} is invalid. Use {BUILT} to {most} or auto. Keeping {BUILT} threads"
+            );
+            BUILT
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    threads: usize,
+    scheduled: bool,
+    disable_async: bool,
+}
+
+impl Plan {
+    fn new(threads: usize, scheduled: bool, async_compute: Option<bool>) -> Self {
+        Self { threads, scheduled, disable_async: threads > BUILT || async_compute == Some(false) }
+    }
+
+    // On the built-in runner the only optional writes are the scheduler
+    // detours and the verified async switch. Expansion needs both the
+    // runner detour (to initialize added workers) and async disabled.
+    fn finish(
+        self,
+        runner: impl FnOnce() -> Result<(), String>,
+        disable: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.scheduled || self.threads > BUILT {
+            runner()?;
+        }
+        if self.disable_async {
+            disable()?;
+        }
+        Ok(())
+    }
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -906,17 +936,62 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Ok(());
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(xiaohu_loader::MAX_ADDED)).min(8)) else { return Ok(()) };
+    let most = (BUILT + s.added.len().min(xiaohu_loader::MAX_ADDED)).min(8);
+    let text = std::env::var("XIAOHU_SUBRENDER_WORKERS").ok();
+    let threads = if text.is_some() {
+        asked(most, text.as_deref(), xiaohu_hle::modules::placement::fast_core_count)
+    } else {
+        // Default OFF again since 3.1.10 (10 Dec 2026): on 9 Dec it was turned on by default without a measurement; the
+        // bench then showed 5 threads (async compute on) 5-11 % slower with more hitches, and 6-core players reported black
+        // screens and slow starts on 3.1.9. `XIAOHU_SUBRENDER_WORKERS_AUTO=1` turns it on.
+        let on = |k: &str| {
+            std::env::var(k)
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        };
+        let auto_enabled = on("XIAOHU_SUBRENDER_WORKERS_AUTO") || on("VICTORY_SUBRENDER_WORKERS_AUTO");
+        let fast_cores = if auto_enabled {
+            xiaohu_hle::modules::placement::topology().p_core_physical_count
+        } else {
+            0
+        };
+        resolve_asked(most, None, auto_enabled, fast_cores).unwrap_or(BUILT)
+    };
+    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    let async_compute = xiaohu_core::switch::asked("XIAOHU_ASYNC_COMPUTE");
+    let plan = Plan::new(threads, scheduled, async_compute);
+    // A missing TLS index or failed expansion leaves the built-in runner intact. Only apply the
+    // explicit async override, without installing callbacks or publishing LIVE.
+    let fallback = || {
+        place(base, s, Plan::new(BUILT, false, async_compute), None)
+            .map(|_| ())
+            .map_err(incomplete_installation)
+    };
+    if threads == BUILT {
+        if scheduled && xiaohu_loader::title_tls_index().is_none() {
+            tracing::warn!("recording threads: title TLS index unknown; continuing without the scheduler");
+            return fallback();
+        }
+        place(base, s, plan, None).map_err(incomplete_installation)?;
+        if scheduled {
+            schedule::activate(base, threads);
+        }
+        tracing::info!("recording threads: {threads}; async compute {}", if plan.disable_async { "off" } else { "unchanged" });
+        return Ok(());
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = xiaohu_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return Ok(());
+        return fallback();
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // `XIAOHU_TITLE_ASYNC_COMPUTE=1`: every byte of its places compared
     // before anything is written.
-    let mut kept = if crate::subrender_async::asked() { crate::subrender_async::checked(s, base) } else { None };
+    let mut kept = if async_compute != Some(false) && crate::subrender_async::asked() {
+        crate::subrender_async::checked(s, base)
+    } else {
+        None
+    };
 
     // 1. The arrays (and async compute's, behind them).
     let moved: Vec<xiaohu_loader::Moved> = s
@@ -943,13 +1018,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
                 Err(e @ xiaohu_loader::MoveError::Protect(_)) => return Err(incomplete_installation(e)),
                 Err(e) => {
                     tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-                    return Ok(());
+                    return fallback();
                 }
             }
         }
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return Ok(());
+            return fallback();
         }
     };
     if let Some(a) = kept {
@@ -972,14 +1047,19 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         on,
         "perf: per-thread cache and 64 locks for the added recording threads' record cells and shadow views (XIAOHU_SUBRENDER_TLS)"
     );
-    let scheduled = schedule::requested(blake3_hex, s.run_phases);
     let mut async_on = false;
     install(&LIVE, live, |live| {
-        async_on = place(live, tls, kept.is_some(), scheduled)?;
+        async_on = place(base, s, plan, Some((live, tls, kept.is_some())))?;
         Ok(())
     })?;
     if scheduled {
-        schedule::activate(base);
+        schedule::activate(base, threads);
+    }
+    if async_compute == Some(true) && !async_on {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!(
+            "recording threads: XIAOHU_ASYNC_COMPUTE=1 ignored at {threads} workers; async compute stays off above {BUILT} workers due to the 12-context limit. Set XIAOHU_SUBRENDER_WORKERS={BUILT} to keep native async compute (said once)"
+        ));
     }
     let replayed = s.replay.len();
     tracing::info!(
@@ -990,7 +1070,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
 }
 
 fn incomplete_installation(error: impl std::fmt::Display) -> String {
-    format!("recording threads: {error}. Installation incomplete. Restart with XIAOHU_SUBRENDER_WORKERS={BUILT}.")
+    format!("recording threads: {error}. Installation incomplete. Restart with XIAOHU_SUBRENDER_WORKERS={BUILT}, XIAOHU_REA_SCHED=0 and XIAOHU_ASYNC_COMPUTE unset.")
 }
 
 // Nothing runs the title during placement. Publish the callback state only
@@ -1017,12 +1097,15 @@ fn place_viewports(
 }
 
 /// Steps 3 to 5, the count last. Individual patches cannot undo earlier ones.
-/// With `keep_async` (its arrays moved), async compute stays on if its places
-/// can be changed. Returns whether async compute is on.
-fn place(live: &Live, tls: u32, keep_async: bool, scheduled: bool) -> Result<bool, String> {
-    let s = live.table;
-    let base = live.base;
-    let threads = BUILT + live.added.len();
+/// With `expansion` (`keep_async`: its arrays moved), async compute stays on if
+/// its places can be changed. Returns whether async compute is on.
+fn place(
+    base: usize,
+    s: &Subrender,
+    plan: Plan,
+    expansion: Option<(&Live, u32, bool)>,
+) -> Result<bool, String> {
+    let threads = plan.threads;
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1047,6 +1130,23 @@ fn place(live: &Live, tls: u32, keep_async: bool, scheduled: bool) -> Result<boo
         let at = new.len() - last.len();
         new[at..].copy_from_slice(last);
         new
+    };
+
+    let place_runner = || {
+        let runner = if plan.scheduled {
+            schedule::place(base, detour)?;
+            schedule::run as *const ()
+        } else {
+            run_phases as *const ()
+        };
+        detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)
+    };
+    let disable_async = || {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))
+    };
+    let Some((live, tls, keep_async)) = expansion else {
+        plan.finish(place_runner, disable_async)?;
+        return Ok(!plan.disable_async);
     };
 
     // 3. The setters.
@@ -1126,22 +1226,14 @@ fn place(live: &Live, tls: u32, keep_async: bool, scheduled: bool) -> Result<boo
     unsafe { xiaohu_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    let runner = if scheduled {
-        schedule::place(base, detour)?;
-        schedule::run as *const ()
-    } else {
-        run_phases as *const ()
-    };
-    detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)?;
     // `XIAOHU_TITLE_ASYNC_COMPUTE=1`: its places changed, or (nothing of
     // them written) the title's switch off as without it.
     let on = keep_async
         && crate::subrender_async::keep(base)
             .inspect_err(|e| tracing::warn!("async compute: {e}; it stays off"))
             .is_ok();
-    if !on {
-        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    }
+    let effective = Plan { disable_async: plan.disable_async && !on, ..plan };
+    effective.finish(place_runner, disable_async)?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(on)
 }
@@ -1149,6 +1241,64 @@ fn place(live: &Live, tls: u32, keep_async: bool, scheduled: bool) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_auto_reads_topology() {
+        let unexpected = || -> Option<usize> { panic!("only auto should query topology") };
+        assert_eq!(asked(8, None, unexpected), 8);
+        assert_eq!(asked(7, None, unexpected), 7);
+        for n in 5..=8 {
+            assert_eq!(asked(8, Some(&format!(" {n} ")), unexpected), n);
+        }
+        for invalid in ["", "invalid", "4", "9"] {
+            assert_eq!(asked(8, Some(invalid), unexpected), 5);
+        }
+        assert_eq!(asked(7, Some("8"), unexpected), 5);
+    }
+
+    #[test]
+    fn auto_caps_fast_cores_at_the_build_maximum() {
+        for text in ["auto", "AUTO", " Auto "] {
+            for (fast, expected) in [(0, 5), (4, 5), (6, 5), (7, 7), (8, 8), (16, 8)] {
+                assert_eq!(asked(8, Some(text), || Some(fast)), expected);
+            }
+            assert_eq!(asked(7, Some(text), || Some(16)), 7);
+            assert_eq!(asked(8, Some(text), || None), 8);
+        }
+    }
+
+    #[test]
+    fn stock_scheduler_needs_no_extended_tables_and_preserves_native_async() {
+        for (scheduled, request, expected) in [
+            (true, None, (Some(5), false)),
+            (true, Some(true), (Some(5), false)),
+            (true, Some(false), (Some(5), true)),
+            (false, Some(false), (None, true)),
+            (false, None, (None, false)),
+            (false, Some(true), (None, false)),
+        ] {
+            let plan = Plan::new(asked(8, Some("5"), || Some(16)), scheduled, request);
+            let mut runner = None;
+            let mut disabled = false;
+            plan.finish(
+                || { runner = Some(plan.threads); Ok(()) },
+                || { disabled = true; Ok(()) },
+            ).unwrap();
+            assert_eq!((runner, disabled), expected);
+        }
+    }
+
+    #[test]
+    fn expansion_disables_explicit_async_even_without_the_scheduler() {
+        for scheduled in [false, true] {
+            for workers in 6..=8 {
+                let plan = Plan::new(workers, scheduled, Some(true));
+                let mut disabled = false;
+                plan.finish(|| Ok(()), || { disabled = true; Ok(()) }).unwrap();
+                assert!(disabled, "{workers} workers, scheduled={scheduled}");
+            }
+        }
+    }
 
     fn subrender_table() -> &'static Subrender {
         xiaohu_game::KNOWN_BUILDS

@@ -500,6 +500,7 @@ pub(crate) fn despeckle(
     crate::cardzones::own(list, "layer: GI speck removal");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: the title's filter just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -600,6 +601,7 @@ pub(crate) fn after_packed(
     crate::cardzones::own(list, "layer: GI specular fill");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: the title's gather just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -640,6 +642,7 @@ pub(crate) fn after(
     crate::cardzones::own(list, "layer: GI hole fill");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: the title's gather just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);

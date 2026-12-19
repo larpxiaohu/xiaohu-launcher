@@ -57,9 +57,13 @@ use std::hash::{Hash, Hasher};
 #[path = "d2.rs"]
 mod d2;
 mod dxil_passes;
+mod fp_clean;
 mod guarded_facts;
+mod known_bits;
 
 pub use dxil_passes::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
+pub use fp_clean::fp_clean_stats;
+pub use known_bits::known_bits_stats;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,
@@ -114,6 +118,13 @@ pub const SINK: u32 = 8192;
 /// Native SM 6.2 16-bit float (`half`) lowering, where the host device's rounding was
 /// found to be the console's (opt-in; no pass over the module, so not in [`MODULE`]).
 pub const NATIVE_F16: u32 = 16384;
+/// Bit-exact integer known-bits and unsigned-range simplification (opt-in via
+/// `XIAOHU_SHADER_KNOWN_BITS=1`, off by default).
+pub const KNOWN_BITS: u32 = 32768;
+/// Bit-exact forward + backward f32 clean-up (`max_min` zero-sign fixup
+/// elision, `ftz` denormal elision, `med3` clamp collapse, `legacy_mul`
+/// relaxation; opt-in via `XIAOHU_SHADER_FP_CLEAN=1`, off by default).
+pub const FP_CLEAN: u32 = 65536;
 /// The passes over the module (including opt-in [`HOIST`], [`GUARDED`], [`DIAMONDS`] and [`SINK`]).
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | HOIST | GUARDED | DIAMONDS | SINK;
@@ -1211,6 +1222,8 @@ impl Module {
         let run_guarded = passes & GUARDED != 0;
         let run_diamonds = passes & DIAMONDS != 0;
         let run_sink = passes & SINK != 0;
+        let run_known_bits = passes & KNOWN_BITS != 0;
+        let run_fp_clean = passes & FP_CLEAN != 0;
         if !run_merge
             && !run_licm
             && !run_hoist
@@ -1218,13 +1231,19 @@ impl Module {
             && !run_guarded
             && !run_diamonds
             && !run_sink
+            && !run_known_bits
+            && !run_fp_clean
             && dxil_opt == 0
         {
             return;
         }
         let mut info = FuncInfo::of(self);
         let mut dead_clean = false;
-        if (run_merge || run_licm || run_hoist || run_guarded) && !self.blocks.is_empty() {
+        let mut kb_saved_total = 0usize;
+        let mut fp_saved_total = 0usize;
+        if (run_merge || run_licm || run_hoist || run_guarded || run_known_bits || run_fp_clean)
+            && !self.blocks.is_empty()
+        {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
@@ -1243,6 +1262,22 @@ impl Module {
                     changed |= self.merge(passes, &info, t);
                     if passes & FOLD != 0 && run_float_bc {
                         changed |= self.retype_float_phis();
+                    }
+                }
+                if run_known_bits {
+                    let n = self.simplify_known_bits(&info);
+                    if n > 0 {
+                        kb_saved_total += n;
+                        changed = true;
+                        dead_clean = false;
+                    }
+                }
+                if run_fp_clean {
+                    let n = self.simplify_fp_clean();
+                    if n > 0 {
+                        fp_saved_total += n;
+                        changed = true;
+                        dead_clean = false;
                     }
                 }
                 // Uses that a dominating branch, select or conjunction already
@@ -1305,6 +1340,12 @@ impl Module {
                     break;
                 }
             }
+        }
+        if run_known_bits {
+            Self::note_known_bits_run(kb_saved_total);
+        }
+        if run_fp_clean {
+            Self::note_fp_clean_run(fp_saved_total);
         }
         if dxil_opt != 0 && !self.blocks.is_empty() {
             if run_dead && !dead_clean {

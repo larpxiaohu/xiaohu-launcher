@@ -2243,6 +2243,7 @@ pub(crate) fn neutral_after(
     crate::cardzones::own(list, "layer: ambient neutral");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: the title just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -2410,6 +2411,7 @@ pub(crate) fn without_depth_with(list: &HostList, views: &Views, seed: bool) -> 
     crate::cardzones::own(list, "layer: ambient reflections");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: an open list with the heap of the view set; buffers the list keeps.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
@@ -2466,6 +2468,7 @@ pub(crate) fn clamp_reflect_after(list: &HostList, views: &Views, packed: bool) 
     crate::cardzones::own(list, "layer: ambient reflect clamp");
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: an open list with the program's view heap set; the title's
     // program just wrote `views.image` with matching format/dimension.
     unsafe {
@@ -2569,12 +2572,14 @@ pub(crate) fn after_with(
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_compute(list);
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             crate::barriers::uav_wait(list);
         };
         let run_bufs = |pso: &ID3D12PipelineState, x, y, z, bufs: &[&ID3D12Resource]| {
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_compute(list);
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             crate::barriers::uav_wait_buffers(list, bufs);
@@ -2835,11 +2840,8 @@ mod tests {
         }
     }
 
-    static FXC_WARP_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn all_hlsl_passes_compile_in_legacy_and_bloom_fix_variants() {
-        let _lock = FXC_WARP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
@@ -2985,7 +2987,7 @@ mod tests {
             use windows::Win32::Graphics::Dxgi::{
                 CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
             };
-            let _lock = FXC_WARP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = crate::warp_test_lock();
             // SAFETY: WARP creates a real software D3D12 device for unit tests.
             unsafe {
                 let factory: IDXGIFactory4 =

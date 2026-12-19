@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -154,10 +154,20 @@ pub(crate) fn is_positions_slot(slot: u8) -> bool {
 /// An instance array's dword for an instance whose bottom level has no copy.
 const NONE: u32 = u32::MAX;
 
+/// Persistent 256-byte CPU-readable shared counter buffer written by [`INSTANCES_SANITIZED`]
+/// (`[non_finite, zero_placeholder, singular, zero_blas_mask]`). Allocated only when
+/// `XIAOHU_RT_INSTANCE_SANITIZE` is enabled.
+struct SanitizeCounts {
+    resource: ID3D12Resource,
+    gpu: u64,
+    data: usize,
+}
+
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
     device: ID3D12Device5,
+    decoded: Mutex<Vec<Arc<DecodePage<ID3D12Resource>>>>,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it),
@@ -170,6 +180,8 @@ struct Ready {
     counts_gpu: u64,
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
+    /// Shared counters for [`INSTANCES_SANITIZED`], or `None` when `XIAOHU_RT_INSTANCE_SANITIZE` is off.
+    sanitize_counts: Option<SanitizeCounts>,
     copies: Copies,
 }
 
@@ -257,6 +269,227 @@ fn checked_meshlets() -> bool {
     })
 }
 
+/// Why `XIAOHU_RT_INSTANCE_SANITIZE` resolved to its active setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceSanitizeReason {
+    EnvOn,
+    EnvOff,
+    DefaultNonNvidia,
+    DefaultNvidia,
+}
+
+impl InstanceSanitizeReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOn => "env override on",
+            Self::EnvOff => "env override off",
+            Self::DefaultNonNvidia => "default on (non-NVIDIA)",
+            Self::DefaultNvidia => "default off (NVIDIA)",
+        }
+    }
+}
+
+/// Pure policy for `XIAOHU_RT_INSTANCE_SANITIZE` / `VICTORY_RT_INSTANCE_SANITIZE`:
+/// explicit env overrides win; otherwise ON for non-NVIDIA adapters and OFF on NVIDIA.
+fn decide_instance_sanitize(raw: Option<&str>, is_nvidia: bool) -> (bool, InstanceSanitizeReason) {
+    if let Some(val) = raw {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => return (true, InstanceSanitizeReason::EnvOn),
+            "0" | "off" | "false" | "no" => return (false, InstanceSanitizeReason::EnvOff),
+            _ => {}
+        }
+    }
+    if is_nvidia {
+        (false, InstanceSanitizeReason::DefaultNvidia)
+    } else {
+        (true, InstanceSanitizeReason::DefaultNonNvidia)
+    }
+}
+
+fn instance_sanitize_policy() -> (bool, InstanceSanitizeReason) {
+    static POLICY: OnceLock<(bool, InstanceSanitizeReason)> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_RT_INSTANCE_SANITIZE")
+            .or_else(|_| std::env::var("VICTORY_RT_INSTANCE_SANITIZE"))
+            .ok();
+        let is_nvidia = crate::host::host_vendor() == crate::hwrt_policy::NVIDIA_VENDOR_ID;
+        decide_instance_sanitize(raw.as_deref(), is_nvidia)
+    })
+}
+
+/// Identity 3x4 instance transform (`[[1,0,0,0],[0,1,0,0],[0,0,1,0]]`) as IEEE-754 bits.
+#[cfg(test)]
+const IDENTITY_TRANSFORM_WORDS: [u32; 12] = [
+    0x3F80_0000, 0, 0, 0,
+    0, 0x3F80_0000, 0, 0,
+    0, 0, 0x3F80_0000, 0,
+];
+
+/// Keeps the 24-bit `InstanceID` and clears the 8-bit `InstanceMask` in dword 12 (`d3.x`).
+#[cfg(any(test, feature = "diagnostics"))]
+const INSTANCE_ID_MASK: u32 = 0x00FF_FFFF;
+
+/// Classification of a raw 64-byte D3D12 TLAS instance description (`[u32; 16]`)
+/// prior to host BLAS table resolution.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceSanitizeClass {
+    /// Finite, invertible 3x4 transform; either BLAS is non-zero or mask is already 0.
+    Valid,
+    /// Non-finite float in the 3x4 transform (NaN/Inf) or overflowing 3x3 determinant.
+    NonFinite,
+    /// All 12 transform floats are +/-0.0 (the title's inactive placeholder).
+    ZeroPlaceholder,
+    /// Finite non-zero 3x4 transform whose 3x3 determinant is zero or subnormal in f32.
+    Singular,
+    /// Valid transform with BLAS address 0 and a non-zero 8-bit `InstanceMask`.
+    ZeroBlasWithMask,
+}
+
+/// Classifies a raw 64-byte instance description matching [`INSTANCES_SANITIZED`].
+#[cfg(any(test, feature = "diagnostics"))]
+fn classify_instance_desc(d: &[u32; 16]) -> InstanceSanitizeClass {
+    for &w in &d[..12] {
+        if (w & 0x7F80_0000) == 0x7F80_0000 {
+            return InstanceSanitizeClass::NonFinite;
+        }
+    }
+    let any_nz = d[..12].iter().fold(0u32, |acc, &w| acc | w) & 0x7FFF_FFFF;
+    if any_nz == 0 {
+        return InstanceSanitizeClass::ZeroPlaceholder;
+    }
+    let r0 = [f32::from_bits(d[0]), f32::from_bits(d[1]), f32::from_bits(d[2])];
+    let r1 = [f32::from_bits(d[4]), f32::from_bits(d[5]), f32::from_bits(d[6])];
+    let r2 = [f32::from_bits(d[8]), f32::from_bits(d[9]), f32::from_bits(d[10])];
+    let c = [
+        r1[1] * r2[2] - r1[2] * r2[1],
+        r1[2] * r2[0] - r1[0] * r2[2],
+        r1[0] * r2[1] - r1[1] * r2[0],
+    ];
+    let det = r0[0] * c[0] + r0[1] * c[1] + r0[2] * c[2];
+    let det_exp = det.to_bits() & 0x7F80_0000;
+    if det_exp == 0x7F80_0000 {
+        return InstanceSanitizeClass::NonFinite;
+    }
+    if det_exp == 0 {
+        return InstanceSanitizeClass::Singular;
+    }
+    if d[14] == 0 && d[15] == 0 && (d[12] & !INSTANCE_ID_MASK) != 0 {
+        return InstanceSanitizeClass::ZeroBlasWithMask;
+    }
+    InstanceSanitizeClass::Valid
+}
+
+/// Sanitizes a raw 64-byte instance description in place (CPU mirror of [`INSTANCES_SANITIZED`]).
+#[cfg(test)]
+fn sanitize_instance_desc(d: &mut [u32; 16]) -> InstanceSanitizeClass {
+    let class = classify_instance_desc(d);
+    match class {
+        InstanceSanitizeClass::NonFinite
+        | InstanceSanitizeClass::ZeroPlaceholder
+        | InstanceSanitizeClass::Singular => {
+            d[..12].copy_from_slice(&IDENTITY_TRANSFORM_WORDS);
+            d[12] &= INSTANCE_ID_MASK;
+            d[14] = 0;
+            d[15] = 0;
+        }
+        InstanceSanitizeClass::ZeroBlasWithMask => {
+            d[12] &= INSTANCE_ID_MASK;
+        }
+        InstanceSanitizeClass::Valid => {}
+    }
+    class
+}
+
+/// Monotonic GPU-written sanitize counters polled from [`Ready::sanitize_counts`]:
+/// `[non_finite, zero_placeholder, singular, zero_blas_mask]`.
+static SAN_RAW_LAST: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static SAN_TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SAN_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static SAN_INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+fn take_u32_delta(last: &AtomicU32, now: u32) -> u32 {
+    let mut prev = last.load(Ordering::Relaxed);
+    loop {
+        let delta = now.wrapping_sub(prev);
+        if delta == 0 || delta >= 0x8000_0000 {
+            return 0;
+        }
+        match last.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return delta,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Polls the 4 GPU sanitize counters into monotonic 64-bit totals without initializing `READY` or `HOST`.
+fn poll_sanitize_totals() -> Option<[u64; 4]> {
+    let san = made()?.sanitize_counts.as_ref()?;
+    let words = san.data as *const u32;
+    let mut totals = [0u64; 4];
+    for i in 0..4 {
+        // SAFETY: `san.data` is a process-lifetime 256-byte shared buffer; the GPU only writes
+        // aligned 32-bit atomics to words `0..4`.
+        let now = unsafe { words.add(i).read_volatile() };
+        let delta = take_u32_delta(&SAN_RAW_LAST[i], now);
+        totals[i] = if delta != 0 {
+            SAN_TOTALS[i].fetch_add(u64::from(delta), Ordering::Relaxed) + u64::from(delta)
+        } else {
+            SAN_TOTALS[i].load(Ordering::Relaxed)
+        };
+    }
+    Some(totals)
+}
+
+fn format_instance_sanitize_line(
+    frames: f64,
+    delta: [u64; 4],
+    totals: [u64; 4],
+    dispatches_total: u64,
+    instances_total: u64,
+) -> String {
+    let sum_delta: u64 = delta.iter().sum();
+    let sum_total: u64 = totals.iter().sum();
+    format!(
+        "  host ray tracing, TLAS instance sanitize (XIAOHU_RT_INSTANCE_SANITIZE): {:.1}/frame \
+         (non-finite {:.1}, zero {:.1}, singular {:.1}, zero-BLAS mask {:.1}; \
+         {sum_total} sanitized of {instances_total} instances across {dispatches_total} dispatches)",
+        sum_delta as f64 / frames,
+        delta[0] as f64 / frames,
+        delta[1] as f64 / frames,
+        delta[2] as f64 / frames,
+        delta[3] as f64 / frames,
+    )
+}
+
+/// Periodic 5-second INFO status line for TLAS instance sanitization (all builds).
+/// Silent and allocation-free when `XIAOHU_RT_INSTANCE_SANITIZE` is off or before RT initializes.
+pub(crate) fn instance_sanitize_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let Some(totals) = poll_sanitize_totals() else {
+        return;
+    };
+    static LINE_LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LINE_LAST_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    let delta: [u64; 4] = std::array::from_fn(|i| {
+        totals[i].saturating_sub(LINE_LAST[i].swap(totals[i], Ordering::Relaxed))
+    });
+    let dispatches_total = SAN_DISPATCHES.load(Ordering::Relaxed);
+    let dispatches_delta = dispatches_total.saturating_sub(
+        LINE_LAST_DISPATCHES.swap(dispatches_total, Ordering::Relaxed),
+    );
+    if dispatches_delta == 0 && delta.iter().all(|&d| d == 0) {
+        return;
+    }
+    let instances_total = SAN_INSTANCES.load(Ordering::Relaxed);
+    tracing::info!(
+        "{}",
+        format_instance_sanitize_line(frames, delta, totals, dispatches_total, instances_total)
+    );
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = xiaohu_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -270,8 +503,9 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", if checked_meshlets() { DECODE } else { ORIGINAL_DECODE }, if checked_meshlets() { &DECODE_ROOT } else { &POSITIONS_ROOT })?;
     let positions = pass(&host.device, "quantised positions", if checked_meshlets() { POSITIONS } else { ORIGINAL_POSITIONS }, &POSITIONS_ROOT)?;
+    let (sanitize, _) = instance_sanitize_policy();
     let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
+    let Some(copies) = make_copies(&host.device, size, sanitize) else {
         tracing::warn!(
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: XIAOHU_RT_POSITIONS_MB)"
@@ -279,6 +513,17 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    let sanitize_counts = if sanitize {
+        let (resource, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, 256)?;
+        // SAFETY: the mapping of a 256-byte shared buffer.
+        unsafe { std::ptr::write_bytes(data, 0, 256) };
+        crate::host::name(&resource, || "host ray tracing: sanitized instances".into());
+        // SAFETY: live buffer owned by `Ready` for the process lifetime.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        Some(SanitizeCounts { resource, gpu, data: data as usize })
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     let (counts, counts_data) = match counts_heap_for(true, rt_counts_vram()) {
         CountsHeap::CpuShared => {
@@ -306,6 +551,7 @@ fn make_ready() -> Option<Ready> {
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
         device,
+        decoded: Mutex::new(Vec::new()),
         decode,
         positions,
         empty,
@@ -314,6 +560,7 @@ fn make_ready() -> Option<Ready> {
         counts_gpu,
         #[cfg(feature = "diagnostics")]
         counts_data,
+        sanitize_counts,
         copies,
     })
 }
@@ -324,10 +571,14 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+fn make_copies(device: &ID3D12Device, size: u64, sanitize: bool) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances = if sanitize {
+        pass(device, "instances with their copies (sanitized)", INSTANCES_SANITIZED, &INSTANCES_SANITIZED_ROOT)?
+    } else {
+        pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?
+    };
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
@@ -2984,6 +3235,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return false;
         };
         crate::barriers::drop_covered::opaque(l);
+        crate::barriers::dirty_stages::mark_all(l);
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -3989,6 +4241,100 @@ fn pool_interval(copies: &Copies, range: &Range) -> (u64, u64) {
     copies.gpu.checked_add(range.at).map_or((0, u64::MAX), |start| rt_interval(start, range.len))
 }
 
+// One page per run: the UAV -> SRV transition covers the entire resource.
+// Buffers decay to COMMON after execution and promote on the next UAV write.
+// Bound retained memory to 64 MiB. Larger or excess runs remain list-owned.
+const DECODE_PAGE_LIMIT: u64 = 8 << 20;
+const DECODE_SLOTS: usize = 8;
+
+struct DecodePage<R> {
+    bytes: u64,
+    resource: R,
+}
+
+fn decode_page<R>(
+    pool: &Mutex<Vec<Arc<DecodePage<R>>>>,
+    bytes: u64,
+    pressure: crate::commit_pressure::CommitPressure,
+    mut make: impl FnMut(u64) -> Option<R>,
+) -> Option<Arc<DecodePage<R>>> {
+    use crate::commit_pressure::CommitPressure;
+    let limit = match pressure {
+        CommitPressure::Normal => DECODE_SLOTS,
+        CommitPressure::Tight => DECODE_SLOTS / 2,
+        CommitPressure::Critical => 0,
+    };
+    let bytes = bytes.checked_next_multiple_of(256)?;
+    let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
+    // Reset drops the list's lease under its deferred mutex. Keep a pool
+    // reference to every busy page so reset cannot run its COM destructor.
+    let excess = pages.len().saturating_sub(limit);
+    let trimmed: Vec<_> = pages.extract_if(.., |p| Arc::strong_count(p) == 1)
+        .take(excess)
+        .collect();
+    // The pool is the only source of new leases. A recorded list holds its
+    // Arc until reset after completion or discard, including on early exits.
+    let hit = pages.iter().take(limit)
+        .filter(|p| p.bytes >= bytes && Arc::strong_count(p) == 1)
+        .min_by_key(|p| p.bytes)
+        .cloned();
+    drop(pages);
+    drop(trimmed);
+    if hit.is_some() {
+        return hit;
+    }
+    // The card budget can run out even when system commit is normal.
+    let resource = make(bytes).or_else(|| {
+        let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted: Vec<_> = pages.extract_if(.., |p| Arc::strong_count(p) == 1).collect();
+        drop(pages);
+        if evicted.is_empty() {
+            return None;
+        }
+        drop(evicted);
+        make(bytes)
+    })?;
+    let page = Arc::new(DecodePage { bytes, resource });
+    if limit != 0 && bytes <= DECODE_PAGE_LIMIT {
+        let mut pages = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.len() < limit {
+            pages.push(page.clone());
+        } else if let Some(slot) = pages.iter_mut().find(|p| p.bytes < bytes && Arc::strong_count(p) == 1) {
+            let old = std::mem::replace(slot, page.clone());
+            drop(pages);
+            drop(old);
+        }
+    }
+    Some(page)
+}
+
+fn finish_decodes(
+    l: &HostList,
+    decoded: Option<&ID3D12Resource>,
+    written: &[ID3D12Resource],
+    instances: Option<(&ID3D12Resource, &ID3D12Resource)>,
+) {
+    if decoded.is_none() && written.is_empty() {
+        return;
+    }
+    // Disjoint index and position slices share one transition. Only instance
+    // dispatches write the pool and counts. The build pre-barrier still orders
+    // earlier shader writes before position copies and builds.
+    let mut barriers = Vec::with_capacity(written.len() + usize::from(decoded.is_some()) + 2);
+    if let Some((pool, counts)) = instances {
+        barriers.push(uav_barrier_for(pool));
+        barriers.push(uav_barrier_for(counts));
+    }
+    barriers.extend(decoded.into_iter().chain(written).map(|w| {
+        transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    }));
+    // SAFETY: an open list, live buffers in unordered access.
+    unsafe { l.list.ResourceBarrier(&barriers) };
+    for w in written {
+        l.keep(w);
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -> bool {
     let _zone = xiaohu_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3997,6 +4343,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         return false;
     };
     crate::barriers::drop_covered::opaque(l);
+    crate::barriers::dirty_stages::mark_all(l);
     let update_fast = rt_update_fast();
     place_transforms(l, jobs);
     // Defer decoding when a compatible source kept its indices (opt-in via
@@ -4040,7 +4387,13 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, BufferUse::DecodedInputs)).flatten();
+    let out = if decoded > 0 {
+        decode_page(&ready.decoded, decoded, crate::commit_pressure::current(), |size| {
+            buffer(size, BufferUse::DecodedInputs)
+        })
+    } else {
+        None
+    };
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
@@ -4054,7 +4407,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // (a buffer and the next byte of it to write)
     let mut call = out.as_ref().map(|o| {
         // SAFETY: a live buffer.
-        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
+        (unsafe { o.resource.GetGPUVirtualAddress() }, 0u64)
     });
     let mut own = kept_out.as_ref().map(|o| {
         // SAFETY: a live buffer.
@@ -4102,7 +4455,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             }
         }
     }
-    written.extend(out.into_iter().chain(kept_out));
+    written.extend(kept_out);
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
     struct InstanceTable {
@@ -4144,6 +4497,21 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        if let Some(san) = &ready.sanitize_counts {
+            static FIRST_USE: std::sync::Once = std::sync::Once::new();
+            FIRST_USE.call_once(|| {
+                let (_, reason) = instance_sanitize_policy();
+                tracing::info!(
+                    source = reason.as_str(),
+                    first_instances = job.count,
+                    "host ray tracing: TLAS instance sanitization active (XIAOHU_RT_INSTANCE_SANITIZE=1, {})",
+                    reason.as_str(),
+                );
+            });
+            SAN_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+            SAN_INSTANCES.fetch_add(u64::from(job.count), Ordering::Relaxed);
+            l.keep(&san.resource);
+        }
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -4157,6 +4525,9 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 ready.counts_gpu + u64::from(xiaohu_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            if let Some(san) = &ready.sanitize_counts {
+                l.list.SetComputeRootUnorderedAccessView(7, san.gpu);
+            }
             record_instance_pre_barrier(
                 l,
                 tables.iter().map(|(_, t)| t.array),
@@ -4173,19 +4544,17 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         tables.push((k, InstanceTable { buffer: out.clone(), holds, ranges, array: array.at }));
         written.push(out);
     }
-    if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        if rt_mode == RtBarrierMode::Legacy || !tables.is_empty() {
-            barriers.push(uav_barrier_for(&ready.copies._pool));
-            barriers.push(uav_barrier_for(&ready.counts));
-        }
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
+    finish_decodes(
+        l,
+        out.as_ref().map(|p| &p.resource),
+        &written,
+        rt_mode.needs_instance_wait(!tables.is_empty()).then_some((&ready.copies._pool, &ready.counts)),
+    );
+    if let Some(page) = out {
+        match Arc::try_unwrap(page) {
+            // Uncached overflow follows the normal transient resource path.
+            Ok(page) => l.keep(&page.resource),
+            Err(lease) => l.hold(Box::new(lease)),
         }
     }
     // The builds.
@@ -4851,6 +5220,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     static RT_COPY_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
     l.used_pipeline(RT_COPY_NAME.get_or_init(|| std::sync::Arc::from("[layer: position copies]")));
     crate::barriers::drop_covered::work(l);
+    crate::barriers::dirty_stages::mark_compute(l);
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     for (k, range) in writes {
@@ -4917,9 +5287,18 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
 fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+    let sanitize = instance_sanitize_policy().0;
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
+        if sanitize
+            && !matches!(
+                classify_instance_desc(d),
+                InstanceSanitizeClass::Valid | InstanceSanitizeClass::ZeroBlasWithMask
+            )
+        {
+            continue;
+        }
         let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
         if bottom == 0 {
             continue;
@@ -4959,6 +5338,12 @@ enum RtBarrierMode {
 }
 
 impl RtBarrierMode {
+    fn needs_instance_wait(self, has_tables: bool) -> bool {
+        match self {
+            Self::Legacy | Self::Deferred => has_tables,
+        }
+    }
+
     #[inline]
     fn for_list(list: &HostList) -> Self {
         if list.pending_barriers.is_enabled() { Self::Deferred } else { Self::Legacy }
@@ -5390,6 +5775,8 @@ const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`INSTANCES_SANITIZED`]: adds the shared sanitize counters buffer (u3).
+const INSTANCES_SANITIZED_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 4 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -5704,6 +6091,142 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb[ow + 8u] = d2.x; outb[ow + 9u] = d2.y; outb[ow + 10u] = d2.z; outb[ow + 11u] = d2.w;
     outb[ow + 12u] = d3.x; outb[ow + 13u] = d3.y; outb[ow + 14u] = d3.z; outb[ow + 15u] = d3.w;
     arrayb[i] = copy;
+}
+";
+
+/// [`INSTANCES`] with TLAS instance sanitization (`XIAOHU_RT_INSTANCE_SANITIZE`):
+/// - Any instance whose 3x4 transform has a non-finite float, an overflowing 3x3 determinant,
+///   an all-zero placeholder transform, or a singular/subnormal 3x3 determinant is replaced with
+///   the identity 3x4 transform, `InstanceMask = 0`, `AccelerationStructure = 0`, and `copy = NONE`.
+/// - Any instance whose BLAS address is 0 (before or after table lookup) has its `InstanceMask`
+///   cleared so no degenerate active instance reaches `BuildRaytracingAccelerationStructure`.
+/// - Counts sanitized instances per category in `san[0..4]` (`non_finite`, `zero_placeholder`,
+///   `singular`, `zero_blas_mask`) via a groupshared reduction so valid or placeholder batches do
+///   not serialize on PCIe atomics. All 64 threads reach both barriers unconditionally.
+const INSTANCES_SANITIZED: &str = r"
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+StructuredBuffer<uint> src : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> outb : register(u0);
+RWStructuredBuffer<uint> misses : register(u1);
+StructuredBuffer<uint> copies : register(t2);
+RWStructuredBuffer<uint> arrayb : register(u2);
+RWStructuredBuffer<uint> san : register(u3);
+groupshared uint g_san[4];
+bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x < 4u) {
+        g_san[gtid.x] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint i = id.x;
+    if (i < count) {
+        uint sw = (bias + 64u * i) >> 2u;
+        uint4 d0 = uint4(src[sw], src[sw + 1u], src[sw + 2u], src[sw + 3u]);
+        uint4 d1 = uint4(src[sw + 4u], src[sw + 5u], src[sw + 6u], src[sw + 7u]);
+        uint4 d2 = uint4(src[sw + 8u], src[sw + 9u], src[sw + 10u], src[sw + 11u]);
+        uint4 d3 = uint4(src[sw + 12u], src[sw + 13u], src[sw + 14u], src[sw + 15u]);
+        // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
+        d3.y &= 0x0FFFFFFFu;
+        uint copy = 4294967295u;
+        bool all_finite =
+            ((d0.x & 0x7F800000u) != 0x7F800000u) && ((d0.y & 0x7F800000u) != 0x7F800000u) &&
+            ((d0.z & 0x7F800000u) != 0x7F800000u) && ((d0.w & 0x7F800000u) != 0x7F800000u) &&
+            ((d1.x & 0x7F800000u) != 0x7F800000u) && ((d1.y & 0x7F800000u) != 0x7F800000u) &&
+            ((d1.z & 0x7F800000u) != 0x7F800000u) && ((d1.w & 0x7F800000u) != 0x7F800000u) &&
+            ((d2.x & 0x7F800000u) != 0x7F800000u) && ((d2.y & 0x7F800000u) != 0x7F800000u) &&
+            ((d2.z & 0x7F800000u) != 0x7F800000u) && ((d2.w & 0x7F800000u) != 0x7F800000u);
+        uint any_nz =
+            (d0.x | d0.y | d0.z | d0.w | d1.x | d1.y | d1.z | d1.w | d2.x | d2.y | d2.z | d2.w) & 0x7FFFFFFFu;
+        uint bad_kind = 0u;
+        if (!all_finite) {
+            bad_kind = 1u;
+        } else if (any_nz == 0u) {
+            bad_kind = 2u;
+        } else {
+            float3 r0 = asfloat(d0.xyz);
+            float3 r1 = asfloat(d1.xyz);
+            float3 r2 = asfloat(d2.xyz);
+            float det = dot(r0, cross(r1, r2));
+            uint det_exp = asuint(det) & 0x7F800000u;
+            if (det_exp == 0x7F800000u) {
+                bad_kind = 1u;
+            } else if (det_exp == 0u) {
+                bad_kind = 3u;
+            }
+        }
+        if (bad_kind != 0u) {
+            d0 = uint4(0x3F800000u, 0u, 0u, 0u);
+            d1 = uint4(0u, 0x3F800000u, 0u, 0u);
+            d2 = uint4(0u, 0u, 0x3F800000u, 0u);
+            d3.x &= 0x00FFFFFFu;
+            d3.zw = uint2(0u, 0u);
+            uint was;
+            if (bad_kind == 1u) {
+                InterlockedAdd(g_san[0], 1u, was);
+            } else if (bad_kind == 2u) {
+                InterlockedAdd(g_san[1], 1u, was);
+            } else {
+                InterlockedAdd(g_san[2], 1u, was);
+            }
+        } else {
+            uint2 blas = d3.zw;
+            if (blas.x != 0u || blas.y != 0u) {
+                uint lo = 0u;
+                uint hi = entries;
+                while (lo < hi) {
+                    uint mid = (lo + hi) / 2u;
+                    uint tw = 4u * mid;
+                    if (before(uint2(table[tw], table[tw + 1u]), blas)) lo = mid + 1u; else hi = mid;
+                }
+                bool found = false;
+                if (lo < entries) {
+                    uint tw = 4u * lo;
+                    uint2 k = uint2(table[tw], table[tw + 1u]);
+                    found = k.x == blas.x && k.y == blas.y;
+                }
+                if (found) {
+                    uint tw = 4u * lo;
+                    d3.zw = uint2(table[tw + 2u], table[tw + 3u]);
+                    if (d3.z == 0u && d3.w == 0u) {
+                        if ((d3.x & 0xFF000000u) != 0u) {
+                            uint was;
+                            InterlockedAdd(g_san[3], 1u, was);
+                        }
+                        d3.x &= 0x00FFFFFFu;
+                    } else {
+                        copy = copies[lo];
+                    }
+                } else {
+                    d3.x &= 0x00FFFFFFu;
+                    d3.zw = uint2(0u, 0u);
+                    uint was;
+                    InterlockedAdd(misses[0], 1u, was);
+                }
+            } else {
+                if ((d3.x & 0xFF000000u) != 0u) {
+                    uint was;
+                    InterlockedAdd(g_san[3], 1u, was);
+                }
+                d3.x &= 0x00FFFFFFu;
+            }
+        }
+        uint ow = 16u * i;
+        outb[ow] = d0.x; outb[ow + 1u] = d0.y; outb[ow + 2u] = d0.z; outb[ow + 3u] = d0.w;
+        outb[ow + 4u] = d1.x; outb[ow + 5u] = d1.y; outb[ow + 6u] = d1.z; outb[ow + 7u] = d1.w;
+        outb[ow + 8u] = d2.x; outb[ow + 9u] = d2.y; outb[ow + 10u] = d2.z; outb[ow + 11u] = d2.w;
+        outb[ow + 12u] = d3.x; outb[ow + 13u] = d3.y; outb[ow + 14u] = d3.z; outb[ow + 15u] = d3.w;
+        arrayb[i] = copy;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gtid.x < 4u) {
+        uint n = g_san[gtid.x];
+        if (n != 0u) {
+            uint was;
+            InterlockedAdd(san[gtid.x], n, was);
+        }
+    }
 }
 ";
 
@@ -6574,6 +7097,13 @@ pub(crate) fn report(frames: f64) {
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
     let misses = delta[xiaohu_shader::emit::sites::RT_COUNTS as usize];
+    static REPORT_LAST_SAN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let san_delta: [u64; 4] = poll_sanitize_totals().map_or([0; 4], |totals| {
+        std::array::from_fn(|i| {
+            totals[i].saturating_sub(REPORT_LAST_SAN[i].swap(totals[i], Ordering::Relaxed))
+        })
+    });
+    let san_total_delta: u64 = san_delta.iter().sum();
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
@@ -6582,7 +7112,8 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          updates given no compacted size (not compacted again, not asked) {:.2}, \
-         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
+         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}, sanitized {:.1} \
+         (non-finite {:.1}, zero {:.1}, singular {:.1}, zero-BLAS mask {:.1}); structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
@@ -6606,6 +7137,11 @@ pub(crate) fn report(frames: f64) {
         per(C_COPY_WITHOUT),
         if refused.is_empty() { "none".to_owned() } else { refused.join(", ") },
         f64::from(misses) / frames,
+        san_total_delta as f64 / frames,
+        san_delta[0] as f64 / frames,
+        san_delta[1] as f64 / frames,
+        san_delta[2] as f64 / frames,
+        san_delta[3] as f64 / frames,
         bytes as f64 / (1 << 20) as f64,
         SCRATCH_MOST.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
         per(C_FREED),
@@ -6868,9 +7404,14 @@ pub(crate) fn report(frames: f64) {
 mod helper_shader_gpu_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, INSTANCES_SANITIZED, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [
+            ("DECODE", DECODE),
+            ("POSITIONS", POSITIONS),
+            ("INSTANCES", INSTANCES),
+            ("INSTANCES_SANITIZED", INSTANCES_SANITIZED),
+        ] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
@@ -6899,7 +7440,8 @@ mod helper_shader_gpu_tests {
     #[test]
     fn rt_helper_shaders_dispatch_and_read_back_on_gpu() {
         use super::{
-            COPY, COPY_ROOT, DECODE, DECODE_ROOT, INSTANCES, INSTANCES_ROOT, POSITIONS,
+            COPY, COPY_ROOT, DECODE, DECODE_ROOT, IDENTITY_TRANSFORM_WORDS, INSTANCES,
+            INSTANCES_ROOT, INSTANCES_SANITIZED, INSTANCES_SANITIZED_ROOT, POSITIONS,
             POSITIONS_ROOT, TRIANGLES, TRIANGLES_ROOT, Pass, pass,
         };
         use windows::Win32::Graphics::Direct3D12::*;
@@ -6908,18 +7450,27 @@ mod helper_shader_gpu_tests {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4, IDXGIAdapter1};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         // SAFETY: the factory and adapters remain alive until device creation returns.
-        let (hardware, warp): (ID3D12Device, ID3D12Device) = unsafe {
+        let (hardware, software): (ID3D12Device, IDXGIAdapter1) = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let software: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
             let gpu: IDXGIAdapter1 = factory.EnumAdapters1(0).unwrap();
             let mut hardware = None;
-            let mut warp = None;
             D3D12CreateDevice(&gpu, D3D_FEATURE_LEVEL_11_0, &mut hardware).unwrap();
-            D3D12CreateDevice(&software, D3D_FEATURE_LEVEL_11_0, &mut warp).unwrap();
-            (hardware.unwrap(), warp.unwrap())
+            (hardware.unwrap(), software)
         };
-        for device in [hardware, warp] {
-            check_device(&device);
+        check_device(&hardware);
+        drop(hardware);
+        {
+            // Serialize WARP device creation, execution, and release across parallel tests.
+            let _warp_lock = crate::warp_test_lock();
+            let mut warp = None;
+            // SAFETY: `software` remains alive until device creation returns.
+            unsafe {
+                D3D12CreateDevice(&software, D3D_FEATURE_LEVEL_11_0, &mut warp).unwrap();
+            }
+            let warp = warp.unwrap();
+            check_device(&warp);
+            drop(warp);
         }
 
         fn check_device(device: &ID3D12Device) {
@@ -6929,6 +7480,13 @@ mod helper_shader_gpu_tests {
                 .expect("POSITIONS PSO");
             let instances = pass(device, "test instances", INSTANCES, &INSTANCES_ROOT)
                 .expect("INSTANCES PSO");
+            let instances_san = pass(
+                device,
+                "test instances sanitized",
+                INSTANCES_SANITIZED,
+                &INSTANCES_SANITIZED_ROOT,
+            )
+            .expect("INSTANCES_SANITIZED PSO");
             let triangles = pass(device, "test triangles", TRIANGLES, &TRIANGLES_ROOT)
                 .expect("TRIANGLES PSO");
             let copy = pass(device, "test copy", COPY, &COPY_ROOT).expect("COPY PSO");
@@ -7524,6 +8082,146 @@ mod helper_shader_gpu_tests {
             assert_eq!(instance_out, expected_instances);
             assert_eq!(to_u32s(instance_result[1].clone()), vec![1]);
             assert_eq!(to_u32s(instance_result[2].clone()), vec![0x1234, u32::MAX]);
+
+            // INSTANCES_SANITIZED: valid, reflection, missing BLAS, non-finite (linear &
+            // translation & overflow det), zero placeholder, singular 3x3, zero BLAS (with
+            // and without mask), plus trailing instances across a 2-threadgroup boundary (70
+            // instances total) to exercise groupshared reduction and barrier safety with i>=count.
+            let make_inst = |m: [[f32; 4]; 3], d12: u32, d13: u32, blas_lo: u32, blas_hi: u32| -> [u32; 16] {
+                [
+                    m[0][0].to_bits(), m[0][1].to_bits(), m[0][2].to_bits(), m[0][3].to_bits(),
+                    m[1][0].to_bits(), m[1][1].to_bits(), m[1][2].to_bits(), m[1][3].to_bits(),
+                    m[2][0].to_bits(), m[2][1].to_bits(), m[2][2].to_bits(), m[2][3].to_bits(),
+                    d12, d13, blas_lo, blas_hi,
+                ]
+            };
+            let id_m = [
+                [1.0, 0.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0, -20.0],
+                [0.0, 0.0, 1.0, 30.0],
+            ];
+            let refl_m = [
+                [-1.0, 0.0, 0.0, 1.0],
+                [0.0, 2.0, 0.0, 2.0],
+                [0.0, 0.0, 0.5, 3.0],
+            ];
+            let nan_linear = [
+                [f32::NAN, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+            let inf_tx = [
+                [1.0, 0.0, 0.0, f32::INFINITY],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+            let overflow_det = [
+                [1.0e20, 0.0, 0.0, 0.0],
+                [0.0, 1.0e20, 0.0, 0.0],
+                [0.0, 0.0, 1.0e20, 0.0],
+            ];
+            let zero_m = [[0.0; 4]; 3];
+            let singular_m = [
+                [1.0, 0.0, 0.0, 5.0],
+                [0.0, 2.0, 0.0, 6.0],
+                [0.0, 0.0, 0.0, 7.0],
+            ];
+            let known_lo = 0x5566_7788u32;
+            let known_hi = 0x1122_3344u32;
+            let host_lo = 0x4433_2211u32;
+            let host_hi = 0x8877_6655u32;
+            let missing_lo = 0xEEFF_0011u32;
+            let missing_hi = 0xAABB_CCDDu32;
+
+            let mut san_cases: Vec<[u32; 16]> = vec![
+                // 0: valid + known BLAS
+                make_inst(id_m, 0xFF00_0001, 0xF100_0001, known_lo, known_hi),
+                // 1: valid reflection (det = -1.0) + known BLAS
+                make_inst(refl_m, 0xAB00_0002, 0xC200_0002, known_lo, known_hi),
+                // 2: valid + missing BLAS -> miss (not sanitized)
+                make_inst(id_m, 0xCD00_0003, 0xA300_0003, missing_lo, missing_hi),
+                // 3: NaN linear + known BLAS -> non-finite sanitized (not miss!)
+                make_inst(nan_linear, 0xFF00_0004, 0xF400_0004, known_lo, known_hi),
+                // 4: +Inf translation + missing BLAS -> non-finite sanitized (not miss!)
+                make_inst(inf_tx, 0xFF00_0005, 0xF500_0005, missing_lo, missing_hi),
+                // 5: overflowing determinant -> non-finite sanitized
+                make_inst(overflow_det, 0xFF00_0006, 0x0600_0006, known_lo, known_hi),
+                // 6: all-zero placeholder + mask + known BLAS -> zero placeholder sanitized
+                make_inst(zero_m, 0xFF00_0007, 0x0700_0007, known_lo, known_hi),
+                // 7: all-zero placeholder + mask 0 + BLAS 0 -> still replaced with identity
+                make_inst(zero_m, 0x0000_0008, 0x0800_0008, 0, 0),
+                // 8: singular 3x3 + non-zero translation -> singular sanitized
+                make_inst(singular_m, 0xFF00_0009, 0x0900_0009, known_lo, known_hi),
+                // 9: valid transform + BLAS 0 + non-zero mask -> mask cleared, counted
+                make_inst(id_m, 0xAA00_000A, 0x0A00_000A, 0, 0),
+                // 10: valid transform + BLAS 0 + mask 0 -> untouched, not counted
+                make_inst(id_m, 0x0000_000B, 0x0B00_000B, 0, 0),
+            ];
+            // Pad to 70 instances (2 threadgroups of 64; 58 lanes hit i >= count) with
+            // 57 valid instances and 2 extra zero placeholders in group 1.
+            for idx in 11u32..68 {
+                san_cases.push(make_inst(id_m, 0xFF00_0000 | idx, idx, known_lo, known_hi));
+            }
+            san_cases.push(make_inst(zero_m, 0xFF00_0044, 0x44, 0, 0));
+            san_cases.push(make_inst(singular_m, 0xFF00_0045, 0x45, known_lo, known_hi));
+            let san_count = san_cases.len() as u32;
+            let san_src_words: Vec<u32> = san_cases.iter().flat_map(|w| w.iter().copied()).collect();
+            let san_src = words_bytes(&san_src_words);
+            let san_out_init = vec![0xEE; san_src.len()];
+            let san_misses_init = vec![0u8; 4];
+            let san_array_init = vec![0xEE; (san_count as usize) * 4];
+            let san_counts_init = vec![0u8; 16];
+            let san_res = run_multi_pass(
+                &instances_san,
+                &[&san_src, &instance_table, &instance_copies],
+                &[san_count, 1, 0, 0],
+                &[&san_out_init, &san_misses_init, &san_array_init, &san_counts_init],
+                san_count.div_ceil(64),
+            );
+            let san_out = to_u32s(san_res[0].clone());
+            let san_misses = to_u32s(san_res[1].clone());
+            let san_array = to_u32s(san_res[2].clone());
+            let san_counts = to_u32s(san_res[3].clone());
+
+            assert_eq!(san_misses, vec![1], "only valid missing-BLAS instance 2 should count as a miss");
+            assert_eq!(
+                san_counts,
+                vec![3, 3, 2, 1],
+                "expected [non_finite=3, zero_placeholder=3, singular=2, zero_blas_mask=1]"
+            );
+            let inst_at = |k: usize| &san_out[k * 16..(k + 1) * 16];
+            // 0 & 1: valid + resolved
+            assert_eq!(&inst_at(0)[..12], &san_cases[0][..12]);
+            assert_eq!(inst_at(0)[12], 0xFF00_0001);
+            assert_eq!(inst_at(0)[13], 0x0100_0001);
+            assert_eq!(&inst_at(0)[14..16], &[host_lo, host_hi]);
+            assert_eq!(san_array[0], 0x1234);
+            assert_eq!(&inst_at(1)[..12], &san_cases[1][..12]);
+            assert_eq!(&inst_at(1)[14..16], &[host_lo, host_hi]);
+            assert_eq!(san_array[1], 0x1234);
+            // 2: valid + missing BLAS -> transform kept, mask cleared, BLAS 0, copy NONE
+            assert_eq!(&inst_at(2)[..12], &san_cases[2][..12]);
+            assert_eq!(inst_at(2)[12], 0x0000_0003);
+            assert_eq!(&inst_at(2)[14..16], &[0, 0]);
+            assert_eq!(san_array[2], u32::MAX);
+            // 3..=8 & 68..=69: bad transforms -> identity, mask 0, ID kept, BLAS 0, copy NONE
+            for k in [3usize, 4, 5, 6, 7, 8, 68, 69] {
+                assert_eq!(&inst_at(k)[..12], &IDENTITY_TRANSFORM_WORDS, "instance {k} transform");
+                assert_eq!(inst_at(k)[12], san_cases[k][12] & 0x00FF_FFFF, "instance {k} ID/mask");
+                assert_eq!(inst_at(k)[13], san_cases[k][13] & 0x0FFF_FFFF, "instance {k} flags");
+                assert_eq!(&inst_at(k)[14..16], &[0, 0], "instance {k} BLAS");
+                assert_eq!(san_array[k], u32::MAX, "instance {k} copy");
+            }
+            // 9: zero BLAS with non-zero mask -> transform kept, mask cleared, BLAS 0
+            assert_eq!(&inst_at(9)[..12], &san_cases[9][..12]);
+            assert_eq!(inst_at(9)[12], 0x0000_000A);
+            assert_eq!(&inst_at(9)[14..16], &[0, 0]);
+            assert_eq!(san_array[9], u32::MAX);
+            // 10: zero BLAS with zero mask -> untouched
+            assert_eq!(&inst_at(10)[..12], &san_cases[10][..12]);
+            assert_eq!(inst_at(10)[12], 0x0000_000B);
+            assert_eq!(&inst_at(10)[14..16], &[0, 0]);
+            assert_eq!(san_array[10], u32::MAX);
 
             // COPY reads and writes the same structured UAV without overlapping its ranges.
             let pool_initial = words_bytes(&[
@@ -8144,7 +8842,7 @@ mod live_parts_tests {
         assert_eq!(tables, [vec![0x20000, 0x90000], vec![0x10000, 0x10000, 0x20000, 0x90000]]);
     }
 
-    fn packed_job(counts: &[u32]) -> super::Job {
+    pub(super) fn packed_job(counts: &[u32]) -> super::Job {
         let mut job = compacted_job();
         job.count = counts.len() as u32;
         for (g, &n) in counts.iter().enumerate() {
@@ -8661,6 +9359,145 @@ mod rt_barrier_mode_tests {
         record_structure_copy_before_with_wine,
     };
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list, mock_resource};
+
+    #[test]
+    fn decode_pages_are_aligned_and_exclusive_until_list_release() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let pool = super::Mutex::new(Vec::new());
+        let first = super::decode_page(&pool, 257, Normal, |_| Some(1)).unwrap();
+        assert_eq!(first.bytes, 512);
+        let (list, _) = mock_host_list();
+        list.hold(Box::new(first));
+        let second = super::decode_page(&pool, 256, Normal, |_| Some(2)).unwrap();
+        assert_eq!(second.resource, 2);
+        drop(list);
+        let reused = super::decode_page(&pool, 512, Normal, |_| None).unwrap();
+        assert_eq!(reused.resource, 1);
+        assert!(super::decode_page(&pool, u64::MAX, Normal, |_| Some(3)).is_none());
+    }
+
+    #[test]
+    fn decode_page_releases_idle_pages_before_retrying_allocation() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        use std::sync::Arc;
+        let pool = super::Mutex::new(Vec::new());
+        let busy = super::decode_page(&pool, 256, Normal, |_| Some(1)).unwrap();
+        let idle = [2, 3].map(|id| super::decode_page(&pool, 256, Normal, |_| Some(id)).unwrap());
+        let released = idle.each_ref().map(Arc::downgrade);
+        drop(idle);
+        let mut calls = 0;
+        let page = super::decode_page(&pool, 512, Normal, |bytes| {
+            calls += 1;
+            assert_eq!(bytes, 512);
+            if calls == 1 {
+                assert!(released.iter().all(|p| p.upgrade().is_some()));
+                return None;
+            }
+            assert!(released.iter().all(|p| p.upgrade().is_none()));
+            let pages = pool.try_lock().unwrap();
+            assert_eq!(pages.len(), 1);
+            assert!(Arc::ptr_eq(&pages[0], &busy));
+            Some(4)
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(page.unwrap().resource, 4);
+    }
+
+    #[test]
+    fn decode_page_does_not_retry_with_only_busy_pages() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let pool = super::Mutex::new(Vec::new());
+        let busy = super::decode_page(&pool, 256, Normal, |_| Some(1)).unwrap();
+        let mut calls = 0;
+        let page = super::decode_page(&pool, 256, Normal, |_| {
+            calls += 1;
+            None
+        });
+        assert!(page.is_none());
+        assert_eq!(calls, 1);
+        let pages = pool.lock().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&pages[0], &busy));
+    }
+
+    #[test]
+    fn decode_instance_wait_requires_tables_in_both_modes() {
+        use super::RtBarrierMode::{Deferred, Legacy};
+        for mode in [Legacy, Deferred] {
+            assert!(!mode.needs_instance_wait(false), "{mode:?} without tables");
+            assert!(mode.needs_instance_wait(true), "{mode:?} with tables");
+        }
+    }
+
+    #[test]
+    fn decode_pages_grow_within_budget_and_trim_without_invalidating_leases() {
+        use crate::commit_pressure::CommitPressure::{Normal, Tight, Critical};
+        let pool = super::Mutex::new(Vec::new());
+        let mut leases: Vec<_> = (0..super::DECODE_SLOTS)
+            .map(|i| super::decode_page(&pool, 256, Normal, |_| Some(i)).unwrap())
+            .collect();
+        leases.pop();
+        let grown = super::decode_page(&pool, 1024, Normal, |_| Some(99)).unwrap();
+        assert_eq!(grown.bytes, 1024);
+        drop(grown);
+        let grown = super::decode_page(&pool, 768, Normal, |_| None).unwrap();
+        assert_eq!(pool.lock().unwrap().len(), super::DECODE_SLOTS);
+        drop(leases);
+        assert!(super::decode_page(&pool, 256, Tight, |_| None).is_some());
+        assert_eq!(pool.lock().unwrap().len(), super::DECODE_SLOTS / 2);
+        let one_off = super::decode_page(&pool, 256, Critical, |_| Some(100)).unwrap();
+        assert_eq!((grown.resource, one_off.resource), (99, 100));
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        drop(grown);
+        assert!(super::decode_page(&pool, 256, Critical, |_| None).is_none());
+        assert!(pool.lock().unwrap().is_empty());
+        drop(super::decode_page(&pool, super::DECODE_PAGE_LIMIT + 1, Normal, |_| Some(101)));
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decode_slices_share_a_transition_and_one_build_wait() {
+        let mut job = super::live_parts_tests::packed_job(&[1, 3]);
+        let mut slices = Vec::new();
+        super::decode_indices::<()>(&mut job, &mut (0x1000, 0), None, |_, _, to| slices.push(to));
+        assert_eq!(slices, [0x1000, 0x1100]);
+        let (list, log) = mock_host_list();
+        let page = mock_resource();
+        let pool = mock_resource();
+        let counts = mock_resource();
+        super::finish_decodes(&list, Some(&page), &[], None);
+        record_build_pre_barriers(&list, None, false, std::iter::empty());
+        let instances = mock_resource();
+        super::finish_decodes(&list, None, std::slice::from_ref(&instances), Some((&pool, &counts)));
+        log.assert_no_failures();
+        let read = |r: &ID3D12Resource| MockListPixOp::Transition(
+            r.as_raw() as usize,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+        );
+        assert_eq!(log.ops.lock().unwrap().as_slice(), &[
+            read(&page),
+            MockListPixOp::UavBarrier(0),
+            MockListPixOp::UavBarrier(pool.as_raw() as usize),
+            MockListPixOp::UavBarrier(counts.as_raw() as usize),
+            read(&instances),
+        ]);
+    }
+
+    #[test]
+    fn decode_wait_does_not_replace_overlapping_build_waits() {
+        use super::{RtBarrierMode, batch_needs_barrier};
+        for mode in [RtBarrierMode::Legacy, RtBarrierMode::Deferred] {
+            let mut scratch = Vec::new();
+            let mut dest = Vec::new();
+            let mut needs = |s, d| batch_needs_barrier(mode, &mut scratch, &mut dest, s, d);
+            assert!(!needs((0, 256), (1024, 2048)));
+            assert!(!needs((256, 512), (2048, 3072)));
+            // An in-place update reads the first build's destination.
+            assert!(needs((512, 768), (1024, 2048)));
+            assert!(needs((767, 1024), (3072, 4096)));
+        }
+    }
 
     #[test]
     fn build_run_barriers_off_uses_legacy_uav_and_on_uses_enhanced_deferred() {
@@ -9401,5 +10238,226 @@ mod batched_read_tests {
                 (1, REH_BASE + 48, 0xBEEF_0000, Ok(Header { top: false, flags: 0x24, count: 9, descs: 0x8888_0000 })),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod instance_sanitize_tests {
+    use std::sync::atomic::AtomicU32;
+
+    use super::{
+        IDENTITY_TRANSFORM_WORDS, INSTANCE_ID_MASK, InstanceSanitizeClass, InstanceSanitizeReason,
+        classify_instance_desc, decide_instance_sanitize, format_instance_sanitize_line,
+        sanitize_instance_desc, take_u32_delta,
+    };
+
+    fn pack_desc(m: [[f32; 4]; 3], id: u32, mask: u8, d13: u32, blas: u64) -> [u32; 16] {
+        [
+            m[0][0].to_bits(), m[0][1].to_bits(), m[0][2].to_bits(), m[0][3].to_bits(),
+            m[1][0].to_bits(), m[1][1].to_bits(), m[1][2].to_bits(), m[1][3].to_bits(),
+            m[2][0].to_bits(), m[2][1].to_bits(), m[2][2].to_bits(), m[2][3].to_bits(),
+            (id & INSTANCE_ID_MASK) | (u32::from(mask) << 24),
+            d13,
+            blas as u32,
+            (blas >> 32) as u32,
+        ]
+    }
+
+    const IDENTITY: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+
+    #[test]
+    fn policy_defaults_on_for_non_nvidia_and_off_for_nvidia_with_env_overrides() {
+        assert_eq!(
+            decide_instance_sanitize(None, false),
+            (true, InstanceSanitizeReason::DefaultNonNvidia)
+        );
+        assert_eq!(
+            decide_instance_sanitize(None, true),
+            (false, InstanceSanitizeReason::DefaultNvidia)
+        );
+        for truthy in ["1", "on", "TRUE", " yes "] {
+            assert_eq!(
+                decide_instance_sanitize(Some(truthy), true),
+                (true, InstanceSanitizeReason::EnvOn)
+            );
+            assert_eq!(
+                decide_instance_sanitize(Some(truthy), false),
+                (true, InstanceSanitizeReason::EnvOn)
+            );
+        }
+        for falsy in ["0", "off", "FALSE", " no "] {
+            assert_eq!(
+                decide_instance_sanitize(Some(falsy), false),
+                (false, InstanceSanitizeReason::EnvOff)
+            );
+            assert_eq!(
+                decide_instance_sanitize(Some(falsy), true),
+                (false, InstanceSanitizeReason::EnvOff)
+            );
+        }
+        // Unrecognized/blank strings fall back to the vendor default.
+        assert_eq!(
+            decide_instance_sanitize(Some(""), false),
+            (true, InstanceSanitizeReason::DefaultNonNvidia)
+        );
+        assert_eq!(
+            decide_instance_sanitize(Some("auto"), true),
+            (false, InstanceSanitizeReason::DefaultNvidia)
+        );
+    }
+
+    #[test]
+    fn accepts_valid_transforms_including_rotations_reflections_and_small_scales() {
+        let valid_matrices = [
+            IDENTITY,
+            // Translation with identity linear part
+            [[1.0, 0.0, 0.0, 123.5], [0.0, 1.0, 0.0, -456.25], [0.0, 0.0, 1.0, 789.0]],
+            // 90-degree rotation around Z
+            [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            // Reflection (negative determinant det = -1.0)
+            [[-1.0, 0.0, 0.0, 2.0], [0.0, 1.0, 0.0, 3.0], [0.0, 0.0, 1.0, 4.0]],
+            // Small uniform scale (1e-5 -> det = 1e-15, well within normal f32)
+            [[1e-5, 0.0, 0.0, 0.0], [0.0, 1e-5, 0.0, 0.0], [0.0, 0.0, 1e-5, 0.0]],
+            // Shear matrix with det = 1.0
+            [[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 5.0, 6.0], [0.0, 0.0, 1.0, 7.0]],
+        ];
+        for m in valid_matrices {
+            let mut d = pack_desc(m, 0x12_3456, 0xFF, 0x0500_0001, 0x1_0000_0100);
+            let orig = d;
+            assert_eq!(classify_instance_desc(&d), InstanceSanitizeClass::Valid);
+            assert_eq!(sanitize_instance_desc(&mut d), InstanceSanitizeClass::Valid);
+            assert_eq!(d, orig);
+        }
+    }
+
+    #[test]
+    fn sanitizes_non_finite_in_every_transform_element_and_overflowing_determinant() {
+        // Every one of the 12 elements (9 linear + 3 translation) set to NaN, +Inf, or -Inf.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for r in 0..3 {
+                for c in 0..4 {
+                    let mut m = IDENTITY;
+                    m[r][c] = bad;
+                    let mut d = pack_desc(m, 0x0A_BCDE, 0xFF, 0x0300_0042, 0x2000_0000);
+                    assert_eq!(
+                        sanitize_instance_desc(&mut d),
+                        InstanceSanitizeClass::NonFinite,
+                        "element ({r},{c}) = {bad}"
+                    );
+                    assert_eq!(&d[..12], &IDENTITY_TRANSFORM_WORDS);
+                    assert_eq!(d[12], 0x0A_BCDE);
+                    assert_eq!(d[13], 0x0300_0042);
+                    assert_eq!(&d[14..16], &[0, 0]);
+                }
+            }
+        }
+        // All elements finite, but 3x3 determinant overflows f32 to +Inf.
+        let overflow = [
+            [1e20, 0.0, 0.0, 0.0],
+            [0.0, 1e20, 0.0, 0.0],
+            [0.0, 0.0, 1e20, 0.0],
+        ];
+        let mut d = pack_desc(overflow, 0x77, 0x80, 0x11, 0x3000);
+        assert_eq!(sanitize_instance_desc(&mut d), InstanceSanitizeClass::NonFinite);
+        assert_eq!(&d[..12], &IDENTITY_TRANSFORM_WORDS);
+        assert_eq!(d[12], 0x77);
+        assert_eq!(&d[14..16], &[0, 0]);
+    }
+
+    #[test]
+    fn sanitizes_all_zero_placeholder_including_negative_zero_and_inactive_slots() {
+        let pos_zero = [[0.0f32; 4]; 3];
+        let mixed_zero = [
+            [-0.0, 0.0, -0.0, 0.0],
+            [0.0, -0.0, 0.0, -0.0],
+            [-0.0, 0.0, -0.0, 0.0],
+        ];
+        for (m, mask, blas) in [
+            (pos_zero, 0xFF, 0x4000_0000),
+            (pos_zero, 0x00, 0),
+            (mixed_zero, 0x01, 0),
+        ] {
+            let mut d = pack_desc(m, 0x55_1234, mask, 0x0100_0009, blas);
+            assert_eq!(sanitize_instance_desc(&mut d), InstanceSanitizeClass::ZeroPlaceholder);
+            assert_eq!(&d[..12], &IDENTITY_TRANSFORM_WORDS);
+            assert_eq!(d[12], 0x55_1234);
+            assert_eq!(d[13], 0x0100_0009);
+            assert_eq!(&d[14..16], &[0, 0]);
+        }
+    }
+
+    #[test]
+    fn sanitizes_singular_and_subnormal_determinants() {
+        let singular_cases = [
+            // Zero scale on Z axis
+            [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 0.0, 30.0]],
+            // Zero 3x3 linear block with non-zero translation (not all-zero placeholder)
+            [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 3.0]],
+            // Duplicate rows
+            [[1.0, 2.0, 3.0, 0.0], [1.0, 2.0, 3.0, 0.0], [4.0, 5.0, 6.0, 0.0]],
+            // Linearly dependent row (r2 = r0 + r1)
+            [[1.0, 2.0, 3.0, 0.0], [4.0, 5.0, 6.0, 0.0], [5.0, 7.0, 9.0, 0.0]],
+            // Zero column
+            [[0.0, 1.0, 2.0, 0.0], [0.0, 3.0, 4.0, 0.0], [0.0, 5.0, 6.0, 0.0]],
+            // Subnormal determinant (1.0 * 1.0 * 1e-39 -> exp == 0, uninvertible in f32 / FTZ on GPU)
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0e-39, 0.0]],
+        ];
+        for m in singular_cases {
+            let mut d = pack_desc(m, 0x33_4455, 0x7F, 0x0200_0010, 0x5000_0000);
+            assert_eq!(
+                sanitize_instance_desc(&mut d),
+                InstanceSanitizeClass::Singular,
+                "expected singular for {m:?}"
+            );
+            assert_eq!(&d[..12], &IDENTITY_TRANSFORM_WORDS);
+            assert_eq!(d[12], 0x33_4455);
+            assert_eq!(d[13], 0x0200_0010);
+            assert_eq!(&d[14..16], &[0, 0]);
+        }
+    }
+
+    #[test]
+    fn clears_mask_when_blas_is_zero_and_leaves_clean_zero_blas_alone() {
+        let translated = [
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0, 6.0],
+        ];
+        // Valid transform + zero BLAS + non-zero mask -> mask cleared, transform & ID preserved.
+        let mut with_mask = pack_desc(translated, 0x11_2233, 0xFF, 0x0400_0007, 0);
+        let orig_xfm: [u32; 12] = with_mask[..12].try_into().unwrap();
+        assert_eq!(
+            sanitize_instance_desc(&mut with_mask),
+            InstanceSanitizeClass::ZeroBlasWithMask
+        );
+        assert_eq!(&with_mask[..12], &orig_xfm);
+        assert_eq!(with_mask[12], 0x11_2233);
+        assert_eq!(with_mask[13], 0x0400_0007);
+        assert_eq!(&with_mask[14..16], &[0, 0]);
+
+        // Valid transform + zero BLAS + mask already 0 -> Valid (no modification needed).
+        let mut clean = pack_desc(translated, 0x44_5566, 0x00, 0x0400_0008, 0);
+        let orig_clean = clean;
+        assert_eq!(sanitize_instance_desc(&mut clean), InstanceSanitizeClass::Valid);
+        assert_eq!(clean, orig_clean);
+    }
+
+    #[test]
+    fn u32_delta_handles_wraparound_and_format_line_includes_counts() {
+        let last = AtomicU32::new(u32::MAX - 5);
+        assert_eq!(take_u32_delta(&last, u32::MAX - 5), 0);
+        assert_eq!(take_u32_delta(&last, 4), 10);
+        assert_eq!(take_u32_delta(&last, 4), 0);
+        // Stale lower value should not produce a huge wraparound jump.
+        assert_eq!(take_u32_delta(&last, 2), 0);
+
+        let line = format_instance_sanitize_line(10.0, [2, 30, 5, 3], [10, 150, 25, 15], 20, 4000);
+        assert!(line.contains("4.0/frame"), "{line}");
+        assert!(line.contains("non-finite 0.2, zero 3.0, singular 0.5, zero-BLAS mask 0.3"), "{line}");
+        assert!(line.contains("200 sanitized of 4000 instances across 20 dispatches"), "{line}");
     }
 }

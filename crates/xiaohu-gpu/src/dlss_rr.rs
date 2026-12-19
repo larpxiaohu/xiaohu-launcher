@@ -1698,7 +1698,9 @@ pub(crate) fn prepare_guides(
 
     let timing_slot = begin_guide_timing(list);
     crate::cardzones::own(list, "layer: DLSS-RR guide conversion");
+    crate::indirect_coalesce::flush(list);
     crate::barriers::drop_covered::opaque(list);
+    crate::barriers::dirty_stages::mark_all(list);
     // SAFETY: open command list; resources, pipeline, and descriptor heap are live and kept.
     unsafe {
         list.list.ResourceBarrier(&to_uav);

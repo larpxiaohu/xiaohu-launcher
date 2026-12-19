@@ -2823,6 +2823,7 @@ pub(crate) fn draw_bytes(
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
             crate::barriers::drop_covered::work(list);
+            crate::barriers::dirty_stages::mark_copy(list);
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
@@ -5033,6 +5034,8 @@ mod async_capture_tests {
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         use windows::core::Interface;
 
+        // Declared first so all WARP COM objects drop before releasing the crate-wide WARP lock.
+        let _warp_lock = crate::warp_test_lock();
         let Some(device) = warp_device() else {
             return;
         };

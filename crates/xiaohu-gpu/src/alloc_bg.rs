@@ -41,6 +41,7 @@ const WORKER_COUNT: usize = 2;
 const MAX_TEXTURE_QUEUE: usize = 16_384;
 const MAX_BUFOBJ_QUEUE: usize = 8_192;
 const MAX_TEX_OBJ_QUEUE: usize = 4_096;
+const MAX_DLSS_PRECREATE_QUEUE: usize = 4;
 
 static TEX_PREPPED: AtomicU64 = AtomicU64::new(0);
 static BUFOBJ_PREPPED: AtomicU64 = AtomicU64::new(0);
@@ -589,7 +590,7 @@ pub(crate) fn ram_headroom_allows(extra: u64) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Job<D, T, B> {
+enum Job<D, T, B, P = u32> {
     HeapRefill(D, usize),
     OwnedSlabRefill,
     DefaultHeapRefill(D, u64),
@@ -597,12 +598,15 @@ enum Job<D, T, B> {
     CmdAllocRefill(D, usize),
     SharedScrub(D),
     TexPregrow(usize),
+    DlssPrecreate(P),
+    ScratchPrewarm,
+    CmdPrewarm,
     Texture(T),
     BufObj(B),
     TexObj(TexObjJob),
 }
 
-struct Queue<D, T, B> {
+struct Queue<D, T, B, P = u32> {
     heap_refills: VecDeque<(D, usize)>,
     heap_queued: [bool; 5],
     ownedslab_queued: bool,
@@ -613,6 +617,9 @@ struct Queue<D, T, B> {
     shared_scrub: Option<D>,
     tex_pregrows: VecDeque<usize>,
     tex_pool_queued: [bool; 3],
+    dlss_precreates: VecDeque<P>,
+    scratch_prewarm_queued: bool,
+    cmd_prewarm_queued: bool,
     textures: VecDeque<T>,
     bufobjs: VecDeque<B>,
     tex_objs: VecDeque<TexObjJob>,
@@ -621,7 +628,7 @@ struct Queue<D, T, B> {
     lane2_cursor: u8,
 }
 
-impl<D, T, B> Queue<D, T, B> {
+impl<D, T, B, P> Queue<D, T, B, P> {
     const fn new() -> Self {
         Self {
             heap_refills: VecDeque::new(),
@@ -634,6 +641,9 @@ impl<D, T, B> Queue<D, T, B> {
             shared_scrub: None,
             tex_pregrows: VecDeque::new(),
             tex_pool_queued: [false; 3],
+            dlss_precreates: VecDeque::new(),
+            scratch_prewarm_queued: false,
+            cmd_prewarm_queued: false,
             textures: VecDeque::new(),
             bufobjs: VecDeque::new(),
             tex_objs: VecDeque::new(),
@@ -651,6 +661,9 @@ impl<D, T, B> Queue<D, T, B> {
             && self.cmd_alloc_refills.is_empty()
             && self.shared_scrub.is_none()
             && self.tex_pregrows.is_empty()
+            && self.dlss_precreates.is_empty()
+            && !self.scratch_prewarm_queued
+            && !self.cmd_prewarm_queued
             && self.textures.is_empty()
             && self.bufobjs.is_empty()
             && self.tex_objs.is_empty()
@@ -712,6 +725,30 @@ impl<D, T, B> Queue<D, T, B> {
         }
         self.tex_pool_queued[pool_index] = true;
         self.tex_pregrows.push_back(pool_index);
+        true
+    }
+
+    fn push_dlss_precreate(&mut self, job: P, max_len: usize) -> bool {
+        if max_len == 0 || self.dlss_precreates.len() >= max_len {
+            return false;
+        }
+        self.dlss_precreates.push_back(job);
+        true
+    }
+
+    fn push_scratch_prewarm(&mut self) -> bool {
+        if self.scratch_prewarm_queued {
+            return false;
+        }
+        self.scratch_prewarm_queued = true;
+        true
+    }
+
+    fn push_cmd_prewarm(&mut self) -> bool {
+        if self.cmd_prewarm_queued {
+            return false;
+        }
+        self.cmd_prewarm_queued = true;
         true
     }
 
@@ -808,7 +845,7 @@ impl<D, T, B> Queue<D, T, B> {
     /// 3. Off-frame zeroing of returned `Kind::Shared` slices (`heaps.rs`)
     /// 4. Texture-pool pregrows (`texheap.rs`)
     /// 5. Round-robin across loaded textures, buffer objects, and title texture host objects so none starves.
-    fn pop(&mut self) -> Option<Job<D, T, B>> {
+    fn pop(&mut self) -> Option<Job<D, T, B, P>> {
         if let Some((device, kind)) = self.heap_refills.pop_front() {
             self.heap_queued[kind] = false;
             return Some(Job::HeapRefill(device, kind));
@@ -833,6 +870,17 @@ impl<D, T, B> Queue<D, T, B> {
         if let Some(pool) = self.tex_pregrows.pop_front() {
             self.tex_pool_queued[pool] = false;
             return Some(Job::TexPregrow(pool));
+        }
+        if let Some(job) = self.dlss_precreates.pop_front() {
+            return Some(Job::DlssPrecreate(job));
+        }
+        if self.scratch_prewarm_queued {
+            self.scratch_prewarm_queued = false;
+            return Some(Job::ScratchPrewarm);
+        }
+        if self.cmd_prewarm_queued {
+            self.cmd_prewarm_queued = false;
+            return Some(Job::CmdPrewarm);
         }
         for offset in 0..3u8 {
             let slot = (self.lane2_cursor + offset) % 3;
@@ -867,6 +915,7 @@ type LiveQueue = Queue<
     ID3D12Device,
     Weak<crate::texevents::Hosted>,
     ((u64, usize), Weak<crate::bufobj::Object>),
+    crate::dlss::PrecreateJob,
 >;
 
 // SAFETY: `ID3D12Device` is free-threaded; `Weak<Hosted>` and `Weak<Object>` are `Send`.
@@ -900,6 +949,9 @@ fn ensure_workers() -> bool {
                 buf_commit_pool = crate::perf_flags::buf_commit_pool(),
                 shared_buf_pool = crate::perf_flags::shared_buf_pool(),
                 cardmap_buf_pool = crate::perf_flags::cardmap_buf_pool(),
+                dlss_precreate = crate::perf_flags::dlss_precreate(),
+                scratch_prewarm = crate::perf_flags::scratch_prewarm(),
+                cmd_prewarm = crate::perf_flags::cmd_prewarm(),
                 cmd_alloc_spare = crate::perf_flags::cmd_alloc_spare(),
                 tex_obj_ahead = crate::perf_flags::tex_obj_ahead().as_str(),
                 "alloc_bg: background allocation workers started"
@@ -964,6 +1016,15 @@ fn worker_loop() {
                 if crate::texheap::pregrow_pool_from_bg(pool_index) {
                     TEX_POOL_PREGROWN.fetch_add(1, Relaxed);
                 }
+            }
+            Some(Job::DlssPrecreate(job)) => {
+                crate::dlss::run_precreate(job);
+            }
+            Some(Job::ScratchPrewarm) => {
+                crate::host::prewarm_list_scratch_from_bg();
+            }
+            Some(Job::CmdPrewarm) => {
+                crate::allocators::prewarm_cmd_objects_from_bg();
             }
             Some(Job::Texture(weak)) => {
                 if let Some(hosted) = weak.upgrade()
@@ -1259,6 +1320,69 @@ pub(crate) fn enqueue_tex_obj_viewed(addr: usize) -> bool {
                 "tex_obj_ahead: first viewed title texture enqueued for off-frame creation"
             );
         }
+    }
+    queued
+}
+
+/// Enqueues a one-shot DLSS Super Resolution feature pre-creation job on
+/// `alloc_bg` (`XIAOHU_DLSS_PRECREATE=1`). Non-blocking; drops if queue full.
+pub(crate) fn enqueue_dlss_precreate(job: crate::dlss::PrecreateJob) -> bool {
+    if !crate::perf_flags::dlss_precreate() || !ensure_workers() {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_dlss_precreate(job, MAX_DLSS_PRECREATE_QUEUE)
+    };
+    if queued {
+        QUEUE.1.notify_one();
+    }
+    queued
+}
+
+static SCRATCH_PREWARM_ENQUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enqueues a one-shot background pre-warm of card-mapped `HostList` scratch
+/// chunks into `SPARE` (`XIAOHU_SCRATCH_PREWARM=1`), triggered once when the
+/// first alias pool is laid out during loading.
+pub(crate) fn enqueue_scratch_prewarm_once() -> bool {
+    if !crate::perf_flags::scratch_prewarm()
+        || SCRATCH_PREWARM_ENQUEUED.swap(true, Relaxed)
+        || !ensure_workers()
+    {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_scratch_prewarm()
+    };
+    if queued {
+        QUEUE.1.notify_one();
+    }
+    queued
+}
+
+static CMD_PREWARM_ENQUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enqueues a one-shot background pre-creation and priming of D3D12 command
+/// allocators, idle `HostList`s, and closed side command lists
+/// (`XIAOHU_CMD_PREWARM=1`), triggered once when the first alias pool is laid
+/// out during loading.
+pub(crate) fn enqueue_cmd_prewarm_once() -> bool {
+    if !crate::perf_flags::cmd_prewarm()
+        || CMD_PREWARM_ENQUEUED.swap(true, Relaxed)
+        || !ensure_workers()
+    {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_cmd_prewarm()
+    };
+    if queued {
+        QUEUE.1.notify_one();
     }
     queued
 }
@@ -1592,5 +1716,40 @@ mod tests {
         assert_eq!(wave2.created(), 0);
         assert_eq!(wave2.skipped_already, 1);
         assert_eq!(wave2.worker_us, 0);
+    }
+
+    #[test]
+    fn queue_prioritizes_dlss_precreate_and_scratch_prewarm_after_heaps_and_before_lane2() {
+        let mut q: Queue<u32, u32, u32, u32> = Queue::new();
+        assert!(q.push_texture(100, 8));
+        assert!(q.push_scratch_prewarm());
+        assert!(!q.push_scratch_prewarm(), "scratch prewarm deduplicates");
+        assert!(q.push_dlss_precreate(7, 2));
+        assert!(q.push_dlss_precreate(8, 2));
+        assert!(!q.push_dlss_precreate(9, 2), "dlss precreate respects cap");
+        assert!(q.push_tex_pregrow(0));
+
+        assert_eq!(q.pop(), Some(Job::TexPregrow(0)));
+        assert_eq!(q.pop(), Some(Job::DlssPrecreate(7)));
+        assert_eq!(q.pop(), Some(Job::DlssPrecreate(8)));
+        assert_eq!(q.pop(), Some(Job::ScratchPrewarm));
+        assert_eq!(q.pop(), Some(Job::Texture(100)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn queue_prioritizes_cmd_prewarm_after_scratch_and_before_lane2() {
+        let mut q: Queue<u32, u32, u32, u32> = Queue::new();
+        assert!(q.push_texture(100, 8));
+        assert!(q.push_cmd_prewarm());
+        assert!(!q.push_cmd_prewarm(), "cmd prewarm deduplicates");
+        assert!(q.push_scratch_prewarm());
+        assert!(q.push_tex_pregrow(0));
+
+        assert_eq!(q.pop(), Some(Job::TexPregrow(0)));
+        assert_eq!(q.pop(), Some(Job::ScratchPrewarm));
+        assert_eq!(q.pop(), Some(Job::CmdPrewarm));
+        assert_eq!(q.pop(), Some(Job::Texture(100)));
+        assert!(q.is_empty());
     }
 }

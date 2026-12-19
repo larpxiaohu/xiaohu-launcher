@@ -104,7 +104,7 @@ impl CardsOwnMirror {
     fn begin_update(&self) {
         let s = self.seq.load(Ordering::Relaxed);
         debug_assert_eq!(s & 1, 0);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.seq.store(s.wrapping_add(1), Ordering::SeqCst);
     }
 
     /// Publishes new sorted ranges and finishes the update (even seqlock).
@@ -161,6 +161,11 @@ pub(super) fn begin_cards_own_update() {
 
 pub(super) fn finish_cards_own_update(joined: &[(usize, usize)]) {
     CARDS_OWN_MIRROR.finish_update(joined);
+}
+
+#[inline]
+pub(super) fn cards_own_disjoint(from: usize, to: usize) -> Option<bool> {
+    CARDS_OWN_MIRROR.is_disjoint(from, to)
 }
 
 // --- Per-thread staging chunk & lane ---

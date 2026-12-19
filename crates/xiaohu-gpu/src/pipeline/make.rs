@@ -31,7 +31,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -357,6 +357,9 @@ fn early_keys() -> &'static HashSet<String> {
         }
         keys.extend(builtin_early_keys().iter().cloned());
         keys.extend(common_lists().graphics.iter().cloned());
+        if let Some(m) = super::first_use::active() {
+            keys.extend(m.draw_order.iter().cloned());
+        }
         if xiaohu_core::switch::prewarm_opt_in("XIAOHU_CITY_PSO_PREWARM") {
             let before = keys.len();
             parse_early_keys(CITY_GRAPHICS_KEYS, &mut keys);
@@ -881,9 +884,9 @@ fn resident_total() -> u64 {
         + RESIDENT_BY_KIND[KIND_QUAD as usize].load(Ordering::Relaxed)
 }
 
-/// Logs one concise residency & memory summary line (called at menu-hold end
-/// and periodically on the background progress thread).
-fn log_residency_summary(when: &str) {
+/// Logs one concise residency & memory summary line (called at menu-hold end,
+/// periodically on the background progress thread, and at shutdown).
+pub(crate) fn log_residency_summary(when: &str) {
     let rc = RESIDENT_BY_KIND[KIND_COMPUTE as usize].load(Ordering::Relaxed);
     let rg = RESIDENT_BY_KIND[KIND_GRAPHICS as usize].load(Ordering::Relaxed);
     let rm = RESIDENT_BY_KIND[KIND_MESH as usize].load(Ordering::Relaxed);
@@ -907,6 +910,8 @@ fn log_residency_summary(when: &str) {
         reload_mean_us = format_args!("{:.1}", reload.mean_us),
         reload_p99_us = format_args!("{:.1}", reload.p99_us),
         reload_max_us = format_args!("{:.1}", reload.max_us),
+        wait_compile_drop = WAIT_COMPILE_DROP_CALLS.load(Ordering::Relaxed),
+        compile_dropped = COMPILE_DROPPED.load(Ordering::Relaxed),
         priv_commit_mb = crate::host::private_bytes() >> 20,
         priv_ws_mb = crate::host::private_resident() >> 20,
         "pipelines: residency summary"
@@ -1177,6 +1182,9 @@ pub(crate) struct Pending {
     /// Sibling warm-up state (`SIBLING_NONE`..=`SIBLING_HIT`) under
     /// `XIAOHU_WARM_SIBLINGS` (fits in cold padding before `base`).
     sibling: AtomicU8,
+    /// Warm-map carry-over hint role (`CARRY_NONE`..=`CARRY_TIER2_RESIDENT`)
+    /// under `XIAOHU_WARM_MAP_CARRY` (fits in cold padding before `base`).
+    carry_kind: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -1247,6 +1255,7 @@ impl Pending {
             drop_seen: AtomicU64::new(0),
             waited: AtomicBool::new(false),
             sibling: AtomicU8::new(SIBLING_NONE),
+            carry_kind: AtomicU8::new(CARRY_NONE),
             base: None,
             new_shaders: AtomicU64::new(0),
         }
@@ -1283,6 +1292,7 @@ impl Pending {
             drop_seen: AtomicU64::new(0),
             waited: AtomicBool::new(false),
             sibling: AtomicU8::new(SIBLING_NONE),
+            carry_kind: AtomicU8::new(CARRY_NONE),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
         }
@@ -1385,6 +1395,9 @@ impl Pending {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
             return;
         }
+        if self.take_carry_kind() != CARRY_NONE {
+            CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+        }
         if !self.is_resolved() {
             self.set_failed();
         }
@@ -1395,19 +1408,40 @@ impl Pending {
         tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
     }
 
+    fn take_carry_kind(&self) -> u8 {
+        self.carry_kind.swap(CARRY_NONE, Ordering::AcqRel)
+    }
+
+    fn is_carry_resident(&self) -> bool {
+        self.carry_kind.load(Ordering::Acquire) == CARRY_TIER2_RESIDENT
+    }
+
     fn make_inner(self: &Arc<Self>, worker_cpu: Option<usize>) {
         if self.is_resolved() {
+            if self.take_carry_kind() != CARRY_NONE {
+                if self.get_live().is_some() && super::blobs::warm_map_hit(&self.key) {
+                    CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             return;
         }
         let started = log_drops().then(Instant::now);
         let reload_started = self.evicted_once.load(Ordering::Acquire).then(Instant::now);
         if let Some(why) = left_out(&self.shaders) {
+            if self.take_carry_kind() != CARRY_NONE {
+                CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             self.set_failed();
             notify_done();
             return;
         }
         if amd_guard::is_quarantined(&self.key) {
+            if self.take_carry_kind() != CARRY_NONE {
+                CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::warn!(
                 pipeline = %self.key,
                 "pipeline: skipped (listed in warm-bad.txt after two amdxc64 crashes; XIAOHU_AMD_COMPILER_GUARD=0 disables)"
@@ -1496,13 +1530,16 @@ impl Pending {
                 self.sibling.load(Ordering::Relaxed) == SIBLING_MARKED,
                 commit_low,
             );
+        let carry_kind = self.carry_kind.load(Ordering::Acquire);
+        let is_carry_resident = carry_kind == CARRY_TIER2_RESIDENT;
+        let carry_blob_only = is_carry_resident && self.asked.load(Ordering::Acquire) == u64::MAX;
         let keep_warm = !compute
             && !keep_all_graphics
             && !keep_quad
             && !world
             && !ahead
             && !sibling
-            && (self.early || keep_drawn || (ahead_on && self.lasting()))
+            && (self.early || keep_drawn || (ahead_on && self.lasting()) || is_carry_resident)
             && !commit_low
             && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
         let always_keep = keep_compute || keep_all_graphics;
@@ -1512,14 +1549,45 @@ impl Pending {
         // Counted in play when a title thread waited for it ([`waiting_for`]).
         let waited = || self.waited.load(Ordering::Relaxed);
         let warm_skipped = warming && super::blobs::warm_map_hit(&self.key);
-        let (mut made, passed) = if warm_skipped {
-            (None, true)
+        let (mut made, outcome) = if warm_skipped {
+            (
+                None,
+                super::blobs::BlobMakeOutcome {
+                    passed: true,
+                    blob_missed: false,
+                    from_blob: false,
+                },
+            )
+        } else if carry_blob_only {
+            super::blobs::in_play(waited, || {
+                super::blobs::run_with_mode(warming, true, true, true, host)
+            })
         } else if lazy_compute && compute {
-            super::blobs::in_play(waited, || super::blobs::unless_on_disk_all(warming, true, host))
+            super::blobs::in_play(waited, || {
+                super::blobs::run_with_mode(warming, true, false, false, host)
+            })
         } else {
-            super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host))
+            super::blobs::in_play(waited, || {
+                super::blobs::run_with_mode(warming, false, false, false, host)
+            })
         };
+        if carry_blob_only && (outcome.blob_missed || (!outcome.passed && made.is_none())) {
+            if self.take_carry_kind() != CARRY_NONE {
+                CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.release_unwarmed_if_unasked() {
+                notify_done();
+                return;
+            }
+            made = super::blobs::in_play(waited, host);
+        }
+        let passed = outcome.passed;
+        let mut count_carry_resident_kept = false;
         if passed {
+            let taken = self.take_carry_kind();
+            if taken != CARRY_NONE {
+                CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+            }
             if self.release_if_unasked(keep_resident) {
                 if warm_skipped {
                     super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
@@ -1527,7 +1595,25 @@ impl Pending {
                 notify_done();
                 return;
             }
-            made = super::blobs::in_play(waited, host);
+            let (m, retry_outcome) = super::blobs::in_play(waited, || {
+                super::blobs::run_with_mode(false, false, false, false, host)
+            });
+            made = m;
+            if taken == CARRY_TIER2_RESIDENT && made.is_some() && retry_outcome.from_blob {
+                count_carry_resident_kept = true;
+            }
+        } else if carry_kind != CARRY_NONE {
+            let taken = self.take_carry_kind();
+            if taken != CARRY_NONE {
+                if made.is_some() && outcome.from_blob {
+                    CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                    if taken == CARRY_TIER2_RESIDENT {
+                        count_carry_resident_kept = true;
+                    }
+                } else {
+                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         // A worker or the progress thread can pause retention while the driver builds.
         // Check world retention under QUEUE even if it qualified for this sample:
@@ -1593,6 +1679,15 @@ impl Pending {
                             offline,
                         ) {
                             warm_mesh_hold(host_pso);
+                        } else if should_collect_early_mesh(
+                            crate::perf_flags::mesh_warm_early(),
+                            host_pso.mesh,
+                            self.base.is_none(),
+                            on_worker,
+                            holding,
+                            offline,
+                        ) {
+                            collect_early_mesh_candidate(&self.key, host_pso);
                         }
                     } else if on_worker {
                         WORKER_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
@@ -1616,6 +1711,9 @@ impl Pending {
             }
             if ahead && keep_finished && made.is_some() {
                 IN_PLAY_AHEAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+            if count_carry_resident_kept && made.is_some() {
+                CARRY_LOADED_RESIDENT.fetch_add(1, Ordering::Relaxed);
             }
             if keep_sibling_now
                 && made.is_some()
@@ -1743,6 +1841,25 @@ impl Pending {
         true
     }
 
+    /// Releases a `CARRY_TIER2_RESIDENT` pipeline that missed `blobs-*.pak`
+    /// back to `NOT_QUEUED` without marking it `warmed`, so a later draw
+    /// compiles it normally on demand.
+    fn release_unwarmed_if_unasked(&self) -> bool {
+        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.load(Ordering::Acquire) != u64::MAX
+            || kept_under_commit_guard(
+                self.world.load(Ordering::Relaxed),
+                DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            )
+        {
+            return false;
+        }
+        queue.return_world_place(self);
+        self.compiling.store(false, Ordering::Release);
+        self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        true
+    }
+
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Acquire) == u64::MAX
     }
@@ -1750,6 +1867,24 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether this pipeline includes a mesh shader stage.
+    fn has_mesh_shader(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
+    /// Whether every shader stage this pipeline compiles has already been
+    /// translated in memory (lock-free `OnceLock::get` check).
+    fn all_shaders_translated(&self) -> bool {
+        let quad = self.base.is_some();
+        self.shaders.iter().all(|s| {
+            if quad && s.stage == "pixel" {
+                s.quad.get().is_some()
+            } else {
+                s.translated.get().is_some()
+            }
+        })
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -1966,6 +2101,59 @@ impl Drop for MakingOver {
 
 /// Cold graphics pipelines whose draws were dropped while the driver compiled them.
 static COMPILE_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Number of draw calls that entered `wait_compile_drop` / `wait_compile_drop_safe`.
+static WAIT_COMPILE_DROP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Warm-map carry-over hint roles stored in [`Pending::carry_kind`].
+const CARRY_NONE: u8 = 0;
+const CARRY_TIER1: u8 = 1;
+const CARRY_TIER2_RESIDENT: u8 = 2;
+
+/// Telemetry counters for `XIAOHU_WARM_MAP_CARRY=1` (all zero when switch is
+/// off or when the current fingerprint's warm map was already present).
+static CARRY_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static CARRY_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static CARRY_MISSED: AtomicU64 = AtomicU64::new(0);
+static CARRY_LOADED_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static CARRY_SOURCE: OnceLock<String> = OnceLock::new();
+
+/// Partitions carried Tier-2 candidates into how many may be promoted to
+/// resident loading-hold PSOs (bounded by remaining `warm_graphics_cap()`
+/// headroom and commit guard); the rest are warm-map-only re-verified.
+fn split_carry_tier2_budget(
+    carry_tier2_len: usize,
+    warm_cap: u64,
+    tier1_graphics_est: u64,
+    commit_low: bool,
+) -> usize {
+    if commit_low {
+        return 0;
+    }
+    let headroom = usize::try_from(warm_cap.saturating_sub(tier1_graphics_est)).unwrap_or(usize::MAX);
+    carry_tier2_len.min(headroom)
+}
+
+/// Logs one INFO line at the end of startup loading proving
+/// `XIAOHU_WARM_MAP_CARRY` ran and reporting entries carried, resolved from
+/// blobs, and missed (silent when the switch is off).
+fn warm_map_carry_summary_line() {
+    if !crate::perf_flags::warm_map_carry() {
+        return;
+    }
+    let carried = CARRY_ENTRIES.load(Ordering::Relaxed);
+    let resolved = CARRY_RESOLVED.load(Ordering::Relaxed);
+    let missed = CARRY_MISSED.load(Ordering::Relaxed);
+    let loaded_resident = CARRY_LOADED_RESIDENT.load(Ordering::Relaxed);
+    let source = CARRY_SOURCE.get().map_or("none", String::as_str);
+    tracing::info!(
+        source,
+        carried,
+        resolved_from_blobs = resolved,
+        missed,
+        loaded_resident,
+        "pipelines (XIAOHU_WARM_MAP_CARRY): warm-map carry-over complete"
+    );
+}
 
 /// Called by `super::blobs::pipeline` right before invoking the driver's cold
 /// `Create*PipelineState(None)` compiler. Wakes title threads waiting on a
@@ -2012,7 +2200,240 @@ const COMPILE_DROP_SAFE_PROBE: Duration = Duration::from_millis(50);
 /// urgent worker queue backlog).
 static SAFE_PROBE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Number of earliest chronologically drawn pipelines prioritized ahead of
+/// heavy compute warmup under `XIAOHU_COLD_SMOOTH=1` (covers splash, Bink,
+/// menu UI, and loading screen shaders).
+const BOOT_DRAWN_HEAD: usize = 64;
+
+/// Telemetry counters for `XIAOHU_COLD_SMOOTH=1` (all zero when switch is off).
+static COLD_BOOT_PRIORITIZED: AtomicU64 = AtomicU64::new(0);
+static COLD_FIRST_USE_ORDERED: AtomicU64 = AtomicU64::new(0);
+static COLD_DISPATCHED_COMPUTE_FIRST: AtomicU64 = AtomicU64::new(0);
+static COLD_COMMON_QUADS_QUEUED: AtomicU64 = AtomicU64::new(0);
+static COLD_PROBES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static COLD_BLOCKING_ROUTED: AtomicU64 = AtomicU64::new(0);
+static COLD_BLOCKING_BUMPED: AtomicU64 = AtomicU64::new(0);
+static COLD_RESERVED_URGENT_HOLDS: AtomicU64 = AtomicU64::new(0);
+
+/// Urgent workers currently compiling compile-droppable cold pipelines in live
+/// play (tracked under `QUEUE` when `XIAOHU_COLD_SMOOTH=1` so one urgent
+/// worker always stays free for blocking waits).
+static URGENT_DROPPABLE_BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// First-draw chronological rank map (`key -> 0..N`) from `drawn-pipelines.txt`,
+/// merged with the shipped `first-use-pipelines.txt` manifest when
+/// `XIAOHU_FIRST_USE_MANIFEST` is enabled (so fresh installs without local
+/// history still get full chronological ranks).
+fn drawn_order_ranks() -> &'static HashMap<String, usize> {
+    static RANKS: OnceLock<HashMap<String, usize>> = OnceLock::new();
+    RANKS.get_or_init(|| {
+        let local = super::created::drawn_ordered();
+        if let Some(shipped) = super::first_use::active() {
+            super::first_use::merge_draw_ranks(&local, shipped)
+        } else {
+            let mut map = HashMap::with_capacity(local.len());
+            for (idx, key) in local.into_iter().enumerate() {
+                map.entry(key).or_insert(idx);
+            }
+            map
+        }
+    })
+}
+
+/// First-use queue placement for a `QUEUED` pipeline under
+/// `XIAOHU_FIRST_USE_MANIFEST=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstUsePlacement {
+    None,
+    Boot(usize),
+    Compute,
+    Draw(usize),
+}
+
+fn first_use_placement_for(
+    key: &str,
+    is_compute: bool,
+    is_quad: bool,
+    draw_ranks: &HashMap<String, usize>,
+    compute_ranks: &HashMap<String, usize>,
+) -> FirstUsePlacement {
+    if is_quad {
+        return FirstUsePlacement::None;
+    }
+    if is_compute {
+        if compute_ranks.contains_key(key) {
+            return FirstUsePlacement::Compute;
+        }
+        return FirstUsePlacement::None;
+    }
+    if let Some(&rank) = draw_ranks.get(key) {
+        if rank < BOOT_DRAWN_HEAD {
+            FirstUsePlacement::Boot(rank)
+        } else {
+            FirstUsePlacement::Draw(rank)
+        }
+    } else {
+        FirstUsePlacement::None
+    }
+}
+
+fn classify_first_use_pending(p: &Pending) -> FirstUsePlacement {
+    if PHASES_DONE.load(Ordering::Relaxed) {
+        return FirstUsePlacement::None;
+    }
+    let Some(m) = super::first_use::active() else {
+        return FirstUsePlacement::None;
+    };
+    first_use_placement_for(
+        &p.key,
+        p.computes(),
+        p.base.is_some(),
+        drawn_order_ranks(),
+        &m.compute_ranks,
+    )
+}
+
+/// Returns the estimated DXIL IR bytes of the pipeline currently being built
+/// on this thread (fallback for `XIAOHU_COMPILE_PERMITS` when a caller passes
+/// `ir_bytes == 0`).
+pub(super) fn current_making_ir_bytes() -> usize {
+    let ptr = MAKING_HERE.with(std::cell::Cell::get);
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: set by `Pending::make` on this thread and cleared on drop.
+    pipeline_weight(unsafe { &*ptr })
+}
+
+/// Returns whether the cold compile running on this thread should take the
+/// urgent/inline permit lane (`make_here` on a title thread or an urgent worker
+/// servicing a drawn/waited pipeline).
+pub(super) fn current_compile_is_urgent() -> bool {
+    if !IS_PIPELINE_WORKER.with(std::cell::Cell::get) {
+        return true;
+    }
+    let ptr = MAKING_HERE.with(std::cell::Cell::get);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: set by `Pending::make` on this thread and cleared on drop.
+    let p = unsafe { &*ptr };
+    p.waited.load(Ordering::Relaxed) || p.asked.load(Ordering::Relaxed) != u64::MAX
+}
+
+/// Effective worker pool count for `XIAOHU_COMPILE_PERMITS`.
+pub(super) fn permit_worker_budget() -> usize {
+    let live = WORKERS.load(Ordering::Relaxed) as usize;
+    if live > 0 { live } else { worker_count() }
+}
+
+/// Whether startup warmup, render-phase barrier, or offline preload is active
+/// (used by `XIAOHU_COMPILE_PERMITS` to distinguish warmup throughput mode from
+/// live-play background capping).
+pub(super) fn is_hold_or_phases_for_permits() -> bool {
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) || preload_env_enabled()
+}
+
+/// Whether the current run is a cold start (empty blob cache on disk, or
+/// rebuild making more new pipelines without blobs than it loaded).
+fn is_cold_session_counts(indexed_at_start: u64, loaded: u64, made: u64) -> bool {
+    indexed_at_start == 0 || (made >= 16 && made > loaded)
+}
+
+fn is_cold_session() -> bool {
+    is_cold_session_counts(
+        super::blobs::INDEXED_AT_START.load(Ordering::Relaxed),
+        super::blobs::LOADED.load(Ordering::Relaxed),
+        super::blobs::MADE.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether `wait_compile_drop` should skip its 16 ms blocking probe and drop
+/// immediately (0 us frame stall): only when `XIAOHU_COLD_SMOOTH=1` is on and
+/// either a shader is not yet translated in memory or this is a cold session.
+fn should_skip_compile_drop_probe(
+    cold_smooth: bool,
+    shaders_translated: bool,
+    cold_session: bool,
+) -> bool {
+    cold_smooth && (!shaders_translated || cold_session)
+}
+
+/// Whether a pipeline belongs in the startup boot lane (ahead of heavy compute
+/// warmup) under `XIAOHU_COLD_SMOOTH=1`: the first [`BOOT_DRAWN_HEAD`]
+/// chronologically drawn graphics pipelines when history exists, or built-in
+/// early non-mesh vertex+pixel pipelines on a fresh install.
+fn is_boot_priority_key(
+    key: &str,
+    is_compute: bool,
+    is_quad: bool,
+    is_mesh: bool,
+    drawn_ranks: &HashMap<String, usize>,
+    is_builtin_early: bool,
+) -> bool {
+    if is_compute || is_quad {
+        return false;
+    }
+    if !drawn_ranks.is_empty() {
+        drawn_ranks.get(key).is_some_and(|&rank| rank < BOOT_DRAWN_HEAD)
+    } else {
+        !is_mesh && is_builtin_early
+    }
+}
+
+fn is_boot_priority_pending(p: &Pending) -> bool {
+    if !crate::perf_flags::cold_smooth() || PHASES_DONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    is_boot_priority_key(
+        &p.key,
+        p.computes(),
+        p.base.is_some(),
+        p.has_mesh_shader(),
+        drawn_order_ranks(),
+        is_builtin_early_key(&p.key),
+    )
+}
+
+/// Whether an urgent worker may pop a compile-droppable cold pipeline now.
+/// Under `XIAOHU_COLD_SMOOTH=1` during live play (`!hold_or_phases`) with at
+/// least 2 urgent workers, reserves 1 urgent worker strictly for blocking waits
+/// (`requested_blocking`) so cold Tier-2 driving bursts never head-of-line
+/// block wait-protected or blob-hit pipelines.
+fn urgent_may_pop_droppable(
+    cold_smooth: bool,
+    urgent_total: u64,
+    droppable_busy: u64,
+    hold_or_phases: bool,
+) -> bool {
+    if !cold_smooth || hold_or_phases || urgent_total <= 1 {
+        return true;
+    }
+    droppable_busy.saturating_add(1) < urgent_total
+}
+
+/// Logs one INFO summary line proving `XIAOHU_COLD_SMOOTH` ran and reporting
+/// its live counts (silent when `XIAOHU_COLD_SMOOTH` is off).
+pub(crate) fn cold_smooth_summary_line(when: &str) {
+    if !crate::perf_flags::cold_smooth() {
+        return;
+    }
+    tracing::info!(
+        when,
+        boot_prioritized = COLD_BOOT_PRIORITIZED.load(Ordering::Relaxed),
+        first_use_ordered = COLD_FIRST_USE_ORDERED.load(Ordering::Relaxed),
+        dispatched_compute_first = COLD_DISPATCHED_COMPUTE_FIRST.load(Ordering::Relaxed),
+        common_quads_queued = COLD_COMMON_QUADS_QUEUED.load(Ordering::Relaxed),
+        cold_probes_skipped = COLD_PROBES_SKIPPED.load(Ordering::Relaxed),
+        blocking_routed = COLD_BLOCKING_ROUTED.load(Ordering::Relaxed),
+        blocking_bumped = COLD_BLOCKING_BUMPED.load(Ordering::Relaxed),
+        reserved_urgent_holds = COLD_RESERVED_URGENT_HOLDS.load(Ordering::Relaxed),
+        "pipelines (XIAOHU_COLD_SMOOTH): summary"
+    );
+}
+
 fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
+    WAIT_COMPILE_DROP_CALLS.fetch_add(1, Ordering::Relaxed);
     if p.dropped_while_compiled() {
         return;
     }
@@ -2020,11 +2441,19 @@ fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
     if INTEL_SERIALIZED.load(Ordering::Acquire) {
         bump(p);
     }
+    let cold_smooth = crate::perf_flags::cold_smooth();
+    if should_skip_compile_drop_probe(cold_smooth, p.all_shaders_translated(), is_cold_session()) {
+        COLD_PROBES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // If all urgent workers are already busy compiling other cold PSOs and none
     // has picked up `p` yet, drop immediately rather than stalling behind them.
     let urgent_total = URGENT_WORKERS.load(Ordering::Relaxed);
     if urgent_total > 0
-        && URGENT_BUSY.load(Ordering::Relaxed) >= urgent_total
+        && (URGENT_BUSY.load(Ordering::Relaxed) >= urgent_total
+            || (cold_smooth
+                && urgent_total >= 2
+                && URGENT_DROPPABLE_BUSY.load(Ordering::Relaxed).saturating_add(1) >= urgent_total))
         && p.queue_state.load(Ordering::Acquire) != MAKING
     {
         return;
@@ -2036,6 +2465,7 @@ fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
 }
 
 fn wait_compile_drop_safe(p: &Arc<Pending>, frame: u64) {
+    WAIT_COMPILE_DROP_CALLS.fetch_add(1, Ordering::Relaxed);
     if safe_skip_compiling(p, frame) {
         return;
     }
@@ -2676,6 +3106,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             DISTINCT_DRAWN.fetch_add(1, Ordering::Relaxed);
             if !p.computes() {
                 super::created::note_drawn(&p.key);
+                if crate::perf_flags::mesh_warm_early()
+                    && p.evict_kind.load(Ordering::Relaxed) == KIND_MESH
+                {
+                    super::created::note_early_mesh(&p.key);
+                }
             } else {
                 // The next start keeps it resident under `XIAOHU_KEEP_COMPUTE=dispatched` ([`keep_compute`]).
                 super::created::note_dispatched(&p.key);
@@ -3404,7 +3839,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
-        if INTEL_SERIALIZED.load(Ordering::Acquire) {
+        if crate::perf_flags::cold_smooth() {
+            bump_blocking(p);
+        } else if INTEL_SERIALIZED.load(Ordering::Acquire) {
             bump(p);
         }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
@@ -3649,6 +4086,22 @@ fn bump(p: &Arc<Pending>) {
         queue.requested.push_front(p.clone());
         if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
             URGENT_AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_one();
+        }
+    }
+}
+
+/// Puts `p`, waited on by a blocked title thread under `XIAOHU_COLD_SMOOTH=1`,
+/// at the very front of the blocking urgent lane so it never waits behind
+/// compile-droppable cold Tier-2 pipelines.
+fn bump_blocking(p: &Arc<Pending>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+        queue.requested_blocking.push_front(p.clone());
+        COLD_BLOCKING_BUMPED.fetch_add(1, Ordering::Relaxed);
+        if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+            URGENT_AVAILABLE.notify_all();
         } else {
             AVAILABLE.notify_one();
         }
@@ -4013,15 +4466,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // off). Otherwise these are made and let go with nothing asking, and the
     // world's first frames make them again at their draws (139 in the first
     // second of one run, a 1.6 s frame).
-    let world_load = (keep_world_load() || ahead_on)
-        && !p.computes()
-        && in_world_load(
-            PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
-            PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
-            crate::host::now_ms(),
-        );
+    let world_load = world_load_now(p.computes());
     // Under `XIAOHU_PIPELINE_AHEAD=1`, newly created in-play non-compute
     // pipelines (typically tens during play) are queued immediately to
     // background workers and retained under a bounded cap (`IN_PLAY_AHEAD_MAX`)
@@ -4061,6 +4506,28 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // made on the draw thread with `XIAOHU_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
+    let prewarm_common_quad = crate::perf_flags::cold_smooth()
+        && !PHASES_DONE.load(Ordering::Relaxed)
+        && p.graphics.is_some()
+        && common_lists().quads.contains(&p.key);
+    let prewarm_first_use_quad = !PHASES_DONE.load(Ordering::Relaxed)
+        && p.graphics.is_some()
+        && super::first_use::active()
+            .is_some_and(|m| m.quad_ranks.contains_key(&p.key));
+    if prewarm_common_quad || prewarm_first_use_quad {
+        let q = shared(Pending::quad_of(&p));
+        if !q.is_resolved() && q.queue_state.load(Ordering::Acquire) == NOT_QUEUED {
+            queue(&q, false);
+            if q.queue_state.load(Ordering::Acquire) != NOT_QUEUED {
+                if prewarm_common_quad {
+                    COLD_COMMON_QUADS_QUEUED.fetch_add(1, Ordering::Relaxed);
+                }
+                if prewarm_first_use_quad {
+                    super::first_use::STAT_QUADS_QUEUED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     if quad_prewarm()
         && !PHASES_DONE.load(Ordering::Relaxed)
         && let Some(g) = p.graphics.as_deref()
@@ -4156,9 +4623,8 @@ fn world_load_cap(
         .map_or(WORLD_LOAD_FLOOR, |tier| tier.cap)
 }
 
-/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
-/// floor until then, so a creation that sees the window open before it sees
-/// this store is bounded by the floor.
+/// [`world_load_cap`] sampled once when the world-load window opens
+/// ([`note_hold_ended`]); the floor until then.
 static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Outstanding world-load reservations, including pipelines already retained.
@@ -4697,26 +5163,40 @@ fn keep_world_load() -> bool {
 /// so only then can [`PHASES_DONE`] close the world-load window.
 static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// When (host ms) the menu's hold ended; 0 while it has not.
+/// When (host ms) the world-load window first opened ([`note_hold_ended`]);
+/// 0 while it has not.
 static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The longest the world-load window stays open after the hold, in case the
-/// render phases are never built (a title left at its menu).
+/// The longest the post-hold world-load window stays open while the title
+/// sits at its menu before `frame_render_phases_create` runs. Entering
+/// `frame_render_phases_create` (`IN_PHASES_CREATE`) always opens retention
+/// until `wait_until_all_made` finishes, using the cap sampled once by
+/// [`note_hold_ended`] while the commit guard keeps re-sampling every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] marks.
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: sets the world load's cap for the commit headroom
-/// and physical RAM now ([`world_load_cap`]) and opens the world-load window
-/// ([`in_world_load`]). Neither unless `XIAOHU_KEEP_LOAD_PIPELINES` (or
-/// `XIAOHU_KEEP_WORLD_LOAD` / `XIAOHU_PIPELINE_AHEAD`) is on.
+/// Opens the world-load retention window once: samples [`world_load_cap`] for
+/// the commit headroom and physical RAM now and publishes [`HOLD_ENDED_MS`].
+/// Called both at entry to `frame_render_phases_create` ([`render_phases_begin`])
+/// and when [`end_hold`] runs; `Once` serializes concurrent callers so
+/// [`WORLD_LOAD_CAP`] is written strictly once before either `Release` store.
+/// Neither unless `XIAOHU_KEEP_LOAD_PIPELINES` (or `XIAOHU_KEEP_WORLD_LOAD` /
+/// `XIAOHU_PIPELINE_AHEAD`) is on.
 fn note_hold_ended() {
-    if keep_world_load() || crate::perf_flags::pipeline_ahead() {
+    if !(keep_world_load() || crate::perf_flags::pipeline_ahead()) {
+        return;
+    }
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| {
         let cap = world_load_cap(
             SystemCommit::sample().map(|c| c.headroom()),
             crate::host::physical_memory(),
         );
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
-        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
-    }
+        // Release: pairs with the Acquire load in `created()` so readers see
+        // `WORLD_LOAD_CAP` before `in_world_load` returns true.
+        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Release);
+    });
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -4724,12 +5204,61 @@ pub(crate) fn render_phases_hooked() {
     PHASES_HOOKED.store(true, Ordering::Release);
 }
 
+/// Inside `frame_render_phases_create` ([`render_phases_begin`] until
+/// [`wait_until_all_made`] finishes): opens world-load retention even when
+/// early menu input let the player enter the world while `HOLD` is still true,
+/// or after [`WORLD_LOAD_WINDOW_MS`] elapsed on the menu.
+static IN_PHASES_CREATE: AtomicBool = AtomicBool::new(false);
+
+/// Called at entry to `frame_render_phases_create`, before the title creates
+/// its render-phase pipeline batch. Opens [`WORLD_LOAD_CAP`] if [`end_hold`]
+/// has not yet run so early Play during warmup still keeps world-load
+/// pipelines.
+pub(crate) fn render_phases_begin() {
+    note_hold_ended();
+    // Release: pairs with the Acquire load in `created()` so `WORLD_LOAD_CAP`
+    // written inside `note_hold_ended` is visible to every creation inside the
+    // phase build.
+    IN_PHASES_CREATE.store(true, Ordering::Release);
+}
+
+/// Whether a creation made now is marked for world-load retention: the switch
+/// is on, it is not a compute pipeline, and [`in_world_load`] holds for the
+/// current state.
+fn world_load_now(computes: bool) -> bool {
+    (keep_world_load() || crate::perf_flags::pipeline_ahead())
+        && !computes
+        && in_world_load(
+            PHASES_HOOKED.load(Ordering::Relaxed),
+            HOLD.load(Ordering::Relaxed),
+            // Acquire: pairs with the Release stores in `render_phases_begin`
+            // and `note_hold_ended` so `WORLD_LOAD_CAP` is visible before
+            // world-load marking begins.
+            IN_PHASES_CREATE.load(Ordering::Acquire),
+            PHASES_DONE.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Acquire),
+            crate::host::now_ms(),
+        )
+}
+
 /// Whether a creation now falls in the world's load: the render-phase
-/// detour is placed, the hold is over, the phases are not built yet, and
-/// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the
-/// detour nothing would close the window, so it never opens.
-fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
-    hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
+/// detour is placed, the phases are not built yet, and either we are inside
+/// `frame_render_phases_create` (`in_phases_create`) or the hold ended less
+/// than [`WORLD_LOAD_WINDOW_MS`] ago. Without the detour nothing would close
+/// the window, so it never opens.
+fn in_world_load(
+    hooked: bool,
+    hold: bool,
+    in_phases_create: bool,
+    phases_done: bool,
+    hold_ended_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !hooked || phases_done {
+        return false;
+    }
+    in_phases_create
+        || (!hold && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS)
 }
 
 /// Maximum number of pipelines from one shader-tuple group bundled into a single
@@ -4979,6 +5508,93 @@ fn build_grouped_lpt_chunks_prioritized(
     chunks
 }
 
+/// Cold-start startup ordering under `XIAOHU_COLD_SMOOTH=1`:
+/// - Compute groups previously dispatched in earlier runs (`dispatched`) sort
+///   ahead of never-dispatched compute groups.
+/// - Graphics groups sort by earliest chronological first-draw rank from
+///   `drawn_ranks` (so boot/menu -> world-entry -> roaming pipelines warm in
+///   first-use order, with unranked groups falling back to descending LPT).
+/// - Quad-mask variants stay in the lowest graphics priority tier.
+fn build_grouped_lpt_chunks_cold_smooth(
+    items: Vec<Arc<Pending>>,
+    max_inline: usize,
+    drawn_ranks: &HashMap<String, usize>,
+    dispatched_compute: &HashSet<String>,
+) -> (Vec<Vec<Arc<Pending>>>, u64, u64) {
+    let max_inline = max_inline.max(1);
+    let mut groups: HashMap<ShaderTupleKey, Vec<Arc<Pending>>> = HashMap::new();
+    for p in items {
+        groups.entry(shader_tuple_key(&p)).or_default().push(p);
+    }
+    let mut first_use_ordered = 0u64;
+    let mut dispatched_first = 0u64;
+    let mut ranked: Vec<(u8, usize, usize, usize, String, Vec<Arc<Pending>>)> = groups
+        .into_values()
+        .map(|mut g| {
+            let rep = &g[0];
+            let is_compute = rep.computes();
+            let is_quad = rep.base.is_some();
+            if !is_compute && !is_quad && !drawn_ranks.is_empty() {
+                g.sort_unstable_by_key(|p| {
+                    (drawn_ranks.get(&p.key).copied().unwrap_or(usize::MAX), p.key.clone())
+                });
+            }
+            let min_rank = if !is_compute && !is_quad {
+                g.iter()
+                    .filter_map(|p| drawn_ranks.get(&p.key).copied())
+                    .min()
+                    .unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
+            let priority = if is_compute {
+                let any_dispatched = g.iter().any(|p| dispatched_compute.contains(&p.key));
+                if any_dispatched {
+                    dispatched_first += g.len() as u64;
+                    4
+                } else {
+                    3
+                }
+            } else if is_quad {
+                0
+            } else if min_rank != usize::MAX {
+                first_use_ordered += g.len() as u64;
+                2
+            } else {
+                1
+            };
+            let rep = &g[0];
+            let weight = pipeline_weight(rep);
+            let len = g.len();
+            let tie = rep.key.clone();
+            (priority, min_rank, weight, len, tie, g)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+
+    let mut chunks: Vec<Vec<Arc<Pending>>> = Vec::with_capacity(ranked.len());
+    let mut overflow: Vec<Vec<Arc<Pending>>> = Vec::new();
+    for (_, _, _, _, _, mut g) in ranked {
+        if g.len() <= max_inline {
+            chunks.push(g);
+        } else {
+            let rest = g.split_off(max_inline);
+            chunks.push(g);
+            for p in rest {
+                overflow.push(vec![p]);
+            }
+        }
+    }
+    chunks.extend(overflow);
+    (chunks, first_use_ordered, dispatched_first)
+}
+
 fn parse_tier2_trickle(raw: Option<&str>) -> bool {
     matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -5044,8 +5660,9 @@ fn trickle_yield_duration(total_phys: Option<u64>, logical_cores: usize) -> Dura
 fn queue_has_requested() -> bool {
     let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     queue
-        .requested
+        .requested_blocking
         .iter()
+        .chain(queue.requested.iter())
         .any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
 }
 
@@ -5291,10 +5908,30 @@ fn listed() {
         let mut with_variant = super::created::quads();
         super::created::cache_scanned_quads(&with_variant);
         with_variant.extend(common_lists().quads.iter().cloned());
+        if let Some(m) = super::first_use::active() {
+            with_variant.extend(m.quad_order.iter().cloned());
+        }
         let use_two_tier = two_tier();
         let collect_trickle = use_two_tier && tier2_trickle_enabled();
         let prewarm_quads = quad_prewarm();
         let warm_siblings_on = crate::perf_flags::warm_siblings();
+        let carry_hints = if crate::perf_flags::warm_map_carry() {
+            let hints = super::blobs::warm_map_carry_hints();
+            if let Some(h) = hints {
+                CARRY_ENTRIES.store(h.keys.len() as u64, Ordering::Relaxed);
+                let name = h
+                    .source
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let _ = CARRY_SOURCE.set(name);
+            }
+            hints
+        } else {
+            None
+        };
+        let carry_keys = carry_hints.map(|h| &h.keys);
 
         warm_early_keys();
         let count_drawn = keep_drawn_pipelines_enabled();
@@ -5303,7 +5940,7 @@ fn listed() {
         } else {
             refresh_drawn_commit_guard();
         }
-        if collect_trickle {
+        if collect_trickle && carry_hints.is_none() {
             // Initialize warm-map + driver stamp once before parallel lookup.
             let _ = super::blobs::warm_map_hit("00000000000000000000000000000000");
         }
@@ -5315,8 +5952,31 @@ fn listed() {
             body_start: usize,
             body_end: usize,
             key: String,
+            k16: Option<[u8; 16]>,
+            q16: Option<[u8; 16]>,
             keep_base: bool,
             has_quad: bool,
+            has_graphics: bool,
+            carry_base: bool,
+            carry_quad: bool,
+        }
+
+        struct CarryTier2Candidate {
+            body_start: usize,
+            body_end: usize,
+            body_offset: u64,
+            body_len: u32,
+            base_key: String,
+            key: String,
+            k16: [u8; 16],
+            is_quad: bool,
+        }
+
+        struct CarryVerifyItem {
+            key: String,
+            body_offset: u64,
+            body_len: u32,
+            is_quad: bool,
         }
 
         // Step 1: Decode one cached recipe at a time per scan thread to compute
@@ -5328,6 +5988,7 @@ fn listed() {
         let mut raw_tier2: Vec<((usize, usize), TrickleItem)> = Vec::new();
         let mut drawn_families: HashSet<SiblingFamilyKey> = HashSet::new();
         let mut raw_sibling_cands: Vec<ManifestSiblingCandidate> = Vec::new();
+        let mut raw_carry_tier2: Vec<CarryTier2Candidate> = Vec::new();
 
         if !ranges.is_empty() {
             let threads = scan_threads.min(ranges.len()).max(1);
@@ -5338,6 +5999,7 @@ fn listed() {
                 Vec<((usize, usize), TrickleItem)>,
                 HashSet<SiblingFamilyKey>,
                 Vec<ManifestSiblingCandidate>,
+                Vec<CarryTier2Candidate>,
             );
             let results: Vec<ScanChunkResult> =
                 std::thread::scope(|s| {
@@ -5356,6 +6018,7 @@ fn listed() {
                             let mut local_tier2 = Vec::new();
                             let mut local_drawn_families = HashSet::new();
                             let mut local_sibling_cands = Vec::new();
+                            let mut local_carry_tier2 = Vec::new();
                             let mut states = super::created::GraphicsStates::default();
                             for &(body_start, body_end) in slice {
                                 let Some(item) = super::created::decode_record(catalog, body_start, body_end) else {
@@ -5372,12 +6035,26 @@ fn listed() {
                                 };
                                 let key = item.key_with(described.ok_or(""));
                                 drop(graphics);
-                                if let Some(k16) = super::created::parse_hex16(&key) {
+                                let k16 = super::created::parse_hex16(&key);
+                                if let Some(k16) = k16 {
                                     local_keys.push(k16);
                                 }
                                 let has_quad = has_graphics && (with_variant.contains(&key) || takes_quad);
                                 let is_tier1 = listed_is_tier1(&item, has_graphics, &key);
                                 let keep_base = !use_two_tier || is_tier1;
+                                let base_carried = k16
+                                    .is_some_and(|k| carry_keys.is_some_and(|m| m.contains(&k)));
+                                let (quad_key_str, q16, quad_carried) =
+                                    if has_graphics && carry_keys.is_some() {
+                                        let qk = quad_key(&key);
+                                        let q16 = super::created::parse_hex16(&qk);
+                                        let hit = q16.is_some_and(|q| {
+                                            carry_keys.is_some_and(|m| m.contains(&q))
+                                        });
+                                        (Some(qk), q16, hit)
+                                    } else {
+                                        (None, None, false)
+                                    };
                                 if let Some(family) = sibling_family {
                                     if is_early_key(&key) || keep_drawn_pipeline(&key) {
                                         local_drawn_families.insert(family);
@@ -5395,8 +6072,41 @@ fn listed() {
                                         body_start,
                                         body_end,
                                         key: key.clone(),
+                                        k16,
+                                        q16,
                                         keep_base,
                                         has_quad,
+                                        has_graphics,
+                                        carry_base: keep_base && base_carried,
+                                        carry_quad: has_quad && quad_carried,
+                                    });
+                                }
+                                if !keep_base && base_carried && !item.shaders().is_empty()
+                                    && let Some(k16) = k16
+                                {
+                                    local_carry_tier2.push(CarryTier2Candidate {
+                                        body_start,
+                                        body_end,
+                                        body_offset: item.body_offset,
+                                        body_len: item.body_len,
+                                        base_key: key.clone(),
+                                        key: key.clone(),
+                                        k16,
+                                        is_quad: false,
+                                    });
+                                }
+                                if !has_quad && quad_carried && !item.shaders().is_empty()
+                                    && let (Some(qk), Some(q16)) = (quad_key_str, q16)
+                                {
+                                    local_carry_tier2.push(CarryTier2Candidate {
+                                        body_start,
+                                        body_end,
+                                        body_offset: item.body_offset,
+                                        body_len: item.body_len,
+                                        base_key: key.clone(),
+                                        key: qk,
+                                        k16: q16,
+                                        is_quad: true,
                                     });
                                 }
                                 if collect_trickle
@@ -5422,6 +6132,7 @@ fn listed() {
                                 local_tier2,
                                 local_drawn_families,
                                 local_sibling_cands,
+                                local_carry_tier2,
                             )
                         }));
                         offset = end;
@@ -5431,14 +6142,68 @@ fn listed() {
                         .map(|h| h.join().unwrap_or_default())
                         .collect()
                 });
-            for (lk, lt1, lt2, ldf, lsc) in results {
+            for (lk, lt1, lt2, ldf, lsc, lct2) in results {
                 all_keys.extend(lk);
                 tier1_candidates.extend(lt1);
                 raw_tier2.extend(lt2);
                 drawn_families.extend(ldf);
                 raw_sibling_cands.extend(lsc);
+                raw_carry_tier2.extend(lct2);
             }
         }
+
+        let (carry_resident_cands, carry_verify_cands) = if let Some(hints) = carry_hints {
+            let mut matched_carry: HashSet<[u8; 16]> = HashSet::with_capacity(hints.keys.len());
+            let mut tier1_graphics_est = 0u64;
+            for cand in &mut tier1_candidates {
+                if cand.keep_base && cand.has_graphics {
+                    tier1_graphics_est += 1;
+                }
+                if cand.carry_base {
+                    if let Some(k16) = cand.k16 {
+                        if !matched_carry.insert(k16) {
+                            cand.carry_base = false;
+                        }
+                    } else {
+                        cand.carry_base = false;
+                    }
+                }
+                if cand.carry_quad {
+                    if let Some(q16) = cand.q16 {
+                        if !matched_carry.insert(q16) {
+                            cand.carry_quad = false;
+                        }
+                    } else {
+                        cand.carry_quad = false;
+                    }
+                }
+            }
+            let mut dedup_carry_t2: Vec<CarryTier2Candidate> = Vec::with_capacity(raw_carry_tier2.len());
+            for cand in raw_carry_tier2 {
+                if matched_carry.insert(cand.k16) {
+                    dedup_carry_t2.push(cand);
+                }
+            }
+            let unmatched = hints.keys.len().saturating_sub(matched_carry.len()) as u64;
+            if unmatched > 0 {
+                CARRY_MISSED.fetch_add(unmatched, Ordering::Relaxed);
+            }
+            let cap = if lru_enabled() {
+                warm_graphics_cap().min((pipeline_lru_cap() / 2) as u64)
+            } else {
+                warm_graphics_cap()
+            };
+            let resident_n = split_carry_tier2_budget(
+                dedup_carry_t2.len(),
+                cap,
+                tier1_graphics_est,
+                DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            );
+            let verify_cands = dedup_carry_t2.split_off(resident_n);
+            (dedup_carry_t2, verify_cands)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let (selected_siblings, manifest_sibling_families) = if warm_siblings_on
             && use_two_tier
@@ -5490,11 +6255,13 @@ fn listed() {
         // permanent `SHADERS`, and build the compact disk-offset index for lazy
         // Tier-2 trickle before immediately releasing the ~197 MB shader buffer
         // and `catalog`.
-        let mut raw_selected: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(tier1_candidates.len());
+        let mut raw_selected: Vec<(Arc<Pending>, bool, u8)> =
+            Vec::with_capacity(tier1_candidates.len() + carry_resident_cands.len());
         let mut raw_siblings: Vec<Arc<Pending>> = Vec::with_capacity(selected_siblings.len());
         let mut without_shader = 0u64;
         let mut tier2_items: Vec<TrickleItem> = Vec::new();
-        let tier2_shader_index = if !ranges.is_empty() {
+        let mut carry_verify_items: Vec<CarryVerifyItem> = Vec::new();
+        let disk_shader_index = if !ranges.is_empty() {
             let bytes_file = super::created::container_catalog();
             catalog_bytes += bytes_file.len() as u64;
             catalogs_mapped += u8::from(bytes_file.mapped());
@@ -5504,6 +6271,10 @@ fn listed() {
 
             for cand in tier1_candidates {
                 let Some(item) = super::created::decode_record(catalog, cand.body_start, cand.body_end) else {
+                    let dropped = u64::from(cand.carry_base) + u64::from(cand.carry_quad);
+                    if dropped > 0 {
+                        CARRY_MISSED.fetch_add(dropped, Ordering::Relaxed);
+                    }
                     continue;
                 };
                 let shaders: Option<Vec<Arc<Shader>>> = item
@@ -5513,15 +6284,48 @@ fn listed() {
                     .collect();
                 let Some(shaders) = shaders else {
                     without_shader += 1;
+                    let dropped = u64::from(cand.carry_base) + u64::from(cand.carry_quad);
+                    if dropped > 0 {
+                        CARRY_MISSED.fetch_add(dropped, Ordering::Relaxed);
+                    }
                     continue;
                 };
                 let (graphics, _) = item.graphics_cached(&mut states);
                 let arc = Arc::new(Pending::new_with_key(shaders, graphics, cand.key));
                 if cand.keep_base {
-                    raw_selected.push((arc.clone(), false));
+                    let ck = if cand.carry_base { CARRY_TIER1 } else { CARRY_NONE };
+                    raw_selected.push((arc.clone(), false, ck));
                 }
                 if cand.has_quad {
-                    raw_selected.push((Arc::new(Pending::quad_of(&arc)), true));
+                    let ck = if cand.carry_quad { CARRY_TIER1 } else { CARRY_NONE };
+                    raw_selected.push((Arc::new(Pending::quad_of(&arc)), true, ck));
+                }
+            }
+            for cand in carry_resident_cands {
+                let Some(item) = super::created::decode_record(catalog, cand.body_start, cand.body_end) else {
+                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let shaders: Option<Vec<Arc<Shader>>> = item
+                    .shaders()
+                    .iter()
+                    .map(|&(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let (graphics, _) = item.graphics_cached(&mut states);
+                let base_arc = Arc::new(Pending::new_with_key(shaders, graphics, cand.base_key));
+                if cand.is_quad {
+                    raw_selected.push((
+                        Arc::new(Pending::quad_of(&base_arc)),
+                        true,
+                        CARRY_TIER2_RESIDENT,
+                    ));
+                } else {
+                    raw_selected.push((base_arc, false, CARRY_TIER2_RESIDENT));
                 }
             }
             for cand in selected_siblings {
@@ -5543,6 +6347,26 @@ fn listed() {
             }
             drop(states);
 
+            if !carry_verify_cands.is_empty() {
+                carry_verify_items.reserve(carry_verify_cands.len());
+                for cand in carry_verify_cands {
+                    let Some(item) = super::created::decode_record(catalog, cand.body_start, cand.body_end) else {
+                        CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    if !item.shaders().iter().all(|&(_, h)| stored.contains(h)) {
+                        CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    carry_verify_items.push(CarryVerifyItem {
+                        key: cand.key,
+                        body_offset: cand.body_offset,
+                        body_len: cand.body_len,
+                        is_quad: cand.is_quad,
+                    });
+                }
+            }
+
             if collect_trickle && !raw_tier2.is_empty() {
                 let mut seen_t2: HashSet<String> = HashSet::with_capacity(raw_tier2.len());
                 tier2_items.reserve(raw_tier2.len());
@@ -5559,7 +6383,7 @@ fn listed() {
                 }
             }
 
-            let idx = if !tier2_items.is_empty() {
+            let idx = if !tier2_items.is_empty() || !carry_verify_items.is_empty() {
                 Some(stored.into_disk_index())
             } else {
                 drop(stored);
@@ -5576,16 +6400,9 @@ fn listed() {
         drop(with_variant);
 
         let tier2_count = tier2_items.len();
-        if let Some(shader_index) = tier2_shader_index
-            && !tier2_items.is_empty()
-        {
-            *TIER2_TRICKLE_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(TricklePlan {
-                items: tier2_items,
-                shader_index,
-            });
-        }
 
-        // Batch-insert selected Tier-1 items (and any manifest siblings under
+        // Batch-insert selected Tier-1 items (and any carried Tier-2 resident
+        // hints under `XIAOHU_WARM_MAP_CARRY`, plus manifest siblings under
         // `XIAOHU_WARM_SIBLINGS`) into `SHARED` under ONE lock.
         let mut queued = 0u64;
         let mut variants = 0u64;
@@ -5596,8 +6413,24 @@ fn listed() {
             });
             let mut deduped = Vec::with_capacity(raw_selected.len());
             let mut seen = HashSet::with_capacity(raw_selected.len() + raw_siblings.len());
-            for (p, is_variant) in raw_selected {
+            for (p, is_variant, carry_kind) in raw_selected {
                 let arc = map.entry(p.key.clone()).or_insert(p).clone();
+                if carry_kind != CARRY_NONE {
+                    if arc.is_resolved() {
+                        if arc.get_live().is_some() && super::blobs::warm_map_hit(&arc.key) {
+                            CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        let _ = arc.carry_kind.compare_exchange(
+                            CARRY_NONE,
+                            carry_kind,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
                 if seen.insert(arc.key.clone()) {
                     if is_variant {
                         variants += 1;
@@ -5621,14 +6454,38 @@ fn listed() {
         // size) and push into `QUEUE` IMMEDIATELY so `xiaohu-pipelines-*` and
         // urgent workers start compiling right away instead of sitting idle
         // behind a synchronous pretranslation stall.
-        let ordered: Vec<Arc<Pending>> = build_grouped_lpt_chunks_prioritized(
-            selected,
-            LPT_GROUP_CHUNK_MAX,
-            crate::perf_flags::pipeline_ahead(),
-        )
-            .into_iter()
-            .flatten()
-            .collect();
+        let cold_smooth_on = crate::perf_flags::cold_smooth();
+        let first_use_manifest = super::first_use::active();
+        let ordered: Vec<Arc<Pending>> = if cold_smooth_on || first_use_manifest.is_some() {
+            let mut dispatched = super::created::dispatched();
+            if let Some(m) = first_use_manifest {
+                dispatched.extend(m.compute_order.iter().cloned());
+            }
+            let (chunks, first_use_n, disp_n) = build_grouped_lpt_chunks_cold_smooth(
+                selected,
+                LPT_GROUP_CHUNK_MAX,
+                drawn_order_ranks(),
+                &dispatched,
+            );
+            if cold_smooth_on {
+                COLD_FIRST_USE_ORDERED.fetch_add(first_use_n, Ordering::Relaxed);
+                COLD_DISPATCHED_COMPUTE_FIRST.fetch_add(disp_n, Ordering::Relaxed);
+            }
+            if first_use_manifest.is_some() {
+                super::first_use::STAT_LISTED_ORDERED
+                    .fetch_add(first_use_n.saturating_add(disp_n), Ordering::Relaxed);
+            }
+            chunks.into_iter().flatten().collect()
+        } else {
+            build_grouped_lpt_chunks_prioritized(
+                selected,
+                LPT_GROUP_CHUNK_MAX,
+                crate::perf_flags::pipeline_ahead(),
+            )
+                .into_iter()
+                .flatten()
+                .collect()
+        };
 
         let workers_active = workers();
         if workers_active {
@@ -5640,10 +6497,38 @@ fn listed() {
                     || super::skipped_shader(&p.shaders).is_some()
                     || p.shaders.is_empty()
                 {
+                    if p.take_carry_kind() != CARRY_NONE {
+                        if p.warmed.load(Ordering::Relaxed) && super::blobs::warm_map_hit(&p.key) {
+                            CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     continue;
                 }
                 let shaders_before = p.new_shaders.load(Ordering::Relaxed);
-                if let Some(true) = queue.push(p, QUEUED) {
+                let first_use_place = classify_first_use_pending(p);
+                let boot = cold_smooth_on
+                    && first_use_place == FirstUsePlacement::None
+                    && is_boot_priority_pending(p);
+                let pushed = queue.push_with_first_use(p, QUEUED, false, boot, first_use_place);
+                if let Some(true) = pushed {
+                    if boot {
+                        COLD_BOOT_PRIORITIZED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match first_use_place {
+                        FirstUsePlacement::Boot(_) => {
+                            super::first_use::STAT_BOOT_QUEUED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        FirstUsePlacement::Compute => {
+                            super::first_use::STAT_COMPUTE_PRIORITIZED
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        FirstUsePlacement::Draw(_) => {
+                            super::first_use::STAT_DRAW_ORDERED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        FirstUsePlacement::None => {}
+                    }
                     newly_queued += 1;
                     newly_queued_shaders +=
                         p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before);
@@ -5729,6 +6614,101 @@ fn listed() {
                 "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
             );
         }
+        // Re-verify any overflow carried Tier-2 hints beyond `warm_graphics_cap()`
+        // in parallel against content-keyed `blobs-*.pak` without creating live
+        // PSOs, pinning permanent `SHADERS`, or invoking cold driver compiles.
+        if !carry_verify_items.is_empty() {
+            if let Some(ref shader_index) = disk_shader_index {
+                let verify_threads = (scan_threads / 2).clamp(1, 8).min(carry_verify_items.len());
+                let chunk_size = carry_verify_items.len().div_ceil(verify_threads);
+                std::thread::scope(|s| {
+                    let mut offset = 0usize;
+                    while offset < carry_verify_items.len() {
+                        let end = (offset + chunk_size).min(carry_verify_items.len());
+                        let slice = &carry_verify_items[offset..end];
+                        s.spawn(move || {
+                            xiaohu_core::threads::hint_background();
+                            set_current_thread_priority(-1);
+                            let Some(mut pipelines_file) = super::created::open_pipelines_file() else {
+                                CARRY_MISSED.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                                return;
+                            };
+                            let mut shaders_file: Option<std::fs::File> = None;
+                            let mut local_shaders: HashMap<u64, Arc<Shader>> = HashMap::new();
+                            for item in slice {
+                                let Some(record_bytes) = super::created::read_record_bytes_at(
+                                    &mut pipelines_file,
+                                    item.body_offset,
+                                    item.body_len,
+                                ) else {
+                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let Some(listed_rec) = super::created::decode_body(&record_bytes) else {
+                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let graphics = listed_rec.graphics();
+                                let shaders: Option<Vec<Arc<Shader>>> = listed_rec
+                                    .shaders()
+                                    .iter()
+                                    .map(|&(stage, hash)| {
+                                        shader_index.resolve_ephemeral(
+                                            &mut shaders_file,
+                                            stage,
+                                            hash,
+                                            &mut local_shaders,
+                                        )
+                                    })
+                                    .collect();
+                                let Some(shaders) = shaders else {
+                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                if shaders.is_empty()
+                                    || left_out(&shaders).is_some()
+                                    || super::skipped_shader(&shaders).is_some()
+                                {
+                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let (ok, outcome) = super::blobs::run_with_mode(
+                                    true,
+                                    true,
+                                    true,
+                                    true,
+                                    || {
+                                        HostPipeline::preload_one(
+                                            &shaders,
+                                            graphics.as_deref(),
+                                            item.is_quad,
+                                            &item.key,
+                                        )
+                                    },
+                                );
+                                if outcome.passed || (ok && outcome.from_blob) {
+                                    CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                        offset = end;
+                    }
+                });
+            } else {
+                CARRY_MISSED.fetch_add(carry_verify_items.len() as u64, Ordering::Relaxed);
+            }
+        }
+        if let Some(shader_index) = disk_shader_index
+            && !tier2_items.is_empty()
+        {
+            *TIER2_TRICKLE_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(TricklePlan {
+                items: tier2_items,
+                shader_index,
+            });
+        }
+
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
         let preload = preload_env_enabled();
@@ -5763,7 +6743,10 @@ fn listed() {
                     continue;
                 }
                 let keep_warm = if !p.computes()
-                    && (p.early || keep_drawn_pipeline(p.key()) || (ahead_on && p.lasting()))
+                    && (p.early
+                        || keep_drawn_pipeline(p.key())
+                        || (ahead_on && p.lasting())
+                        || p.is_carry_resident())
                     && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
                     && early_budget < cap
                 {
@@ -5930,6 +6913,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Release);
+    IN_PHASES_CREATE.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Release);
     maybe_start_tier2_trickle();
     tracing::info!(
@@ -6253,11 +7237,23 @@ fn progress() {
                         skipped_with_blob,
                         cold
                     );
+                    if crate::perf_flags::warm_map_carry() {
+                        if CARRY_ENTRIES.load(Ordering::Relaxed) > 0 {
+                            super::blobs::save_warm_map();
+                        }
+                        warm_map_carry_summary_line();
+                    }
                     log_residency_summary("hold_end");
                     last_residency_log = Instant::now();
                     if crate::perf_flags::mesh_warm_hold() {
                         log_hold_mesh_warm_summary();
                     }
+                    if crate::perf_flags::mesh_warm_early() && !preload_env_enabled() {
+                        run_early_mesh_warm_at_hold_end();
+                    }
+                    cold_smooth_summary_line("hold_end");
+                    super::permits::summary_line("hold_end");
+                    super::first_use::summary_line("hold_end");
                     if !preload_env_enabled() {
                         let _ = super::evict_dxil();
                     }
@@ -6682,11 +7678,70 @@ const MAKING: u8 = 4;
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 const GRAPHICS_SCAN: usize = 256;
 
+/// How far into `first_use_queued` [`Queue::pop_first_use_graphics`] scans
+/// for a low-rank pipeline with no shader currently compiling on another worker.
+const FIRST_USE_SCAN: usize = 64;
+
+/// Min-heap wrapper ordering pipelines by ascending chronological first-use
+/// `rank` (tie-broken by insertion order `seq`).
+struct RankedPending {
+    rank: usize,
+    seq: u64,
+    pending: Arc<Pending>,
+}
+
+impl PartialEq for RankedPending {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank && self.seq == other.seq
+    }
+}
+
+impl Eq for RankedPending {}
+
+impl PartialOrd for RankedPending {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedPending {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse comparison so `BinaryHeap` acts as a min-heap by `(rank, seq)`.
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
 struct Queue {
     sibling_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     compute_queued: VecDeque<Arc<Pending>>,
+    /// Dispatched compute lane (`XIAOHU_FIRST_USE_MANIFEST=1`): compute
+    /// pipelines listed in the shipped first-use manifest drain ahead of
+    /// never-dispatched compute permutations even on a fresh cache.
+    compute_first_use: VecDeque<Arc<Pending>>,
+    /// Chronological first-use graphics lane (`XIAOHU_FIRST_USE_MANIFEST=1`):
+    /// min-heap by `(rank, seq)` so dynamically created graphics/mesh pipelines
+    /// on a fresh cache compile in first-draw order ahead of never-dispatched
+    /// computes and unranked graphics.
+    first_use_queued: BinaryHeap<RankedPending>,
+    /// Chronologically ranked boot graphics lane (`XIAOHU_FIRST_USE_MANIFEST=1`):
+    /// first [`BOOT_DRAWN_HEAD`] draws popped strictly in ascending rank order
+    /// ahead of all compute warmup.
+    boot_ranked: BinaryHeap<RankedPending>,
+    /// Startup boot graphics lane (`XIAOHU_COLD_SMOOTH=1`): earliest menu/splash
+    /// pipelines popped ahead of bulk compute warmup so intro/menu never stalls
+    /// or drops behind slow compute compiles.
+    boot_queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Blocking urgent lane (`XIAOHU_COLD_SMOOTH=1`): wait-protected, compute,
+    /// or blob-hit pipelines popped strictly ahead of compile-droppable cold
+    /// `requested` pipelines so driving bursts never head-of-line block waits.
+    requested_blocking: VecDeque<Arc<Pending>>,
+    /// Monotonic insertion sequence for deterministic min-heap tie-breaking.
+    next_seq: u64,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -6711,7 +7766,13 @@ impl Queue {
             sibling_queued: VecDeque::new(),
             queued: VecDeque::new(),
             compute_queued: VecDeque::new(),
+            compute_first_use: VecDeque::new(),
+            first_use_queued: BinaryHeap::new(),
+            boot_ranked: BinaryHeap::new(),
+            boot_queued: VecDeque::new(),
             requested: VecDeque::new(),
+            requested_blocking: VecDeque::new(),
+            next_seq: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
             known: BTreeSet::new(),
@@ -6730,6 +7791,28 @@ impl Queue {
     /// strictly behind every normal and requested lane.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        self.push_with_first_use(p, priority, false, false, FirstUsePlacement::None)
+    }
+
+    #[cfg(test)]
+    fn push_with_lane(
+        &mut self,
+        p: &Arc<Pending>,
+        priority: u8,
+        blocking: bool,
+        boot: bool,
+    ) -> Option<bool> {
+        self.push_with_first_use(p, priority, blocking, boot, FirstUsePlacement::None)
+    }
+
+    fn push_with_first_use(
+        &mut self,
+        p: &Arc<Pending>,
+        priority: u8,
+        blocking: bool,
+        boot: bool,
+        first_use: FirstUsePlacement,
+    ) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -6740,13 +7823,46 @@ impl Queue {
             p.new_shaders.fetch_add(new_shaders as u64, Ordering::Relaxed);
         }
         if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            if blocking {
+                self.requested_blocking.push_back(p.clone());
+            } else {
+                self.requested.push_back(p.clone());
+            }
         } else if priority == SIBLING_QUEUED {
             self.sibling_queued.push_back(p.clone());
-        } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
         } else {
-            self.queued.push_back(p.clone());
+            match first_use {
+                FirstUsePlacement::Boot(rank) => {
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    self.boot_ranked.push(RankedPending {
+                        rank,
+                        seq,
+                        pending: p.clone(),
+                    });
+                }
+                FirstUsePlacement::Compute => {
+                    self.compute_first_use.push_back(p.clone());
+                }
+                FirstUsePlacement::Draw(rank) => {
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    self.first_use_queued.push(RankedPending {
+                        rank,
+                        seq,
+                        pending: p.clone(),
+                    });
+                }
+                FirstUsePlacement::None => {
+                    if boot {
+                        self.boot_queued.push_back(p.clone());
+                    } else if p.computes() {
+                        self.compute_queued.push_back(p.clone());
+                    } else {
+                        self.queued.push_back(p.clone());
+                    }
+                }
+            }
         }
         Some(prev == NOT_QUEUED)
     }
@@ -6759,6 +7875,15 @@ impl Queue {
         }
     }
 
+    fn pop_requested_blocking(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let p = std::iter::from_fn(|| self.requested_blocking.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        self.record_compiling(worker, &p);
+        p.queue_state.store(MAKING, Ordering::Release);
+        Some(p)
+    }
+
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
@@ -6769,12 +7894,80 @@ impl Queue {
         Some(p)
     }
 
+    fn pop_boot_ranked(&mut self) -> Option<Arc<Pending>> {
+        while let Some(entry) = self.boot_ranked.pop() {
+            if entry.pending.queue_state.load(Ordering::Relaxed) == QUEUED {
+                return Some(entry.pending);
+            }
+        }
+        None
+    }
+
+    fn pop_first_use_graphics(&mut self) -> Option<Arc<Pending>> {
+        if self.first_use_queued.is_empty() {
+            return None;
+        }
+        if self.compiling.is_empty() {
+            while let Some(entry) = self.first_use_queued.pop() {
+                if entry.pending.queue_state.load(Ordering::Relaxed) == QUEUED {
+                    return Some(entry.pending);
+                }
+            }
+            return None;
+        }
+        let mut skipped: Vec<RankedPending> = Vec::new();
+        let mut picked: Option<Arc<Pending>> = None;
+        while skipped.len() < FIRST_USE_SCAN
+            && let Some(entry) = self.first_use_queued.pop()
+        {
+            if entry.pending.queue_state.load(Ordering::Relaxed) != QUEUED {
+                continue;
+            }
+            let conflicts = entry
+                .pending
+                .stage_keys()
+                .any(|k| self.compiling.iter().any(|&(_, c)| c == k));
+            if !conflicts {
+                picked = Some(entry.pending);
+                break;
+            }
+            skipped.push(entry);
+        }
+        if picked.is_none() && !skipped.is_empty() {
+            let first = skipped.remove(0);
+            picked = Some(first.pending);
+        }
+        for entry in skipped {
+            self.first_use_queued.push(entry);
+        }
+        picked
+    }
+
     fn pop_queued(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
-        // Pop order: `compute_queued` ahead of graphics `queued`.
-        // A queued entry can have been asked for since, and claimed.
-        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+        // Pop order:
+        // 1. `boot_ranked` (`XIAOHU_FIRST_USE_MANIFEST=1`, first 64 draws in exact rank order)
+        // 2. `boot_queued` (`XIAOHU_COLD_SMOOTH=1`)
+        // 3. `compute_first_use` (`XIAOHU_FIRST_USE_MANIFEST=1`, actually-dispatched computes)
+        // 4. `first_use_queued` (`XIAOHU_FIRST_USE_MANIFEST=1`, first-minute draws in rank order)
+        // 5. `compute_queued` (other / never-dispatched computes)
+        // 6. `queued` (remaining graphics)
+        // When `XIAOHU_FIRST_USE_MANIFEST` is off, lanes 1, 3, and 4 stay empty.
+        let p = self
+            .pop_boot_ranked()
+            .or_else(|| {
+                std::iter::from_fn(|| self.boot_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.compute_first_use.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| self.pop_first_use_graphics())
+            .or_else(|| {
+                std::iter::from_fn(|| self.compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
             .or_else(|| self.pop_graphics())?;
         self.record_compiling(worker, &p);
         p.queue_state.store(MAKING, Ordering::Release);
@@ -6818,7 +8011,7 @@ impl Queue {
 
     #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
-        if let Some(p) = self.pop_requested(worker) {
+        if let Some(p) = self.pop_requested_blocking(worker).or_else(|| self.pop_requested(worker)) {
             return Some((p, true));
         }
         self.pop_queued(worker)
@@ -6890,20 +8083,56 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let cold_smooth = crate::perf_flags::cold_smooth();
+    let blocking = cold_smooth
+        && priority == REQUESTED
+        && (!p.can_compile_drop()
+            || p.waited.load(Ordering::Relaxed)
+            || super::blobs::warm_map_hit(&p.key));
+    let first_use_place = if priority == QUEUED {
+        classify_first_use_pending(p)
+    } else {
+        FirstUsePlacement::None
+    };
+    let boot = cold_smooth
+        && priority == QUEUED
+        && first_use_place == FirstUsePlacement::None
+        && is_boot_priority_pending(p);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let shaders_before = p.new_shaders.load(Ordering::Relaxed);
-    let pushed = queue.push(p, priority);
+    let pushed = queue.push_with_first_use(p, priority, blocking, boot, first_use_place);
     if priority == REQUESTED && p.asked.load(Ordering::Relaxed) != u64::MAX {
         p.asked_queued.store(true, Ordering::Release);
     }
     if let Some(new) = pushed {
+        if blocking {
+            COLD_BLOCKING_ROUTED.fetch_add(1, Ordering::Relaxed);
+        } else if boot && new {
+            COLD_BOOT_PRIORITIZED.fetch_add(1, Ordering::Relaxed);
+        }
         if new {
+            match first_use_place {
+                FirstUsePlacement::Boot(_) => {
+                    super::first_use::STAT_BOOT_QUEUED.fetch_add(1, Ordering::Relaxed);
+                }
+                FirstUsePlacement::Compute => {
+                    super::first_use::STAT_COMPUTE_PRIORITIZED.fetch_add(1, Ordering::Relaxed);
+                }
+                FirstUsePlacement::Draw(_) => {
+                    super::first_use::STAT_DRAW_ORDERED.fetch_add(1, Ordering::Relaxed);
+                }
+                FirstUsePlacement::None => {}
+            }
             let added = p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before);
             WAITING_SHADERS.fetch_add(added, Ordering::Relaxed);
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         if priority == REQUESTED && URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
-            URGENT_AVAILABLE.notify_one();
+            if blocking {
+                URGENT_AVAILABLE.notify_all();
+            } else {
+                URGENT_AVAILABLE.notify_one();
+            }
         } else {
             AVAILABLE.notify_one();
             if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
@@ -6920,16 +8149,35 @@ fn start(p: &Arc<Pending>, priority: u8) {
 const URGENT_WORKER_BASE: usize = 1 << 16;
 const REPLACEMENT_BG_BASE: usize = 2 << 16;
 
-fn next_urgent(worker: usize) -> (Arc<Pending>, bool) {
+fn next_urgent(worker: usize) -> (Arc<Pending>, bool, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop_requested(worker) {
-            return (p, true);
+        if let Some(p) = queue.pop_requested_blocking(worker) {
+            return (p, true, false);
         }
-        if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
+        let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
+        let cold_smooth = crate::perf_flags::cold_smooth();
+        let urgent_total = URGENT_WORKERS.load(Ordering::Relaxed);
+        if urgent_may_pop_droppable(
+            cold_smooth,
+            urgent_total,
+            URGENT_DROPPABLE_BUSY.load(Ordering::Acquire),
+            hold_or_phases,
+        ) {
+            if let Some(p) = queue.pop_requested(worker) {
+                let took_droppable = cold_smooth && !hold_or_phases && urgent_total >= 2;
+                if took_droppable {
+                    URGENT_DROPPABLE_BUSY.fetch_add(1, Ordering::Relaxed);
+                }
+                return (p, true, took_droppable);
+            }
+        } else if !queue.requested.is_empty() {
+            COLD_RESERVED_URGENT_HOLDS.fetch_add(1, Ordering::Relaxed);
+        }
+        if hold_or_phases
             && let Some(p) = queue.pop_queued(worker).or_else(|| queue.pop_sibling(worker))
         {
-            return (p, false);
+            return (p, false, false);
         }
         queue = URGENT_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -6964,7 +8212,8 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
             queue.pop_queued(index).map(|p| (p, false))
         } else {
             queue
-                .pop_requested(index)
+                .pop_requested_blocking(index)
+                .or_else(|| queue.pop_requested(index))
                 .map(|p| (p, true))
                 .or_else(|| queue.pop_queued(index).map(|p| (p, false)))
         };
@@ -6975,7 +8224,7 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
         if queue.has_live_siblings() {
             if may_pop_sibling(
                 hold_or_phases,
-                !queue.requested.is_empty(),
+                !queue.requested.is_empty() || !queue.requested_blocking.is_empty(),
                 URGENT_BUSY.load(Ordering::Relaxed),
                 DONE_WAITERS.load(Ordering::Relaxed),
             ) {
@@ -7420,7 +8669,7 @@ fn workers() -> bool {
                     let mask = None;
                     loop {
                         let asked = Instant::now();
-                        let (p, is_requested) = next_urgent(URGENT_WORKER_BASE + i);
+                        let (p, is_requested, took_droppable) = next_urgent(URGENT_WORKER_BASE + i);
                         if !is_requested && !super::blobs::warm_map_hit(&p.key) {
                             pace_worker_compile();
                         }
@@ -7432,6 +8681,13 @@ fn workers() -> bool {
                             p.make(mask);
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if took_droppable {
+                            let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            URGENT_DROPPABLE_BUSY.fetch_sub(1, Ordering::Release);
+                            if !queue.requested.is_empty() {
+                                URGENT_AVAILABLE.notify_one();
+                            }
+                        }
                         if URGENT_BUSY.fetch_sub(1, Ordering::Release) == 1
                             && crate::perf_flags::warm_siblings()
                         {
@@ -7924,6 +9180,230 @@ fn log_hold_mesh_warm_summary() {
             total_worker_ms,
             budget_ms = HOLD_MESH_WARM_BUDGET_MS,
             "pipelines (XIAOHU_MESH_WARM_HOLD): startup hold mesh pipeline warm-up complete"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Compact, sequential hold-end mesh warm-up (`XIAOHU_MESH_WARM_EARLY`)
+// ---------------------------------------------------------------------------
+
+/// Whether a startup-loaded mesh pipeline should be collected for compact
+/// sequential hold-end warm-up (`XIAOHU_MESH_WARM_EARLY`): strictly non-quad
+/// mesh PSOs built on preload workers during startup hold (`!offline`).
+#[inline]
+fn should_collect_early_mesh(
+    switch_on: bool,
+    is_mesh: bool,
+    is_non_quad: bool,
+    on_worker: bool,
+    holding: bool,
+    offline_preload: bool,
+) -> bool {
+    switch_on && is_mesh && is_non_quad && on_worker && holding && !offline_preload
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyMeshSource {
+    EarlyMeshFile,
+    DrawnFallback,
+    Empty,
+}
+
+impl EarlyMeshSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::EarlyMeshFile => "early-mesh-pipelines.txt",
+            Self::DrawnFallback => "drawn-pipelines.txt",
+            Self::Empty => "none",
+        }
+    }
+}
+
+/// Builds a first-draw rank lookup table for `XIAOHU_MESH_WARM_EARLY`.
+/// Prefers `early-mesh-pipelines.txt` (exact early non-quad mesh bind order
+/// from prior runs); falls back on the first run to `drawn-pipelines.txt`
+/// (chronological first-draw order) so Run #1 already warms the scene's first
+/// mesh PSOs without waiting for a second run.
+fn build_early_mesh_rank_table(
+    early_mesh: &[String],
+    drawn: &[String],
+) -> (EarlyMeshSource, HashMap<String, usize>) {
+    let (source, keys) = if !early_mesh.is_empty() {
+        (EarlyMeshSource::EarlyMeshFile, early_mesh)
+    } else if !drawn.is_empty() {
+        (EarlyMeshSource::DrawnFallback, drawn)
+    } else {
+        (EarlyMeshSource::Empty, &[][..])
+    };
+    let mut table = HashMap::with_capacity(keys.len());
+    for (rank, key) in keys.iter().enumerate() {
+        table.entry(key.clone()).or_insert(rank);
+    }
+    (source, table)
+}
+
+/// Sorts collected early-mesh candidates by chronological first-draw rank and
+/// retains at most `cap` lowest-rank entries.
+fn select_early_mesh_candidates<T>(mut items: Vec<(usize, T)>, cap: usize) -> Vec<T> {
+    if cap == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_by_key(|(rank, _)| *rank);
+    items.truncate(cap);
+    items.into_iter().map(|(_, item)| item).collect()
+}
+
+struct EarlyMeshRankTable {
+    source: EarlyMeshSource,
+    ranks: HashMap<String, usize>,
+}
+
+fn early_mesh_rank_table() -> &'static EarlyMeshRankTable {
+    static TABLE: OnceLock<EarlyMeshRankTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let early = super::created::early_mesh_ordered();
+        let drawn = if early.is_empty() {
+            super::created::drawn_ordered()
+        } else {
+            Vec::new()
+        };
+        let (source, ranks) = build_early_mesh_rank_table(&early, &drawn);
+        EarlyMeshRankTable { source, ranks }
+    })
+}
+
+struct EarlyMeshCandidate {
+    root: windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    pso: windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and pipeline states are free-threaded immutable
+// COM objects; `HostPipeline` already exposes them across threads.
+unsafe impl Send for EarlyMeshCandidate {}
+
+static EARLY_MESH_CANDIDATES: Mutex<Vec<(usize, EarlyMeshCandidate)>> = Mutex::new(Vec::new());
+static EARLY_MESH_WARM_DONE: std::sync::Once = std::sync::Once::new();
+
+fn collect_early_mesh_candidate(key: &str, host_pso: &HostPipeline) {
+    let table = early_mesh_rank_table();
+    let Some(&rank) = table.ranks.get(key) else {
+        return;
+    };
+    let cand = EarlyMeshCandidate {
+        root: host_pso.root.clone(),
+        pso: host_pso.pso.clone(),
+    };
+    EARLY_MESH_CANDIDATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((rank, cand));
+}
+
+/// Runs once at startup hold end on a single thread when
+/// `XIAOHU_MESH_WARM_EARLY` is active: warms only the lowest-rank `<= cap`
+/// non-quad mesh PSOs sequentially in first-draw order using one temporary
+/// allocator and list, then immediately drops all temporary D3D12 objects and
+/// candidate references before gameplay begins.
+fn run_early_mesh_warm_at_hold_end() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList6,
+    };
+    use windows::core::Interface;
+
+    EARLY_MESH_WARM_DONE.call_once(|| {
+        let cap = crate::perf_flags::mesh_warm_early_cap();
+        let raw = {
+            let mut guard = EARLY_MESH_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let total_candidates = raw.len();
+        let source = early_mesh_rank_table().source.as_str();
+        let selected = select_early_mesh_candidates(raw, cap);
+        let target_count = selected.len();
+        if selected.is_empty() {
+            tracing::info!(
+                source,
+                candidates = total_candidates,
+                warmed = 0u64,
+                cap,
+                skipped_budget = 0u64,
+                skipped_err = 0u64,
+                ms = 0u64,
+                "pipelines (XIAOHU_MESH_WARM_EARLY): compact sequential hold-end mesh warm-up complete"
+            );
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let started = Instant::now();
+        let mut warmed = 0u64;
+        let mut skipped_budget = 0u64;
+        let mut skipped_err = 0u64;
+
+        // Temporary single allocator + list dropped at end of this block so
+        // zero warm-up D3D12 objects linger in worker TLS during gameplay.
+        {
+            // SAFETY: plain D3D12 direct command allocator creation on the live host device.
+            let alloc_res: windows::core::Result<ID3D12CommandAllocator> =
+                unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+            let list_res = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device);
+            let list6_res = list_res.as_ref().ok().and_then(|l| l.cast::<ID3D12GraphicsCommandList6>().ok());
+
+            if let (Ok(allocator), Ok(list), Some(list6)) = (alloc_res, list_res, list6_res) {
+                let mut spent_ns = 0u64;
+                for cand in selected {
+                    if !hold_warm_within_budget(spent_ns, HOLD_MESH_WARM_BUDGET_NS) {
+                        skipped_budget += 1;
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    // SAFETY: `list` is closed and never submitted to any queue,
+                    // so `allocator` has no in-flight GPU work and may be reset
+                    // before every dummy record; `cand.root` and `cand.pso`
+                    // remain alive through `Close()`.
+                    let ok = unsafe {
+                        allocator.Reset().is_ok()
+                            && list.Reset(&allocator, None).is_ok()
+                            && {
+                                list.SetGraphicsRootSignature(&cand.root);
+                                list.SetPipelineState(&cand.pso);
+                                list6.DispatchMesh(1, 1, 1);
+                                list.Close().is_ok()
+                            }
+                    };
+                    let dt_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    spent_ns = spent_ns.saturating_add(dt_ns);
+                    if ok {
+                        warmed += 1;
+                        HOLD_MESH_WARM_COUNT.fetch_add(1, Ordering::Relaxed);
+                        MESH_WARM_STATS.record_ns(dt_ns);
+                    } else {
+                        skipped_err += 1;
+                        HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if skipped_budget > 0 {
+                    HOLD_MESH_WARM_BUDGET_SKIPPED.fetch_add(skipped_budget, Ordering::Relaxed);
+                }
+            } else {
+                skipped_err = target_count as u64;
+                HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(skipped_err, Ordering::Relaxed);
+            }
+        }
+
+        tracing::info!(
+            source,
+            candidates = total_candidates,
+            selected = target_count,
+            warmed,
+            cap,
+            skipped_budget,
+            skipped_err,
+            ms = started.elapsed().as_millis() as u64,
+            budget_ms = HOLD_MESH_WARM_BUDGET_MS,
+            "pipelines (XIAOHU_MESH_WARM_EARLY): compact sequential hold-end mesh warm-up complete"
         );
     });
 }
@@ -8697,7 +10177,7 @@ mod amd_guard {
                 }
                 loop {
                     let asked = Instant::now();
-                    let (p, is_requested) = next_urgent(URGENT_WORKER_BASE + 1024 + id);
+                    let (p, is_requested, took_droppable) = next_urgent(URGENT_WORKER_BASE + 1024 + id);
                     if !is_requested && !super::super::blobs::warm_map_hit(&p.key) {
                         pace_worker_compile();
                     }
@@ -8709,6 +10189,13 @@ mod amd_guard {
                         p.make(None);
                     }
                     BUSY.fetch_sub(1, Ordering::Relaxed);
+                    if took_droppable {
+                        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        URGENT_DROPPABLE_BUSY.fetch_sub(1, Ordering::Release);
+                        if !queue.requested.is_empty() {
+                            URGENT_AVAILABLE.notify_one();
+                        }
+                    }
                     URGENT_BUSY.fetch_sub(1, Ordering::Relaxed);
                     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -10673,6 +12160,7 @@ mod tests {
                 .args(["--exact", name])
                 .env(CHILD, name)
                 .env("XIAOHU_SKIP_PIPELINES", skipped.hash.as_str())
+                .env("XIAOHU_KEEP_LOAD_PIPELINES", "1")
                 .env("XIAOHU_KEEP_DRAWN_PIPELINES", "0")
                 .env("XIAOHU_WARM_MANIFEST", "0")
                 .output()
@@ -10690,6 +12178,30 @@ mod tests {
             let p = Arc::new(Pending::new(vec![shader], None));
             p.queue_state.store(MAKING, Ordering::Relaxed);
             p
+        }
+
+        #[test]
+        fn early_play_opens_the_world_load_during_the_hold_once() {
+            // Play pressed during warmup: the phase build starts while `HOLD`
+            // is still true and the hold has not ended. Previously nothing in
+            // the build was marked; `render_phases_begin` opens it.
+            isolated(|| {
+                PHASES_HOOKED.store(true, Ordering::Relaxed);
+                HOLD.store(true, Ordering::Relaxed);
+                assert!(!world_load_now(false), "closed during the hold before the phase build");
+                render_phases_begin();
+                assert!(world_load_now(false), "open inside the phase build, hold or not");
+                assert!(!world_load_now(true), "compute pipelines are never marked");
+                let opened = HOLD_ENDED_MS.load(Ordering::Acquire);
+                assert_ne!(opened, 0);
+                assert!(WORLD_LOAD_CAP.load(Ordering::Relaxed) > 0);
+                // `end_hold` later: the cap and the time are written once.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                note_hold_ended();
+                assert_eq!(HOLD_ENDED_MS.load(Ordering::Acquire), opened);
+                PHASES_DONE.store(true, Ordering::Relaxed);
+                assert!(!world_load_now(false), "closed once the phases are built");
+            });
         }
 
         #[test]
@@ -10917,17 +12429,37 @@ mod tests {
     fn world_load_window_needs_the_detour_and_closes() {
         let ended = 10_000;
         // Open: detour placed, hold over, phases not built, within the window.
-        assert!(in_world_load(true, false, false, ended, ended + 5_000));
+        assert!(in_world_load(true, false, false, false, ended, ended + 5_000));
         // No detour (no hook for this build, or not placed): never opens.
-        assert!(!in_world_load(false, false, false, ended, ended + 5_000));
-        // Still at the menu's hold, or the hold never ended.
-        assert!(!in_world_load(true, true, false, ended, ended + 5_000));
-        assert!(!in_world_load(true, false, false, 0, 5_000));
+        assert!(!in_world_load(false, false, false, false, ended, ended + 5_000));
+        assert!(!in_world_load(false, true, true, false, ended, ended + 5_000));
+        // Still at the menu's hold, or the hold never ended (not in phases_create).
+        assert!(!in_world_load(true, true, false, false, ended, ended + 5_000));
+        assert!(!in_world_load(true, false, false, false, 0, 5_000));
         // The render phases are built: closed.
-        assert!(!in_world_load(true, false, true, ended, ended + 5_000));
-        // Past the time limit: closed.
-        assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
-        assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+        assert!(!in_world_load(true, false, false, true, ended, ended + 5_000));
+        assert!(!in_world_load(true, true, true, true, ended, ended + 5_000));
+        // Past the time limit on the menu: closed.
+        assert!(in_world_load(true, false, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
+        assert!(!in_world_load(true, false, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+    }
+
+    #[test]
+    fn phases_create_opens_world_load_window_during_hold_and_after_menu_timeout() {
+        let opened = 10_000;
+        // Boot/menu creations during warmup (`hold=true`, `in_phases_create=false`) do not consume slots.
+        assert!(!in_world_load(true, true, false, false, 0, opened));
+        // Play pressed but the phase build not entered yet: still closed while `hold=true`,
+        // even once the hold's time was noted.
+        assert!(!in_world_load(true, true, false, false, opened, opened + 1_000));
+        // Inside `frame_render_phases_create` (`in_phases_create=true`), slots open even while `hold=true`.
+        assert!(in_world_load(true, true, true, false, opened, opened + 1_000));
+        // Entering `frame_render_phases_create` after idling past `WORLD_LOAD_WINDOW_MS` on the menu
+        // also opens world-load retention until `wait_until_all_made` finishes.
+        assert!(in_world_load(true, false, true, false, opened, opened + WORLD_LOAD_WINDOW_MS));
+        // Once `wait_until_all_made` finishes (`phases_done=true`), the window closes.
+        assert!(!in_world_load(true, true, false, true, opened, opened + 1_000));
+        assert!(!in_world_load(true, false, true, true, opened, opened + WORLD_LOAD_WINDOW_MS));
     }
 
     #[test]
@@ -12909,6 +14441,47 @@ quad short
     }
 
     #[test]
+    fn early_mesh_warm_selection_excludes_quad_prefers_early_file_and_caps_in_order() {
+        use super::{
+            EarlyMeshSource, build_early_mesh_rank_table, select_early_mesh_candidates,
+            should_collect_early_mesh,
+        };
+
+        assert!(should_collect_early_mesh(true, true, true, true, true, false));
+        assert!(!should_collect_early_mesh(false, true, true, true, true, false));
+        assert!(!should_collect_early_mesh(true, false, true, true, true, false));
+        assert!(!should_collect_early_mesh(true, true, false, true, true, false));
+        assert!(!should_collect_early_mesh(true, true, true, false, true, false));
+        assert!(!should_collect_early_mesh(true, true, true, true, false, false));
+        assert!(!should_collect_early_mesh(true, true, true, true, true, true));
+
+        let drawn = vec!["k_d0".into(), "k_d1".into(), "k_d2".into()];
+        let early = vec!["k_e0".into(), "k_e1".into()];
+
+        let (src, tbl) = build_early_mesh_rank_table(&early, &drawn);
+        assert_eq!(src, EarlyMeshSource::EarlyMeshFile);
+        assert_eq!(tbl.get("k_e0"), Some(&0));
+        assert_eq!(tbl.get("k_e1"), Some(&1));
+        assert_eq!(tbl.get("k_d0"), None);
+
+        let (src_fb, tbl_fb) = build_early_mesh_rank_table(&[], &drawn);
+        assert_eq!(src_fb, EarlyMeshSource::DrawnFallback);
+        assert_eq!(tbl_fb.get("k_d0"), Some(&0));
+        assert_eq!(tbl_fb.get("k_d2"), Some(&2));
+
+        let (src_empty, tbl_empty) = build_early_mesh_rank_table(&[], &[]);
+        assert_eq!(src_empty, EarlyMeshSource::Empty);
+        assert!(tbl_empty.is_empty());
+
+        let selected = select_early_mesh_candidates(
+            vec![(40, "late"), (5, "first"), (12, "second"), (99, "overflow")],
+            2,
+        );
+        assert_eq!(selected, vec!["first", "second"]);
+        assert!(select_early_mesh_candidates(vec![(1, "x")], 0).is_empty());
+    }
+
+    #[test]
     fn host_supports_pipeline_filters_impossible_stages_and_mesh_support() {
         use super::super::host::host_supports_pipeline;
         use super::super::shader;
@@ -13965,5 +15538,238 @@ mod lru_tests {
         assert!(Arc::ptr_eq(&popped, &unseen_warm));
         assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
         assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
+    }
+
+    #[test]
+    fn cold_smooth_cold_session_and_probe_skip_predicates() {
+        assert!(is_cold_session_counts(0, 0, 0), "empty cache is cold");
+        assert!(is_cold_session_counts(100, 10, 50), "mostly-rebuilt session is cold");
+        assert!(!is_cold_session_counts(5000, 4000, 20), "warm session is not cold");
+        assert!(!is_cold_session_counts(5000, 0, 5), "tiny warm startup before threshold is not cold");
+
+        // Switch off never skips the 16 ms probe.
+        assert!(!should_skip_compile_drop_probe(false, false, true));
+        assert!(!should_skip_compile_drop_probe(false, true, true));
+        // Switch on skips when untranslated OR in a cold session.
+        assert!(should_skip_compile_drop_probe(true, false, false));
+        assert!(should_skip_compile_drop_probe(true, true, true));
+        assert!(should_skip_compile_drop_probe(true, false, true));
+        assert!(!should_skip_compile_drop_probe(true, true, false));
+
+        // Urgent worker reservation: only active during live play with >=2 workers and switch on.
+        assert!(urgent_may_pop_droppable(false, 4, 3, false));
+        assert!(urgent_may_pop_droppable(true, 4, 3, true), "during hold/phases all workers help");
+        assert!(urgent_may_pop_droppable(true, 1, 0, false), "single urgent worker cannot reserve");
+        assert!(urgent_may_pop_droppable(true, 4, 2, false));
+        assert!(
+            !urgent_may_pop_droppable(true, 4, 3, false),
+            "4th urgent worker must remain reserved for blocking waits"
+        );
+        assert!(!urgent_may_pop_droppable(true, 2, 1, false));
+    }
+
+    #[test]
+    fn cold_smooth_boot_priority_uses_drawn_head_or_fresh_install_non_mesh_early() {
+        let mut ranks = HashMap::new();
+        ranks.insert("boot0".to_owned(), 0);
+        ranks.insert("boot63".to_owned(), BOOT_DRAWN_HEAD - 1);
+        ranks.insert("later64".to_owned(), BOOT_DRAWN_HEAD);
+
+        assert!(is_boot_priority_key("boot0", false, false, false, &ranks, false));
+        assert!(is_boot_priority_key("boot63", false, false, true, &ranks, false));
+        assert!(!is_boot_priority_key("later64", false, false, false, &ranks, true));
+        assert!(!is_boot_priority_key("boot0", true, false, false, &ranks, true));
+        assert!(!is_boot_priority_key("boot0", false, true, false, &ranks, true));
+
+        let empty = HashMap::new();
+        assert!(is_boot_priority_key("early_vs", false, false, false, &empty, true));
+        assert!(!is_boot_priority_key("early_mesh", false, false, true, &empty, true));
+        assert!(!is_boot_priority_key("non_early", false, false, false, &empty, false));
+    }
+
+    #[test]
+    fn cold_smooth_queue_lanes_prioritize_blocking_and_boot_ahead_of_bulk() {
+        let gfx_bulk = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-gfx-bulk")], None));
+        let compute_bulk = Arc::new(Pending::new(vec![super::super::shader("compute", b"cs-cmp-bulk")], None));
+        let gfx_boot = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-gfx-boot")], None));
+        let req_drop = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-req-drop")], None));
+        let req_block = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-req-block")], None));
+
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&gfx_bulk, QUEUED), Some(true));
+        assert_eq!(queue.push(&compute_bulk, QUEUED), Some(true));
+        assert_eq!(queue.push_with_lane(&gfx_boot, QUEUED, false, true), Some(true));
+        assert_eq!(queue.push_with_lane(&req_drop, REQUESTED, false, false), Some(true));
+        assert_eq!(queue.push_with_lane(&req_block, REQUESTED, true, false), Some(true));
+
+        let (p1, r1) = queue.pop(0).expect("blocking requested pops first");
+        assert!(r1 && Arc::ptr_eq(&p1, &req_block));
+        let (p2, r2) = queue.pop(0).expect("droppable requested pops second");
+        assert!(r2 && Arc::ptr_eq(&p2, &req_drop));
+        let (p3, r3) = queue.pop(0).expect("boot graphics pops ahead of bulk compute");
+        assert!(!r3 && Arc::ptr_eq(&p3, &gfx_boot));
+        let (p4, r4) = queue.pop(0).expect("bulk compute pops ahead of bulk graphics");
+        assert!(!r4 && Arc::ptr_eq(&p4, &compute_bulk));
+        let (p5, r5) = queue.pop(0).expect("bulk graphics pops last");
+        assert!(!r5 && Arc::ptr_eq(&p5, &gfx_bulk));
+    }
+
+    #[test]
+    fn cold_smooth_startup_ordering_puts_dispatched_compute_and_first_use_drawn_first() {
+        let cmp_unseen = Arc::new(Pending::new(vec![super::super::shader("compute", b"cs-ord-cmp-unseen-large-payload")], None));
+        let cmp_disp = Arc::new(Pending::new(vec![super::super::shader("compute", b"cs-ord-cmp-disp")], None));
+        let gfx_unranked = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-ord-gfx-unranked-large")], None));
+        let gfx_late = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-ord-gfx-late")], None));
+        let gfx_early = Arc::new(Pending::new(vec![super::super::shader("pixel", b"cs-ord-gfx-early")], None));
+        let gfx_quad = Arc::new(Pending::quad_of(&gfx_early));
+
+        let mut drawn_ranks = HashMap::new();
+        drawn_ranks.insert(gfx_early.key().to_owned(), 2);
+        drawn_ranks.insert(gfx_late.key().to_owned(), 50);
+        let dispatched = HashSet::from([cmp_disp.key().to_owned()]);
+
+        let (chunks, first_use_n, disp_n) = build_grouped_lpt_chunks_cold_smooth(
+            vec![
+                gfx_quad.clone(),
+                gfx_unranked.clone(),
+                gfx_late.clone(),
+                cmp_unseen.clone(),
+                gfx_early.clone(),
+                cmp_disp.clone(),
+            ],
+            8,
+            &drawn_ranks,
+            &dispatched,
+        );
+        let flat: Vec<String> = chunks.into_iter().flatten().map(|p| p.key().to_owned()).collect();
+        assert_eq!(first_use_n, 2);
+        assert_eq!(disp_n, 1);
+        assert_eq!(
+            flat,
+            vec![
+                cmp_disp.key().to_owned(),
+                cmp_unseen.key().to_owned(),
+                gfx_early.key().to_owned(),
+                gfx_late.key().to_owned(),
+                gfx_unranked.key().to_owned(),
+                gfx_quad.key().to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn warm_map_carry_tier2_budget_and_miss_release() {
+        // Budget partitioning respects warm_graphics_cap headroom and commit guard.
+        assert_eq!(split_carry_tier2_budget(500, 8_000, 6_000, false), 500);
+        assert_eq!(split_carry_tier2_budget(5_000, 8_000, 6_000, false), 2_000);
+        assert_eq!(split_carry_tier2_budget(500, 8_000, 8_500, false), 0);
+        assert_eq!(split_carry_tier2_budget(500, 8_000, 1_000, true), 0);
+
+        // Carried Tier-2 resident hint whose content-keyed blob misses must release
+        // back to NOT_QUEUED without marking failed or warmed, and count as missed.
+        let p = Arc::new(Pending::new(vec![super::super::shader("pixel", b"carry-t2-miss")], None));
+        p.queue_state.store(MAKING, Ordering::Release);
+        p.carry_kind.store(CARRY_TIER2_RESIDENT, Ordering::Release);
+        let missed_before = CARRY_MISSED.load(Ordering::Relaxed);
+
+        p.make_with(|| None, None, None);
+
+        assert!(!p.is_resolved(), "blob-only miss must leave pipeline unresolved for normal draw compile");
+        assert!(!p.warmed.load(Ordering::Acquire), "blob-only miss must not set warmed=true");
+        assert_eq!(p.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert_eq!(p.carry_kind.load(Ordering::Acquire), CARRY_NONE);
+        assert_eq!(CARRY_MISSED.load(Ordering::Relaxed), missed_before + 1);
+    }
+
+    #[test]
+    fn first_use_manifest_fresh_cache_queue_drains_in_chronological_order() {
+        let gfx_unranked = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-unranked")], None));
+        let cmp_unseen = Arc::new(Pending::new(vec![super::super::shader("compute", b"fu-cmp-unseen")], None));
+        let gfx_late = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-late")], None));
+        let gfx_mid = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-mid")], None));
+        let cmp_disp = Arc::new(Pending::new(vec![super::super::shader("compute", b"fu-cmp-disp")], None));
+        let gfx_boot_5 = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-boot-5")], None));
+        let gfx_boot_0 = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-boot-0")], None));
+
+        let mut draw_ranks = HashMap::new();
+        draw_ranks.insert(gfx_boot_0.key().to_owned(), 0);
+        draw_ranks.insert(gfx_boot_5.key().to_owned(), 5);
+        draw_ranks.insert(gfx_mid.key().to_owned(), BOOT_DRAWN_HEAD + 10);
+        draw_ranks.insert(gfx_late.key().to_owned(), BOOT_DRAWN_HEAD + 200);
+        let mut compute_ranks = HashMap::new();
+        compute_ranks.insert(cmp_disp.key().to_owned(), 0);
+
+        let place = |p: &Arc<Pending>| {
+            first_use_placement_for(
+                p.key(),
+                p.computes(),
+                p.base.is_some(),
+                &draw_ranks,
+                &compute_ranks,
+            )
+        };
+
+        // Push in worst-case reverse/arbitrary title creation order on a fresh cache.
+        let mut queue = Queue::new();
+        for p in [
+            &gfx_unranked,
+            &cmp_unseen,
+            &gfx_late,
+            &gfx_mid,
+            &cmp_disp,
+            &gfx_boot_5,
+            &gfx_boot_0,
+        ] {
+            assert_eq!(
+                queue.push_with_first_use(p, QUEUED, false, false, place(p)),
+                Some(true)
+            );
+        }
+
+        let mut popped = Vec::new();
+        while let Some((p, is_req)) = queue.pop(0) {
+            assert!(!is_req);
+            popped.push(p.key().to_owned());
+        }
+        // Expected fresh-cache order:
+        // boot_0 (rank 0) -> boot_5 (rank 5) -> dispatched compute ->
+        // mid draw (rank 74) -> late draw (rank 264) ->
+        // unseen compute -> unranked graphics.
+        assert_eq!(
+            popped,
+            vec![
+                gfx_boot_0.key().to_owned(),
+                gfx_boot_5.key().to_owned(),
+                cmp_disp.key().to_owned(),
+                gfx_mid.key().to_owned(),
+                gfx_late.key().to_owned(),
+                cmp_unseen.key().to_owned(),
+                gfx_unranked.key().to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn first_use_graphics_pop_avoids_in_flight_shader_conflict_when_possible() {
+        let shared_ps = super::super::shader("pixel", b"fu-shared-ps-conflict");
+        let other_ps = super::super::shader("pixel", b"fu-other-ps-free");
+        let p0 = Arc::new(Pending::new(vec![shared_ps.clone()], None));
+        let p1_conflict = Arc::new(Pending::new(vec![shared_ps, super::super::shader("vertex", b"fu-v1")], None));
+        let p2_free = Arc::new(Pending::new(vec![other_ps], None));
+
+        let mut queue = Queue::new();
+        queue.push_with_first_use(&p0, QUEUED, false, false, FirstUsePlacement::Draw(100));
+        queue.push_with_first_use(&p1_conflict, QUEUED, false, false, FirstUsePlacement::Draw(101));
+        queue.push_with_first_use(&p2_free, QUEUED, false, false, FirstUsePlacement::Draw(102));
+
+        // Worker 0 pops rank 100 (`shared_ps` is now in `compiling`).
+        let (first, _) = queue.pop(0).unwrap();
+        assert!(Arc::ptr_eq(&first, &p0));
+        // Worker 1 skips rank 101 (shares `shared_ps`) and pops rank 102 (`other_ps`).
+        let (second, _) = queue.pop(1).unwrap();
+        assert!(Arc::ptr_eq(&second, &p2_free));
+        // Once worker 0 finishes, rank 101 pops next.
+        let (third, _) = queue.pop(0).unwrap();
+        assert!(Arc::ptr_eq(&third, &p1_conflict));
     }
 }

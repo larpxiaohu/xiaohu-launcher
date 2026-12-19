@@ -101,6 +101,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod lower_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -141,20 +143,22 @@ pub use direct::{
 };
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
+pub use bitcode::opt::{fp_clean_stats, known_bits_stats};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
     INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
-    host_float_bits, host_native16, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on,
-    nvidia_user_zero, nvidia_user_zero_override, parse_nvidia_user_zero_override,
-    parse_table_atomics_scope, ps_keep_waterfall_enabled, set_emulate_barycentrics,
-    set_host_max_wave, set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default,
-    set_wave_lane_count_min, table_atomics, table_atomics_scope, table_atomics_scope_key,
-    wave_lane_count_min,
+    host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
+    host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_user_zero,
+    nvidia_user_zero_override, parse_nvidia_user_zero_override, parse_table_atomics_scope,
+    ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_f32tof16, set_host_max_wave,
+    set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default, set_wave_lane_count_min,
+    table_atomics, table_atomics_scope, table_atomics_scope_key, take_list_reads, user_data_dense,
+    user_data_layout, user_data_layout_in, user_words_cap, wave_lane_count_min, with_console_layout,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ATOMIC_INT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     VIEW_STRIDE_BITS_ATOMIC, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
     view_title_limit,
@@ -354,6 +358,74 @@ pub fn shader_float_bitcast_opt() -> bool {
                     || v.eq_ignore_ascii_case("yes")
             })
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SHADER_KNOWN_BITS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHADER_FP_CLEAN: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the bit-exact integer known-bits and unsigned-range simplification
+/// pass (`bitcode::opt::KNOWN_BITS`, bit 32768) is enabled: opt-in via
+/// `XIAOHU_SHADER_KNOWN_BITS=1` / `VICTORY_SHADER_KNOWN_BITS=1`, OFF by
+/// default so translated DXIL stays byte-identical until explicitly enabled.
+/// Part of the shader cache key.
+pub fn shader_known_bits() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_KNOWN_BITS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHADER_KNOWN_BITS").ok();
+        let alias = std::env::var("VICTORY_SHADER_KNOWN_BITS").ok();
+        parse_opt_in_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the bit-exact forward + backward f32 clean-up pass
+/// (`bitcode::opt::FP_CLEAN`, bit 65536) is enabled: opt-in via
+/// `XIAOHU_SHADER_FP_CLEAN=1` / `VICTORY_SHADER_FP_CLEAN=1`, OFF by default so
+/// translated DXIL stays byte-identical until explicitly enabled. Part of the
+/// shader cache key.
+pub fn shader_fp_clean() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_FP_CLEAN.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHADER_FP_CLEAN").ok();
+        let alias = std::env::var("VICTORY_SHADER_FP_CLEAN").ok();
+        parse_opt_in_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_known_bits<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_KNOWN_BITS.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_KNOWN_BITS.replace(Some(on)));
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_fp_clean<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_FP_CLEAN.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_FP_CLEAN.replace(Some(on)));
+    f()
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -1722,7 +1794,8 @@ impl HostShader {
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
-    /// Dword in the user-data buffer (the console's user-data index).
+    /// Dword in the user-data buffer: the console's user-data index, or under
+    /// `XIAOHU_USER_DATA_DENSE` its place in the order the program first reads them.
     pub index: u32,
     /// Root parameter index in the title's root signature.
     pub slot: u8,

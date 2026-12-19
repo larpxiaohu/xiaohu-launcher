@@ -567,6 +567,7 @@ pub fn run(
     drop(_title_watchdog);
     drop(_keep_awake);
     crate::outln!("title exited with {code}");
+    xiaohu_gpu::present_trace::flush();
     xiaohu_core::logging::flush();
     Ok(())
 }

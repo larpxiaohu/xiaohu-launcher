@@ -148,6 +148,7 @@ pub(crate) struct BarrierRun {
     globals: [Global; MAX_GLOBALS],
     len: u8,
     overflow: bool,
+    has_cp_read: bool,
 }
 
 impl Default for BarrierRun {
@@ -159,25 +160,31 @@ impl Default for BarrierRun {
 impl BarrierRun {
     #[inline]
     pub(crate) const fn empty() -> Self {
-        Self { globals: [EMPTY_GLOBAL; MAX_GLOBALS], len: 0, overflow: false }
+        Self { globals: [EMPTY_GLOBAL; MAX_GLOBALS], len: 0, overflow: false, has_cp_read: false }
     }
 
     #[inline]
     pub(crate) const fn full() -> Self {
         let mut globals = [EMPTY_GLOBAL; MAX_GLOBALS];
         globals[0] = FULL;
-        Self { globals, len: 1, overflow: false }
+        Self { globals, len: 1, overflow: false, has_cp_read: false }
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.overflow = false;
+        self.has_cp_read = false;
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0 && !self.overflow
+    }
+
+    #[inline]
+    pub(crate) fn has_cp_read(&self) -> bool {
+        self.has_cp_read
     }
 
     #[inline]
@@ -188,6 +195,9 @@ impl BarrierRun {
     /// Adds a single global barrier, maintaining a minimal incomparable set
     /// under [`global_covers`] to keep the inline buffer compact.
     pub(crate) fn push(&mut self, g: Global) {
+        if g.targets_cp_read() {
+            self.has_cp_read = true;
+        }
         if self.overflow {
             return;
         }
@@ -217,6 +227,7 @@ impl BarrierRun {
     }
 
     pub(crate) fn join(&mut self, other: &Self) {
+        self.has_cp_read |= other.has_cp_read;
         if other.overflow {
             self.overflow = true;
             return;
@@ -499,6 +510,18 @@ impl DropReason {
 /// flows strictly left-to-right from anchors, two mutually covering lists can
 /// never both be dropped.
 pub(crate) fn plan_execute_group(entries: &[ListKind], decisions: &mut Vec<DropReason>) -> bool {
+    plan_execute_group_for(entries, decisions, crate::perf_flags::barrier_keep_indirect_reads())
+}
+
+/// Same as [`plan_execute_group`], parameterized by `keep_cp_reads`
+/// (`XIAOHU_BARRIER_KEEP_INDIRECT_READS`). When `keep_cp_reads` is true, any
+/// barrier-only list whose barriers target a command-processor or copy-engine
+/// read (indirect arguments, index buffers, copy sources) is never dropped.
+pub(crate) fn plan_execute_group_for(
+    entries: &[ListKind],
+    decisions: &mut Vec<DropReason>,
+    keep_cp_reads: bool,
+) -> bool {
     decisions.clear();
     decisions.resize(entries.len(), DropReason::Kept);
     if entries.is_empty() {
@@ -533,8 +556,14 @@ pub(crate) fn plan_execute_group(entries: &[ListKind], decisions: &mut Vec<DropR
             }
             ListKind::Barriers { run, .. } => {
                 if run.covered_by(&prev_tail) {
-                    decisions[i] = DropReason::CoveredByPrev;
-                    any_dropped = true;
+                    if keep_cp_reads && run.has_cp_read() {
+                        super::note_kept_drop_covered();
+                        prev_before[i] = prev_tail;
+                        prev_tail.join(&run);
+                    } else {
+                        decisions[i] = DropReason::CoveredByPrev;
+                        any_dropped = true;
+                    }
                 } else {
                     prev_before[i] = prev_tail;
                     prev_tail.join(&run);
@@ -559,8 +588,15 @@ pub(crate) fn plan_execute_group(entries: &[ListKind], decisions: &mut Vec<DropR
             ListKind::Empty => {}
             ListKind::Barriers { run, .. } => {
                 if run.covered_by_pair(&prev_before[i], &next_head) {
-                    decisions[i] = DropReason::CoveredByNext;
-                    any_dropped = true;
+                    if keep_cp_reads && run.has_cp_read() {
+                        if !run.covered_by(&prev_before[i]) {
+                            super::note_kept_drop_covered();
+                        }
+                        next_head.join(&run);
+                    } else {
+                        decisions[i] = DropReason::CoveredByNext;
+                        any_dropped = true;
+                    }
                 } else {
                     next_head.join(&run);
                 }
@@ -1069,5 +1105,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keep_cp_reads_preserves_cp_read_barrier_lists_while_dropping_shader_only_and_empty() {
+        let index_read = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+        };
+        let mut mixed_full_and_indirect = BarrierRun::empty();
+        mixed_full_and_indirect.push(FULL);
+        mixed_full_and_indirect.push(INDIRECT_CLAMP);
+        assert!(mixed_full_and_indirect.has_cp_read(), "FULL must not erase has_cp_read");
+
+        for cp_run in [
+            run_of(&[INDIRECT_CLAMP]),
+            run_of(&[COMPUTE_TO_COPY]),
+            run_of(&[index_read]),
+            mixed_full_and_indirect,
+        ] {
+            // Covered by preceding FULL work tail (Pass 1).
+            let entries_prev = [
+                ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::full() },
+                ListKind::Barriers { run: cp_run, is_sync: false },
+                ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::empty() },
+            ];
+            let mut dec = Vec::new();
+            assert!(plan_execute_group_for(&entries_prev, &mut dec, false));
+            assert_eq!(dec, [DropReason::Kept, DropReason::CoveredByPrev, DropReason::Kept]);
+
+            assert!(!plan_execute_group_for(&entries_prev, &mut dec, true));
+            assert_eq!(dec, [DropReason::Kept, DropReason::Kept, DropReason::Kept]);
+
+            // Covered by following FULL work head (Pass 2).
+            let entries_next = [
+                ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::empty() },
+                ListKind::Barriers { run: cp_run, is_sync: false },
+                ListKind::Work { head: BarrierRun::full(), tail: BarrierRun::empty() },
+            ];
+            assert!(plan_execute_group_for(&entries_next, &mut dec, false));
+            assert_eq!(dec, [DropReason::Kept, DropReason::CoveredByNext, DropReason::Kept]);
+
+            assert!(!plan_execute_group_for(&entries_next, &mut dec, true));
+            assert_eq!(dec, [DropReason::Kept, DropReason::Kept, DropReason::Kept]);
+        }
+
+        // Shader-only UAV barriers and empty lists are still dropped with keep_cp_reads=true.
+        let entries_shader = [
+            ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::full() },
+            ListKind::Empty,
+            ListKind::Barriers { run: run_of(&[UAV]), is_sync: false },
+            ListKind::Work { head: BarrierRun::empty(), tail: BarrierRun::empty() },
+        ];
+        let mut dec = Vec::new();
+        assert!(plan_execute_group_for(&entries_shader, &mut dec, true));
+        assert_eq!(
+            dec,
+            [DropReason::Kept, DropReason::Empty, DropReason::CoveredByPrev, DropReason::Kept]
+        );
     }
 }

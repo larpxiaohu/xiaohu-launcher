@@ -175,6 +175,32 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
     shader
 }
 
+/// Like [`shader_hashed`], reusing any shader already present in `SHADERS`
+/// without inserting new entries into permanent `SHADERS` memory. Used by
+/// overflow warm-map carry verification so Tier-2 shader containers are
+/// released as soon as their content-keyed blob lookup finishes.
+pub(super) fn shader_ephemeral(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    if let Some(existing) = find_shader(full) {
+        return existing;
+    }
+    Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+        cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+        container: bytes.to_vec(),
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+        native_meta: OnceLock::new(),
+        quad_mask_ps: OnceLock::new(),
+        tess_domain_mesh: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
+        lean: [OnceLock::new(), OnceLock::new()],
+        quad_mask_ps_fallback: OnceLock::new(),
+    })
+}
+
 /// Lazily computed console metadata decoded from the container's native GFX10
 /// program once per unique shader (single-pass decode instead of 3x).
 pub(crate) struct NativeMeta {
@@ -406,18 +432,27 @@ impl Shader {
             || {
                 let zone = xiaohu_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unlifted = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
+                // A program with a replacement is translated with its user data where the
+                // console layout puts them: the replacement's code reads them there and keeps
+                // only the translation's interface (`shader_replace::apply`). Without a switch
+                // that moves them, that is the program's own translation (as before them).
+                let console = xiaohu_shader::emit::moves_user_data()
+                    && crate::shader_replace::has(&self.hash, self.stage);
                 let mut done = catch_translation(self.stage, &self.hash, false, || {
+                    let run = || {
+                        if console {
+                            translate_console_layout(&self.container)
+                        } else {
+                            translate(&self.container, false)
+                        }
+                    };
                     if unlifted {
                         xiaohu_shader::emit::with_direct_bindings(
                             xiaohu_shader::emit::DirectBindings::Off,
-                            || {
-                                xiaohu_shader::emit::with_hw_rt_lift(false, || {
-                                    translate(&self.container, false)
-                                })
-                            },
+                            || xiaohu_shader::emit::with_hw_rt_lift(false, run),
                         )
                     } else {
-                        translate(&self.container, false)
+                        run()
                     }
                 });
                 drop(zone);
@@ -453,7 +488,7 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, console || without);
                         t.replaced = applied.is_some();
                         if t.replaced {
                             t.code = Code::take(&mut t.host);
@@ -626,7 +661,14 @@ impl Shader {
         let mut again = false;
         let done = t.code.get_or_reload(|| {
             again = true;
-            self.translate_again(quad, lean)
+            // The program's own translation of a program with a replacement file
+            // keeps the console layout's user data ([`Shader::translated`]), which
+            // only a switch that moves them makes another translation.
+            let console = !quad
+                && xiaohu_shader::emit::moves_user_data()
+                && self.translated.get().and_then(Option::as_ref).is_some_and(|own| std::ptr::eq(own, t))
+                && crate::shader_replace::has(&self.hash, self.stage);
+            self.translate_again(quad, lean, console)
         });
         match &done {
             Ok(_) if again => {
@@ -649,19 +691,28 @@ impl Shader {
         done
     }
 
-    fn translate_again(&self, quad: bool, lean: bool) -> Result<Code, String> {
+    /// The code of this shader's translation (`quad`: its quad mask variant)
+    /// made again for [`Shader::dxil`]; the shader cache has it.
+    fn translate_again(&self, quad: bool, lean: bool, console: bool) -> Result<Code, String> {
         if self.container.is_empty() {
             return Err("a made stage has no console program to translate again".to_owned());
         }
         let zone = xiaohu_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
         let done = catch_translation(self.stage, &self.hash, quad, || {
+            let run = || {
+                if console {
+                    translate_console_layout(&self.container)
+                } else {
+                    translate(&self.container, quad)
+                }
+            };
             if lean {
                 xiaohu_shader::emit::with_direct_bindings(
                     xiaohu_shader::emit::DirectBindings::Off,
-                    || translate(&self.container, quad),
+                    run,
                 )
             } else {
-                translate(&self.container, quad)
+                run()
             }
         });
         drop(zone);
@@ -982,6 +1033,17 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(Translated {
+        code: Code::take(&mut host),
+        host,
+        replaced: false,
+        plan: OnceLock::new(),
+    })
+}
+
+fn translate_console_layout(container: &[u8]) -> Result<Translated, String> {
+    crate::descriptor::host::probe_view_limit();
+    let mut host = crate::shader_cache::host_shader_console_layout(container)?;
     Ok(Translated {
         code: Code::take(&mut host),
         host,
@@ -1725,10 +1787,12 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
 mod drive;
+mod first_use;
 pub(crate) mod hitch_detail;
 pub(crate) mod host;
 mod known;
 mod make;
+mod permits;
 pub(crate) use blobs::PIPELINE_SOURCES;
 pub(crate) mod samplers;
 pub(crate) mod spec;
@@ -1823,6 +1887,11 @@ pub fn render_phases_hooked() {
     make::render_phases_hooked();
 }
 
+/// Called at entry to `frame_render_phases_create` (`make::render_phases_begin`).
+pub fn render_phases_begin() {
+    make::render_phases_begin();
+}
+
 /// Whether any pipeline worker, queue, or in-flight D3D12 PSO creation is busy.
 pub(crate) fn is_busy() -> bool {
     if make::busy() {
@@ -1858,6 +1927,10 @@ pub fn save_pipeline_cache() {
     host::log_oom_refused_summary();
     make::mesh_warm_summary_line(true);
     make::warm_siblings_summary_line(true);
+    make::cold_smooth_summary_line("exit");
+    make::log_residency_summary("exit");
+    permits::summary_line("exit");
+    first_use::summary_line("exit");
     crate::mips::tex_ahead_summary_line(true);
     crate::alloc_bg::tex_obj_ahead_status_line(true);
     crate::texevents::refill_dedup_summary_line(true);
@@ -1870,6 +1943,7 @@ pub fn intel_preload_enabled() -> bool {
 }
 
 pub use blobs::{CacheProbe, count_blobs_in_cache, probe_cache};
+pub use first_use::{FirstUseExportStats, export_first_use_manifest};
 pub use make::{
     PreloadOptions, PreloadReport, common_key_count, export_common_pipelines, is_two_tier_enabled,
     preload, run_preload_child,

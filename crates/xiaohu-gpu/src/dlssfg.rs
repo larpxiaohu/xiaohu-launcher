@@ -74,7 +74,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,10 @@ const VRAM_SAMPLE_INTERVAL: u32 = 30;
 /// Spin-tail window before a paced present deadline after waking from the
 /// high-resolution waitable timer (~0.3 ms for sub-10 us cadence precision).
 const PACER_SPIN_TAIL: Duration = Duration::from_micros(300);
+
+/// Slightly wider spin-tail (0.5 ms, matching Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// tick granularity) used only on the pacer thread when `XIAOHU_FG_EVEN_SHOW=1`.
+const EVEN_SHOW_SPIN_TAIL: Duration = Duration::from_micros(500);
 
 /// Identity 4x4 matrix in single precision.
 const IDENTITY_F32: [[f32; 4]; 4] = [
@@ -415,6 +419,184 @@ fn even_pace_enabled() -> bool {
         );
         on
     })
+}
+
+fn even_show_from_values(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::explicit_on(primary.or(alias))
+}
+
+/// Whether closed-loop even-show pacing is active (`XIAOHU_FG_EVEN_SHOW=1` /
+/// `VICTORY_FG_EVEN_SHOW=1`, default OFF).
+///
+/// Under single-queue 2x NGX FG (`XIAOHU_FG_EVEN_PACE=1`), CPU `Present()`
+/// calls are spaced ~50/50, but GPU completions alternate short/long
+/// (`Gen->Kept` ~9.5-10.5 ms vs `Kept->Gen` ~15.0-15.6 ms) because `Gen(N)`
+/// sits right behind `DLSS-G eval(N)` and frame `N+1` GPU work is uneven across
+/// submission time. When enabled, observes actual GPU copy-fence completion
+/// timestamps on the pacer thread and adjusts `Shown::Kept`'s pacer hold delay
+/// around half the running median real-frame interval so shown frames finish
+/// evenly without blocking the title thread, falling back cleanly on menus and
+/// hitches.
+fn even_show_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = even_show_from_values(
+            std::env::var_os("XIAOHU_FG_EVEN_SHOW").as_deref(),
+            std::env::var_os("VICTORY_FG_EVEN_SHOW").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW / VICTORY_FG_EVEN_SHOW; default off)"
+        );
+        on
+    })
+}
+
+static EVEN_SHOW_FRAMES: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_HELD: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_INJECTED: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_EARLIER: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_WAIT_ADDED_US: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_PAIRS: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_G2R_US: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_R2G_US: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_PAIR_ABS_DIFF_US: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_LAST_BIAS_US: AtomicI64 = AtomicI64::new(0);
+static EVEN_SHOW_LAST_MED_US: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_LAST_TARGET_LIST: AtomicU32 = AtomicU32::new(0);
+static EVEN_SHOW_LAST_MED_LISTS: AtomicU32 = AtomicU32::new(0);
+static EVEN_SHOW_LAST_SPLIT_BPS: AtomicU32 = AtomicU32::new(5000);
+static EVEN_SHOW_LOCKED: AtomicBool = AtomicBool::new(false);
+
+fn record_even_show_schedule(
+    decision: Option<EvenShowDecision>,
+    bias_us: i64,
+    med_us: u64,
+    split_bps: u32,
+    med_lists: u32,
+    target_list: u32,
+    locked: bool,
+) {
+    EVEN_SHOW_FRAMES.fetch_add(1, Relaxed);
+    EVEN_SHOW_LAST_BIAS_US.store(bias_us, Relaxed);
+    EVEN_SHOW_LAST_MED_US.store(med_us, Relaxed);
+    EVEN_SHOW_LAST_SPLIT_BPS.store(split_bps, Relaxed);
+    EVEN_SHOW_LAST_MED_LISTS.store(med_lists, Relaxed);
+    EVEN_SHOW_LAST_TARGET_LIST.store(target_list, Relaxed);
+    EVEN_SHOW_LOCKED.store(locked, Relaxed);
+    match decision {
+        Some(dec) => {
+            if dec.held {
+                EVEN_SHOW_HELD.fetch_add(1, Relaxed);
+                EVEN_SHOW_WAIT_ADDED_US.fetch_add(dec.wait_added_us, Relaxed);
+            } else if dec.pulled_earlier {
+                EVEN_SHOW_EARLIER.fetch_add(1, Relaxed);
+            }
+        }
+        None => {
+            EVEN_SHOW_FALLBACK.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn record_even_show_injected(wait_added_us: u64, split_bps: u32, med_lists: u32, target_list: u32, locked: bool) {
+    EVEN_SHOW_INJECTED.fetch_add(1, Relaxed);
+    if wait_added_us > 0 {
+        EVEN_SHOW_HELD.fetch_add(1, Relaxed);
+        EVEN_SHOW_WAIT_ADDED_US.fetch_add(wait_added_us, Relaxed);
+    }
+    EVEN_SHOW_LAST_SPLIT_BPS.store(split_bps, Relaxed);
+    EVEN_SHOW_LAST_MED_LISTS.store(med_lists, Relaxed);
+    EVEN_SHOW_LAST_TARGET_LIST.store(target_list, Relaxed);
+    EVEN_SHOW_LOCKED.store(locked, Relaxed);
+}
+
+fn record_even_show_pair(
+    dt_g2r_us: u64,
+    dt_r2g_us: u64,
+    bias_us: i64,
+    med_us: u64,
+    split_bps: u32,
+    med_lists: u32,
+    target_list: u32,
+    locked: bool,
+) {
+    EVEN_SHOW_PAIRS.fetch_add(1, Relaxed);
+    EVEN_SHOW_G2R_US.fetch_add(dt_g2r_us, Relaxed);
+    EVEN_SHOW_R2G_US.fetch_add(dt_r2g_us, Relaxed);
+    EVEN_SHOW_PAIR_ABS_DIFF_US.fetch_add(dt_g2r_us.abs_diff(dt_r2g_us), Relaxed);
+    EVEN_SHOW_LAST_BIAS_US.store(bias_us, Relaxed);
+    EVEN_SHOW_LAST_MED_US.store(med_us, Relaxed);
+    EVEN_SHOW_LAST_SPLIT_BPS.store(split_bps, Relaxed);
+    EVEN_SHOW_LAST_MED_LISTS.store(med_lists, Relaxed);
+    EVEN_SHOW_LAST_TARGET_LIST.store(target_list, Relaxed);
+    EVEN_SHOW_LOCKED.store(locked, Relaxed);
+}
+
+fn maybe_log_even_show_stats() {
+    if !even_show_enabled() || generated_each() == 0 {
+        return;
+    }
+    const PERIOD_US: u64 = 10_000_000;
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_us();
+    let prev = LAST_US.load(Relaxed);
+    if prev == 0 {
+        let _ = LAST_US.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+        return;
+    }
+    if now.saturating_sub(prev) < PERIOD_US {
+        return;
+    }
+    if LAST_US
+        .compare_exchange(prev, now.max(1), Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let frames = EVEN_SHOW_FRAMES.swap(0, Relaxed);
+    let held = EVEN_SHOW_HELD.swap(0, Relaxed);
+    let injected = EVEN_SHOW_INJECTED.swap(0, Relaxed);
+    let earlier = EVEN_SHOW_EARLIER.swap(0, Relaxed);
+    let fallback = EVEN_SHOW_FALLBACK.swap(0, Relaxed);
+    let wait_added_us = EVEN_SHOW_WAIT_ADDED_US.swap(0, Relaxed);
+    let pairs = EVEN_SHOW_PAIRS.swap(0, Relaxed);
+    let g2r_us = EVEN_SHOW_G2R_US.swap(0, Relaxed);
+    let r2g_us = EVEN_SHOW_R2G_US.swap(0, Relaxed);
+    let abs_diff_us = EVEN_SHOW_PAIR_ABS_DIFF_US.swap(0, Relaxed);
+    if frames == 0 && pairs == 0 {
+        return;
+    }
+    let held_pct = if frames > 0 { 100.0 * held as f64 / frames as f64 } else { 0.0 };
+    let inj_pct = if frames > 0 { 100.0 * injected as f64 / frames as f64 } else { 0.0 };
+    let mean_wait_ms = if held > 0 {
+        wait_added_us as f64 / (held as f64 * 1000.0)
+    } else {
+        0.0
+    };
+    let g2r_ms = if pairs > 0 { g2r_us as f64 / (pairs as f64 * 1000.0) } else { 0.0 };
+    let r2g_ms = if pairs > 0 { r2g_us as f64 / (pairs as f64 * 1000.0) } else { 0.0 };
+    let mean_diff_ms = if pairs > 0 {
+        abs_diff_us as f64 / (pairs as f64 * 1000.0)
+    } else {
+        0.0
+    };
+    let bias_ms = EVEN_SHOW_LAST_BIAS_US.load(Relaxed) as f64 / 1000.0;
+    let real_med_ms = EVEN_SHOW_LAST_MED_US.load(Relaxed) as f64 / 1000.0;
+    let target_list = EVEN_SHOW_LAST_TARGET_LIST.load(Relaxed);
+    let med_lists = EVEN_SHOW_LAST_MED_LISTS.load(Relaxed);
+    let split_pct = EVEN_SHOW_LAST_SPLIT_BPS.load(Relaxed) as f64 / 100.0;
+    let locked = EVEN_SHOW_LOCKED.load(Relaxed);
+    tracing::info!(
+        "frame generation: even-show stats (XIAOHU_FG_EVEN_SHOW): frames={frames} injected={injected} ({inj_pct:.1}%) \
+         held={held} ({held_pct:.1}%) earlier={earlier} fallback={fallback} mean_wait_added_ms={mean_wait_ms:.2} \
+         target_list={target_list}/{med_lists} split_pct={split_pct:.1}% locked={locked} bias_ms={bias_ms:+.2} \
+         real_med_ms={real_med_ms:.2} gpu_g2r_ms={g2r_ms:.2} gpu_r2g_ms={r2g_ms:.2} mean_pair_diff_ms={mean_diff_ms:.2} pairs={pairs}"
+    );
 }
 
 /// Optional DLSS-G motion-vector scale/sign multiplier (`VICTORY_DLSSG_MV=x,y`).
@@ -2645,6 +2827,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::cardzones::own(list, CARD_INPUTS);
     list.leave_mesh();
     crate::barriers::drop_covered::opaque(list);
+    crate::barriers::dirty_stages::mark_all(list);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
@@ -3563,6 +3746,8 @@ struct Presenting {
     vram_sample_tick: u32,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`XIAOHU_FG_MIDPOINT_PACER`).
     mid: Midframe,
+    /// Closed-loop shown-frame pacer for single-queue 2x FG (`XIAOHU_FG_EVEN_SHOW`, default off).
+    even_show: EvenShowPacer,
 }
 
 /// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
@@ -4024,6 +4209,964 @@ impl Midframe {
     }
 }
 
+/// Packed atomic state for `XIAOHU_FG_EVEN_SHOW` sub-list boundary injection:
+/// reuses [`MidframePacked`] `(epoch: 32b, state: 16b, lists: 16b)`.
+/// Remains `0` (`Disabled`) whenever `XIAOHU_FG_EVEN_SHOW` is off so the
+/// graphics submission fast path pays only one relaxed load.
+static EVEN_SHOW_WORD: AtomicU64 = AtomicU64::new(0);
+
+/// Fast check used on the graphics submission path: `true` only when
+/// `XIAOHU_FG_EVEN_SHOW=1` has activated 2x FG host-list tracking (`Counting`
+/// or `Armed`). Always `false` when the switch is off.
+#[inline]
+pub(crate) fn even_show_word_active() -> bool {
+    let raw = EVEN_SHOW_WORD.load(Relaxed);
+    ((raw >> MIDFRAME_STATE_SHIFT) & MIDFRAME_COUNT_MASK) != u64::from(MIDFRAME_DISABLED)
+}
+
+fn disable_even_show_word_at<A: MidframeWord>(word: &A) {
+    disable_midframe_word(word);
+}
+
+fn disable_even_show_word() {
+    disable_even_show_word_at(&EVEN_SHOW_WORD);
+}
+
+fn even_show_disarm_word_at<A: MidframeWord>(word: &A, expected_epoch: Option<u32>) -> bool {
+    disarm_midframe_injection_word(word, expected_epoch)
+}
+
+fn even_show_disarm() {
+    let _ = even_show_disarm_word_at(&EVEN_SHOW_WORD, None);
+}
+
+/// Atomically harvests the previous frame's executed graphics host-list count
+/// and opens a new `Counting` epoch (`lists = 0`) right after `Gen(0)` is
+/// recorded onto the graphics queue.
+fn even_show_harvest_and_count_word<A: MidframeWord>(word: &A) -> (usize, u32) {
+    let mut new_epoch = 1u32;
+    let prev_raw = word
+        .fetch_update_acqrel_acquire(|raw| {
+            let cur = MidframePacked::decode(raw);
+            let next_ep = next_midframe_gen(cur.epoch);
+            new_epoch = next_ep;
+            Some(MidframePacked::new(next_ep, MidframeState::Counting, 0).encode())
+        })
+        .expect("unconditional harvest cannot return None");
+    let prev = MidframePacked::decode(prev_raw);
+    let prev_lists = if prev.state == MidframeState::Disabled {
+        0
+    } else {
+        prev.lists as usize
+    };
+    (prev_lists, new_epoch)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvenShowArm {
+    Armed,
+    AlreadyPassed,
+    Stale,
+}
+
+/// Upgrades `(expected_epoch, Counting, cur_lists)` -> `Armed(target)` after
+/// `Gen(0)`'s `Present()` returns and `SWAP_PRESENT` is released. If the title
+/// already submitted `>= target` lists in the interim, leaves the epoch in
+/// `Counting` and returns `AlreadyPassed` so `pacer` can present `Kept` at once.
+fn even_show_arm_for_epoch_word<A: MidframeWord>(
+    word: &A,
+    expected_epoch: u32,
+    target: usize,
+) -> EvenShowArm {
+    let expected = expected_epoch & MIDFRAME_GEN_MASK;
+    let target_state = MidframeState::for_present(target);
+    let MidframeState::Armed(target_u32) = target_state else {
+        return EvenShowArm::Stale;
+    };
+    let mut outcome = EvenShowArm::Stale;
+    let _ = word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        if cur.epoch != expected || cur.state != MidframeState::Counting {
+            outcome = EvenShowArm::Stale;
+            return None;
+        }
+        if cur.lists >= target_u32 {
+            outcome = EvenShowArm::AlreadyPassed;
+            return None;
+        }
+        outcome = EvenShowArm::Armed;
+        Some(MidframePacked::new(cur.epoch, target_state, cur.lists).encode())
+    });
+    outcome
+}
+
+/// Atomically accounts `n_lists` graphics host command lists for the current
+/// frame and, if `EVEN_SHOW_WORD` is `Armed(target)` with `prev < target <= prev + n_lists`,
+/// atomically disarms (`Armed -> Counting`) and returns `Some((split, epoch))`
+/// where `1 <= split <= n_lists` is the exact prefix length before `Shown::Kept`.
+fn even_show_claim_split_word<A: MidframeWord>(word: &A, n_lists: usize) -> Option<(usize, u32)> {
+    if n_lists == 0 {
+        return None;
+    }
+    let add = u32::try_from(n_lists).unwrap_or(MIDFRAME_MAX_COUNT);
+    let mut claimed: Option<(usize, u32)> = None;
+    let res = word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        if cur.state == MidframeState::Disabled {
+            claimed = None;
+            return None;
+        }
+        let next_lists = cur.lists.saturating_add(add).min(MIDFRAME_MAX_COUNT);
+        match cur.state {
+            MidframeState::Armed(target) if next_lists >= target => {
+                let split = target
+                    .saturating_sub(cur.lists)
+                    .clamp(1, n_lists.min(u32::MAX as usize) as u32) as usize;
+                claimed = Some((split, cur.epoch));
+                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, next_lists).encode())
+            }
+            MidframeState::Armed(_) | MidframeState::Counting => {
+                claimed = None;
+                Some(MidframePacked::new(cur.epoch, cur.state, next_lists).encode())
+            }
+            MidframeState::Disabled => unreachable!(),
+        }
+    });
+    if res.is_ok() { claimed } else { None }
+}
+
+/// Called from `Host::execute_slice_with_even_show` on `queues[GRAPHICS]` when
+/// `even_show_word_active()` is true.
+#[inline]
+pub(crate) fn even_show_claim_split(n_lists: usize) -> Option<(usize, u32)> {
+    even_show_claim_split_word(&EVEN_SHOW_WORD, n_lists)
+}
+
+/// Injects the waiting `Shown::Kept` picture onto `queues[GRAPHICS]` directly
+/// between the two halves of the split `ExecuteCommandLists` slice.
+///
+/// Lock order & safety:
+/// - Only armed when `host.even_show_host_can_inject()` is true (`present_queue`
+///   is `None`, `!fg_retire_order()`, and tearing is enabled), so `run_own_shown`
+///   and `present_swap_chain` never acquire `Host::submitted` and `Present(0,
+///   ALLOW_TEARING)` is non-blocking.
+/// - Uses non-blocking `SWAP_PRESENT.try_lock()` so a concurrent resize or
+///   step-aside can never stall the title's submission thread; on contention
+///   `pacer`'s safety timer still presents `Kept` cleanly.
+pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
+    let Ok(_swap) = SWAP_PRESENT.try_lock() else {
+        return;
+    };
+    let to_present = {
+        let mut presenting = held(&PRESENTING);
+        let Some(p) = presenting.as_mut() else {
+            return;
+        };
+        if p.even_show.armed_epoch != (claimed_epoch & MIDFRAME_GEN_MASK) {
+            return;
+        }
+        let armed_batch = p.even_show.armed_batch_id;
+        if !p
+            .waiting
+            .front()
+            .is_some_and(|w| w.shown == Shown::Kept && w.batch_id == armed_batch)
+        {
+            p.even_show.armed_epoch = 0;
+            p.even_show.armed_batch_id = 0;
+            return;
+        }
+        let item = p.waiting.pop_front().expect("checked front is Kept");
+        p.even_show.armed_epoch = 0;
+        p.even_show.armed_batch_id = 0;
+        p.anchor = None;
+        let title_frame = item.pictures.title_frame.load(Relaxed);
+        let before = p.sent;
+        let sc = if *xiaohu_core::mod_api::ENABLED {
+            p.record_show_from::<true>(host, &item.pictures, item.shown, None)
+        } else {
+            p.record_show_from::<false>(host, &item.pictures, item.shown, None)
+        };
+        let sent = Instant::now();
+        if p.sent > before {
+            let actual_delay_us = sent
+                .saturating_duration_since(item.batch_base)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let baseline_half_us =
+                (item.interval.as_micros().min(u128::from(u64::MAX)) as u64) / 2;
+            let wait_added_us = actual_delay_us.saturating_sub(baseline_half_us);
+            let med_lists = p.even_show.median_lists().unwrap_or(0);
+            let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
+            record_even_show_injected(
+                wait_added_us,
+                p.even_show.split_bps as u32,
+                med_lists,
+                target_list,
+                p.even_show.is_locked(),
+            );
+            p.even_show.push_pending(EvenShowPending {
+                fence_value: p.sent,
+                sent_at: sent,
+                batch_id: item.batch_id,
+                batch_base: item.batch_base,
+                interval: item.interval,
+                is_gen: false,
+                injected: true,
+            });
+        }
+        sc.map(|sc| (sc, title_frame))
+    };
+    if let Some((sc, title_frame)) = to_present {
+        present_swap_chain(
+            host,
+            &sc,
+            crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
+            None,
+        );
+    }
+    drop(_swap);
+    notify_pacer();
+}
+
+/// Running window size for `EvenShowPacer`'s median real-frame interval estimate.
+const EVEN_SHOW_WINDOW: usize = 15;
+/// Running window size for `EvenShowPacer`'s median graphics host-list count per frame.
+const EVEN_SHOW_LIST_WINDOW: usize = 15;
+/// Minimum host-list count samples before sub-list boundary injection activates.
+const EVEN_SHOW_MIN_LIST_SAMPLES: usize = 5;
+/// Minimum median graphics host lists per frame to arm sub-list injection.
+const EVEN_SHOW_MIN_LISTS: u32 = 8;
+/// Median-of-N error filter window rejecting single-frame GPU/CPU jitter before stepping.
+const EVEN_SHOW_ERR_WINDOW: usize = 5;
+/// Completed pairs to wait after each control step so the 2-frame GPU pipeline settles
+/// completely before measuring the next batch (eliminates delay-induced limit cycles).
+const EVEN_SHOW_SETTLE_PAIRS: u32 = 3;
+/// Minimum valid real-frame pairs before `EvenShowPacer` activates scheduling adjustments.
+const EVEN_SHOW_MIN_SAMPLES: usize = 7;
+/// Valid real-frame GPU interval bounds (6 ms ..= 100 ms, i.e. 10 ..= 167 real fps).
+const EVEN_SHOW_MIN_REAL_US: u64 = 6_000;
+const EVEN_SHOW_MAX_REAL_US: u64 = 100_000;
+/// Minimum half-interval accepted from GPU completion (filters batched zero-delta pops).
+const EVEN_SHOW_MIN_HALF_US: u64 = 500;
+/// Timer error deadband (us) around 50/50 split where `bias_us` holds steady (`±0.35 ms`).
+const EVEN_SHOW_DEADBAND_US: i64 = 350;
+/// Split-fraction error deadband in basis points (`±1.4%`, i.e. `48.6%..51.4%`, min/max >= 0.94).
+const EVEN_SHOW_DEADBAND_BPS: i64 = 140;
+/// Settled-batch gain for sub-list `split_bps` (`35 / 100 = 0.35` per 5-pair settled batch).
+const EVEN_SHOW_SPLIT_GAIN_NUM: i64 = 35;
+const EVEN_SHOW_SPLIT_GAIN_DEN: i64 = 100;
+/// Maximum single-batch `split_bps` update (`±6.0%` per settled batch).
+const EVEN_SHOW_SPLIT_STEP_MAX_BPS: i64 = 600;
+/// Clamp bounds on `split_bps` (`10.0% ..= 90.0%` of frame lists).
+const EVEN_SHOW_SPLIT_MIN_BPS: i64 = 1_000;
+const EVEN_SHOW_SPLIT_MAX_BPS: i64 = 9_000;
+/// Settled-batch gain for timer-fallback `bias_us` (`1 / 4 = 0.25` per 5-pair settled batch).
+const EVEN_SHOW_TIMER_GAIN_NUM: i64 = 1;
+const EVEN_SHOW_TIMER_GAIN_DEN: i64 = 4;
+/// Maximum single-batch `bias_us` update (`±500 us` per settled batch).
+const EVEN_SHOW_TIMER_STEP_MAX_US: i64 = 500;
+/// Maximum bias fraction of the median real-frame interval (`±32%`, keeping `Shown::Kept`
+/// inside `[18%, 82%]` of the real frame so it never crowds `Gen(N)` or `present(N+1)`).
+const EVEN_SHOW_MAX_BIAS_PCT: u64 = 32;
+/// Maximum interquartile range (`q75 - q25`) as a percentage of median real-frame interval
+/// considered stable (above this, menus/hitches fall back to baseline `even_pace`).
+const EVEN_SHOW_MAX_IQR_PCT: u64 = 20;
+/// Consecutive `Gen` queue-depth observations required to flip deep/shallow queue state.
+const EVEN_SHOW_DEEP_HYST: u8 = 3;
+/// Number of settled 5-pair batches a plateau lock holds before checking for scene drift.
+const EVEN_SHOW_LOCK_HOLD_BATCHES: u32 = 8;
+/// Error drift (bps / us) from locked baseline that releases a plateau lock on scene change.
+const EVEN_SHOW_LOCK_DRIFT_BPS: i64 = 400;
+const EVEN_SHOW_LOCK_DRIFT_US: i64 = 1_000;
+/// Cap on pending GPU fence entries tracked by `EvenShowPacer`.
+const EVEN_SHOW_MAX_PENDING: usize = 16;
+
+fn median_i64(buf: &[i64; EVEN_SHOW_ERR_WINDOW], len: usize) -> i64 {
+    debug_assert!(len > 0 && len <= EVEN_SHOW_ERR_WINDOW);
+    let mut sorted = [0i64; EVEN_SHOW_ERR_WINDOW];
+    sorted[..len].copy_from_slice(&buf[..len]);
+    sorted[..len].sort_unstable();
+    sorted[len / 2]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvenShowPending {
+    fence_value: u64,
+    sent_at: Instant,
+    batch_id: u64,
+    batch_base: Instant,
+    interval: Duration,
+    is_gen: bool,
+    injected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvenShowDecision {
+    delay: Duration,
+    wait_added_us: u64,
+    held: bool,
+    pulled_earlier: bool,
+}
+
+/// Closed-loop GPU-completion pacer for 2x NGX FG (`XIAOHU_FG_EVEN_SHOW`).
+///
+/// Deep-queue (GPU-bound, tearing enabled) frames use sub-list boundary injection
+/// inside `Host::execute_slice_with_even_show`, placing `Shown::Kept` at individual
+/// host command-list granularity (~0.1 ms GPU steps) immune to CPU submit jitter.
+/// Shallow-queue / VSync / fallback frames use a non-hunting timer controller with
+/// EWMA real-frame GPU time prediction, median-of-5 error filtering, 3-pair
+/// pipeline-settling cooldown, and sign-flip plateau lock.
+struct EvenShowPacer {
+    pending: VecDeque<EvenShowPending>,
+    armed_fence: u64,
+    armed_epoch: u32,
+    armed_batch_id: u64,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    pending_g2r: Option<(u64, bool)>,
+    real_window: [u64; EVEN_SHOW_WINDOW],
+    real_len: usize,
+    real_pos: usize,
+    last_real_us: u64,
+    pred_real_us: u64,
+    list_window: [u32; EVEN_SHOW_LIST_WINDOW],
+    list_len: usize,
+    list_pos: usize,
+    deep_queue: bool,
+    deep_streak: u8,
+    shallow_streak: u8,
+    // Sub-list boundary split controller (basis points of `med_lists`, 1000..=9000).
+    split_bps: i64,
+    split_err_win: [i64; EVEN_SHOW_ERR_WINDOW],
+    split_err_len: usize,
+    split_settle: u32,
+    split_last_from_bps: Option<i64>,
+    split_last_prev_err_bps: i64,
+    split_locked: bool,
+    split_locked_err_bps: i64,
+    split_lock_hold: u32,
+    // Timer-fallback bias controller (microseconds around predicted half-frame).
+    bias_us: i64,
+    timer_err_win: [i64; EVEN_SHOW_ERR_WINDOW],
+    timer_err_len: usize,
+    timer_settle: u32,
+    timer_last_from_bias: Option<i64>,
+    timer_last_prev_err_us: i64,
+    timer_locked: bool,
+    timer_locked_err_us: i64,
+    timer_lock_hold: u32,
+    unstable_streak: u32,
+}
+
+impl EvenShowPacer {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            armed_fence: 0,
+            armed_epoch: 0,
+            armed_batch_id: 0,
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            pending_g2r: None,
+            real_window: [0; EVEN_SHOW_WINDOW],
+            real_len: 0,
+            real_pos: 0,
+            last_real_us: 0,
+            pred_real_us: 0,
+            list_window: [0; EVEN_SHOW_LIST_WINDOW],
+            list_len: 0,
+            list_pos: 0,
+            deep_queue: false,
+            deep_streak: 0,
+            shallow_streak: 0,
+            split_bps: 5_000,
+            split_err_win: [0; EVEN_SHOW_ERR_WINDOW],
+            split_err_len: 0,
+            split_settle: 0,
+            split_last_from_bps: None,
+            split_last_prev_err_bps: 0,
+            split_locked: false,
+            split_locked_err_bps: 0,
+            split_lock_hold: 0,
+            bias_us: 0,
+            timer_err_win: [0; EVEN_SHOW_ERR_WINDOW],
+            timer_err_len: 0,
+            timer_settle: 0,
+            timer_last_from_bias: None,
+            timer_last_prev_err_us: 0,
+            timer_locked: false,
+            timer_locked_err_us: 0,
+            timer_lock_hold: 0,
+            unstable_streak: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        disable_even_show_word();
+        self.pending.clear();
+        self.armed_fence = 0;
+        self.armed_epoch = 0;
+        self.armed_batch_id = 0;
+        self.last_gpu_gen = None;
+        self.last_gpu_kept = None;
+        self.pending_g2r = None;
+        self.reset_controllers();
+    }
+
+    fn reset_controllers(&mut self) {
+        self.real_len = 0;
+        self.real_pos = 0;
+        self.last_real_us = 0;
+        self.pred_real_us = 0;
+        self.list_len = 0;
+        self.list_pos = 0;
+        self.deep_queue = false;
+        self.deep_streak = 0;
+        self.shallow_streak = 0;
+        self.split_bps = 5_000;
+        self.split_err_len = 0;
+        self.split_settle = 0;
+        self.split_last_from_bps = None;
+        self.split_last_prev_err_bps = 0;
+        self.split_locked = false;
+        self.split_locked_err_bps = 0;
+        self.split_lock_hold = 0;
+        self.bias_us = 0;
+        self.timer_err_len = 0;
+        self.timer_settle = 0;
+        self.timer_last_from_bias = None;
+        self.timer_last_prev_err_us = 0;
+        self.timer_locked = false;
+        self.timer_locked_err_us = 0;
+        self.timer_lock_hold = 0;
+        self.unstable_streak = 0;
+    }
+
+    fn is_locked(&self) -> bool {
+        self.split_locked || self.timer_locked
+    }
+
+    fn push_pending(&mut self, entry: EvenShowPending) {
+        if self.pending.len() >= EVEN_SHOW_MAX_PENDING
+            && let Some(dropped) = self.pending.pop_front()
+            && self.armed_fence == dropped.fence_value
+        {
+            self.armed_fence = 0;
+        }
+        self.pending.push_back(entry);
+    }
+
+    fn next_pending_fence(&self) -> Option<u64> {
+        self.pending.front().map(|p| p.fence_value)
+    }
+
+    fn push_real_interval(&mut self, us: u64) {
+        self.real_window[self.real_pos] = us;
+        self.real_pos = (self.real_pos + 1) % EVEN_SHOW_WINDOW;
+        if self.real_len < EVEN_SHOW_WINDOW {
+            self.real_len += 1;
+        }
+        self.last_real_us = us;
+        // Predict next real-frame GPU duration with an outlier-clamped EWMA (alpha = 0.25)
+        // so smooth fps drift (e.g. 23.7 -> 26.5 ms) tracks quickly without reacting to hitches.
+        if let Some(med) = self.median_us() {
+            let clamped = us.clamp(med.saturating_mul(80) / 100, med.saturating_mul(125) / 100);
+            self.pred_real_us = if self.pred_real_us == 0 {
+                med
+            } else {
+                (self.pred_real_us.saturating_mul(3).saturating_add(clamped)) / 4
+            };
+        } else {
+            self.pred_real_us = us;
+        }
+    }
+
+    fn push_list_count(&mut self, lists: usize) {
+        if lists == 0 {
+            return;
+        }
+        let clamped = lists.min(u32::MAX as usize) as u32;
+        self.list_window[self.list_pos] = clamped;
+        self.list_pos = (self.list_pos + 1) % EVEN_SHOW_LIST_WINDOW;
+        if self.list_len < EVEN_SHOW_LIST_WINDOW {
+            self.list_len += 1;
+        }
+    }
+
+    fn median_lists(&self) -> Option<u32> {
+        if self.list_len < EVEN_SHOW_MIN_LIST_SAMPLES {
+            return None;
+        }
+        let mut sorted = [0u32; EVEN_SHOW_LIST_WINDOW];
+        sorted[..self.list_len].copy_from_slice(&self.list_window[..self.list_len]);
+        sorted[..self.list_len].sort_unstable();
+        Some(sorted[self.list_len / 2])
+    }
+
+    fn note_gen_queue_depth(&mut self, queue_depth_us: u64, fallback_interval_us: u64) {
+        let ref_real_us = if self.pred_real_us > 0 {
+            self.pred_real_us
+        } else {
+            fallback_interval_us.clamp(EVEN_SHOW_MIN_REAL_US, EVEN_SHOW_MAX_REAL_US)
+        };
+        let half_us = ref_real_us / 2;
+        let enter_thresh = (half_us.saturating_mul(3) / 5).max(4_000);
+        let exit_thresh = half_us.saturating_mul(2) / 5;
+        if queue_depth_us >= enter_thresh {
+            self.deep_streak = self.deep_streak.saturating_add(1);
+            self.shallow_streak = 0;
+            if self.deep_streak >= EVEN_SHOW_DEEP_HYST {
+                self.deep_queue = true;
+            }
+        } else if queue_depth_us < exit_thresh {
+            self.shallow_streak = self.shallow_streak.saturating_add(1);
+            self.deep_streak = 0;
+            if self.shallow_streak >= EVEN_SHOW_DEEP_HYST {
+                self.deep_queue = false;
+            }
+        }
+    }
+
+    fn target_list_for_bps(med_lists: u32, split_bps: i64) -> usize {
+        let clamped_bps = split_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS) as u64;
+        let max_target = med_lists.saturating_sub(1).max(1) as u64;
+        (((u64::from(med_lists)).saturating_mul(clamped_bps) + 5_000) / 10_000)
+            .clamp(1, max_target) as usize
+    }
+
+    /// Returns the host-list target index for sub-list boundary injection when
+    /// the GPU queue is deep, real-frame timing is stable, and enough host lists
+    /// per frame are observed.
+    fn plan_inject_target(&self) -> Option<usize> {
+        if !self.deep_queue || !self.is_window_stable() {
+            return None;
+        }
+        let med_lists = self.median_lists()?;
+        if med_lists < EVEN_SHOW_MIN_LISTS {
+            return None;
+        }
+        Some(Self::target_list_for_bps(med_lists, self.split_bps))
+    }
+
+    fn will_inject(&self, each: u32, current_step: Duration) -> bool {
+        if each != 1 || self.plan_inject_target().is_none() {
+            return false;
+        }
+        let Some(med_us) = self.median_us() else {
+            return false;
+        };
+        let step_us = current_step.as_micros().min(u128::from(u64::MAX)) as u64;
+        let step_lo = med_us.saturating_mul(60) / 100;
+        let step_hi = med_us.saturating_mul(160) / 100;
+        (step_lo..=step_hi).contains(&step_us)
+    }
+
+    /// Safety timer deadline for `Shown::Kept` while waiting for sub-list boundary
+    /// injection: long enough not to fire ahead of the midpoint list target, short
+    /// enough to rescue `Kept` immediately if the title pauses or submits fewer lists.
+    fn safety_delay(&self, baseline_interval: Duration) -> Duration {
+        let base_us = baseline_interval.as_micros().min(u128::from(u64::MAX)) as u64;
+        let ref_us = if self.pred_real_us > 0 { self.pred_real_us } else { base_us };
+        let safety_us = (ref_us.saturating_mul(85) / 100).clamp(5_100, 85_000);
+        Duration::from_micros(safety_us)
+    }
+
+    /// Returns `(q25_us, median_us, q75_us)` once at least `EVEN_SHOW_MIN_SAMPLES`
+    /// valid real-frame intervals have been collected.
+    fn window_stats(&self) -> Option<(u64, u64, u64)> {
+        if self.real_len < EVEN_SHOW_MIN_SAMPLES {
+            return None;
+        }
+        let mut sorted = [0u64; EVEN_SHOW_WINDOW];
+        sorted[..self.real_len].copy_from_slice(&self.real_window[..self.real_len]);
+        sorted[..self.real_len].sort_unstable();
+        let n = self.real_len;
+        Some((sorted[n / 4], sorted[n / 2], sorted[(3 * n) / 4]))
+    }
+
+    fn median_us(&self) -> Option<u64> {
+        self.window_stats().map(|(_, med, _)| med)
+    }
+
+    fn is_window_stable(&self) -> bool {
+        let Some((q25, med, q75)) = self.window_stats() else {
+            return false;
+        };
+        if !(EVEN_SHOW_MIN_REAL_US..=EVEN_SHOW_MAX_REAL_US).contains(&med) {
+            return false;
+        }
+        if q75.saturating_sub(q25).saturating_mul(100) > med.saturating_mul(EVEN_SHOW_MAX_IQR_PCT) {
+            return false;
+        }
+        let lo = med.saturating_mul(65) / 100;
+        let hi = med.saturating_mul(150) / 100;
+        (lo..=hi).contains(&self.last_real_us)
+    }
+
+    /// Computes the pacer hold delay for `Shown::Kept` on a 2x frame in timer mode
+    /// (shallow queue, VSync, or non-injecting fallback), or `None` to fall back
+    /// to the baseline `even_pace` schedule when warming up or unstable.
+    fn schedule_kept(
+        &self,
+        each: u32,
+        baseline_interval: Duration,
+        current_step: Duration,
+    ) -> Option<EvenShowDecision> {
+        if each != 1 || !self.is_window_stable() {
+            return None;
+        }
+        let med_us = self.median_us()?;
+        let step_us = current_step.as_micros().min(u128::from(u64::MAX)) as u64;
+        let step_lo = med_us.saturating_mul(60) / 100;
+        let step_hi = med_us.saturating_mul(160) / 100;
+        if !(step_lo..=step_hi).contains(&step_us) {
+            return None;
+        }
+        let pred_us = if self.pred_real_us > 0 { self.pred_real_us } else { med_us };
+        let half_us = pred_us / 2;
+        let max_bias = med_us.saturating_mul(EVEN_SHOW_MAX_BIAS_PCT) / 100;
+        let min_delay = half_us.saturating_sub(max_bias);
+        let max_delay = half_us.saturating_add(max_bias);
+        let delay_us = (half_us as i64 + self.bias_us).clamp(min_delay as i64, max_delay as i64) as u64;
+        let baseline_half_us = (baseline_interval.as_micros().min(u128::from(u64::MAX)) as u64) / 2;
+        let wait_added_us = delay_us.saturating_sub(baseline_half_us);
+        let held = wait_added_us > 0;
+        let pulled_earlier = delay_us < baseline_half_us;
+        Some(EvenShowDecision {
+            delay: Duration::from_micros(delay_us),
+            wait_added_us,
+            held,
+            pulled_earlier,
+        })
+    }
+
+    fn update_split_control(&mut self, dt_g2r_us: u64, total_us: u64) {
+        if self.split_settle > 0 {
+            self.split_settle -= 1;
+            return;
+        }
+        let ratio_bps = (dt_g2r_us.saturating_mul(10_000) / total_us.max(1)) as i64;
+        let err_bps = 5_000 - ratio_bps;
+        self.split_err_win[self.split_err_len] = err_bps;
+        self.split_err_len += 1;
+        if self.split_err_len < EVEN_SHOW_ERR_WINDOW {
+            return;
+        }
+        let med_err_bps = median_i64(&self.split_err_win, self.split_err_len);
+        self.split_err_len = 0;
+
+        if self.split_locked {
+            let drift = (med_err_bps - self.split_locked_err_bps).abs();
+            if drift <= EVEN_SHOW_LOCK_DRIFT_BPS && self.split_lock_hold > 0 {
+                self.split_lock_hold -= 1;
+                if self.split_lock_hold == 0 && drift <= EVEN_SHOW_LOCK_DRIFT_BPS / 2 {
+                    self.split_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                }
+                return;
+            }
+            self.split_locked = false;
+            self.split_last_from_bps = None;
+        }
+
+        if med_err_bps.abs() <= EVEN_SHOW_DEADBAND_BPS {
+            self.split_last_from_bps = None;
+            return;
+        }
+
+        let med_lists = self.median_lists().unwrap_or(100);
+        let cur_t = Self::target_list_for_bps(med_lists, self.split_bps);
+
+        if let Some(from_bps) = self.split_last_from_bps
+            && self.split_last_prev_err_bps != 0
+            && (med_err_bps > 0) != (self.split_last_prev_err_bps > 0)
+        {
+            let from_t = Self::target_list_for_bps(med_lists, from_bps);
+            if cur_t.abs_diff(from_t) <= 1 {
+                // Adjacent host lists straddle 50% (e.g. a heavy indivisible list):
+                // lock onto whichever side is strictly closer to 50% to prevent 2-point bouncing.
+                let (best_bps, best_err) = if med_err_bps.abs() <= self.split_last_prev_err_bps.abs() {
+                    (self.split_bps, med_err_bps)
+                } else {
+                    (from_bps, self.split_last_prev_err_bps)
+                };
+                self.split_bps = best_bps;
+                self.split_locked = true;
+                self.split_locked_err_bps = best_err;
+                self.split_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                self.split_last_from_bps = None;
+                self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
+                return;
+            }
+            // Multi-list sign flip: bisect the bracket so steep GPU-work density
+            // converges in O(log N) without limit cycles.
+            let old_bps = self.split_bps;
+            let mut mid_bps = ((from_bps + old_bps) / 2)
+                .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
+            if Self::target_list_for_bps(med_lists, mid_bps) == cur_t {
+                let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
+                mid_bps = if from_bps > old_bps {
+                    (old_bps + one_list_bps).min(from_bps)
+                } else {
+                    (old_bps - one_list_bps).max(from_bps)
+                };
+            }
+            self.split_last_from_bps = Some(old_bps);
+            self.split_last_prev_err_bps = med_err_bps;
+            self.split_bps = mid_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
+            self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
+            return;
+        }
+
+        let mut step_bps = ((med_err_bps * EVEN_SHOW_SPLIT_GAIN_NUM) / EVEN_SHOW_SPLIT_GAIN_DEN)
+            .clamp(-EVEN_SHOW_SPLIT_STEP_MAX_BPS, EVEN_SHOW_SPLIT_STEP_MAX_BPS);
+        let cand_bps = (self.split_bps + step_bps)
+            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
+        if Self::target_list_for_bps(med_lists, cand_bps) == cur_t {
+            let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
+            step_bps = if med_err_bps > 0 { one_list_bps } else { -one_list_bps };
+        }
+        let next_bps = (self.split_bps + step_bps)
+            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
+        if next_bps != self.split_bps {
+            self.split_last_from_bps = Some(self.split_bps);
+            self.split_last_prev_err_bps = med_err_bps;
+            self.split_bps = next_bps;
+            self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
+        }
+    }
+
+    fn update_timer_control(&mut self, dt_g2r_us: u64, dt_r2g_us: u64, total_us: u64) {
+        if self.timer_settle > 0 {
+            self.timer_settle -= 1;
+            return;
+        }
+        let err_us = (dt_r2g_us as i64 - dt_g2r_us as i64) / 2;
+        self.timer_err_win[self.timer_err_len] = err_us;
+        self.timer_err_len += 1;
+        if self.timer_err_len < EVEN_SHOW_ERR_WINDOW {
+            return;
+        }
+        let med_err_us = median_i64(&self.timer_err_win, self.timer_err_len);
+        self.timer_err_len = 0;
+
+        if self.timer_locked {
+            let drift = (med_err_us - self.timer_locked_err_us).abs();
+            if drift <= EVEN_SHOW_LOCK_DRIFT_US && self.timer_lock_hold > 0 {
+                self.timer_lock_hold -= 1;
+                if self.timer_lock_hold == 0 && drift <= EVEN_SHOW_LOCK_DRIFT_US / 2 {
+                    self.timer_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                }
+                return;
+            }
+            self.timer_locked = false;
+            self.timer_last_from_bias = None;
+        }
+
+        if med_err_us.abs() <= EVEN_SHOW_DEADBAND_US {
+            self.timer_last_from_bias = None;
+            return;
+        }
+
+        let ref_us = self.median_us().unwrap_or(total_us);
+        let max_bias = (ref_us.saturating_mul(EVEN_SHOW_MAX_BIAS_PCT) / 100) as i64;
+
+        if let Some(from_bias) = self.timer_last_from_bias
+            && self.timer_last_prev_err_us != 0
+            && (med_err_us > 0) != (self.timer_last_prev_err_us > 0)
+        {
+            let delta_bias = (self.bias_us - from_bias).abs();
+            let delta_err = (med_err_us - self.timer_last_prev_err_us).abs();
+            if delta_bias <= 400 || delta_err > delta_bias.saturating_mul(3) {
+                // Discontinuous submission cliff or narrow bracket: lock onto the
+                // strictly closer side instead of hunting back and forth across it.
+                let (best_bias, best_err) = if med_err_us.abs() <= self.timer_last_prev_err_us.abs() {
+                    (self.bias_us, med_err_us)
+                } else {
+                    (from_bias, self.timer_last_prev_err_us)
+                };
+                self.bias_us = best_bias.clamp(-max_bias, max_bias);
+                self.timer_locked = true;
+                self.timer_locked_err_us = best_err;
+                self.timer_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                self.timer_last_from_bias = None;
+                self.timer_settle = EVEN_SHOW_SETTLE_PAIRS;
+                return;
+            }
+            let old_bias = self.bias_us;
+            let mid_bias = ((from_bias + old_bias) / 2).clamp(-max_bias, max_bias);
+            self.timer_last_from_bias = Some(old_bias);
+            self.timer_last_prev_err_us = med_err_us;
+            self.bias_us = mid_bias;
+            self.timer_settle = EVEN_SHOW_SETTLE_PAIRS;
+            return;
+        }
+
+        let step = ((med_err_us * EVEN_SHOW_TIMER_GAIN_NUM) / EVEN_SHOW_TIMER_GAIN_DEN)
+            .clamp(-EVEN_SHOW_TIMER_STEP_MAX_US, EVEN_SHOW_TIMER_STEP_MAX_US);
+        let next_bias = (self.bias_us + step).clamp(-max_bias, max_bias);
+        if next_bias != self.bias_us {
+            self.timer_last_from_bias = Some(self.bias_us);
+            self.timer_last_prev_err_us = med_err_us;
+            self.bias_us = next_bias;
+            self.timer_settle = EVEN_SHOW_SETTLE_PAIRS;
+        }
+    }
+
+    /// Records one GPU fence completion timestamp. Returns `Some((dt_g2r_us, dt_r2g_us))`
+    /// whenever a valid `(Gen -> Kept -> Gen)` pair completes.
+    fn record_gpu_completion(
+        &mut self,
+        now: Instant,
+        is_gen: bool,
+        injected: bool,
+        batched: bool,
+    ) -> Option<(u64, u64)> {
+        if batched {
+            self.pending_g2r = None;
+            if is_gen {
+                self.last_gpu_gen = Some(now);
+            } else {
+                self.last_gpu_kept = Some(now);
+            }
+            return None;
+        }
+        if !is_gen {
+            self.pending_g2r = self.last_gpu_gen.and_then(|t_gen| {
+                let dt = now
+                    .saturating_duration_since(t_gen)
+                    .as_micros()
+                    .min(u128::from(u64::MAX)) as u64;
+                (EVEN_SHOW_MIN_HALF_US..=EVEN_SHOW_MAX_REAL_US)
+                    .contains(&dt)
+                    .then_some((dt, injected))
+            });
+            self.last_gpu_kept = Some(now);
+            return None;
+        }
+        let mut completed_pair = None;
+        if let (Some(t_kept), Some((dt_g2r_us, was_injected))) =
+            (self.last_gpu_kept, self.pending_g2r.take())
+        {
+            let dt_r2g_us = now
+                .saturating_duration_since(t_kept)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let total_us = dt_g2r_us.saturating_add(dt_r2g_us);
+            if dt_r2g_us >= EVEN_SHOW_MIN_HALF_US
+                && (EVEN_SHOW_MIN_REAL_US..=EVEN_SHOW_MAX_REAL_US).contains(&total_us)
+            {
+                let prior_med = self.median_us();
+                let is_outlier = prior_med.is_some_and(|med| {
+                    let lo = med.saturating_mul(60) / 100;
+                    let hi = med.saturating_mul(160) / 100;
+                    !(lo..=hi).contains(&total_us)
+                });
+                self.push_real_interval(total_us);
+                if is_outlier {
+                    self.unstable_streak = self.unstable_streak.saturating_add(1);
+                    if self.unstable_streak >= 4 {
+                        self.bias_us /= 2;
+                        self.split_locked = false;
+                        self.timer_locked = false;
+                    }
+                } else {
+                    self.unstable_streak = 0;
+                    if was_injected {
+                        self.update_split_control(dt_g2r_us, total_us);
+                    } else {
+                        self.update_timer_control(dt_g2r_us, dt_r2g_us, total_us);
+                    }
+                }
+                completed_pair = Some((dt_g2r_us, dt_r2g_us));
+            } else {
+                // Menu (< 6 ms) or long stall (> 100 ms): reset cleanly so stale state
+                // cannot bias the first frames after returning to gameplay.
+                disable_even_show_word();
+                self.reset_controllers();
+            }
+        }
+        self.last_gpu_gen = Some(now);
+        completed_pair
+    }
+
+    fn drain_completed(
+        &mut self,
+        fence: &ID3D12Fence,
+        waiting: &mut VecDeque<QueuedPicture>,
+        pace_made: bool,
+        even_pace: bool,
+    ) {
+        // SAFETY: our live fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        self.drain_completed_at(done, Instant::now(), waiting, pace_made, even_pace);
+    }
+
+    fn drain_completed_at(
+        &mut self,
+        done: u64,
+        now: Instant,
+        waiting: &mut VecDeque<QueuedPicture>,
+        pace_made: bool,
+        even_pace: bool,
+    ) {
+        if fence_device_removed(done) {
+            self.pending.clear();
+            self.armed_fence = 0;
+            return;
+        }
+        let mut popped = 0usize;
+        while let Some(&obs) = self.pending.front() {
+            if !fence_reached(done, obs.fence_value) {
+                if now.saturating_duration_since(obs.sent_at) >= OBSERVE_STALE {
+                    self.pending.pop_front();
+                    if self.armed_fence == obs.fence_value {
+                        self.armed_fence = 0;
+                    }
+                    self.pending_g2r = None;
+                    continue;
+                }
+                break;
+            }
+            self.pending.pop_front();
+            if self.armed_fence == obs.fence_value {
+                self.armed_fence = 0;
+            }
+            let batched = popped > 0;
+            popped += 1;
+            if !batched && obs.is_gen {
+                let qd_us = now
+                    .saturating_duration_since(obs.sent_at)
+                    .as_micros()
+                    .min(u128::from(u64::MAX)) as u64;
+                let iv_us = obs.interval.as_micros().min(u128::from(u64::MAX)) as u64;
+                self.note_gen_queue_depth(qd_us, iv_us);
+            }
+            if let Some((dt_g2r_us, dt_r2g_us)) =
+                self.record_gpu_completion(now, obs.is_gen, obs.injected, batched)
+            {
+                let med_lists = self.median_lists().unwrap_or(0);
+                let target_list = self.plan_inject_target().unwrap_or(0) as u32;
+                record_even_show_pair(
+                    dt_g2r_us,
+                    dt_r2g_us,
+                    self.bias_us,
+                    self.median_us().unwrap_or(0),
+                    self.split_bps as u32,
+                    med_lists,
+                    target_list,
+                    self.is_locked(),
+                );
+            }
+            // While warming up or unstable, preserve `PaceAnchor`'s shallow-queue
+            // shift for `Gen(0)` without blinding the FIFO fence observer.
+            if !batched && obs.is_gen && pace_made && !self.is_window_stable() {
+                let shift = smart_anchor_shift(true, obs.batch_base, now, obs.interval, 1, even_pace);
+                shift_waiting_batch(waiting, obs.batch_id, shift);
+            }
+        }
+    }
+}
+
 /// What the batch that crosses the midframe target does with the title's
 /// picture that waits ([`crossing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4058,6 +5201,7 @@ fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
 impl Drop for Presenting {
     fn drop(&mut self) {
         disable_midframe();
+        disable_even_show_word();
         // Never close a handle the fence may still signal.
         // SAFETY: the presenting side owns the fence until drop.
         if !self.event.is_invalid() && fence_reached(unsafe { self.fence.GetCompletedValue() }, self.sent) {
@@ -4130,6 +5274,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         }
         let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
         let item = p.waiting.pop_front().expect("checked front is Kept");
+        let title_frame = item.pictures.title_frame.load(Relaxed);
         p.anchor = None;
         let before = p.sent;
         let sc = if *xiaohu_core::mod_api::ENABLED {
@@ -4140,10 +5285,15 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         if p.sent > before {
             p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
-        sc
+        sc.map(|sc| (sc, title_frame))
     };
-    if let Some(sc) = to_present {
-        present_swap_chain(host, &sc, false, None);
+    if let Some((sc, title_frame)) = to_present {
+        present_swap_chain(
+            host,
+            &sc,
+            crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
+            None,
+        );
     }
     drop(_swap);
     notify_pacer();
@@ -4378,14 +5528,15 @@ static SHOWN_GAP: ShownGapTracker = ShownGapTracker::new();
 fn present_swap_chain(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    interpolated: bool,
+    meta: crate::present_trace::PresentMeta,
     reflex: Option<&mut Presentation<'_>>,
 ) {
+    let interpolated = meta.kind == crate::present_trace::PresentKind::Generated;
     let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    if host.present_swap_chain_shown(swap_chain, reflex) {
+    if host.present_swap_chain_shown(swap_chain, reflex, meta) {
         PRESENTED.fetch_add(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         if interpolated {
@@ -4461,6 +5612,7 @@ impl Presenting {
             vram_low_streak: 0,
             vram_sample_tick: 0,
             mid: Midframe::new(),
+            even_show: EvenShowPacer::new(),
         })
     }
 
@@ -4797,7 +5949,7 @@ impl Presenting {
     /// pictures are let go and the latest title picture is recorded for
     /// immediate presentation outside [`PRESENTING`]. Caller MUST hold
     /// [`SWAP_PRESENT`].
-    fn record_catch_up<const MODS: bool>(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
+    fn record_catch_up<const MODS: bool>(&mut self, host: &Host) -> Option<(IDXGISwapChain3, u64)> {
         disarm_midframe_injection();
         self.anchor = None;
         self.copy_spacing = None;
@@ -4823,7 +5975,11 @@ impl Presenting {
                 "catch_up",
             );
         }
-        latest_kept.and_then(|pics| self.record_show_from::<MODS>(host, &pics, Shown::Kept, None))
+        latest_kept.and_then(|pics| {
+            let title_frame = pics.title_frame.load(Relaxed);
+            self.record_show_from::<MODS>(host, &pics, Shown::Kept, None)
+                .map(|sc| (sc, title_frame))
+        })
     }
 
     /// Only a completed fence permits releasing what our lists name.
@@ -5532,8 +6688,13 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
             });
             (late, taken)
         };
-        if let Some(sc) = late {
-            present_swap_chain(host, &sc, false, None);
+        if let Some((sc, title_frame)) = late {
+            present_swap_chain(
+                host,
+                &sc,
+                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
+                None,
+            );
         }
         taken
     };
@@ -5597,6 +6758,7 @@ fn switch_on<const MODS: bool>(
             p.vram_low_streak = 0;
             disable_midframe();
             p.mid.reset_for_mode_switch();
+            p.even_show.reset();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -5644,6 +6806,7 @@ fn step_aside<const MODS: bool>(
         p.anew = true;
         p.earlier = None;
         p.copy_spacing = None;
+        p.even_show.reset();
         need_drain = !p.waiting.is_empty();
     }
     drop(presenting);
@@ -5658,8 +6821,13 @@ fn step_aside<const MODS: bool>(
                 p.record_catch_up::<MODS>(host)
             })
         };
-        if let Some(sc) = late_swap {
-            present_swap_chain(host, &sc, false, None);
+        if let Some((sc, title_frame)) = late_swap {
+            present_swap_chain(
+                host,
+                &sc,
+                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
+                None,
+            );
         }
         notify_pacer();
     }
@@ -5705,6 +6873,7 @@ pub(crate) fn present<const MODS: bool>(
     }
     #[cfg(not(feature = "diagnostics"))]
     maybe_log_periodic_summary();
+    maybe_log_even_show_stats();
     let _zone = xiaohu_tracy::zone!("frame generation: present");
     if target.1 == 0 || current == 0 {
         // While off the slot can still own a previous generation whose drain
@@ -5747,8 +6916,13 @@ pub(crate) fn present<const MODS: bool>(
                 p.record_catch_up::<MODS>(host)
             })
         };
-        if let Some(sc) = late_swap {
-            present_swap_chain(host, &sc, false, None);
+        if let Some((sc, title_frame)) = late_swap {
+            present_swap_chain(
+                host,
+                &sc,
+                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
+                None,
+            );
         }
         drop(_swap);
         presenting = held(&PRESENTING);
@@ -5762,6 +6936,7 @@ pub(crate) fn present<const MODS: bool>(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
         p.copy_spacing = None;
+        p.even_show.reset();
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
@@ -5785,7 +6960,9 @@ pub(crate) fn present<const MODS: bool>(
     let Some(inputs) = inputs else {
         return step_aside::<MODS>(presenting, host, swap_chain, &NO_INPUTS);
     };
-    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+    if should_check_input_sizes(generator, crate::ffx::safe_switch())
+        && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for)
+    {
         return step_aside::<MODS>(presenting, host, swap_chain, &NO_INPUTS);
     }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -5919,6 +7096,30 @@ pub(crate) fn present<const MODS: bool>(
         } else {
             None
         };
+    }
+    let existing_is_fsr = p.feature.as_ref().is_some_and(|f| matches!(f.of, Of::Fsr(_)));
+    let existing_matches = p.feature.as_ref().is_some_and(|f| f.made_for == wanted);
+    if should_release_fsr_feature_before_make(
+        crate::ffx::safe_switch(),
+        wanted.generator,
+        existing_is_fsr,
+        existing_matches,
+    ) {
+        if p.wait() != Drained::Reached {
+            tracing::warn!(
+                "FSR safe switch: timed out draining GPU before replacing FSR FG context; stepping aside"
+            );
+            return step_aside::<MODS>(presenting, host, swap_chain, failed);
+        }
+        p.land();
+        p.retiring.clear();
+        drop(p.feature.take());
+        let releases = FSR_SWITCH_RELEASES.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            releases,
+            render = format_args!("{}x{}", wanted.render[0], wanted.render[1]),
+            "FSR frame generation: released old context after GPU drain before recreate (XIAOHU_FSR_SAFE_SWITCH)"
+        );
     }
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -6181,6 +7382,10 @@ pub(crate) fn present<const MODS: bool>(
         crate::host::frames_generated();
     }
     let interval = p.interval;
+    let use_even_show = even_show_enabled() && !fence_spacing_enabled() && !midframe_on(host);
+    if !eval_ok {
+        p.even_show.reset();
+    }
     if even_pace {
         // Route all swap-chain presents through `pacer` so a VRR/G-SYNC driver
         // wait inside `swap_chain.Present()` never stalls the title's submit
@@ -6190,6 +7395,72 @@ pub(crate) fn present<const MODS: bool>(
         p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
         let step = interval / (each + 1);
         if eval_ok {
+            if use_even_show && each == 1 {
+                // Disarm any stale list target from the prior frame and flush any
+                // un-injected older `Kept` immediately ahead of `Gen(0)`.
+                even_show_disarm();
+                p.even_show.armed_epoch = 0;
+                p.even_show.armed_batch_id = 0;
+                for w in &mut p.waiting {
+                    if w.shown == Shown::Kept && w.at > base {
+                        w.at = base;
+                    }
+                }
+            }
+            let kept_delay = if use_even_show && each == 1 {
+                let med_lists = p.even_show.median_lists().unwrap_or(0);
+                let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
+                let locked = p.even_show.is_locked();
+                if host.even_show_host_can_inject() && p.even_show.will_inject(each, p.step) {
+                    // Sub-list boundary injection will submit `Kept` at `target_list`;
+                    // keep a safety deadline on `pacer` so pauses never stall `Kept`.
+                    let safety = p.even_show.safety_delay(interval);
+                    record_even_show_schedule(
+                        Some(EvenShowDecision {
+                            delay: safety,
+                            wait_added_us: 0,
+                            held: false,
+                            pulled_earlier: false,
+                        }),
+                        p.even_show.bias_us,
+                        p.even_show.median_us().unwrap_or(0),
+                        p.even_show.split_bps as u32,
+                        med_lists,
+                        target_list,
+                        locked,
+                    );
+                    safety
+                } else {
+                    match p.even_show.schedule_kept(each, interval, p.step) {
+                        Some(dec) => {
+                            record_even_show_schedule(
+                                Some(dec),
+                                p.even_show.bias_us,
+                                p.even_show.median_us().unwrap_or(0),
+                                p.even_show.split_bps as u32,
+                                med_lists,
+                                target_list,
+                                locked,
+                            );
+                            dec.delay
+                        }
+                        None => {
+                            record_even_show_schedule(
+                                None,
+                                p.even_show.bias_us,
+                                p.even_show.median_us().unwrap_or(0),
+                                p.even_show.split_bps as u32,
+                                med_lists,
+                                target_list,
+                                locked,
+                            );
+                            step * each
+                        }
+                    }
+                }
+            } else {
+                step * each
+            };
             p.waiting.push_back(QueuedPicture {
                 at: base,
                 shown: Shown::Generated(0),
@@ -6211,7 +7482,7 @@ pub(crate) fn present<const MODS: bool>(
                 });
             }
             p.waiting.push_back(QueuedPicture {
-                at: base + step * each,
+                at: base + kept_delay,
                 shown: Shown::Kept,
                 pictures,
                 batch_id,
@@ -6260,6 +7531,50 @@ pub(crate) fn present<const MODS: bool>(
                 let batch_id = p.next_batch_id;
                 p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
                 let step = interval / (each + 1);
+                let kept_delay = if use_even_show && each == 1 {
+                    let med_lists = p.even_show.median_lists().unwrap_or(0);
+                    let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
+                    let locked = p.even_show.is_locked();
+                    match p.even_show.schedule_kept(each, interval, p.step) {
+                        Some(dec) => {
+                            record_even_show_schedule(
+                                Some(dec),
+                                p.even_show.bias_us,
+                                p.even_show.median_us().unwrap_or(0),
+                                p.even_show.split_bps as u32,
+                                med_lists,
+                                target_list,
+                                locked,
+                            );
+                            dec.delay
+                        }
+                        None => {
+                            record_even_show_schedule(
+                                None,
+                                p.even_show.bias_us,
+                                p.even_show.median_us().unwrap_or(0),
+                                p.even_show.split_bps as u32,
+                                med_lists,
+                                target_list,
+                                locked,
+                            );
+                            step * each
+                        }
+                    }
+                } else {
+                    step * each
+                };
+                if use_even_show && p.sent > before && each == 1 {
+                    p.even_show.push_pending(EvenShowPending {
+                        fence_value: p.sent,
+                        sent_at: sent,
+                        batch_id,
+                        batch_base: base,
+                        interval,
+                        is_gen: true,
+                        injected: false,
+                    });
+                }
                 for k in 1..each {
                     p.waiting.push_back(QueuedPicture {
                         at: base + step * k,
@@ -6272,7 +7587,7 @@ pub(crate) fn present<const MODS: bool>(
                     });
                 }
                 p.waiting.push_back(QueuedPicture {
-                    at: base + step * each,
+                    at: base + kept_delay,
                     shown: Shown::Kept,
                     pictures: pictures.clone(),
                     batch_id,
@@ -6280,7 +7595,7 @@ pub(crate) fn present<const MODS: bool>(
                     interval,
                     each,
                 });
-                p.anchor = if sc.is_some() && pace_made_enabled() {
+                p.anchor = if !use_even_show && sc.is_some() && pace_made_enabled() {
                     Some(PaceAnchor {
                         fence_value: p.sent,
                         batch_id,
@@ -6295,18 +7610,57 @@ pub(crate) fn present<const MODS: bool>(
             } else {
                 disable_midframe();
                 p.anchor = None;
+                p.even_show.reset();
             }
-            sc.map(|sc| (sc, matches!(first, Shown::Generated(_))))
+            sc.map(|sc| {
+                (
+                    sc,
+                    crate::present_trace::PresentMeta::ngx_fg(
+                        matches!(first, Shown::Generated(_)),
+                        title_frame,
+                    ),
+                )
+            })
         })
     };
-    if let Some((sc, interpolated)) = to_present {
-        present_swap_chain(host, &sc, interpolated, Some(reflex));
+    if let Some((sc, meta)) = to_present {
+        present_swap_chain(host, &sc, meta, Some(reflex));
     }
     drop(_swap);
     if eval_ok {
         notify_pacer();
     }
     true
+}
+
+/// Count of FSR FG contexts proactively drained and destroyed before
+/// recreation under `XIAOHU_FSR_SAFE_SWITCH`.
+static FSR_SWITCH_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether FSR frame generation is currently the active generator.
+pub(crate) fn running_fsr() -> bool {
+    running() == Some(Generator::Fsr)
+}
+
+/// Whether `present()` should verify that `inputs.copies` dimensions cover
+/// `inputs.render` / `inputs.vectors_size` before dispatching frame generation.
+#[inline]
+fn should_check_input_sizes(generator: Generator, safe_switch: bool) -> bool {
+    generator == Generator::Mvfg || (generator == Generator::Fsr && safe_switch)
+}
+
+/// Whether `present()` must drain the GPU and destroy the existing FSR FG
+/// context before calling `make_feature` for a mismatched `wanted` shape so two
+/// 4K FSR 4 ML FG contexts never coexist in VRAM and the old context is never
+/// dropped on `xiaohu-frame-pacer`.
+#[inline]
+fn should_release_fsr_feature_before_make(
+    safe_switch: bool,
+    generator: Generator,
+    existing_is_fsr: bool,
+    existing_matches: bool,
+) -> bool {
+    safe_switch && generator == Generator::Fsr && existing_is_fsr && !existing_matches
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -6317,6 +7671,41 @@ pub(crate) fn before_resize() -> Option<()> {
         let _ = for_streamline(false);
         return None;
     };
+    *held(&PRESENTING) = drained;
+    Some(())
+}
+
+/// Live FSR quality / render-size change teardown (`XIAOHU_FSR_SAFE_SWITCH`):
+/// drains all in-flight FG GPU lists via [`take_for_resize`], then releases
+/// retired objects, destroys any existing `Of::Fsr` frame-generation context
+/// while the GPU is idle (preventing two simultaneous 4K FSR 4 ML FG contexts
+/// and preventing `xiaohu-frame-pacer` teardown races), clears stale old-size
+/// `InputCopies` (`forget_inputs`), and resets `p.failures`.
+pub(crate) fn before_fsr_switch() -> Option<()> {
+    let Ok(mut drained) = take_for_resize() else {
+        tracing::warn!(
+            "FSR safe switch: frame generation GPU drain timed out during quality switch"
+        );
+        let _ = for_streamline(false);
+        return None;
+    };
+    let mut released_fg = false;
+    if let Some(p) = drained.as_mut() {
+        p.retiring.clear();
+        if p.feature.as_ref().is_some_and(|f| matches!(f.of, Of::Fsr(_))) {
+            drop(p.feature.take());
+            p.failures = 0;
+            released_fg = true;
+        }
+    }
+    if released_fg {
+        forget_inputs();
+        let releases = FSR_SWITCH_RELEASES.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            releases,
+            "FSR frame generation: drained GPU, destroyed old context, and cleared stale input copies on quality switch (XIAOHU_FSR_SAFE_SWITCH)"
+        );
+    }
     *held(&PRESENTING) = drained;
     Some(())
 }
@@ -6356,6 +7745,7 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     };
     disable_midframe();
     p.mid.observe.clear();
+    p.even_show.reset();
     let dropped_gen = p
         .waiting
         .iter()
@@ -6669,17 +8059,21 @@ fn pacer<const MODS: bool>() {
     enum Action {
         Anchor(ID3D12Fence, PaceAnchor, bool),
         CopyFence,
-        Sleep(Instant, u64),
+        WaitObs,
+        Sleep(Instant, u64, bool),
         PresentNow,
     }
 
     crate::host::frame_thread();
+    xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     let Some(host) = crate::host::host() else { return };
     let timer = HighResTimer::new();
     let fence_ev = FenceEvent::new();
     let ev = wake_event();
     let spacing = fence_spacing_enabled();
     let even_pace = spacing || even_pace_enabled();
+    let use_even_show = even_show_enabled() && !spacing && !midframe_on(host);
+    let obs_fence_ev = if use_even_show { Some(FenceEvent::new()) } else { None };
     loop {
         let action = {
             let mut presenting = held(&PRESENTING);
@@ -6709,6 +8103,14 @@ fn pacer<const MODS: bool>() {
                     if midframe_on(host) {
                         let step = p.interval / (generated_each().max(1) + 1);
                         p.mid.drain_completed(&p.fence, step);
+                    }
+                    if use_even_show {
+                        p.even_show.drain_completed(
+                            &p.fence,
+                            &mut p.waiting,
+                            pace_made_enabled(),
+                            even_pace,
+                        );
                     }
                 }
                 if let Some(p) = presenting.as_mut()
@@ -6782,12 +8184,44 @@ fn pacer<const MODS: bool>() {
                 });
                 let observing =
                     midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
+                let obs_armed = if use_even_show
+                    && let Some(obs_ev) = obs_fence_ev.as_ref()
+                    && !obs_ev.0.is_null()
+                    && let Some(p) = presenting.as_mut()
+                    && let Some(next_val) = p.even_show.next_pending_fence()
+                {
+                    if p.even_show.armed_fence == next_val {
+                        true
+                    } else {
+                        // SAFETY: live D3D12 fence and valid owned auto-reset event handle.
+                        let ok = unsafe {
+                            ResetEvent(obs_ev.0);
+                            p.fence
+                                .SetEventOnCompletion(
+                                    next_val,
+                                    windows::Win32::Foundation::HANDLE(obs_ev.0),
+                                )
+                                .is_ok()
+                        };
+                        if ok {
+                            p.even_show.armed_fence = next_val;
+                        }
+                        ok
+                    }
+                } else {
+                    false
+                };
                 match due {
                     None if observing => {
                         presenting = WAITING
                             .wait_timeout(presenting, Duration::from_micros(500))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
+                    }
+                    None if obs_armed && !ev.is_null() => {
+                        // SAFETY: valid process-lifetime event handle.
+                        unsafe { ResetEvent(ev) };
+                        break Action::WaitObs;
                     }
                     None => {
                         presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
@@ -6809,7 +8243,7 @@ fn pacer<const MODS: bool>() {
                                     // cannot be missed after releasing `PRESENTING`.
                                     // SAFETY: valid process-lifetime event handle.
                                     unsafe { ResetEvent(ev) };
-                                    break Action::Sleep(at, epoch);
+                                    break Action::Sleep(at, epoch, obs_armed);
                                 }
                                 presenting = WAITING
                                     .wait_timeout(presenting, at - now)
@@ -6829,6 +8263,19 @@ fn pacer<const MODS: bool>() {
                 // SAFETY: both GPU completion and producer/resize notifications
                 // signal this live event. Recheck the predicate after every wake.
                 unsafe { WaitForSingleObject(ev, 16) };
+                continue;
+            }
+            Action::WaitObs => {
+                if let Some(obs_ev) = obs_fence_ev.as_ref()
+                    && !obs_ev.0.is_null()
+                {
+                    let handles = [ev, obs_ev.0];
+                    // SAFETY: two valid synchronization handles alive for the loop.
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 50) };
+                } else {
+                    // SAFETY: valid process-lifetime wake event handle.
+                    unsafe { WaitForSingleObject(ev, 16) };
+                }
                 continue;
             }
             Action::Anchor(fence, anchor, mid_armed) => {
@@ -6952,12 +8399,17 @@ fn pacer<const MODS: bool>() {
                 }
                 continue;
             }
-            Action::Sleep(at, epoch) => {
+            Action::Sleep(at, epoch, obs_armed) => {
                 let now = Instant::now();
                 let mut woken = false;
+                let spin_tail = if use_even_show {
+                    EVEN_SHOW_SPIN_TAIL
+                } else {
+                    PACER_SPIN_TAIL
+                };
                 if let Some(sleep_for) = at
                     .checked_duration_since(now)
-                    .and_then(|rem| rem.checked_sub(PACER_SPIN_TAIL))
+                    .and_then(|rem| rem.checked_sub(spin_tail))
                 {
                     let due_100ns = -(((sleep_for.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1));
                     // SAFETY: valid timer handle and stack `due_100ns`; no completion routine.
@@ -6965,10 +8417,24 @@ fn pacer<const MODS: bool>() {
                         SetWaitableTimerEx(timer.0, &due_100ns, 0, None, std::ptr::null(), std::ptr::null(), 0)
                     };
                     if ok != 0 {
-                        let handles = [timer.0, ev];
-                        // SAFETY: two valid Win32 synchronization handles.
-                        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                        woken = res == WAIT_OBJECT_0 + 1;
+                        if obs_armed
+                            && let Some(obs_ev) = obs_fence_ev.as_ref()
+                            && !obs_ev.0.is_null()
+                        {
+                            let handles = [timer.0, ev, obs_ev.0];
+                            // SAFETY: three valid Win32 synchronization handles.
+                            let res = unsafe {
+                                WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE)
+                            };
+                            woken = res == WAIT_OBJECT_0 + 1 || res == WAIT_OBJECT_0 + 2;
+                        } else {
+                            let handles = [timer.0, ev];
+                            // SAFETY: two valid Win32 synchronization handles.
+                            let res = unsafe {
+                                WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
+                            };
+                            woken = res == WAIT_OBJECT_0 + 1;
+                        }
                     }
                 }
                 if !woken {
@@ -6987,6 +8453,7 @@ fn pacer<const MODS: bool>() {
         // `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
         let _swap = held(&SWAP_PRESENT);
         let mut skipped_gen = 0u64;
+        let mut arm_after_present: Option<(u32, usize, u64)> = None;
         let to_present = {
             let mut presenting = held(&PRESENTING);
             if let Some(p) = presenting.as_mut() {
@@ -7014,6 +8481,48 @@ fn pacer<const MODS: bool>() {
                             }
                         }
                     }
+                    if use_even_show
+                        && p.sent > before
+                        && item.each == 1
+                        && matches!(item.shown, Shown::Generated(0) | Shown::Kept)
+                    {
+                        p.even_show.push_pending(EvenShowPending {
+                            fence_value: p.sent,
+                            sent_at: sent,
+                            batch_id: item.batch_id,
+                            batch_base: item.batch_base,
+                            interval: item.interval,
+                            is_gen: item.shown == Shown::Generated(0),
+                            injected: false,
+                        });
+                        if item.shown == Shown::Generated(0) {
+                            let (prev_lists, new_epoch) =
+                                even_show_harvest_and_count_word(&EVEN_SHOW_WORD);
+                            p.even_show.push_list_count(prev_lists);
+                            if host.even_show_host_can_inject()
+                                && p.waiting.front().is_some_and(|w| {
+                                    w.batch_id == item.batch_id && w.shown == Shown::Kept
+                                })
+                                && let Some(target_list) = p.even_show.plan_inject_target()
+                            {
+                                p.even_show.armed_epoch = new_epoch;
+                                p.even_show.armed_batch_id = item.batch_id;
+                                let safety_at =
+                                    item.batch_base + p.even_show.safety_delay(item.interval);
+                                if let Some(front) = p.waiting.front_mut() {
+                                    front.at = safety_at;
+                                }
+                                arm_after_present = Some((new_epoch, target_list, item.batch_id));
+                            } else {
+                                p.even_show.armed_epoch = 0;
+                                p.even_show.armed_batch_id = 0;
+                            }
+                        } else {
+                            even_show_disarm();
+                            p.even_show.armed_epoch = 0;
+                            p.even_show.armed_batch_id = 0;
+                        }
+                    }
                     if spacing && sc.is_some() {
                         // SAFETY: record_show_from just signalled p.sent behind
                         // the copy. Register once, on a process-lifetime handle.
@@ -7023,7 +8532,8 @@ fn pacer<const MODS: bool>() {
                             ).is_ok()
                         };
                         p.copy_spacing = Some(CopySpacing::pending(p.sent, item.interval, item.each, armed));
-                    } else if even_pace
+                    } else if !use_even_show
+                        && even_pace
                         && item.shown == Shown::Generated(0)
                         && sc.is_some()
                         && pace_made_enabled()
@@ -7038,7 +8548,16 @@ fn pacer<const MODS: bool>() {
                             each: item.each,
                         });
                     }
-                    sc.map(|sc| (sc, matches!(item.shown, Shown::Generated(_))))
+                    let title_frame = item.pictures.title_frame.load(Relaxed);
+                    sc.map(|sc| {
+                        (
+                            sc,
+                            crate::present_trace::PresentMeta::ngx_fg(
+                                matches!(item.shown, Shown::Generated(_)),
+                                title_frame,
+                            ),
+                        )
+                    })
                 } else {
                     None
                 }
@@ -7053,8 +8572,28 @@ fn pacer<const MODS: bool>() {
                 "take_due",
             );
         }
-        if let Some((sc, interpolated)) = to_present {
-            present_swap_chain(host, &sc, interpolated, None);
+        if let Some((sc, meta)) = to_present {
+            present_swap_chain(host, &sc, meta, None);
+        }
+        drop(_swap);
+        if let Some((epoch, target_list, batch_id)) = arm_after_present
+            && even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, epoch, target_list)
+                == EvenShowArm::AlreadyPassed
+        {
+            let mut presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut()
+                && p.even_show.armed_epoch == epoch
+                && p.even_show.armed_batch_id == batch_id
+            {
+                p.even_show.armed_epoch = 0;
+                p.even_show.armed_batch_id = 0;
+                if let Some(front) = p.waiting.front_mut()
+                    && front.batch_id == batch_id
+                    && front.shown == Shown::Kept
+                {
+                    front.at = Instant::now();
+                }
+            }
         }
     }
 }
@@ -9397,5 +10936,603 @@ mod shown_gap_tests {
         // Reset clears prior state.
         tracker.reset();
         assert!(tracker.take_gap_if_unreported(t0 + Duration::from_secs(2), threshold).is_none());
+    }
+}
+
+#[cfg(test)]
+mod even_show_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn percentile_us(values: &[u64], pct: f64) -> f64 {
+        assert!(!values.is_empty());
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        let pos = (pct / 100.0) * (sorted.len() - 1) as f64;
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        if lo == hi {
+            sorted[lo] as f64
+        } else {
+            sorted[lo] as f64 + (sorted[hi] - sorted[lo]) as f64 * (pos - lo as f64)
+        }
+    }
+
+    fn pacing_metrics(pairs: &[(u64, u64)]) -> (f64, f64, f64, f64) {
+        let mut intervals = Vec::with_capacity(pairs.len() * 2);
+        for &(g2r, r2g) in pairs {
+            intervals.push(g2r);
+            intervals.push(r2g);
+        }
+        let p5 = percentile_us(&intervals, 5.0) / 1000.0;
+        let p95 = percentile_us(&intervals, 95.0) / 1000.0;
+        let spread_ms = p95 - p5;
+        let mut uneven = 0usize;
+        let adj = intervals.len().saturating_sub(1);
+        for w in intervals.windows(2) {
+            let mn = w[0].min(w[1]) as f64;
+            let mx = w[0].max(w[1]) as f64;
+            if mx > 0.0 && (mn / mx) < 0.75 {
+                uneven += 1;
+            }
+        }
+        let uneven_pct = if adj > 0 {
+            100.0 * uneven as f64 / adj as f64
+        } else {
+            0.0
+        };
+        let mean_g2r = pairs.iter().map(|p| p.0 as f64).sum::<f64>() / (pairs.len() as f64 * 1000.0);
+        let mean_r2g = pairs.iter().map(|p| p.1 as f64).sum::<f64>() / (pairs.len() as f64 * 1000.0);
+        (spread_ms, uneven_pct, mean_g2r, mean_r2g)
+    }
+
+    /// Simulates a single-queue 2x FG timer-mode pipeline with `pipe_depth` real
+    /// frames in flight between CPU submission and GPU completion.
+    fn simulate_2x_pipeline(
+        pacer: &mut EvenShowPacer,
+        t_gpu: &mut Instant,
+        frames: usize,
+        real_us: u64,
+        base_g2r_us: u64,
+        slope: f64,
+        pipe_depth: usize,
+    ) -> (Vec<(u64, u64)>, usize, u64) {
+        let half_us = real_us / 2;
+        let real_dur = Duration::from_micros(real_us);
+        let mut inflight_delays: VecDeque<u64> = VecDeque::new();
+        for _ in 0..pipe_depth {
+            inflight_delays.push_back(half_us);
+        }
+
+        if pacer.last_gpu_gen.is_none() {
+            let _ = pacer.record_gpu_completion(*t_gpu, true, false, false);
+        }
+
+        let mut pairs = Vec::with_capacity(frames);
+        let mut held_count = 0usize;
+        let mut total_wait_added_us = 0u64;
+
+        for _ in 0..frames {
+            let delay_us = match pacer.schedule_kept(1, real_dur, real_dur) {
+                Some(dec) => {
+                    if dec.held {
+                        held_count += 1;
+                        total_wait_added_us += dec.wait_added_us;
+                    }
+                    dec.delay.as_micros() as u64
+                }
+                None => half_us,
+            };
+            inflight_delays.push_back(delay_us);
+
+            let gpu_delay_us = inflight_delays.pop_front().unwrap();
+            let delta_us = gpu_delay_us as f64 - half_us as f64;
+            let dt_g2r_us = (base_g2r_us as f64 + slope * delta_us)
+                .round()
+                .clamp(1_000.0, (real_us - 1_000) as f64) as u64;
+            let dt_r2g_us = real_us - dt_g2r_us;
+
+            *t_gpu += Duration::from_micros(dt_g2r_us);
+            assert!(pacer.record_gpu_completion(*t_gpu, false, false, false).is_none());
+
+            *t_gpu += Duration::from_micros(dt_r2g_us);
+            let pair = pacer
+                .record_gpu_completion(*t_gpu, true, false, false)
+                .expect("valid Gen->Kept->Gen pair");
+            pairs.push(pair);
+        }
+
+        (pairs, held_count, total_wait_added_us)
+    }
+
+    /// Reproduces the measured 19 Dec Fable hunting (`fg-even2.csv` / `fg-even3.csv`)
+    /// under v1's wall-clock timer + raw-error `K = 0.15` loop across the quantized
+    /// 40% -> 47% -> [6 ms cliff] -> 71% -> 82% submission boundaries with CPU submit
+    /// jitter and 2-frame GPU pipeline lag, then proves v2's sub-list boundary pacer
+    /// converges cleanly on the same scene without hunting (< 3 ms spread, < 15% uneven).
+    #[test]
+    fn even_show_reproduces_v1_hunting_and_v2_converges_without_it() {
+        // Measured Fable GPU submission-boundary response to CPU `pres_g2r` (in us):
+        //   ms 0..16.2: Plateau 1 (~40% GPU)
+        //   ms 16.2..17.7: Plateau 2 (~47% GPU)
+        //   ms 17.7: 6 ms ExecuteCommandLists batch cliff -> Plateau 3 (~71% GPU)
+        //   ms 19.0: Plateau 4 (~82% GPU)
+        // Plus ±1.6 ms CPU submit-burst jitter (from Reflex/relay_wait variance) and
+        // smooth real-frame GPU drift (24.2 .. 25.4 ms).
+        let fable_real_us = |f: usize| -> u64 {
+            let wave = ((f as f64 * 0.04).sin() * 600.0).round() as i64;
+            let jitter = (((f * 37) % 11) as i64 - 5) * 40;
+            (24_800 + wave + jitter) as u64
+        };
+        let cpu_submit_jitter_us = |f: usize| -> i64 {
+            // Deterministic pseudo-random ±1.6 ms jitter in CPU submit phase.
+            let x = ((f.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) % 3201;
+            x as i64 - 1_600
+        };
+        let fable_timer_gpu_frac = |delay_us: u64, f: usize| -> f64 {
+            // Slow submit-phase drift (±1.2 ms over a turn) + ±1.6 ms per-frame jitter.
+            let slow_drift = ((f as f64 * 0.025).sin() * 1_200.0).round() as i64;
+            let eff_us = delay_us as i64 + cpu_submit_jitter_us(f) - slow_drift;
+            if eff_us < 16_200 {
+                0.40
+            } else if eff_us < 17_700 {
+                0.47
+            } else if eff_us < 19_000 {
+                0.71
+            } else {
+                0.82
+            }
+        };
+
+        // --- Part 1: Reproduce v1's exact loop (K = 3/20 = 0.15, deadband = 150 us,
+        // raw per-pair error, wall-clock timer, 2-frame pipeline lag). ---
+        let mut v1_bias_us: i64 = 0;
+        let mut v1_inflight: VecDeque<u64> = VecDeque::from([12_400, 12_400]);
+        let mut v1_pairs: Vec<(u64, u64)> = Vec::new();
+        let mut v1_biases: Vec<i64> = Vec::new();
+        for f in 0..320 {
+            let real_us = fable_real_us(f);
+            let half_us = real_us / 2;
+            let max_bias = (real_us * 32 / 100) as i64;
+            let delay_us = (half_us as i64 + v1_bias_us)
+                .clamp(half_us as i64 - max_bias, half_us as i64 + max_bias) as u64;
+            v1_inflight.push_back(delay_us);
+            let gpu_delay = v1_inflight.pop_front().unwrap();
+            let frac = fable_timer_gpu_frac(gpu_delay, f);
+            let g2r = (real_us as f64 * frac).round() as u64;
+            let r2g = real_us - g2r;
+            v1_pairs.push((g2r, r2g));
+            let err_us = (r2g as i64 - g2r as i64) / 2;
+            if err_us.abs() > 150 {
+                let step = ((err_us * 3) / 20).clamp(-1_500, 1_500);
+                v1_bias_us = (v1_bias_us + step).clamp(-max_bias, max_bias);
+            }
+            if f >= 80 {
+                v1_biases.push(v1_bias_us);
+            }
+        }
+        let (v1_spread, v1_uneven, v1_mean_g2r, v1_mean_r2g) = pacing_metrics(&v1_pairs[80..]);
+        let v1_bias_swing_ms = (*v1_biases.iter().max().unwrap() - *v1_biases.iter().min().unwrap()) as f64 / 1000.0;
+        // Confirms v1 reproduces the measured pathology: balanced means, yet hunting
+        // across the cliff with spread > 8 ms, uneven > 40%, and bias swinging > 2.5 ms.
+        assert!(
+            (v1_mean_g2r - v1_mean_r2g).abs() < 1.5,
+            "v1 should balance means while hunting: g2r={v1_mean_g2r:.2} r2g={v1_mean_r2g:.2}"
+        );
+        assert!(
+            v1_spread > 8.0,
+            "v1 simulation must reproduce >8 ms hunting spread, got {v1_spread:.2} ms"
+        );
+        assert!(
+            v1_uneven > 40.0,
+            "v1 simulation must reproduce >40% uneven pairs, got {v1_uneven:.1}%"
+        );
+        assert!(
+            v1_bias_swing_ms > 2.5,
+            "v1 simulation must reproduce >2.5 ms bias swing, got {v1_bias_swing_ms:.2} ms"
+        );
+
+        // --- Part 2: v2 sub-list boundary injection on the same 207-list Fable frame ---
+        // Cumulative GPU fraction by host command-list index (0..=207):
+        //   lists 0..70   -> 0..40%  (early passes, ~0.14 ms/list)
+        //   lists 70..85  -> 40..47% (~0.12 ms/list)
+        //   lists 85..135 -> 47..71% (the 6.0 ms RT/lighting submission split across 50 host lists!)
+        //   lists 135..207-> 71..100% (post + DLSS + DLSS-G eval)
+        // Completely immune to CPU submit-burst jitter because injection locks to list index!
+        let fable_list_gpu_frac = |list_idx: usize, total_lists: usize| -> f64 {
+            let x = (list_idx as f64 / total_lists as f64).clamp(0.0, 1.0);
+            if x < 0.34 {
+                (x / 0.34) * 0.40
+            } else if x < 0.41 {
+                0.40 + ((x - 0.34) / 0.07) * 0.07
+            } else if x < 0.65 {
+                0.47 + ((x - 0.41) / 0.24) * 0.24
+            } else {
+                0.71 + ((x - 0.65) / 0.35) * 0.29
+            }
+        };
+
+        let mut pacer = EvenShowPacer::new();
+        let mut t_gpu = Instant::now();
+        let _ = pacer.record_gpu_completion(t_gpu, true, false, false);
+        let mut inflight: VecDeque<(Option<usize>, u64)> = VecDeque::from([(None, 12_400), (None, 12_400)]);
+        let mut v2_pairs: Vec<(u64, u64)> = Vec::new();
+        let mut v2_splits: Vec<i64> = Vec::new();
+
+        for f in 0..320 {
+            let real_us = fable_real_us(f);
+            let total_lists = 207usize + (f % 3); // slight list-count variation
+            pacer.push_list_count(total_lists);
+            pacer.note_gen_queue_depth(25_500, real_us); // deep GPU queue (~25.5 ms)
+
+            let target = pacer.plan_inject_target();
+            inflight.push_back((target, real_us / 2));
+
+            let (gpu_target, gpu_delay) = inflight.pop_front().unwrap();
+            let (frac, was_injected) = match gpu_target {
+                Some(idx) => (fable_list_gpu_frac(idx, total_lists), true),
+                None => (fable_timer_gpu_frac(gpu_delay, f), false),
+            };
+            let g2r = (real_us as f64 * frac).round() as u64;
+            let r2g = real_us - g2r;
+
+            t_gpu += Duration::from_micros(g2r);
+            assert!(pacer.record_gpu_completion(t_gpu, false, was_injected, false).is_none());
+            t_gpu += Duration::from_micros(r2g);
+            let pair = pacer
+                .record_gpu_completion(t_gpu, true, false, false)
+                .expect("valid pair");
+            v2_pairs.push(pair);
+            if f >= 120 {
+                v2_splits.push(pacer.split_bps);
+            }
+        }
+
+        let (v2_spread, v2_uneven, v2_mean_g2r, v2_mean_r2g) = pacing_metrics(&v2_pairs[120..]);
+        let v2_split_swing = *v2_splits.iter().max().unwrap() - *v2_splits.iter().min().unwrap();
+        assert!(
+            v2_spread < 2.5,
+            "v2 must achieve <2.5 ms spread (target <3 ms), got {v2_spread:.2} ms (v1 was {v1_spread:.2} ms)"
+        );
+        assert!(
+            v2_uneven < 2.0,
+            "v2 must achieve <2% uneven pairs (target <15%), got {v2_uneven:.1}% (v1 was {v1_uneven:.1}%)"
+        );
+        assert!(
+            (v2_mean_g2r - v2_mean_r2g).abs() < 0.8,
+            "v2 means should match within deadband (<0.8 ms): g2r={v2_mean_g2r:.2} r2g={v2_mean_r2g:.2}"
+        );
+        assert!(
+            v2_split_swing <= 150,
+            "v2 split_bps must stay steady without hunting, got swing={v2_split_swing} bps"
+        );
+    }
+
+    /// Even if a single indivisible host command list straddles 50% (jumping directly
+    /// from 47% on list K to 71% on list K+1 with nothing in between), v2's sign-flip
+    /// plateau lock must pick the closer side (47%) and stay locked with zero bouncing.
+    #[test]
+    fn even_show_v2_locks_onto_best_side_of_indivisible_6ms_cliff() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t_gpu = Instant::now();
+        let _ = pacer.record_gpu_completion(t_gpu, true, false, false);
+        let real_us = 24_800u64;
+        let total_lists = 100usize;
+        // Indivisible 6 ms cliff between list 52 (47%) and list 53 (71%).
+        let cliff_frac = |idx: usize| -> f64 {
+            if idx < 45 {
+                0.40
+            } else if idx <= 52 {
+                0.47
+            } else {
+                0.71
+            }
+        };
+
+        let mut inflight: VecDeque<Option<usize>> = VecDeque::from([None, None]);
+        let mut pairs = Vec::new();
+        let mut tail_targets = Vec::new();
+
+        for f in 0..240 {
+            pacer.push_list_count(total_lists);
+            pacer.note_gen_queue_depth(25_000, real_us);
+            let target = pacer.plan_inject_target();
+            inflight.push_back(target);
+
+            let gpu_target = inflight.pop_front().unwrap();
+            let (frac, was_injected) = match gpu_target {
+                Some(idx) => (cliff_frac(idx), true),
+                None => (0.40, false),
+            };
+            let g2r = (real_us as f64 * frac).round() as u64;
+            let r2g = real_us - g2r;
+            t_gpu += Duration::from_micros(g2r);
+            let _ = pacer.record_gpu_completion(t_gpu, false, was_injected, false);
+            t_gpu += Duration::from_micros(r2g);
+            if let Some(pair) = pacer.record_gpu_completion(t_gpu, true, false, false) {
+                pairs.push(pair);
+            }
+            if f >= 100 {
+                tail_targets.push(target.unwrap_or(0));
+            }
+        }
+
+        assert!(pacer.split_locked, "pacer should engage plateau lock on indivisible cliff");
+        let (spread, uneven, _, _) = pacing_metrics(&pairs[100..]);
+        assert!(spread < 2.5, "locked 47%/53% plateau spread must be <2.5 ms, got {spread:.2} ms");
+        assert!(uneven < 1.0, "locked 47%/53% plateau must have <1% uneven pairs, got {uneven:.1}%");
+        assert!(
+            tail_targets.iter().all(|&t| t == 52),
+            "target must lock cleanly on list 52 (47%) with zero bouncing, got {:?}",
+            &tail_targets[..10]
+        );
+    }
+
+    #[test]
+    fn even_show_word_claim_split_and_epoch_races() {
+        let word = AtomicU64::new(0);
+        // Disabled initially.
+        assert_eq!(even_show_claim_split_word(&word, 10), None);
+        assert_eq!(even_show_arm_for_epoch_word(&word, 1, 50), EvenShowArm::Stale);
+
+        // Harvest opens epoch 1 in Counting state.
+        let (prev, ep1) = even_show_harvest_and_count_word(&word);
+        assert_eq!(prev, 0);
+        assert_eq!(ep1, 1);
+        // Lists submitted while Gen(0) Present runs are counted before arming.
+        assert_eq!(even_show_claim_split_word(&word, 12), None);
+        assert_eq!(even_show_arm_for_epoch_word(&word, ep1, 100), EvenShowArm::Armed);
+
+        // Slice 1: lists 13..=55 (43 lists) -> still below 100.
+        assert_eq!(even_show_claim_split_word(&word, 43), None);
+        // Slice 2: lists 56..=115 (60 lists) -> crosses 100 at prefix 45!
+        assert_eq!(even_show_claim_split_word(&word, 60), Some((45, ep1)));
+        // Atomically disarmed to Counting: subsequent slices keep counting without re-firing.
+        assert_eq!(even_show_claim_split_word(&word, 92), None);
+
+        // Next frame harvests exact total (12 + 43 + 60 + 92 = 207) and opens epoch 2.
+        let (prev2, ep2) = even_show_harvest_and_count_word(&word);
+        assert_eq!(prev2, 207);
+        assert_eq!(ep2, 2);
+
+        // If title already passed target before arming, arm returns AlreadyPassed.
+        assert_eq!(even_show_claim_split_word(&word, 80), None);
+        assert_eq!(even_show_arm_for_epoch_word(&word, ep2, 60), EvenShowArm::AlreadyPassed);
+        // Stale epoch is rejected.
+        assert_eq!(even_show_arm_for_epoch_word(&word, ep1, 100), EvenShowArm::Stale);
+
+        // Disable resets state to Disabled (non-zero epoch, zero state bits).
+        disable_even_show_word_at(&word);
+        let decoded = MidframePacked::decode(word.load(Relaxed));
+        assert_eq!(decoded.state, MidframeState::Disabled);
+        assert_eq!(even_show_claim_split_word(&word, 10), None);
+    }
+
+    #[test]
+    fn even_show_converges_on_9_5_vs_15_6_asymmetry() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        // Measured 19 Dec case: 9.5 ms / 15.6 ms alternating (total = 25.1 ms, half = 12.55 ms),
+        // with realistic 2-frame GPU pipeline latency (timer-fallback mode).
+        let real_us = 25_100;
+        let half_us = real_us / 2;
+        let (pairs, held_count, total_wait_us) =
+            simulate_2x_pipeline(&mut pacer, &mut t, 200, real_us, 9_500, 1.0, 2);
+
+        assert!(held_count > 100, "expected pacer to hold Kept frames, held={held_count}");
+        let mean_wait_ms = total_wait_us as f64 / (held_count as f64 * 1000.0);
+        assert!(
+            (1.5..=4.0).contains(&mean_wait_ms),
+            "mean wait added should track ~3.05 ms asymmetry, got {mean_wait_ms:.2} ms"
+        );
+
+        for (i, &(g2r, r2g)) in pairs[140..].iter().enumerate() {
+            let err_g2r = (g2r as i64 - half_us as i64).abs();
+            let err_r2g = (r2g as i64 - half_us as i64).abs();
+            assert!(
+                err_g2r <= 500 && err_r2g <= 500,
+                "frame {}: expected within ±0.5 ms of {half_us} us, got g2r={g2r} us r2g={r2g} us",
+                140 + i
+            );
+        }
+    }
+
+    #[test]
+    fn even_show_converges_with_steep_nonuniform_gpu_slope() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let real_us = 25_100;
+        let half_us = real_us / 2;
+        let (pairs, _, _) = simulate_2x_pipeline(&mut pacer, &mut t, 200, real_us, 9_500, 1.5, 2);
+
+        for (i, &(g2r, r2g)) in pairs[140..].iter().enumerate() {
+            let err_g2r = (g2r as i64 - half_us as i64).abs();
+            let err_r2g = (r2g as i64 - half_us as i64).abs();
+            assert!(
+                err_g2r <= 500 && err_r2g <= 500,
+                "frame {}: slope=1.5 should converge without oscillation, got g2r={g2r} r2g={r2g}",
+                140 + i
+            );
+        }
+    }
+
+    #[test]
+    fn even_show_handles_reverse_asymmetry_without_adding_wait() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let real_us = 25_100;
+        let half_us = real_us / 2;
+        let (pairs, held_count, total_wait_us) =
+            simulate_2x_pipeline(&mut pacer, &mut t, 200, real_us, 15_600, 1.0, 2);
+
+        assert_eq!(held_count, 0, "reverse asymmetry should release earlier, never add wait");
+        assert_eq!(total_wait_us, 0);
+        assert!(pacer.bias_us < -2_000, "bias should be negative, got {}", pacer.bias_us);
+        for &(g2r, r2g) in &pairs[140..] {
+            assert!((g2r as i64 - half_us as i64).abs() <= 500, "g2r={g2r}");
+            assert!((r2g as i64 - half_us as i64).abs() <= 500, "r2g={r2g}");
+        }
+    }
+
+    #[test]
+    fn even_show_already_even_adds_zero_wait() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let real_us = 25_000;
+        let (_, held_count, total_wait_us) =
+            simulate_2x_pipeline(&mut pacer, &mut t, 40, real_us, 12_500, 1.0, 2);
+        assert_eq!(pacer.bias_us, 0);
+        assert_eq!(held_count, 0);
+        assert_eq!(total_wait_us, 0);
+    }
+
+    #[test]
+    fn even_show_falls_back_on_warmup_menus_hitches_and_chaos() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let d25 = Duration::from_micros(25_100);
+
+        // Warmup (< EVEN_SHOW_MIN_SAMPLES): must fall back.
+        assert!(pacer.schedule_kept(1, d25, d25).is_none());
+        let _ = simulate_2x_pipeline(&mut pacer, &mut t, 4, 25_100, 9_500, 1.0, 1);
+        assert!(pacer.schedule_kept(1, d25, d25).is_none());
+
+        // Converge to steady state.
+        let _ = simulate_2x_pipeline(&mut pacer, &mut t, 140, 25_100, 9_500, 1.0, 2);
+        let steady_bias = pacer.bias_us;
+        assert!(steady_bias > 2_000);
+        assert!(pacer.schedule_kept(1, d25, d25).is_some());
+        // 3x+ FG (`each != 1`) must fall back.
+        assert!(pacer.schedule_kept(2, d25, d25).is_none());
+
+        // Single 65 ms hitch on current title step: falls back without corrupting bias.
+        assert!(pacer.schedule_kept(1, d25, Duration::from_millis(65)).is_none());
+        t += Duration::from_millis(12);
+        let _ = pacer.record_gpu_completion(t, false, false, false);
+        t += Duration::from_millis(53);
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+        assert_eq!(pacer.bias_us, steady_bias, "isolated hitch must not corrupt bias");
+
+        // Fast menu frames (1.6 ms total, ~600 fps): resets and falls back cleanly.
+        t += Duration::from_micros(800);
+        let _ = pacer.record_gpu_completion(t, false, false, false);
+        t += Duration::from_micros(800);
+        assert!(pacer.record_gpu_completion(t, true, false, false).is_none());
+        assert_eq!(pacer.bias_us, 0);
+        assert!(pacer.schedule_kept(1, d25, d25).is_none());
+
+        // High-dispersion chaotic intervals (IQR > 20%): must fall back.
+        for &us in &[10_000u64, 40_000, 11_000, 39_000, 10_500, 41_000, 12_000, 38_000, 10_000] {
+            t += Duration::from_micros(us / 2);
+            let _ = pacer.record_gpu_completion(t, false, false, false);
+            t += Duration::from_micros(us / 2);
+            let _ = pacer.record_gpu_completion(t, true, false, false);
+        }
+        assert!(!pacer.is_window_stable());
+        assert!(pacer.schedule_kept(1, d25, d25).is_none());
+    }
+
+    #[test]
+    fn even_show_adapts_to_fps_regime_shift() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let _ = simulate_2x_pipeline(&mut pacer, &mut t, 140, 25_100, 9_500, 1.0, 2);
+
+        // Shift to 60 real fps (16.6 ms, 6.8 / 9.8 ms baseline split).
+        let (pairs, _, _) = simulate_2x_pipeline(&mut pacer, &mut t, 180, 16_600, 6_800, 1.0, 2);
+        assert_eq!(pacer.median_us(), Some(16_600));
+        for &(g2r, r2g) in &pairs[120..] {
+            assert!((g2r as i64 - 8_300).abs() <= 500, "g2r={g2r}");
+            assert!((r2g as i64 - 8_300).abs() <= 500, "r2g={r2g}");
+        }
+    }
+
+    #[test]
+    fn even_show_ignores_batched_zero_delta_completion() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let _ = simulate_2x_pipeline(&mut pacer, &mut t, 140, 25_100, 9_500, 1.0, 2);
+        let bias_before = pacer.bias_us;
+
+        // Two fences popped in the same drain at identical `t` (second has `batched=true`).
+        t += Duration::from_micros(12_550);
+        assert!(pacer.record_gpu_completion(t, false, false, false).is_none());
+        assert!(pacer.record_gpu_completion(t, true, false, true).is_none());
+        assert_eq!(pacer.bias_us, bias_before);
+    }
+
+    #[test]
+    fn even_show_v2_timer_fallback_locks_on_cliff_and_tracks_frame_drift() {
+        let mut pacer = EvenShowPacer::new();
+        let mut t = Instant::now();
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+
+        // Smooth real-frame GPU drift (24.0 -> 26.0 ms) + a hard 6 ms cliff in timer
+        // mode (47% below 16.0 ms, 71% at/above 16.0 ms, 2-frame pipeline lag).
+        let mut inflight: VecDeque<u64> = VecDeque::from([12_400, 12_400]);
+        let mut pairs = Vec::new();
+        let mut tail_biases = Vec::new();
+        for f in 0..240 {
+            let real_us = (25_000.0 + (f as f64 * 0.03).sin() * 1_000.0).round() as u64;
+            let real_dur = Duration::from_micros(real_us);
+            let delay_us = pacer
+                .schedule_kept(1, real_dur, real_dur)
+                .map_or(real_us / 2, |d| d.delay.as_micros() as u64);
+            inflight.push_back(delay_us);
+
+            let gpu_delay = inflight.pop_front().unwrap();
+            let frac = if gpu_delay < 14_500 {
+                0.40
+            } else if gpu_delay < 16_000 {
+                0.47
+            } else {
+                0.71
+            };
+            let g2r = (real_us as f64 * frac).round() as u64;
+            let r2g = real_us - g2r;
+            t += Duration::from_micros(g2r);
+            let _ = pacer.record_gpu_completion(t, false, false, false);
+            t += Duration::from_micros(r2g);
+            if let Some(pair) = pacer.record_gpu_completion(t, true, false, false) {
+                pairs.push(pair);
+            }
+            if f >= 140 {
+                tail_biases.push(pacer.bias_us);
+            }
+        }
+
+        assert!(pacer.timer_locked, "timer fallback must engage cliff lock");
+        let bias_swing = *tail_biases.iter().max().unwrap() - *tail_biases.iter().min().unwrap();
+        assert!(bias_swing == 0, "locked timer bias must not hunt, got swing={bias_swing} us");
+        let (spread, uneven, _, _) = pacing_metrics(&pairs[140..]);
+        assert!(spread < 3.0, "timer fallback locked at 47% must keep spread <3 ms, got {spread:.2} ms");
+        assert!(uneven < 2.0, "timer fallback locked at 47% must keep uneven <2%, got {uneven:.1}%");
+    }
+
+    #[test]
+    fn even_show_switch_default_off_and_alias() {
+        assert!(!even_show_from_values(None, None));
+        assert!(even_show_from_values(Some(OsStr::new("1")), None));
+        assert!(even_show_from_values(None, Some(OsStr::new("1"))));
+        assert!(!even_show_from_values(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn fsr_safe_switch_gates_only_fsr_mismatched_recreate_and_input_size_check() {
+        // Input size check: MVFG always on; FSR only when XIAOHU_FSR_SAFE_SWITCH is on; DLSS unchanged.
+        assert!(super::should_check_input_sizes(Generator::Mvfg, false));
+        assert!(super::should_check_input_sizes(Generator::Mvfg, true));
+        assert!(!super::should_check_input_sizes(Generator::Fsr, false));
+        assert!(super::should_check_input_sizes(Generator::Fsr, true));
+        assert!(!super::should_check_input_sizes(Generator::Dlss, false));
+        assert!(!super::should_check_input_sizes(Generator::Dlss, true));
+
+        // Pre-make release: only when safe_switch=true, generator=Fsr, existing=Fsr, and shape mismatched.
+        assert!(super::should_release_fsr_feature_before_make(true, Generator::Fsr, true, false));
+        assert!(!super::should_release_fsr_feature_before_make(false, Generator::Fsr, true, false));
+        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Fsr, true, true));
+        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Fsr, false, false));
+        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Dlss, true, false));
+        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Mvfg, true, false));
     }
 }

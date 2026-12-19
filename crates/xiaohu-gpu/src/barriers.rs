@@ -95,11 +95,14 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod dirty_stages;
 pub(crate) mod drop_covered;
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -113,6 +116,7 @@ const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
@@ -132,7 +136,15 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // indirect, copy and resolve source. Texture-only bits are not evidence
 // of a buffer read. COMMON is zero and must be excluded on each side.
 const PURE_READ_ACCESSES: u32 =
-    0x1 | 0x2 | 0x4 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
+    0x1 | 0x2 | ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
+
+/// Target sync stages that feed the command processor, input-assembler index
+/// fetch, or copy engine rather than L2-coherent shader caches.
+const CP_READ_SYNC: u32 = SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT | SYNC_COPY | SYNC_DRAW;
+
+/// Target access bits for buffers read by the command processor or copy engine:
+/// indirect argument buffers, index buffers, and copy sources.
+const CP_READ_ACCESS: u32 = ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER | ACCESS_COPY_SOURCE;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -938,16 +950,71 @@ pub(crate) struct Global {
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
+static KEEP_CP_READS_AFTER_FULL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static KEEP_CP_READS_COALESCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static KEEP_CP_READS_DROP_COVERED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static KEEP_CP_READS_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_kept_drop_covered() {
+    KEEP_CP_READS_DROP_COVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Logs once per run (with counts) when `XIAOHU_BARRIER_KEEP_INDIRECT_READS`
+/// has prevented elision of at least one command-processor / index / copy-source
+/// read barrier.
+pub(crate) fn report_keep_indirect_reads_once() {
+    use std::sync::atomic::Ordering;
+    if !crate::perf_flags::barrier_keep_indirect_reads()
+        || KEEP_CP_READS_LOGGED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let after_full = KEEP_CP_READS_AFTER_FULL.load(Ordering::Relaxed);
+    let coalesce = KEEP_CP_READS_COALESCE.load(Ordering::Relaxed);
+    let drop_cov = KEEP_CP_READS_DROP_COVERED.load(Ordering::Relaxed);
+    if after_full == 0 && coalesce == 0 && drop_cov == 0 {
+        return;
+    }
+    if !KEEP_CP_READS_LOGGED.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            kept_after_full = after_full,
+            kept_coalesce = coalesce,
+            kept_drop_covered = drop_cov,
+            "barriers: preserved command-processor/index/copy-source read transitions (XIAOHU_BARRIER_KEEP_INDIRECT_READS)"
+        );
+    }
+}
+
 impl Global {
+    /// Whether this barrier's target state (`SyncAfter` / `AccessAfter`) feeds
+    /// the command processor or copy engine (indirect argument buffers, index
+    /// buffers, or copy sources) and therefore must never be elided when
+    /// `XIAOHU_BARRIER_KEEP_INDIRECT_READS` is on.
+    pub(crate) const fn targets_cp_read(self) -> bool {
+        (self.sync[1] & CP_READ_SYNC != 0) || (self.access[1] & CP_READ_ACCESS != 0)
+    }
+
     /// DirectX-Specs, Enhanced Barriers, "Single-Queue Simultaneous Access":
     /// buffers have no layout and concurrent reads need no ordering. But
     /// "Access Transitions" and "Sequential Barriers" permit a read pair
     /// to extend a previous write's visibility or execution dependency.
     /// An adjacent ALL/COMMON -> ALL/COMMON already covers both.
     fn buffer_reads(self) -> bool {
+        self.buffer_reads_for(false)
+    }
+
+    /// Same as [`Self::buffer_reads`], optionally refusing to elide any
+    /// transition whose target state feeds the command processor or copy engine
+    /// (`keep_cp_reads`: `XIAOHU_BARRIER_KEEP_INDIRECT_READS`).
+    pub(crate) fn buffer_reads_for(self, keep_cp_reads: bool) -> bool {
         self.known()
             && !self.sync.contains(&SYNC_NONE)
             && !self.orders_indirect()
+            && !(keep_cp_reads && self.targets_cp_read())
             && self.access.iter().all(|&a| a != ACCESS_COMMON && a & !PURE_READ_ACCESSES == 0)
     }
 
@@ -1010,6 +1077,16 @@ impl Global {
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
             && access_covers(self.access[1], other.access[1])
+    }
+
+    /// Like [`Self::subsumes`], except when `keep_cp_reads` is true a distinct
+    /// barrier whose target state feeds the command processor or copy engine is
+    /// never elided under a wider barrier (only exact duplicates collapse).
+    fn subsumes_for(self, other: Global, keep_cp_reads: bool) -> bool {
+        if keep_cp_reads && other.targets_cp_read() {
+            return self == other;
+        }
+        self.subsumes(other)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1176,6 +1253,12 @@ pub(crate) struct Read {
     /// As `zeroed`, of those that are [`Taken::Copied`]: recorded as the
     /// title states them, the zeros copied in behind ([`copied_batch`]).
     copied: Vec<usize>,
+    /// Indices in `textures` whose zero-fill uses loud poison colour/pattern
+    /// instead of zero (`XIAOHU_DISCARD_ZERO=poison*`; empty when off or skip).
+    poisoned: Vec<usize>,
+    /// True on the shadow `Read` used by `XIAOHU_FAST_BARRIERS=verify` so
+    /// discard-zero tally counters are not double-counted.
+    verify_shadow: bool,
     /// The call is on a direct list, the only kind a target can be cleared
     /// on.
     direct: bool,
@@ -1193,7 +1276,12 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
+#[cfg(test)]
 fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
+    read_with(count, groups, read, after_full, false);
+}
+
+fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, keep_cp_reads: bool) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -1208,6 +1296,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.refused = 0;
     read.zeroed.clear();
     read.copied.clear();
+    read.poisoned.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -1254,7 +1343,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take_buffer(g, covered);
+                        read.take_buffer(g, covered, keep_cp_reads);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1472,11 +1561,18 @@ impl Read {
     /// identical `(sync, access)` masks, all of which map to global barriers on
     /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
     /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
+    #[cfg(test)]
     fn coalesce_globals(&mut self) {
+        self.coalesce_globals_for(false);
+    }
+
+    fn coalesce_globals_for(&mut self, keep_cp_reads: bool) {
         if self.kept.len() <= 1 {
             return;
         }
-        if self.kept.contains(&FULL) {
+        if self.kept.contains(&FULL)
+            && (!keep_cp_reads || !self.kept.iter().any(|g| g.targets_cp_read()))
+        {
             self.kept.clear();
             self.kept.push(FULL);
             return;
@@ -1484,13 +1580,23 @@ impl Read {
         let mut write = 0usize;
         for read in 0..self.kept.len() {
             let g = self.kept[read];
-            if self.kept[..write].iter().any(|prev| prev.subsumes(g)) {
+            if self.kept[..write].iter().any(|prev| prev.subsumes_for(g, keep_cp_reads)) {
                 continue;
+            }
+            if keep_cp_reads
+                && g.targets_cp_read()
+                && self.kept[..write].iter().any(|prev| *prev != g && prev.subsumes(g))
+            {
+                KEEP_CP_READS_COALESCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let mut keep = 0usize;
             for i in 0..write {
-                if !g.subsumes(self.kept[i]) {
-                    self.kept[keep] = self.kept[i];
+                let prev = self.kept[i];
+                if !g.subsumes_for(prev, keep_cp_reads) {
+                    if keep_cp_reads && prev.targets_cp_read() && prev != g && g.subsumes(prev) {
+                        KEEP_CP_READS_COALESCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.kept[keep] = prev;
                     keep += 1;
                 }
             }
@@ -1586,6 +1692,13 @@ impl Read {
             return false;
         };
         if self.direct {
+            if matches!(taken, Taken::Cleared | Taken::Copied) && !crate::discard_zero::mode().is_off() {
+                match crate::discard_zero::classify(&desc, r.layout[1], r.sub, !self.verify_shadow) {
+                    crate::discard_zero::Act::Skip => return false,
+                    crate::discard_zero::Act::Poison => self.poisoned.push(self.textures.len()),
+                    crate::discard_zero::Act::Zero => {}
+                }
+            }
             note_taken(taken);
             let list = match taken {
                 Taken::Cleared => Some(&mut self.zeroed),
@@ -1598,6 +1711,13 @@ impl Read {
             }
             zeros
         } else if taken == Taken::Copied {
+            if !crate::discard_zero::mode().is_off() {
+                match crate::discard_zero::classify(&desc, r.layout[1], r.sub, !self.verify_shadow) {
+                    crate::discard_zero::Act::Skip => return false,
+                    crate::discard_zero::Act::Poison => self.poisoned.push(self.textures.len()),
+                    crate::discard_zero::Act::Zero => {}
+                }
+            }
             // Compute lists cannot call ClearRenderTargetView, but CopyTextureRegion
             // for non-RT UAV textures (`Taken::Copied`) is valid on compute lists.
             note_taken(taken);
@@ -1655,13 +1775,17 @@ impl Read {
     /// scope. A global cannot carry SYNC_SPLIT (no resource for the driver
     /// to track). Both halves are outside SYNC_IMAGE and go through
     /// `take`'s FULL fallback, even for read pairs.
-    fn take_buffer(&mut self, g: Global, covered: bool) {
+    fn take_buffer(&mut self, g: Global, covered: bool, keep_cp_reads: bool) {
         if covered && g.buffer_reads() {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.rar += 1;
+            if keep_cp_reads && g.targets_cp_read() {
+                KEEP_CP_READS_AFTER_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.rar += 1;
+                }
+                return;
             }
-            return;
         }
         #[cfg(feature = "diagnostics")]
         if g.sync[1] == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32 {
@@ -1671,13 +1795,17 @@ impl Read {
     }
 
     /// Fused `take_buffer` for `XIAOHU_FAST_BARRIERS`.
-    fn take_buffer_fused(&mut self, g: Global, covered: bool) {
+    fn take_buffer_fused(&mut self, g: Global, covered: bool, keep_cp_reads: bool) {
         if covered && g.buffer_reads() {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.rar += 1;
+            if keep_cp_reads && g.targets_cp_read() {
+                KEEP_CP_READS_AFTER_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.rar += 1;
+                }
+                return;
             }
-            return;
         }
         #[cfg(feature = "diagnostics")]
         if g.sync[1] == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32 {
@@ -2029,6 +2157,7 @@ pub(crate) fn begin_rt(list: &HostList, top: bool, ranges: impl Iterator<Item = 
 
 /// Also used between overlapping scratch or destination writes in a build run.
 pub(crate) fn rt_before(list: &HostList) {
+    crate::indirect_coalesce::flush(list);
     let shading = if list.compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     let g = Global {
         // Earlier shaders may still read the positions being overwritten.
@@ -2040,18 +2169,21 @@ pub(crate) fn rt_before(list: &HostList) {
     };
     list.noted_barrier();
     record(&list.list7, &[g], &[]);
+    dirty_stages::observe_global(list, g);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_RT_BEFORE);
 }
 
 /// Order prior writes to the instance array and atomic counters before reuse.
 pub(crate) fn instance_wait(list: &HostList) {
+    crate::indirect_coalesce::flush(list);
     let g = Global {
         sync: [SYNC_COMPUTE_SHADING; 2],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
     };
     list.noted_barrier();
     record(&list.list7, &[g], &[]);
+    dirty_stages::observe_global(list, g);
 }
 
 /// Drain any pending RT ordering before graphics, compute, copies, another barrier or Close.
@@ -2078,10 +2210,13 @@ fn emit_pending_rt(list: &HostList) {
 }
 
 fn record_rt_after(list: &HostList) {
+    crate::indirect_coalesce::flush(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_RT_AFTER);
-    record(&list.list7, &[rt_post_global(list.compute_list)], &[]);
+    let g = rt_post_global(list.compute_list);
+    record(&list.list7, &[g], &[]);
+    dirty_stages::observe_global(list, g);
 }
 
 /// A wait of the layer's own: what follows it, and why.
@@ -2186,6 +2321,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    crate::indirect_coalesce::flush(list);
     // The clamp already consumed the dispatch barrier before binding.
     // Its indirect read has no need for the deferred graphics scope.
     if wait != Wait::ClampAfter {
@@ -2207,8 +2343,10 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.leave_mesh();
     let global = wait.global();
-    record(&list.list7, &[global], &[]);
-    drop_covered::barrier(list, &[global], &[]);
+    if let Some(emitted) = dirty_stages::prune_and_update_global(list, global) {
+        record(&list.list7, &[emitted], &[]);
+        drop_covered::barrier(list, &[emitted], &[]);
+    }
     // A wait of ours that orders execute-indirect after it (after a copy
     // on the card: anything) ends the batch clamp's open stretch; the
     // clamp's own wait does not (`crate::indirect_batch`).
@@ -2709,6 +2847,7 @@ fn exposure_flush(list: &HostList, hash: &str) {
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before an exposure dispatch (XIAOHU_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+    dirty_stages::observe_global(list, EXPOSURE_FLUSH);
     drop_covered::barrier(list, &[EXPOSURE_FLUSH], &[]);
 }
 
@@ -2737,6 +2876,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before the exposure histograms' sums (XIAOHU_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    dirty_stages::observe_global(list, EXPOSURE_WAIT);
     drop_covered::barrier(list, &[EXPOSURE_WAIT], &[]);
 }
 
@@ -2965,7 +3105,19 @@ fn after_full_state(
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 /// Fast fused read (single pass over buffer barriers, lock-free `host_side_ref`).
+#[cfg(test)]
 fn read_fused(count: u32, groups: *const u8, read: &mut Read, linear: bool, after_full: bool) {
+    read_fused_with(count, groups, read, linear, after_full, false);
+}
+
+fn read_fused_with(
+    count: u32,
+    groups: *const u8,
+    read: &mut Read,
+    linear: bool,
+    after_full: bool,
+    keep_cp_reads: bool,
+) {
     read.kept.clear();
     read.dropped = [0; 2];
     #[cfg(feature = "diagnostics")]
@@ -2985,6 +3137,7 @@ fn read_fused(count: u32, groups: *const u8, read: &mut Read, linear: bool, afte
     read.refused = 0;
     read.zeroed.clear();
     read.copied.clear();
+    read.poisoned.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -2997,6 +3150,8 @@ fn read_fused(count: u32, groups: *const u8, read: &mut Read, linear: bool, afte
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // A texture group can insert twin copies ahead of this batch.
+        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
         let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
@@ -3027,7 +3182,7 @@ fn read_fused(count: u32, groups: *const u8, read: &mut Read, linear: bool, afte
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take_buffer_fused(g, after_full);
+                        read.take_buffer_fused(g, covered, keep_cp_reads);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -3117,6 +3272,7 @@ fn verify_reads_equal(old: &Read, fast: &Read) {
         && old.refused == fast.refused
         && old.zeroed == fast.zeroed
         && old.copied == fast.copied
+        && old.poisoned == fast.poisoned
     {
         note_ok(VerifySwitch::FastBarriers);
     } else {
@@ -3146,6 +3302,7 @@ static GLOBAL_BARRIER_SUBSUME: std::sync::LazyLock<bool> = std::sync::LazyLock::
 });
 
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> IndirectOrder {
+    crate::indirect_coalesce::flush(list);
     flush(list);
     use crate::perf_flags::SwitchMode;
     thread_local! {
@@ -3161,22 +3318,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         // SAFETY: a plain query on a live list.
         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
+        let keep_cp_reads = crate::perf_flags::barrier_keep_indirect_reads();
         match mode {
             SwitchMode::Off => {
-                self::read(count, groups, read, after_full);
+                self::read_with(count, groups, read, after_full, keep_cp_reads);
                 read.widen();
                 read.host_access();
             }
             SwitchMode::On => {
-                read_fused(count, groups, read, linear, after_full);
+                read_fused_with(count, groups, read, linear, after_full, keep_cp_reads);
             }
             SwitchMode::Verify => {
-                self::read(count, groups, read, after_full);
+                self::read_with(count, groups, read, after_full, keep_cp_reads);
                 read.widen();
                 read.host_access();
                 READ_VERIFY.with_borrow_mut(|fast| {
                     fast.direct = read.direct;
-                    read_fused(count, groups, fast, linear, after_full);
+                    fast.verify_shadow = true;
+                    read_fused_with(count, groups, fast, linear, after_full, keep_cp_reads);
                     verify_reads_equal(read, fast);
                     fast.textures.clear();
                     fast.copies.clear();
@@ -3184,13 +3343,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                     fast.twin_uavs.clear();
                     fast.zeroed.clear();
                     fast.copied.clear();
+                    fast.poisoned.clear();
                 });
             }
         }
         let scoped = crate::perf_flags::scoped_barriers();
         if read.kept.len() > 1 && (*GLOBAL_BARRIER_SUBSUME || scoped) {
-            read.coalesce_globals();
+            read.coalesce_globals_for(keep_cp_reads);
         }
+        #[cfg(feature = "diagnostics")]
         let empty = read.kept.is_empty() && read.textures.is_empty();
         #[cfg(feature = "diagnostics")]
         stats::elisions(read.rar, read.split_begins, empty && read.twin_uavs.is_empty());
@@ -3245,6 +3406,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        dirty_stages::prune_batch(list, &mut read.kept, &mut read.textures);
+        let empty = read.kept.is_empty() && read.textures.is_empty();
         if !empty {
             if !read.kept.is_empty() {
                 list.noted_barrier();
@@ -3258,6 +3421,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
             } else {
                 drop_covered::work(list);
                 zero_textures(list, read);
+                if !read.zeroed.is_empty() {
+                    dirty_stages::mark_clear_rtv(list);
+                }
+                if !read.copied.is_empty() {
+                    dirty_stages::mark_copy(list);
+                }
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -3326,7 +3495,7 @@ enum Taken {
     Samples,
     /// A depth texture, a render target of a typeless format (no view of it
     /// clears it, and D3D12 takes only a copy of a whole subresource as a
-    /// target's initialisation, not [`copy_zeros`]' parts), or one that
+    /// target's initialisation, not [`copy_texels`]' parts), or one that
     /// neither draws nor shaders write.
     Other,
 }
@@ -3759,21 +3928,39 @@ fn zero_textures(list: &HostList, read: &mut Read) {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
             let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-            clear_range(&list.list7, texture, t.sub);
+            let color = if !read.poisoned.is_empty() && read.poisoned.contains(&i) {
+                &crate::discard_zero::POISON_COLOR
+            } else {
+                &[0.0; 4]
+            };
+            clear_range(&list.list7, texture, t.sub, color);
         }
         // (Behind the title's batch and the clears, whose textures are others.)
-        if !read.copied.is_empty()
-            && let Some(zeros) = zero_texels()
-        {
+        if !read.copied.is_empty() {
             let (there, back) = copied_batch(&read.textures, &read.copied);
             if !there.is_empty() {
-                record(&list.list7, &[], &there);
-                for t in &there {
-                    // SAFETY: as above.
-                    let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-                    copy_zeros(&list.list7, texture, t.sub, zeros);
+                let any_poison = !read.poisoned.is_empty();
+                let zeros = zero_texels();
+                let poison = any_poison.then(poison_texels).flatten();
+                if zeros.is_some() || poison.is_some() {
+                    record(&list.list7, &[], &there);
+                    for t in &there {
+                        // SAFETY: as above.
+                        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                        let use_poison = any_poison
+                            && read.poisoned.iter().any(|&p| {
+                                read.textures[p].resource == t.resource && read.textures[p].sub == t.sub
+                            });
+                        if use_poison
+                            && let Some(src) = poison
+                        {
+                            copy_texels(&list.list7, texture, t.sub, src, POISON_TEXELS);
+                        } else if let Some(src) = zeros {
+                            copy_texels(&list.list7, texture, t.sub, src, ZERO_TEXELS);
+                        }
+                    }
+                    scratch.then.extend(back);
                 }
-                scratch.then.extend(back);
             }
         }
         if !scratch.then.is_empty() {
@@ -3804,7 +3991,7 @@ thread_local! {
 const ZERO_TEXELS: u64 = 8 << 20;
 
 /// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of
-/// [`copy_zeros`]: a committed buffer as the system made it, which nothing
+/// [`copy_texels`]: a committed buffer as the system made it, which nothing
 /// writes. Kept for the run after the first successful allocation. A
 /// failed allocation can be retried in a later frame.
 fn zero_texels() -> Option<&'static ID3D12Resource> {
@@ -3826,26 +4013,65 @@ fn zero_texels_with<'a, T>(
     crate::shadow::kept_once(zeros, failed, frame, make)
 }
 
+/// The bytes of [`poison_texels`], lazily allocated ONLY in
+/// `XIAOHU_DISCARD_ZERO=poison*` when a non-RT `Taken::Copied` texture is
+/// poisoned.
+const POISON_TEXELS: u64 = 2 << 20;
+
+/// [`POISON_TEXELS`] bytes of a repeating loud finite bit pattern in an upload
+/// buffer for `XIAOHU_DISCARD_ZERO=poison*` copies. Never allocated when off or
+/// in skip mode.
+fn poison_texels() -> Option<&'static ID3D12Resource> {
+    static POISON: std::sync::OnceLock<ID3D12Resource> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    zero_texels_with(&POISON, &FAILED, crate::frame::current, || {
+        let (buf, ptr) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Copies, POISON_TEXELS)?;
+        let words = (POISON_TEXELS as usize) / std::mem::size_of::<u32>();
+        // SAFETY: `upload_buffer` returns a live persistently mapped pointer of `POISON_TEXELS` bytes, 4-byte aligned.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), words);
+            slice.fill(crate::discard_zero::POISON_COPY_WORD);
+        }
+        crate::host::name(&buf, || "poison pattern for alias pool verification".to_owned());
+        Some(buf)
+    })
+}
+
 /// The boxes `[y, z, height, depth]` in which a subresource of `height`
 /// rows of `pitch` bytes and `depth` slices is filled from a buffer of
-/// [`ZERO_TEXELS`] bytes: whole slices, as many as it holds, or rows of one
-/// slice. (A 3840x2160 texture of 8 bytes a texel is 63 MB: a buffer as
-/// large would take memory from the card the pool is shared to save.)
-fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32; 4]> {
+/// `limit` bytes: whole slices, as many as it holds, or rows of one slice.
+fn copy_boxes(height: u32, depth: u32, pitch: u32, limit: u64) -> impl Iterator<Item = [u32; 4]> {
     let slice = u64::from(height) * u64::from(pitch);
-    let (rows, slices) = if slice <= ZERO_TEXELS {
-        (height, ZERO_TEXELS / slice.max(1))
+    let (rows, slices) = if slice <= limit {
+        (height, (limit / slice.max(1)).max(1))
     } else {
-        ((ZERO_TEXELS / u64::from(pitch)) as u32, 1)
+        (((limit / u64::from(pitch).max(1)).max(1)) as u32, 1)
     };
     (0..depth)
         .step_by(slices as usize)
         .flat_map(move |z| (0..height).step_by(rows as usize).map(move |y| [y, z, rows.min(height - y), depth.min(z + slices as u32) - z]))
 }
 
-/// Copies zeros from `zeros` ([`zero_texels`]) into subresource range `sub`
-/// (a [`Texture::sub`]) of colour texture `texture`, in COPY_DEST.
-fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
+/// The boxes `[y, z, height, depth]` in which a subresource of `height`
+/// rows of `pitch` bytes and `depth` slices is filled from a buffer of
+/// [`ZERO_TEXELS`] bytes: whole slices, as many as it holds, or rows of one
+/// slice. (A 3840x2160 texture of 8 bytes a texel is 63 MB: a buffer as
+/// large would take memory from the card the pool is shared to save.)
+#[cfg(test)]
+fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32; 4]> {
+    copy_boxes(height, depth, pitch, ZERO_TEXELS)
+}
+
+/// Copies texels from `source` (`limit` bytes: [`zero_texels`] or
+/// [`poison_texels`]) into subresource range `sub` (a [`Texture::sub`]) of
+/// colour texture `texture`, in COPY_DEST.
+fn copy_texels(
+    list: &ID3D12GraphicsCommandList7,
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    source: &ID3D12Resource,
+    limit: u64,
+) {
     use windows::Win32::Graphics::Direct3D12::*;
     let Some(host) = crate::host::host() else { return };
     // SAFETY: a plain query on a live resource.
@@ -3863,10 +4089,10 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
         };
-        for [y, z, height, depth] in zero_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch) {
+        for [y, z, height, depth] in copy_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch, limit) {
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(zeros) },
+                pResource: unsafe { std::mem::transmute_copy(source) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -4044,8 +4270,9 @@ fn clear_view(
 }
 
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
-/// `texture`, in RENDER_TARGET, to zero.
-fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
+/// `texture`, in RENDER_TARGET, to `color` (zeros normally, or
+/// [`crate::discard_zero::POISON_COLOR`] under `XIAOHU_DISCARD_ZERO=poison*`).
+fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], color: &[f32; 4]) {
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -4072,7 +4299,7 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             // clear_view_ranges bounds the view to the live texture.
             unsafe {
                 host.device.CreateRenderTargetView(texture, Some(&view), handle);
-                list.ClearRenderTargetView(handle, &[0.0; 4], None);
+                list.ClearRenderTargetView(handle, color, None);
             }
         }
     });
@@ -4117,17 +4344,23 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::indirect_coalesce::flush(list);
     flush(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.leave_mesh();
-    record(&list.list7, &[FULL], &[]);
-    drop_covered::barrier(list, &[FULL], &[]);
+    let kept_full = if let Some(g) = dirty_stages::prune_and_update_global(list, FULL) {
+        record(&list.list7, &[g], &[]);
+        drop_covered::barrier(list, &[g], &[]);
+        g == FULL
+    } else {
+        false
+    };
     if crate::indirect_batch::light_on() {
         crate::indirect_batch::ordered_write(list);
     }
-    list.after_full_barrier.store(true, std::sync::atomic::Ordering::Relaxed);
+    list.after_full_barrier.store(kept_full, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -4138,10 +4371,13 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// reads or writes without emitting legacy `ResourceBarrier` calls on
 /// enhanced-barrier title textures.
 pub(crate) fn uav_wait(list: &HostList) {
+    crate::indirect_coalesce::flush(list);
     list.noted_barrier();
     list.leave_mesh();
-    record(&list.list7, &[UAV_WAIT], &[]);
-    drop_covered::barrier(list, &[UAV_WAIT], &[]);
+    if let Some(g) = dirty_stages::prune_and_update_global(list, UAV_WAIT) {
+        record(&list.list7, &[g], &[]);
+        drop_covered::barrier(list, &[g], &[]);
+    }
 }
 
 const UAV_WAIT: Global = Global {
@@ -5113,6 +5349,144 @@ mod tests {
         title_groups(&list, 1, std::ptr::from_ref(&buffers(&next)).cast());
         log.assert_no_failures();
         assert_eq!(log.ops.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn keep_indirect_reads_preserves_cp_read_barriers_after_full_on_both_paths() {
+        let cp_targets = [
+            // Indirect argument targets (even without SYNC_EXECUTE_INDIRECT, or sync-only).
+            buffer([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT]),
+            buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]),
+            // Index buffer targets.
+            buffer([SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT], [ACCESS_SHADER_RESOURCE, ACCESS_INDEX_BUFFER]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_INDEX_BUFFER]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT], [ACCESS_SHADER_RESOURCE, 0x1]),
+            // Copy source targets.
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]),
+        ];
+        for entry in cp_targets {
+            let g = Global { sync: entry.sync, access: entry.access };
+            assert!(g.targets_cp_read(), "expected targets_cp_read for {g:?}");
+            assert!(!g.buffer_reads_for(true), "keep_cp_reads=true must not elide {g:?}");
+
+            let entries = [entry];
+            let group = buffers(&entries);
+            let mut old = Read::default();
+            let mut fast = Read::default();
+            read_with(1, std::ptr::from_ref(&group).cast(), &mut old, true, true);
+            old.widen();
+            old.host_access();
+            read_fused_with(1, std::ptr::from_ref(&group).cast(), &mut fast, false, true, true);
+            assert_eq!(old.kept.len(), 1, "read_with(keep=true) dropped {g:?}");
+            assert_eq!(fast.kept, old.kept, "read_fused_with diverged from read_with for {g:?}");
+        }
+
+        // Pure shader-to-shader reads (and reverse CP -> shader reads) are still elided after FULL.
+        let shader_targets = [
+            buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2]),
+            buffer([SYNC_INDEX_INPUT, SYNC_PIXEL_SHADING], [ACCESS_INDEX_BUFFER, ACCESS_SHADER_RESOURCE]),
+            buffer([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]),
+            buffer([0x8, 0x8], [0x1 | 0x2, 0x2 | ACCESS_SHADER_RESOURCE]),
+        ];
+        for entry in shader_targets {
+            let g = Global { sync: entry.sync, access: entry.access };
+            assert!(!g.targets_cp_read(), "shader read should not be flagged as CP read: {g:?}");
+            assert!(g.buffer_reads_for(true), "shader read should still elide after FULL: {g:?}");
+
+            let entries = [entry];
+            let group = buffers(&entries);
+            let mut old = Read::default();
+            let mut fast = Read::default();
+            read_with(1, std::ptr::from_ref(&group).cast(), &mut old, true, true);
+            read_fused_with(1, std::ptr::from_ref(&group).cast(), &mut fast, false, true, true);
+            assert!(old.kept.is_empty(), "shader read should elide: {g:?}");
+            assert!(fast.kept.is_empty(), "fused shader read should elide: {g:?}");
+        }
+
+        // With keep_cp_reads=false (NVIDIA default), index/copy-source pure reads remain elided.
+        for entry in [
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT], [ACCESS_SHADER_RESOURCE, ACCESS_INDEX_BUFFER]),
+        ] {
+            let entries = [entry];
+            let group = buffers(&entries);
+            let mut old = Read::default();
+            let mut fast = Read::default();
+            read_with(1, std::ptr::from_ref(&group).cast(), &mut old, true, false);
+            read_fused_with(1, std::ptr::from_ref(&group).cast(), &mut fast, false, true, false);
+            assert!(old.kept.is_empty());
+            assert!(fast.kept.is_empty());
+        }
+    }
+
+    #[test]
+    fn read_fused_matches_read_on_mixed_buffer_and_texture_group_after_full() {
+        let buf = [buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2])];
+        let tex_rec = [TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+            resource: 0,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        }];
+        let groups = [
+            buffers(&buf),
+            Group { kind: GROUP_TEXTURE, count: 1, records: tex_rec.as_ptr().cast() },
+        ];
+        let mut old = Read::default();
+        let mut fast = Read::default();
+        read_with(2, groups.as_ptr().cast(), &mut old, true, false);
+        old.widen();
+        old.host_access();
+        read_fused_with(2, groups.as_ptr().cast(), &mut fast, false, true, false);
+        assert_eq!(old.kept.len(), 1, "mixed batch must not elide buffer reads after FULL");
+        assert_eq!(fast.kept, old.kept, "read_fused must match read on mixed batches");
+    }
+
+    #[test]
+    fn keep_indirect_reads_prevents_coalesce_subsumption_of_cp_reads() {
+        let indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let index = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+        };
+        let copy_src = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let shader_only = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+
+        for cp in [indirect, index, copy_src] {
+            // Forward [FULL, cp, shader_only] and reverse [cp, shader_only, FULL].
+            let mut off = Read { kept: vec![FULL, cp, shader_only], ..Default::default() };
+            off.coalesce_globals_for(false);
+            assert_eq!(off.kept, vec![FULL], "keep=false should let FULL subsume {cp:?}");
+
+            let mut on_fwd = Read { kept: vec![FULL, cp, shader_only], ..Default::default() };
+            on_fwd.coalesce_globals_for(true);
+            assert_eq!(on_fwd.kept, vec![FULL, cp], "keep=true must keep {cp:?} alongside FULL (fwd)");
+
+            let mut on_rev = Read { kept: vec![cp, shader_only, FULL], ..Default::default() };
+            on_rev.coalesce_globals_for(true);
+            assert_eq!(on_rev.kept, vec![cp, FULL], "keep=true must keep {cp:?} alongside FULL (rev)");
+
+            // Exact duplicates of the same CP barrier still deduplicate cleanly.
+            let mut dup = Read { kept: vec![cp, cp], ..Default::default() };
+            dup.coalesce_globals_for(true);
+            assert_eq!(dup.kept, vec![cp], "exact duplicate CP barrier should still deduplicate");
+        }
     }
 
     #[test]

@@ -752,12 +752,260 @@ fn no_upload_memory() {
 /// announcement is then either before it, and inside it, or after it, and
 /// queued). Its upload memory is made first with no lock held
 /// ([`Feed`]); the lock is then taken again, and if another fill came first
+/// Persistent write-combined BAR pointer when `XIAOHU_FED_MAPPED=1` succeeded
+/// on a `GPU_UPLOAD` heap (0 when disabled or fallen back to `DEFAULT`).
+static MAPPED_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Count of lock-free direct BAR writers currently inside `take()`; drained by
+/// `cards_own()` after setting the odd seqlock on `CARDS_OWN_MIRROR`.
+static MAPPED_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Counters for `XIAOHU_FED_MAPPED=1`:
+/// `[0]` lock-free direct writes, `[1]` direct bytes written,
+/// `[2]` locked/clipped writes, `[3]` refused bytes inside `cards_own`.
+static MAPPED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MAPPED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+
+struct MappedActiveGuard;
+impl Drop for MappedActiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        MAPPED_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Whether the fed graphics heap is directly CPU-mapped in `GPU_UPLOAD` memory
+/// (`XIAOHU_FED_MAPPED=1`).
+#[inline]
+pub(crate) fn is_mapped() -> bool {
+    MAPPED_BASE.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+fn mapped_base() -> Option<*mut u8> {
+    let p = MAPPED_BASE.load(Ordering::Acquire);
+    (p != 0).then_some(p as *mut u8)
+}
+
+/// Drains this CPU core's write-combining buffers to PCIe when `XIAOHU_FED_MAPPED=1`
+/// is active; a single relaxed load no-op otherwise.
+#[inline]
+pub(crate) fn wc_sfence() {
+    if is_mapped() {
+        wc_sfence_raw();
+    }
+}
+
+#[inline]
+fn wc_sfence_raw() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is part of SSE, always available on x86_64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// Copies `[from, to)` clipped against `skip` (sorted, disjoint `cards_own`
+/// ranges) directly into `dst_base + (a - start)`. Returns `(written_bytes, refused_bytes)`.
+fn write_mapped_clipped(
+    dst_base: *mut u8,
+    start: usize,
+    from: usize,
+    to: usize,
+    skip: &[(usize, usize)],
+) -> (usize, usize) {
+    if from >= to {
+        return (0, 0);
+    }
+    let mut written_bytes = 0usize;
+    for (a, b) in outside(from, to, skip) {
+        let len = b - a;
+        // SAFETY: `[a, b)` lies within `[start, end)` of the mapped fed heap
+        // (`end - start <= buffer size`), and `take()` uses SEH-guarded copy.
+        let dst = unsafe { dst_base.add(a - start) };
+        take(a, dst, len);
+        written_bytes += len;
+    }
+    (written_bytes, (to - from) - written_bytes)
+}
+
+fn write_mapped_one(dst_base: *mut u8, address: usize, len: usize, event: Event) {
+    let end = address.saturating_add(len);
+    let (start, stop) = watch_range();
+    let (start, stop) = (start as usize, stop as usize);
+    if stop == 0 || address >= stop || end <= start {
+        return;
+    }
+    let from = address.max(start);
+    let to = end.min(stop);
+    if from >= to {
+        return;
+    }
+    {
+        MAPPED_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let _active = MappedActiveGuard;
+        if lanes::cards_own_disjoint(from, to) == Some(true) {
+            let copy_len = to - from;
+            // SAFETY: `[from, to)` is within `[start, stop)` of the persistently mapped BAR buffer.
+            let dst = unsafe { dst_base.add(from - start) };
+            take(from, dst, copy_len);
+            wc_sfence_raw();
+            MAPPED_STATS[0].fetch_add(1, Ordering::Relaxed);
+            MAPPED_STATS[1].fetch_add(copy_len as u64, Ordering::Relaxed);
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, copy_len as u64);
+            return;
+        }
+    }
+    let (written_bytes, refused_bytes) = {
+        let feed = feed();
+        let res = write_mapped_clipped(dst_base, start, from, to, &feed.cards_own);
+        if res.0 > 0 {
+            wc_sfence_raw();
+        }
+        res
+    };
+    MAPPED_STATS[2].fetch_add(1, Ordering::Relaxed);
+    if written_bytes > 0 {
+        MAPPED_STATS[1].fetch_add(written_bytes as u64, Ordering::Relaxed);
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, written_bytes as u64);
+    }
+    if refused_bytes > 0 {
+        MAPPED_STATS[3].fetch_add(refused_bytes as u64, Ordering::Relaxed);
+        count(REFUSED, 1);
+        count(REFUSED + 1, refused_bytes as u64);
+    }
+}
+
+fn write_mapped_batch(dst_base: *mut u8, ranges: &[(usize, usize)], event: Event) {
+    const BATCH_CHUNK: usize = 32;
+    if ranges.len() > BATCH_CHUNK {
+        for chunk in ranges.chunks(BATCH_CHUNK) {
+            write_mapped_batch(dst_base, chunk, event);
+        }
+        return;
+    }
+    let (start, stop) = watch_range();
+    let (start, stop) = (start as usize, stop as usize);
+    if stop == 0 {
+        return;
+    }
+    let mut buf = [(0usize, 0usize); BATCH_CHUNK];
+    let mut n = 0usize;
+    for &(address, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = address.saturating_add(len);
+        if address >= stop || end <= start {
+            continue;
+        }
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            buf[n] = (from, to);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let m = coalesce_ranges(&mut buf[..n]);
+    {
+        MAPPED_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let _active = MappedActiveGuard;
+        let all_disjoint = buf[..m]
+            .iter()
+            .all(|&(from, to)| lanes::cards_own_disjoint(from, to) == Some(true));
+        if all_disjoint {
+            let mut total_bytes = 0usize;
+            for &(from, to) in &buf[..m] {
+                let len = to - from;
+                // SAFETY: `[from, to)` is clamped within `[start, stop)` of the mapped BAR buffer.
+                let dst = unsafe { dst_base.add(from - start) };
+                take(from, dst, len);
+                total_bytes += len;
+            }
+            wc_sfence_raw();
+            MAPPED_STATS[0].fetch_add(m as u64, Ordering::Relaxed);
+            MAPPED_STATS[1].fetch_add(total_bytes as u64, Ordering::Relaxed);
+            count(2 * event as usize, m as u64);
+            count(2 * event as usize + 1, total_bytes as u64);
+            return;
+        }
+    }
+    let (written_ranges, written_bytes, refused_ranges, refused_bytes) = {
+        let feed = feed();
+        let mut wr = 0u64;
+        let mut wb = 0usize;
+        let mut rr = 0u64;
+        let mut rb = 0usize;
+        for &(from, to) in &buf[..m] {
+            let (w, r) = write_mapped_clipped(dst_base, start, from, to, &feed.cards_own);
+            if w > 0 {
+                wr += 1;
+                wb += w;
+            }
+            if r > 0 {
+                rr += 1;
+                rb += r;
+            }
+        }
+        if wb > 0 {
+            wc_sfence_raw();
+        }
+        (wr, wb, rr, rb)
+    };
+    MAPPED_STATS[2].fetch_add(m as u64, Ordering::Relaxed);
+    if written_bytes > 0 {
+        MAPPED_STATS[1].fetch_add(written_bytes as u64, Ordering::Relaxed);
+        count(2 * event as usize, written_ranges);
+        count(2 * event as usize + 1, written_bytes as u64);
+    }
+    if refused_bytes > 0 {
+        MAPPED_STATS[3].fetch_add(refused_bytes as u64, Ordering::Relaxed);
+        count(REFUSED, refused_ranges);
+        count(REFUSED + 1, refused_bytes as u64);
+    }
+}
+
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    #[cfg(feature = "diagnostics")]
+    let mapped_ptr = (!check_on()).then(|| shadow.fed_mapped_ptr()).flatten();
+    #[cfg(not(feature = "diagnostics"))]
+    let mapped_ptr = shadow.fed_mapped_ptr();
+    if let Some(dst_ptr) = mapped_ptr {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        let (written_bytes, _) = write_mapped_clipped(dst_ptr, start, start, end, &feed.cards_own);
+        if written_bytes > 0 {
+            wc_sfence_raw();
+        }
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // Publish FED and RANGE before releasing MAPPED_BASE so any lock-free
+        // writer seeing `mapped_base().is_some()` via Acquire always observes
+        // valid `(start, end)` in `watch_range()`.
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        MAPPED_BASE.store(dst_ptr as usize, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: direct GPU_UPLOAD mapped buffer \
+             (XIAOHU_FED_MAPPED=1, initial_fill_mb={:.2}), bypassing the copy queue; nothing compared, \
+             nothing fetched back, no guards",
+            written_bytes as f64 / 1e6
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -982,6 +1230,10 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
+        return;
+    }
+    if let Some(dst_base) = mapped_base() {
+        write_mapped_one(dst_base, address, len, event);
         return;
     }
     let trim_fast = crate::perf_flags::heapfeed_trim_fast();
@@ -1229,6 +1481,10 @@ pub(crate) fn coalesce_ranges(ranges: &mut [(usize, usize)]) -> usize {
 /// `XIAOHU_HEAP_EVENT_BATCH=0`.
 pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
     if ranges.is_empty() || !on() {
+        return;
+    }
+    if let Some(dst_base) = mapped_base() {
+        write_mapped_batch(dst_base, ranges, event);
         return;
     }
     let trim_fast = crate::perf_flags::heapfeed_trim_fast();
@@ -1523,6 +1779,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     lanes::begin_cards_own_update();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    while MAPPED_ACTIVE.load(Ordering::SeqCst) != 0 {
+        std::hint::spin_loop();
+    }
     lanes::drain_all_into_feed(true);
     let mut slot_wait = [(0usize, 0u64); IN_FLIGHT_SLOTS];
     loop {
@@ -2502,6 +2762,23 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    if is_mapped() {
+        let m: [u64; 4] = std::array::from_fn(|i| MAPPED_STATS[i].swap(0, Ordering::Relaxed));
+        let prove_once = (m[0] > 0 || m[2] > 0) && !MAPPED_LOGGED_ONCE.swap(true, Ordering::Relaxed);
+        if prove_once || (crate::cardzones::times() && (m[0] > 0 || m[2] > 0)) {
+            tracing::info!(
+                "fed heap mapped (XIAOHU_FED_MAPPED): per frame direct_writes={:.1} locked_writes={:.1} \
+                 direct_mb={:.2} refused_kb={:.1} (window direct={} locked={} bytes={})",
+                n(m[0]),
+                n(m[2]),
+                mb(m[1]),
+                m[3] as f64 / 1024.0 / frames,
+                m[0],
+                m[2],
+                m[1],
+            );
+        }
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -3693,5 +3970,74 @@ mod tests {
             dt_new.as_nanos() as f64 / iters as f64,
             dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn fed_mapped_clipped_respects_cards_own_and_preserves_bytes() {
+        let mut src = vec![0u8; 256];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        let mut dst = vec![0xAAu8; 256];
+        let start = src.as_ptr() as usize;
+
+        // Protect [64, 128) and [192, 224) as GPU-owned ranges (`cards_own`).
+        let skip = [(start + 64, start + 128), (start + 192, start + 224)];
+
+        // Full-buffer write clipped against `skip`: outer ranges copied, GPU-owned untouched.
+        let (written_bytes, refused_bytes) =
+            write_mapped_clipped(dst.as_mut_ptr(), start, start, start + 256, &skip);
+        assert_eq!(written_bytes, 64 + 64 + 32);
+        assert_eq!(refused_bytes, 64 + 32);
+        assert_eq!(&dst[0..64], &src[0..64]);
+        assert!(dst[64..128].iter().all(|&b| b == 0xAA), "cards_own [64,128) must stay untouched");
+        assert_eq!(&dst[128..192], &src[128..192]);
+        assert!(dst[192..224].iter().all(|&b| b == 0xAA), "cards_own [192,224) must stay untouched");
+        assert_eq!(&dst[224..256], &src[224..256]);
+
+        // Wholly covered range writes zero bytes and refuses the whole span.
+        let (w2, r2) = write_mapped_clipped(dst.as_mut_ptr(), start, start + 80, start + 112, &skip);
+        assert_eq!((w2, r2), (0, 32));
+        assert!(dst[64..128].iter().all(|&b| b == 0xAA));
+
+        // Disjoint range writes cleanly without refusals.
+        let mut dst2 = vec![0u8; 256];
+        let (w3, r3) = write_mapped_clipped(dst2.as_mut_ptr(), start, start + 16, start + 48, &skip);
+        assert_eq!((w3, r3), (32, 0));
+        assert_eq!(&dst2[16..48], &src[16..48]);
+        assert!(dst2[0..16].iter().all(|&b| b == 0));
+        assert!(dst2[48..256].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fed_mapped_cards_own_dekker_drain_and_disjoint_mirror() {
+        // Hold `MAPPED_ACTIVE = 1` as an active lock-free BAR writer, then run
+        // the real `cards_own()` updater on another thread. `cards_own()` must
+        // publish the odd seqlock (forcing new writers onto the locked path)
+        // and block until `MAPPED_ACTIVE` drops back to 0.
+        let _warp_guard = crate::warp_test_lock();
+        MAPPED_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let active_guard = MappedActiveGuard;
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let handle = std::thread::spawn(move || {
+            cards_own(&[(0x2000, 0x3000)]);
+            done_bg.store(true, Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        while lanes::cards_own_disjoint(0x1000, 0x2000).is_some() {
+            assert!(start.elapsed().as_secs() < 5, "cards_own did not publish odd seqlock");
+            std::thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire), "cards_own returned while MAPPED_ACTIVE > 0");
+        drop(active_guard);
+        handle.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(lanes::cards_own_disjoint(0x1000, 0x2000), Some(true));
+        assert_eq!(lanes::cards_own_disjoint(0x2500, 0x2800), Some(false));
+        assert_eq!(lanes::cards_own_disjoint(0x3000, 0x4000), Some(true));
+        // Restore empty mirror for sibling tests in the same binary.
+        cards_own(&[]);
+        assert_eq!(lanes::cards_own_disjoint(0x2500, 0x2800), Some(true));
     }
 }

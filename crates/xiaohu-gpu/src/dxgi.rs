@@ -1392,18 +1392,30 @@ pub fn present_checked(swap_chain: &IDXGISwapChain3, frame: u64, allow_tearing: 
     };
     let _hitch = crate::hitch::Kind::Present.enter();
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::Present);
+    let pre_qpc = crate::present_trace::now_qpc_if_enabled();
     // SAFETY: live swap chain with back buffer ready to present.
     let hr = unsafe { swap_chain.Present(0, flags) };
+    let mut final_hr = hr;
     match handle_present_result(hr, frame, use_tearing) {
         PresentOutcome::DeviceLost(_) => check_present_hr_or_fail(hr, frame),
         PresentOutcome::TearingRefused(_) => {
             // SAFETY: retry once without tearing flag.
             let retry = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+            final_hr = retry;
             check_present_hr_or_fail(retry, frame);
         }
         PresentOutcome::Ok | PresentOutcome::Occluded | PresentOutcome::OtherError(_) => {}
     }
     crate::hitch_more::present_stats(swap_chain);
+    if pre_qpc != 0 {
+        crate::present_trace::record(
+            swap_chain,
+            crate::present_trace::PresentMeta::plain(frame),
+            pre_qpc,
+            final_hr,
+            0,
+        );
+    }
 }
 
 // ============================================================================

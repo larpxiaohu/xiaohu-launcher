@@ -1804,6 +1804,11 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     largest_cache_mask_with(caches, fast, true)
 }
 
+fn fast_mask(cores: &[(u8, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    Some(cores.iter().filter(|core| core.0 == fastest).fold(0u64, |all, core| all | core.1))
+}
+
 /// Pure selector for [`better`] given `(efficiency_class, lp_mask)` cores and
 /// L3 `(size_bytes, lp_mask)` caches.
 fn select_better_mask_with(
@@ -1811,11 +1816,7 @@ fn select_better_mask_with(
     caches: &[(u64, u64)],
     pin_symmetric_ccd: bool,
 ) -> Option<u64> {
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores
-        .iter()
-        .filter(|core| core.0 == fastest)
-        .fold(0u64, |all, core| all | core.1);
+    let fast = fast_mask(cores)?;
     let under = largest_cache_mask_with(caches, fast, pin_symmetric_ccd);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
@@ -1921,6 +1922,81 @@ fn better(system: u64) -> Option<Placement> {
         placement.preload_small = 0;
     }
     Some(placement)
+}
+
+// Count each SMT pair once, even when only its second sibling is allowed.
+// Incomplete topology keeps the build's previous default.
+fn physical_count(cores: &[(u8, u64)], wanted: u64, system: u64) -> Option<usize> {
+    let mut seen = 0;
+    let mut count = 0;
+    for &(_, mask) in cores {
+        if mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+        count += usize::from(mask & wanted != 0);
+    }
+    (seen == system && system != 0).then_some(count)
+}
+
+fn fast_cores_from_description(
+    cores: &[(u8, u64)],
+    entries: Option<Vec<Vec<u8>>>,
+    system: u64,
+    allowed: u64,
+    pin_symmetric_ccd: bool,
+) -> Option<usize> {
+    let mut complete = entries.is_some();
+    let mut caches = Vec::new();
+    for entry in entries.unwrap_or_default() {
+        // Level, size, type and group count precede the first GROUP_AFFINITY.
+        if entry.len() < 56 || entry[8] > 3 {
+            complete = false;
+            continue;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 {
+                complete = false;
+                continue;
+            }
+            complete &= single_group_cache(&entry);
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    let fast = fast_mask(cores)?;
+    // Low-power cores may sit outside L3. Without L3, use one domain.
+    let l3_union = caches.iter().fold(0, |all, cache| all | cache.1);
+    complete &= caches.is_empty() || fast & !l3_union == 0;
+    if !complete {
+        return None;
+    }
+    let title = select_better_mask_with(cores, &caches, pin_symmetric_ccd)?;
+    // With the first CCD excluded, chosen() leaves the process unbound.
+    // Include equal L3 domains, still excluding slower core classes.
+    let wanted = if pin_symmetric_ccd && title & allowed == 0 {
+        select_better_mask_with(cores, &caches, false)?
+    } else {
+        title
+    };
+    physical_count(cores, wanted & allowed, system)
+}
+
+/// Physical cores in the preferred domain available to this process at startup.
+/// Returns `None` for incomplete processor-group or cache data, including
+/// reported L3 domains that leave any fastest-class processor uncovered.
+pub fn fast_core_count() -> Option<usize> {
+    static FAST: OnceLock<Option<usize>> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        let (allowed, system) = process_affinity_masks()?;
+        let cores = classed_cores().ok()?;
+        fast_cores_from_description(
+            &cores,
+            described(CACHE),
+            system as u64,
+            allowed as u64,
+            symmetric_ccd_pin_enabled(),
+        )
+    })
 }
 
 /// What `XIAOHU_CORES` / `VICTORY_CORES` / `VICTORY_HYBRID_PCORE` /
@@ -2468,6 +2544,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     register_protected_tid(tid);
     xiaohu_gpu::hitch_note_guest_thread(tid);
     crate::runtime::disable_current_thread_ecoqos();
+    xiaohu_core::threads::promote_pending_critical_thread(tid);
     enable_ftz_daz();
     start(parameter)
 }
@@ -2793,8 +2870,31 @@ fn current_thread_mask(thread: *mut c_void) -> usize {
 /// [`Mode::Title`] just like [`SetThreadGroupAffinity`]; by default in
 /// [`Mode::Fast`] dropped only when `bound_to()` is set and passed through
 /// otherwise.
+fn note_affinity_critical_thread(thread: *mut c_void, mask: usize) {
+    if !xiaohu_core::threads::critical_threads_enabled() {
+        return;
+    }
+    let tier = if mask == CONSOLE_MASK_RECORDING_WORKERS {
+        xiaohu_core::threads::CriticalTier::Recorder
+    } else if mask == CONSOLE_MASK_JOB_WORKERS {
+        xiaohu_core::threads::CriticalTier::JobWorker
+    } else {
+        return;
+    };
+    let tid = thread_id_of(thread);
+    if tid == 0 {
+        return;
+    }
+    if tid == current_thread_id() {
+        xiaohu_core::threads::promote_critical_thread(tier);
+    } else {
+        xiaohu_core::threads::note_pending_critical_tid(tid, tier);
+    }
+}
+
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: Once = Once::new();
+    note_affinity_critical_thread(thread, mask);
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if mask == CONSOLE_MASK_RECORDING_WORKERS && let Some(target) = frame_cache_mask() {
         let previous = set(thread, target);
@@ -2983,6 +3083,9 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let mut asked = unsafe { affinity.read_unaligned() };
+    if asked.group == 0 {
+        note_affinity_critical_thread(thread, asked.mask);
+    }
     if asked.group == 0 && asked.mask == CONSOLE_MASK_RECORDING_WORKERS
         && let Some(mask) = frame_cache_mask()
     {
@@ -3976,6 +4079,79 @@ mod symmetric_l3_tests {
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    const FIRST: u64 = 0xffff;
+    const SECOND: u64 = 0xffff_0000;
+
+    fn cache(mask: u64) -> Vec<u8> {
+        let mut entry = vec![0; 56];
+        entry[8] = 3;
+        entry[12..16].copy_from_slice(&(32u32 << 20).to_le_bytes());
+        entry[40..48].copy_from_slice(&mask.to_le_bytes());
+        entry
+    }
+
+    #[test]
+    fn recording_count_requires_complete_cache_data_and_respects_available_fast_cores() {
+        let mut cores: Vec<_> = (0..16).map(|i| (1, 3u64 << (2 * i))).collect();
+        let system = FIRST | SECOND;
+        let count = |entries, allowed| {
+            super::fast_cores_from_description(&cores, entries, system, allowed, true)
+        };
+        assert_eq!(count(None, FIRST), None);
+        assert_eq!(count(Some(vec![cache(FIRST), vec![0; 55]]), FIRST), None);
+        assert_eq!(count(Some(vec![cache(FIRST)]), FIRST), None);
+        let both = || Some(vec![cache(FIRST), cache(SECOND)]);
+        assert_eq!(count(both(), system), Some(8));
+        assert_eq!(count(both(), SECOND), Some(8));
+
+        cores.truncate(8);
+        cores.extend((16..32).map(|i| (0, 1u64 << i)));
+        for (allowed, expected) in [(SECOND, 0), (FIRST, 8)] {
+            let fast = super::fast_cores_from_description(
+                &cores, Some(vec![cache(system)]), system, allowed, true,
+            );
+            assert_eq!(fast, Some(expected));
+        }
+    }
+
+    #[test]
+    fn recording_cores_follow_class_cache_and_process_affinity() {
+        let recording = |cores: &[(u8, u64)], system, entries| {
+            super::fast_cores_from_description(cores, Some(entries), system, system, false)
+        };
+        // Six SMT P-cores, eight E-cores and two low-power E-cores outside L3.
+        let mut hybrid: Vec<_> = (0..6).map(|i| (2, 3u64 << (2 * i))).collect();
+        hybrid.extend((12..20).map(|i| (1, 1u64 << i)));
+        hybrid.extend((20..22).map(|i| (0, 1u64 << i)));
+        assert_eq!(recording(&hybrid, 0x3f_ffff, vec![cache(0x0f_ffff)]), Some(6));
+        assert_eq!(recording(&hybrid, 0x3f_ffff, vec![cache(0x3f_ffff)]), Some(6));
+        // Four single-threaded P-cores and four low-power E-cores.
+        let mobile: Vec<_> = (0..8).map(|i| (u8::from(i < 4), 1u64 << i)).collect();
+        assert_eq!(recording(&mobile, 0xff, vec![cache(0x0f)]), Some(4));
+        assert_eq!(recording(&mobile, 0xff, vec![cache(0x07)]), None);
+        assert_eq!(recording(&mobile, 0xff, vec![]), Some(4));
+
+        let count = |p: usize, e: usize, caches: &[(u64, u64)], allowed: u64, pin_ccd: bool| {
+            let mut cores: Vec<_> = (0..p).map(|i| (1, 3u64 << (2 * i))).collect();
+            cores.extend((0..e).map(|i| (0, 1u64 << (2 * p + i))));
+            let title = super::select_better_mask_with(&cores, caches, pin_ccd).unwrap();
+            super::physical_count(&cores, title & allowed, (1 << (2 * p + e)) - 1)
+        };
+        for (p, e) in [(4, 0), (6, 0), (8, 0), (6, 8), (8, 16)] {
+            assert_eq!(count(p, e, &[], u64::MAX, false), Some(p));
+        }
+        let x3d = [(32, 0xffff), (96, 0xffff0000)];
+        let symmetric = [(32, 0xffff), (32, 0xffff0000)];
+        assert_eq!(count(16, 0, &x3d, u64::MAX, false), Some(8));
+        assert_eq!(count(16, 0, &symmetric, u64::MAX, false), Some(16));
+        assert_eq!(count(16, 0, &symmetric, u64::MAX, true), Some(8));
+        assert_eq!(count(16, 0, &x3d, 0x0aaaffff, false), Some(6));
+        assert_eq!(count(8, 16, &[], 0xffff00aa, false), Some(4));
+        assert_eq!(count(8, 16, &[], 0xffff0000, false), Some(0));
+        assert_eq!(super::physical_count(&[(1, 3)], 3, 15), None);
+        assert_eq!(super::physical_count(&[(1, 3), (1, 2)], 3, 3), None);
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

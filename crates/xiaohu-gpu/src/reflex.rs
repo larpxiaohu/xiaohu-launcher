@@ -202,6 +202,9 @@ static GIVEN_INTERVAL_US: AtomicU32 = AtomicU32::new(u32::MAX);
 /// and marker calls, never sleep, frame recording or DXGI Present.
 static GIVING: Mutex<u64> = Mutex::new(0);
 const NONE: u8 = u8::MAX;
+// Separate GIVEN value so toggling frame generation reapplies the driver
+// mode even when the menu selection stays On.
+const MARKERS_ONLY: u8 = 3;
 
 /// Reads a `XIAOHU_*` environment variable first, falling back to its `VICTORY_*` alias.
 fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
@@ -262,13 +265,44 @@ fn wanted_now() -> u8 {
 }
 
 fn wanted_effective() -> (u8, u32) {
-    let mode = effective_mode(wanted_now(), env_boost(), EXPLICIT.load(Relaxed));
-    let interval_us = if mode == Mode::Off as u8 {
+    let mut mode = effective_mode(wanted_now(), env_boost(), EXPLICIT.load(Relaxed));
+    if mode == Mode::On as u8 {
+        static FORCED: OnceLock<bool> = OnceLock::new();
+        mode = on_mode(sleep_enabled(), || {
+            *FORCED.get_or_init(|| forced_on(env_var("VICTORY_REFLEX", "XIAOHU_REFLEX").as_deref()))
+                || crate::slfg::reflex_ready()
+                || crate::slfg::live()
+                || crate::dlssfg::asked_count() != 0
+                || crate::dlssfg::generated_each() != 0
+        });
+    }
+    let interval_us = if mode == Mode::Off as u8 || mode == MARKERS_ONLY {
         0
     } else {
         frame_limit_interval_us(env_fps_limit(), crate::dlssfg::generated_each())
     };
     (mode, interval_us)
+}
+
+fn on_mode(sleep: bool, requires_low_latency: impl FnOnce() -> bool) -> u8 {
+    if sleep || requires_low_latency() { Mode::On as u8 } else { MARKERS_ONLY }
+}
+
+fn forced_on(value: Option<&str>) -> bool {
+    value.and_then(|v| xiaohu_core::switch::match_word(v, &["1", "on", "boost"])).is_some()
+}
+
+fn sleep_mode(wanted: u8, streamline: bool, interval_us: u32, min_queue: bool) -> SleepMode {
+    let markers_only = wanted == MARKERS_ONLY && !streamline;
+    SleepMode {
+        version: version::<SleepMode>(),
+        low_latency: u8::from(wanted != Mode::Off as u8 && !markers_only),
+        boost: u8::from(wanted == Mode::Boost as u8),
+        minimum_interval_us: if markers_only { 0 } else { interval_us },
+        use_markers: 1,
+        use_min_queue_time: u8::from(min_queue && !markers_only),
+        reserved: [0; 30],
+    }
 }
 
 /// Asks for default `mode` (allows `VICTORY_REFLEX_BOOST=1` to promote `On` to `Boost`),
@@ -351,15 +385,7 @@ fn give() {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: interval_us,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
+            let mut mode = sleep_mode(wanted, api.streamline, interval_us, min_queue_enabled());
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
@@ -369,13 +395,22 @@ fn give() {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
             if status != 0 {
-                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
+                if on && mode.low_latency == 0 {
+                    tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused markers-only mode (status -3: the driver has none)");
+                } else {
+                    tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
+                }
                 false
+            } else if on && mode.low_latency == 0 {
+                tracing::info!("Reflex: native markers enabled with low latency mode off");
+                true
             } else if on {
                 tracing::info!(
                     boost,
                     minimum_interval_us = interval_us,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    min_queue = !api.streamline && min_queue_enabled(),
+                    pre_tick_sleep = sleep_enabled(),
+                    "Reflex: low latency mode on"
                 );
                 true
             } else {
@@ -671,6 +706,15 @@ fn mark(frame: u64, kind: Kind) {
     }
 }
 
+fn min_queue_requested(read: impl FnOnce(&str, &str) -> Option<bool>) -> bool {
+    read("XIAOHU_REFLEX_MIN_QUEUE", "VICTORY_REFLEX_MIN_QUEUE").unwrap_or(false)
+}
+
+fn min_queue_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| min_queue_requested(xiaohu_core::switch::asked_either))
+}
+
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -686,7 +730,7 @@ fn sleep_enabled() -> bool {
         let on = parse_sleep_enabled(env_var("VICTORY_REFLEX_SLEEP", "XIAOHU_REFLEX_SLEEP").as_deref());
         if !on {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (XIAOHU_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+                "Reflex: pre-tick CPU sleep disabled (XIAOHU_REFLEX_SLEEP=0); markers remain active (Streamline Reflex & PCL stay active for frame generation)"
             );
         }
         on
@@ -2384,6 +2428,55 @@ mod tests {
         }
         start_submission(&state, &mark);
         assert_eq!(events.take(), [(54, Kind::SubmitStart)]);
+    }
+
+    #[test]
+    fn reflex_min_queue_defaults_off_and_honors_switch_words() {
+        let enabled = |primary: Option<&str>, alias: Option<&str>| {
+            min_queue_requested(|p, a| {
+                xiaohu_core::switch::asked_either_in(
+                    p,
+                    primary.map(std::ffi::OsStr::new),
+                    a,
+                    alias.map(std::ffi::OsStr::new),
+                )
+            })
+        };
+        assert!(!enabled(None, None));
+        for value in ["", "0", "off", " false ", "NO", "invalid"] {
+            assert!(!enabled(Some(value), None), "{value:?}");
+            assert!(!enabled(None, Some(value)), "alias {value:?}");
+        }
+        for value in ["1", "on", " TRUE ", "yes"] {
+            assert!(enabled(Some(value), None), "{value:?}");
+            assert!(enabled(None, Some(value)), "alias {value:?}");
+        }
+        assert!(!enabled(Some("0"), Some("1")));
+        assert!(enabled(Some(""), Some("1")));
+    }
+
+    #[test]
+    fn reflex_native_sleep_mode_selection() {
+        for (sleep, setting, fg, streamline, expected) in [
+            (None, None, false, false, 1),
+            (Some("1"), None, false, false, 1),
+            (Some("0"), None, false, false, 0),
+            (Some("off"), Some("invalid"), false, false, 0),
+            (Some("0"), Some("1"), false, false, 1),
+            (Some("0"), Some(" ON "), false, false, 1),
+            (Some("0"), Some("boost"), false, false, 1),
+            (Some("0"), None, true, false, 1),
+            (Some("0"), None, false, true, 1),
+        ] {
+            let wanted = on_mode(parse_sleep_enabled(sleep), || forced_on(setting) || fg);
+            let mode = sleep_mode(wanted, streamline, 0, true);
+            assert_eq!(mode.low_latency, expected, "{sleep:?} {setting:?} {fg} {streamline}");
+            assert_eq!(mode.use_min_queue_time, expected);
+            assert_eq!((mode.use_markers, mode.boost), (1, 0));
+        }
+        let boost = sleep_mode(Mode::Boost as u8, false, 0, false);
+        assert_eq!((boost.low_latency, boost.boost), (1, 1));
+        assert_eq!(sleep_mode(Mode::Off as u8, false, 0, false).low_latency, 0);
     }
 
     #[test]

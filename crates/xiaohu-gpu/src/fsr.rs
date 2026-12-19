@@ -24,8 +24,9 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -280,6 +281,7 @@ fn apply_victory_fg_env() {
 pub fn prepare() -> Result<String, String> {
     PREPARED
         .get_or_init(|| {
+            let _ = ffx::safe_switch();
             apply_victory_fg_env();
             let line = ffx::prepare()?;
             if ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
@@ -317,6 +319,106 @@ pub fn version() -> Option<String> {
     })
 }
 
+/// Tracks FSR upscaler runtimes whose owning [`Context`] was already destroyed
+/// (`ffxDestroyContext`), while an in-flight / landed host list (`xiaohu-land`
+/// or `xiaohu-drop`) still holds the last `Arc<Runtime>`.
+///
+/// Under `XIAOHU_FSR_SAFE_SWITCH`, [`create`] waits on this tracker before
+/// calling `ffxCreateContext` so the old context is fully destroyed first
+/// (no concurrent `ffxDestroyContext`/`ffxCreateContext` race and no doubled
+/// FSR 4 context in VRAM).
+struct RetireTracker {
+    pending: Mutex<usize>,
+    done: Condvar,
+}
+
+impl RetireTracker {
+    const fn new() -> Self {
+        Self { pending: Mutex::new(0), done: Condvar::new() }
+    }
+
+    fn pending_count(&self) -> usize {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks `retired_flag` under the tracker lock BEFORE the owning `Context`
+    /// drops its `Arc<Runtime>`. Because the caller still holds an `Arc` clone,
+    /// `Runtime::drop` cannot run until after this returns, making sync and
+    /// background drops race-free.
+    fn mark_owner_dropped(&self, retired_flag: &AtomicBool) {
+        let mut n = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        retired_flag.store(true, Release);
+    }
+
+    /// Called from `Runtime::drop` AFTER `ffxDestroyContext` returns (and after
+    /// releasing `ffx::lifecycle_lock()`).
+    fn notify_runtime_dropped(&self, retired_flag: &AtomicBool) {
+        if !retired_flag.load(Acquire) {
+            return;
+        }
+        let mut n = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` until every owner-destroyed runtime has finished
+    /// `Runtime::drop`. Returns `(drained, elapsed)`.
+    fn wait_all_dropped(&self, timeout: Duration) -> (bool, Duration) {
+        let start = Instant::now();
+        let mut n = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            let Some(left) = timeout.checked_sub(start.elapsed()) else {
+                return (false, start.elapsed());
+            };
+            if left.is_zero() {
+                return (false, start.elapsed());
+            }
+            let (guard, wait_res) = self.done.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner());
+            n = guard;
+            if wait_res.timed_out() && *n > 0 {
+                return (false, start.elapsed());
+            }
+        }
+        (true, start.elapsed())
+    }
+}
+
+static RETIRE_TRACKER: RetireTracker = RetireTracker::new();
+/// Safe-switch counters: contexts waited for retirement and timed-out waits.
+static SAFE_SWITCH_WAITS: AtomicU64 = AtomicU64::new(0);
+static SAFE_SWITCH_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum wait for an old FSR runtime held by `xiaohu-land`/`xiaohu-drop` to
+/// finish `ffxDestroyContext` before creating the replacement context.
+const RETIRE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether at least one owner-destroyed FSR upscaler runtime is still awaiting
+/// final `Arc` drop on a background recycling thread.
+pub(crate) fn has_retiring() -> bool {
+    RETIRE_TRACKER.pending_count() > 0
+}
+
+/// Checks that a dispatch's render and upscale dimensions stay within the
+/// context's creation bounds (`max_render` / `max_upscale`).
+fn dispatch_fits_context(
+    render: [u32; 2],
+    upscale: [u32; 2],
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+) -> bool {
+    render[0] > 0
+        && render[1] > 0
+        && upscale[0] > 0
+        && upscale[1] > 0
+        && render[0] <= max_render[0]
+        && render[1] <= max_render[1]
+        && upscale[0] <= max_upscale[0]
+        && upscale[1] <= max_upscale[1]
+}
+
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
@@ -324,6 +426,9 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// Set by `Context::drop` under `XIAOHU_FSR_SAFE_SWITCH` before dropping
+    /// the owner's `Arc`, so `Runtime::drop` decrements `RETIRE_TRACKER`.
+    retired_by_owner: AtomicBool,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -333,20 +438,37 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api() else { return };
-        let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
-        if result != ffx::OK {
-            tracing::warn!(result, "FSR: a context could not be destroyed");
+        if let Some(api) = ffx::api() {
+            let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
+            let _ffx = ffx::lifecycle_lock();
+            // SAFETY: a context the runtime made, used by nothing still to run.
+            let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+            drop(_ffx);
+            if result != ffx::OK {
+                tracing::warn!(result, "FSR: a context could not be destroyed");
+            }
+            DESTROYED.fetch_add(1, Relaxed);
         }
-        DESTROYED.fetch_add(1, Relaxed);
+        RETIRE_TRACKER.notify_runtime_dropped(&self.retired_by_owner);
     }
 }
 
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            if ffx::safe_switch() {
+                RETIRE_TRACKER.mark_owner_dropped(&runtime.retired_by_owner);
+            }
+            drop(runtime);
+        }
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -413,7 +535,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (
+            Context { runtime: None, max_render: [0, 0], max_upscale: [0, 0] },
+            if result == ffx::OK { ffx::ERROR } else { result },
+        )
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::backend().is_none() {
@@ -451,14 +576,39 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             message: Some(message as Message),
         };
         let mut context: ffx::Context = std::ptr::null_mut();
-        // Serialize FidelityFX compute PSO creation with `igc_lock()` on Intel Arc
-        // so it cannot race with background pipeline workers inside `igc-default64.dll`.
+        // Serialize FidelityFX context lifecycle across threads under
+        // `XIAOHU_FSR_SAFE_SWITCH`, then serialize compute PSO creation with
+        // `igc_lock()` on Intel Arc (`igc-default64.dll`).
+        let _ffx = ffx::lifecycle_lock();
         let _igc = crate::intelgen::igc_lock();
         // SAFETY: the runtime's call with a chain of our descriptions, alive
         // for the call.
         let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
         (context, result)
     };
+    if ffx::safe_switch() && RETIRE_TRACKER.pending_count() > 0 {
+        let pending_before = RETIRE_TRACKER.pending_count();
+        let _ = crate::host::drain_landed(RETIRE_WAIT_TIMEOUT);
+        let (drained, waited) = RETIRE_TRACKER.wait_all_dropped(RETIRE_WAIT_TIMEOUT);
+        let waits = SAFE_SWITCH_WAITS.fetch_add(1, Relaxed) + 1;
+        if drained {
+            tracing::info!(
+                waits,
+                pending_before,
+                waited_ms = waited.as_millis() as u64,
+                "FSR: waited for retiring upscaler context to destroy before recreate (XIAOHU_FSR_SAFE_SWITCH)"
+            );
+        } else {
+            let timeouts = SAFE_SWITCH_TIMEOUTS.fetch_add(1, Relaxed) + 1;
+            tracing::warn!(
+                waits,
+                timeouts,
+                pending = RETIRE_TRACKER.pending_count(),
+                waited_ms = waited.as_millis() as u64,
+                "FSR: timed out waiting for retiring upscaler context to destroy; continuing recreate (XIAOHU_FSR_SAFE_SWITCH)"
+            );
+        }
+    }
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -502,7 +652,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "Xiaohu FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                context: Mutex::new(context),
+                retired_by_owner: AtomicBool::new(false),
+            })),
+            max_render: title.max_render,
+            max_upscale: title.max_upscale,
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -577,6 +737,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
+    if ffx::safe_switch()
+        && !dispatch_fits_context(title.render, title.upscale, ctx.max_render, ctx.max_upscale)
+    {
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                render = format_args!("{}x{}", title.render[0], title.render[1]),
+                upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
+                max_render = format_args!("{}x{}", ctx.max_render[0], ctx.max_render[1]),
+                max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
+                "FSR: skipping dispatch whose render/upscale size exceeds context bounds (said once; counted)"
+            );
+        }
+        return ffx::ERROR;
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -629,6 +805,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             list.leave_mesh();
             crate::barriers::drop_covered::opaque(list);
+            crate::barriers::dirty_stages::mark_all(list);
             let mut d = title;
             if force_reset {
                 d.reset = 1;
@@ -850,5 +1027,56 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn retire_tracker_waits_for_background_runtime_drop_and_handles_sync_drop() {
+        let tracker = Arc::new(RetireTracker::new());
+
+        // Synchronous owner drop: mark -> drop -> pending returns to 0 immediately.
+        let sync_flag = AtomicBool::new(false);
+        tracker.mark_owner_dropped(&sync_flag);
+        assert_eq!(tracker.pending_count(), 1);
+        tracker.notify_runtime_dropped(&sync_flag);
+        assert_eq!(tracker.pending_count(), 0);
+        assert!(tracker.wait_all_dropped(Duration::from_millis(50)).0);
+
+        // Unmarked (still-live sibling context) drop never underflows or blocks.
+        let live_flag = AtomicBool::new(false);
+        tracker.notify_runtime_dropped(&live_flag);
+        assert_eq!(tracker.pending_count(), 0);
+
+        // Background drop (simulating xiaohu-land / xiaohu-drop): waiter unblocks once released.
+        let bg_flag = Arc::new(AtomicBool::new(false));
+        tracker.mark_owner_dropped(&bg_flag);
+        assert_eq!(tracker.pending_count(), 1);
+        let t_bg = Arc::clone(&tracker);
+        let f_bg = Arc::clone(&bg_flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            t_bg.notify_runtime_dropped(&f_bg);
+        });
+        let (drained, _) = tracker.wait_all_dropped(Duration::from_secs(1));
+        handle.join().unwrap();
+        assert!(drained);
+        assert_eq!(tracker.pending_count(), 0);
+
+        // Bounded timeout returns false without hanging if a leak ever holds a clone.
+        let stuck_flag = AtomicBool::new(false);
+        tracker.mark_owner_dropped(&stuck_flag);
+        let (drained, _) = tracker.wait_all_dropped(Duration::from_millis(15));
+        assert!(!drained);
+        tracker.notify_runtime_dropped(&stuck_flag);
+        assert_eq!(tracker.pending_count(), 0);
+    }
+
+    #[test]
+    fn dispatch_fits_context_rejects_zero_and_oversized_dimensions() {
+        assert!(dispatch_fits_context([1488, 832], [2560, 1440], [1488, 832], [2560, 1440]));
+        assert!(dispatch_fits_context([1280, 720], [2560, 1440], [1488, 832], [2560, 1440]));
+        assert!(!dispatch_fits_context([1712, 960], [2560, 1440], [1488, 832], [2560, 1440]));
+        assert!(!dispatch_fits_context([1488, 832], [3840, 2160], [1488, 832], [2560, 1440]));
+        assert!(!dispatch_fits_context([0, 832], [2560, 1440], [1488, 832], [2560, 1440]));
+        assert!(!dispatch_fits_context([1488, 832], [2560, 0], [1488, 832], [2560, 1440]));
     }
 }

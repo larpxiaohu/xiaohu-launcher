@@ -49,7 +49,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12Resource,
+};
 use windows::core::Interface;
 
 use crate::object::This;
@@ -658,6 +661,9 @@ pub fn note_fsr_render_size(width: i32, height: i32) {
 /// mid-run (live render-scale or resolution change), settles in-flight host
 /// work and resets frame generation.
 pub fn note_own_render_size(width: i32, height: i32) {
+    if width > 0 && height > 0 {
+        crate::discard_zero::note_render_size(width as u32, height as u32);
+    }
     let changed = RESET_SCOPE.with(|s| {
         LIVE_RESET.on_render_size(
             &LIVE_RESET.last_own_size,
@@ -709,6 +715,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
                  (said once)"
             );
         }
+    }
+    if size.0 > 0 && size.1 > 0 && width > 0 && height > 0 {
+        crate::discard_zero::publish_sizes((size.0 as u32, size.1 as u32), (width as u32, height as u32));
     }
     size
 }
@@ -2213,6 +2222,9 @@ struct Feature {
     roughness_packed: bool,
     /// Last written NGX parameters under `VICTORY_DLSS_FAST_RECORD=1`.
     last_eval: Mutex<Option<LastEvalParams>>,
+    /// True until the first foreground dispatch reuses a feature pre-created
+    /// ahead during loading (`XIAOHU_DLSS_PRECREATE`).
+    precreated: AtomicBool,
 }
 
 /// Maximum wait for an obsolete NGX feature held by in-flight command lists to
@@ -2535,8 +2547,9 @@ struct Context {
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     /// Held for a look or a swap only, never across a call into NGX
-    /// ([`find_or_make`]).
-    feature: Mutex<Slot<Feature>>,
+    /// ([`find_or_make`]). Shared as an `Arc` so `XIAOHU_DLSS_PRECREATE` can
+    /// hold a `Weak` on `alloc_bg` without ever dangling past `destroy_context`.
+    feature: Arc<Mutex<Slot<Feature>>>,
     rr_feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
@@ -2550,10 +2563,12 @@ struct Context {
 }
 
 /// Since the start: features made and released, the detour's answers that
-/// were not the title's.
+/// were not the title's, and `XIAOHU_DLSS_PRECREATE` completions / reuses.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
+static PRECREATED: AtomicU64 = AtomicU64::new(0);
+static PRECREATE_USED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
 /// resets asked, dispatches with nothing recorded (no host list or
 /// resource), dispatches without an exposure texture, queries by type
@@ -2698,11 +2713,12 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
             Relaxed,
         );
     }
+    let feature_slot = Arc::new(Mutex::new(Slot::Empty));
     let ctx = Context {
         flags: read(desc, 0x10),
         max_render,
         max_upscale,
-        feature: Mutex::new(Slot::Empty),
+        feature: Arc::clone(&feature_slot),
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         rr_refused: Mutex::new(None),
@@ -2710,6 +2726,27 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_remake: Mutex::new(FeatureRemake::default()),
         fsr,
         xess,
+    };
+    let precreate_job = if crate::perf_flags::dlss_precreate()
+        && ctx.fsr.is_none()
+        && ctx.xess.is_none()
+        && !crate::dlss_rr::switch_requested()
+        && NGX.get().is_some()
+    {
+        precreate_shape(
+            ctx.max_render,
+            ctx.max_upscale,
+            ctx.flags,
+            auto_exposure_override(),
+            active_preset(),
+        )
+        .map(|shape| PrecreateJob {
+            slot: Arc::downgrade(&feature_slot),
+            flags: ctx.flags,
+            shape,
+        })
+    } else {
+        None
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2723,6 +2760,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     );
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    if let Some(job) = precreate_job {
+        crate::alloc_bg::enqueue_dlss_precreate(job);
+    }
     code
 }
 
@@ -2877,6 +2917,20 @@ fn make_feature(
     auto_exposure: bool,
     preset: u32,
 ) -> Option<Feature> {
+    make_feature_with_flags(ngx, ctx.flags, list, render, output, auto_exposure, preset, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_feature_with_flags(
+    ngx: &Ngx,
+    ctx_flags: u32,
+    list: *mut c_void,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+    preset: u32,
+    precreated: bool,
+) -> Option<Feature> {
     let _zone = xiaohu_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -2888,16 +2942,16 @@ fn make_feature(
     let map = Map { params, layout: ngx.layout };
     let mut quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
+    if ctx_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
     }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
         flags |= DLSS_MV_LOW_RES;
     }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
+    if ctx_flags & FFX_MV_JITTERED != 0 {
         flags |= DLSS_MV_JITTERED;
     }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
+    if ctx_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
     if auto_exposure {
@@ -2963,6 +3017,7 @@ fn make_feature(
         perf_quality = quality,
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
+        precreated,
         "DLSS: feature made"
     );
     Some(Feature {
@@ -2975,7 +3030,191 @@ fn make_feature(
         preset,
         roughness_packed: false,
         last_eval: Mutex::new(None),
+        precreated: AtomicBool::new(precreated),
     })
+}
+
+/// Background job queued on `alloc_bg` right after `create_context` when
+/// `XIAOHU_DLSS_PRECREATE=1`.
+pub(crate) struct PrecreateJob {
+    slot: Weak<Mutex<Slot<Feature>>>,
+    flags: u32,
+    shape: SrShape,
+}
+
+/// Computes the initial DLSS Super Resolution feature shape known at
+/// `create_context` time, or `None` when dimensions are missing.
+fn precreate_shape(
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+    flags: u32,
+    auto_exposure_override: Option<bool>,
+    preset: u32,
+) -> Option<SrShape> {
+    if max_render[0] == 0
+        || max_render[1] == 0
+        || max_upscale[0] == 0
+        || max_upscale[1] == 0
+    {
+        return None;
+    }
+    let render = [
+        max_render[0].min(max_upscale[0]),
+        max_render[1].min(max_upscale[1]),
+    ];
+    let auto_exposure = auto_exposure_override.unwrap_or(flags & FFX_AUTO_EXPOSURE != 0);
+    Some(SrShape {
+        render,
+        output: max_upscale,
+        auto_exposure,
+        preset,
+    })
+}
+
+/// Installs a pre-created feature into `slot` only if the owning `Context` is
+/// still alive and `slot` is still `Slot::Empty`. Returns `Err(feature)` so the
+/// caller drops any unused feature outside locks (`Feature::drop` takes `LOCK`).
+fn install_precreated<F>(
+    slot: &Mutex<Slot<F>>,
+    shape: SrShape,
+    feature: F,
+    context_alive: bool,
+) -> Result<Arc<F>, F> {
+    if !context_alive {
+        return Err(feature);
+    }
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(*guard, Slot::Empty) {
+        return Err(feature);
+    }
+    let arc = Arc::new(feature);
+    *guard = Slot::Made(shape, Arc::clone(&arc));
+    Ok(arc)
+}
+
+/// Runs a `XIAOHU_DLSS_PRECREATE` job on an `alloc_bg` worker: creates the
+/// DLSS SR feature on a short-lived direct command list, executes and fences
+/// its GPU initialization on the graphics queue, and installs the ready feature
+/// into the context slot before the first 3D frame dispatches.
+pub(crate) fn run_precreate(job: PrecreateJob) {
+    if !crate::perf_flags::dlss_precreate() {
+        return;
+    }
+    let Some(slot_arc) = job.slot.upgrade() else {
+        return;
+    };
+    {
+        let guard = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, Slot::Empty) {
+            return;
+        }
+    }
+    let Some(ngx) = NGX.get() else { return };
+    let Some(host) = crate::host::host() else { return };
+
+    let total_t0 = Instant::now();
+    // SAFETY: plain short-lived direct allocator and open command list.
+    let (allocator, cmd_list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) = unsafe {
+        let alloc: ID3D12CommandAllocator = match host
+            .device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(error = %e, "DLSS precreate: could not create direct command allocator");
+                return;
+            }
+        };
+        let list: ID3D12GraphicsCommandList = match host.device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &alloc,
+            None::<&ID3D12PipelineState>,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "DLSS precreate: could not create direct command list");
+                return;
+            }
+        };
+        (alloc, list)
+    };
+
+    let create_t0 = Instant::now();
+    let feature = {
+        let _ngx_guard = lock();
+        if Arc::strong_count(&slot_arc) <= 1
+            || !matches!(
+                *slot_arc.lock().unwrap_or_else(|e| e.into_inner()),
+                Slot::Empty
+            )
+        {
+            return;
+        }
+        make_feature_with_flags(
+            ngx,
+            job.flags,
+            cmd_list.as_raw(),
+            job.shape.render,
+            job.shape.output,
+            job.shape.auto_exposure,
+            job.shape.preset,
+            true,
+        )
+    };
+    let create_ms = create_t0.elapsed().as_secs_f64() * 1000.0;
+    let Some(feature) = feature else {
+        return;
+    };
+
+    let gpu_t0 = Instant::now();
+    // SAFETY: `cmd_list` was created open and recorded only by `ngx.create`.
+    let closed = unsafe { cmd_list.Close() };
+    if let Err(e) = closed {
+        tracing::warn!(error = %e, "DLSS precreate: closing init command list failed; falling back to first-use creation");
+        drop(feature);
+        return;
+    }
+    if let Err(e) = host.execute_bg_direct_and_wait(&cmd_list) {
+        tracing::warn!(error = %e, "DLSS precreate: executing init command list failed; falling back to first-use creation");
+        drop(feature);
+        return;
+    }
+    // Keep `cmd_list` and `allocator` alive until after GPU completion above.
+    drop(cmd_list);
+    drop(allocator);
+    let gpu_init_ms = gpu_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let installed = {
+        let _ngx_guard = lock();
+        let context_alive = Arc::strong_count(&slot_arc) > 1;
+        install_precreated(&slot_arc, job.shape, feature, context_alive)
+    };
+    match installed {
+        Ok(_) => {
+            PRECREATED.fetch_add(1, Relaxed);
+            let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+            tracing::info!(
+                render = format_args!("{}x{}", job.shape.render[0], job.shape.render[1]),
+                output = format_args!("{}x{}", job.shape.output[0], job.shape.output[1]),
+                preset = preset_name(job.shape.preset),
+                auto_exposure = job.shape.auto_exposure,
+                create_ms = format_args!("{create_ms:.2}"),
+                gpu_init_ms = format_args!("{gpu_init_ms:.2}"),
+                total_ms = format_args!("{total_ms:.2}"),
+                "DLSS: feature pre-created ahead during loading (XIAOHU_DLSS_PRECREATE)"
+            );
+        }
+        Err(unused) => {
+            // Dropped outside `_ngx_guard` because `Feature::drop` acquires `LOCK`.
+            drop(unused);
+            tracing::info!(
+                render = format_args!("{}x{}", job.shape.render[0], job.shape.render[1]),
+                output = format_args!("{}x{}", job.shape.output[0], job.shape.output[1]),
+                "DLSS: pre-created feature discarded (context destroyed or foreground beat it)"
+            );
+        }
+    }
 }
 
 /// Populates an NGX parameter map for shadows-only Ray Reconstruction feature
@@ -3138,6 +3377,7 @@ fn make_rr_feature(
         preset: rr_preset,
         roughness_packed,
         last_eval: Mutex::new(None),
+        precreated: AtomicBool::new(false),
     })
 }
 
@@ -3337,7 +3577,19 @@ fn ensure_feature(
         }
     });
     match &feature {
-        Some(feature) => list.hold(Box::new(feature.clone())),
+        Some(feature) => {
+            if !made_here && feature.precreated.swap(false, Relaxed) {
+                let reused = PRECREATE_USED.fetch_add(1, Relaxed).wrapping_add(1);
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    preset = preset_name(feature.preset),
+                    reused,
+                    "DLSS: first dispatch reused pre-created feature (XIAOHU_DLSS_PRECREATE)"
+                );
+            }
+            list.hold(Box::new(feature.clone()));
+        }
         None if made_here => {
             // A failed creation may have set heaps, a root signature or
             // a pipeline of NGX's: the title's next draw sets its own.
@@ -3450,6 +3702,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    crate::discard_zero::publish_sizes((render[0], render[1]), (upscale[0], upscale[1]));
     #[cfg(feature = "diagnostics")]
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -3562,6 +3815,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         list.leave_mesh();
         crate::barriers::drop_covered::opaque(list);
+        crate::barriers::dirty_stages::mark_all(list);
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         // With no exposure texture the feature finds the exposure (unless
@@ -4960,5 +5214,73 @@ mod reactive_and_lock_tests {
                 "stated {stated:#x}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dlss_precreate_tests {
+    use super::*;
+
+    #[test]
+    fn dlss_precreate_shape_matches_first_dispatch_and_clamps_to_output() {
+        let shape = precreate_shape(
+            [1120, 624],
+            [1920, 1080],
+            FFX_HDR | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE,
+            None,
+            13,
+        )
+        .expect("valid context sizes");
+        assert_eq!(shape.render, [1120, 624]);
+        assert_eq!(shape.output, [1920, 1080]);
+        assert!(shape.auto_exposure);
+        assert_eq!(shape.preset, 13);
+        let first_dispatch = SrShape {
+            render: [1120, 624],
+            output: [1920, 1080],
+            auto_exposure: true,
+            preset: 13,
+        };
+        assert!(sr_feature_fits(shape, first_dispatch));
+
+        // Clamp render above output and honour explicit auto_exposure override.
+        let clamped = precreate_shape([3840, 2160], [1920, 1080], FFX_AUTO_EXPOSURE, Some(false), 11)
+            .expect("clamped sizes");
+        assert_eq!(clamped.render, [1920, 1080]);
+        assert!(!clamped.auto_exposure);
+
+        // Zero dimensions are skipped.
+        assert!(precreate_shape([0, 624], [1920, 1080], 0, None, 13).is_none());
+        assert!(precreate_shape([1120, 624], [1920, 0], 0, None, 13).is_none());
+    }
+
+    #[test]
+    fn dlss_precreate_install_respects_empty_slot_and_context_lifetime() {
+        let shape = SrShape {
+            render: [1120, 624],
+            output: [1920, 1080],
+            auto_exposure: true,
+            preset: 13,
+        };
+        let slot: Mutex<Slot<u32>> = Mutex::new(Slot::Empty);
+        let ngx = Mutex::new(());
+
+        // Destroyed context refuses installation and returns feature for unlocked drop.
+        assert_eq!(install_precreated(&slot, shape, 11, false), Err(11));
+        assert!(matches!(*slot.lock().unwrap(), Slot::Empty));
+
+        // Live context with empty slot installs pre-created feature; first find_or_make hits without creating.
+        let installed = install_precreated(&slot, shape, 42, true).expect("installed");
+        assert_eq!(*installed, 42);
+        let mut made = false;
+        let (found, made_here) = find_or_make(&slot, &ngx, shape, shape, |_, _| {
+            made = true;
+            MakeOutcome::Made(99)
+        });
+        assert!(!made && !made_here);
+        assert_eq!(found.as_deref(), Some(&42));
+
+        // Second precreate attempt does not overwrite an existing feature.
+        assert_eq!(install_precreated(&slot, shape, 77, true), Err(77));
     }
 }

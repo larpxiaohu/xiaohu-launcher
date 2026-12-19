@@ -128,6 +128,10 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// When `XIAOHU_FED_MAPPED=1` succeeds on a `GPU_UPLOAD` heap, the persistent
+    /// CPU write-combined pointer into `buffer` (null otherwise; kept separate
+    /// from `Shadow::data` / `Shadow::mapped` so window-refresh paths never touch it).
+    fed_mapped: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2785,6 +2789,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             readback: None,
@@ -2918,7 +2923,18 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let mapped = if crate::perf_flags::fed_mapped() {
+            host()?.uav_buffer_in_heap_mapped(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, fed_mapped) = match mapped {
+            Some((buffer, heap, ptr)) => (buffer, heap, ptr),
+            None => {
+                let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2926,8 +2942,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Persistent write-combined BAR pointer for `XIAOHU_FED_MAPPED=1`, if active.
+    pub(crate) fn fed_mapped_ptr(&self) -> Option<*mut u8> {
+        (!self.fed_mapped.is_null()).then_some(self.fed_mapped)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element

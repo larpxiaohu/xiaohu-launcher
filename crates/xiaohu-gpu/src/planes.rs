@@ -921,7 +921,20 @@ mod tests {
         crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("plane pixel shader");
     }
 
-    fn bare_d3d12_device() -> Option<ID3D12Device> {
+    struct BareDevice {
+        device: ID3D12Device,
+        // Drop last so the WARP device is released before another test enters WARP.
+        _warp_lock: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    impl std::ops::Deref for BareDevice {
+        type Target = ID3D12Device;
+        fn deref(&self) -> &Self::Target {
+            &self.device
+        }
+    }
+
+    fn bare_d3d12_device() -> Option<BareDevice> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -933,8 +946,9 @@ mod tests {
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_ok()
             && let Some(device) = device
         {
-            return Some(device);
+            return Some(BareDevice { device, _warp_lock: None });
         }
+        let warp_lock = crate::warp_test_lock();
         let mut warp: Option<ID3D12Device> = None;
         // SAFETY: valid DXGI flags and stack out-pointers; `adapter` stays
         // live through `D3D12CreateDevice`.
@@ -943,7 +957,7 @@ mod tests {
             let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp).ok()?;
         }
-        warp
+        warp.map(|device| BareDevice { device, _warp_lock: Some(warp_lock) })
     }
 
     fn render_interface_plane(
