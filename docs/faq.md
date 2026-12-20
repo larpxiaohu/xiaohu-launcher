@@ -16,7 +16,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
 - **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
 - **Resolution:**
-  - Mode 3 uses Series S at 1080p. Mode 1 uses Series X at 1440p.
+  - Mode 3 uses Series S at 1080p. Mode 1 uses Series X at 1440p. When running Series X at default 4K (`3840x2160`), if the HUD or subtitles flicker with frame generation, choose `3840x2160` explicitly under **`F10` → Picture → `Resolution`** (requires restart): the title then draws them on a plane apart from the scene.
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:XIAOHU_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 

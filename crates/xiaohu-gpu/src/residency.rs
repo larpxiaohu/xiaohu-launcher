@@ -29,7 +29,9 @@
 //! to disable for A/B testing.
 
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
@@ -70,6 +72,7 @@ impl Priority {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     const fn bucket(self) -> usize {
         match self {
@@ -82,6 +85,7 @@ impl Priority {
 }
 
 /// Applied residency priority calls by tier (`[Critical, Elevated, Low, Err, Normal]`).
+#[cfg(test)]
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
@@ -194,13 +198,16 @@ fn set_pageable_sync(device: &ID3D12Device, pageable: &ID3D12Pageable, priority:
 fn record_result(result: windows::core::Result<()>, tiers: &[Priority]) {
     match result {
         Ok(()) => {
-            let mut per_tier = [0u64; 5];
-            for &p in tiers {
-                per_tier[p.bucket()] += 1;
-            }
-            for (i, n) in per_tier.into_iter().enumerate() {
-                if n > 0 {
-                    COUNTS[i].fetch_add(n, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                let mut per_tier = [0u64; 5];
+                for &p in tiers {
+                    per_tier[p.bucket()] += 1;
+                }
+                for (i, n) in per_tier.into_iter().enumerate() {
+                    if n > 0 {
+                        COUNTS[i].fetch_add(n, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -210,6 +217,7 @@ fn record_result(result: windows::core::Result<()>, tiers: &[Priority]) {
             }
         }
         Err(e) => {
+            #[cfg(test)]
             COUNTS[3].fetch_add(tiers.len() as u64, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {

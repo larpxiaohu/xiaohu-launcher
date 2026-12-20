@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
@@ -99,12 +99,61 @@ impl CacheKey {
     }
 }
 
+const GENERATION_SLOTS: usize = 32;
+
+/// Per-root write generation counters shared by all handles targeting the same
+/// canonical cache directory.
+#[derive(Debug)]
+struct Generations([AtomicU64; GENERATION_SLOTS]);
+
+impl Generations {
+    fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; GENERATION_SLOTS])
+    }
+}
+
+type GenerationMap = HashMap<PathBuf, Weak<Generations>>;
+
+fn generations_registry() -> &'static Mutex<GenerationMap> {
+    static GENERATIONS: OnceLock<Mutex<GenerationMap>> = OnceLock::new();
+    GENERATIONS.get_or_init(Mutex::default)
+}
+
+fn generations_for(root: &Path) -> Arc<Generations> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut registry = generations_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let gens = Arc::new(Generations::new());
+    registry.insert(key, Arc::downgrade(&gens));
+    gens
+}
+
+fn generation_slot(path: &Path) -> usize {
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let first = name.first().copied().unwrap_or_default();
+    let second = name.get(1).copied().unwrap_or_default();
+    // Spread hex ASCII filenames across all 32 slots (masking one byte hits only 16).
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        other => other,
+    };
+    usize::from(nibble(first).wrapping_shl(1) ^ nibble(second)) & (GENERATION_SLOTS - 1)
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
     shards_ready: std::sync::Arc<OnceLock<()>>,
     stats: Arc<CacheStats>,
+    generations: Arc<Generations>,
 }
 
 impl Cache {
@@ -113,11 +162,21 @@ impl Cache {
         let root = root.into();
         xiaohu_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let generations = generations_for(&root);
         Ok(Cache {
             root,
             shards_ready: std::sync::Arc::new(OnceLock::new()),
             stats: Arc::default(),
+            generations,
         })
+    }
+
+    /// Per-bucket write generation shared across all handles to this canonical
+    /// cache root. Acquire-loads pair with Release increments on publish so
+    /// callers can skip a redundant disk re-read on miss when unchanged.
+    pub fn write_generation(&self, key: &CacheKey) -> u64 {
+        let path = self.path_for(key);
+        self.generations.0[generation_slot(&path)].load(Ordering::Acquire)
     }
 
     pub fn root(&self) -> &Path {
@@ -274,6 +333,9 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
+        // Release: pairs with Acquire load in `write_generation`, publishing
+        // the completed disk write to any handle for this canonical root.
+        self.generations.0[generation_slot(&path)].fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -398,10 +460,12 @@ mod tests {
         fn new() -> Self {
             let root = tempfile_in(&std::env::temp_dir());
             std::fs::create_dir(&root).unwrap();
+            let generations = generations_for(&root);
             Self(Cache {
                 root,
                 shards_ready: Arc::new(OnceLock::new()),
                 stats: Arc::default(),
+                generations,
             })
         }
     }
@@ -660,5 +724,38 @@ mod tests {
         let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
         let path = cache.get_or_convert(&converter, b"raw").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"raw");
+    }
+
+    #[test]
+    fn generation_slot_spreads_hex_prefixes_across_all_slots() {
+        let mut counts = [0usize; GENERATION_SLOTS];
+        for b in 0u8..=u8::MAX {
+            let name = format!("{b:02x}");
+            counts[generation_slot(Path::new(&name))] += 1;
+        }
+        assert!(counts.iter().all(|&c| c == 256 / GENERATION_SLOTS), "counts: {counts:?}");
+    }
+
+    #[test]
+    fn write_generation_is_shared_across_handles_to_the_same_root() {
+        let dir = TestDir::new();
+        let root = dir.0.root().to_path_buf();
+        let handle_a = Cache {
+            root: root.clone(),
+            shards_ready: Arc::new(OnceLock::new()),
+            stats: Arc::default(),
+            generations: generations_for(&root),
+        };
+        let handle_b = Cache {
+            root: root.clone(),
+            shards_ready: Arc::new(OnceLock::new()),
+            stats: Arc::default(),
+            generations: generations_for(&root),
+        };
+        let key = CacheKey::new(&KeyHelper, b"cross-handle-publication");
+        let before = handle_a.write_generation(&key);
+        handle_b.write_bytes(&key, b"published").unwrap();
+        let after = handle_a.write_generation(&key);
+        assert_ne!(before, after, "write through handle B must advance handle A's generation");
     }
 }

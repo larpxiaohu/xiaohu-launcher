@@ -859,9 +859,13 @@ fn cached_with_manifest(
         }
     };
     // Single-syscall hit path: read directly without a redundant `is_file()` stat.
-    {
+    let gen_before = cache.write_generation(&key);
+    let first = {
         let _zone = xiaohu_tracy::zone!("shader cache: read");
-        if let ReadResult::Hit(bytes) = cache.read_bytes_checked(&key) {
+        cache.read_bytes_checked(&key)
+    };
+    let first_unusable = match first {
+        ReadResult::Hit(bytes) => {
             if verify_digest(&bytes) {
                 if let Some(shader) = decode(&bytes) {
                     HITS.fetch_add(1, Ordering::Relaxed);
@@ -879,9 +883,14 @@ fn cached_with_manifest(
                     "shader cache: output-digest entry failed self-verification, translating again"
                 );
             }
-            if !PRELOAD_READ_ONLY.load(Ordering::Relaxed) { cache.remove(&key); }
+            if !PRELOAD_READ_ONLY.load(Ordering::Relaxed) {
+                cache.remove(&key);
+            }
+            Some(true)
         }
-    }
+        ReadResult::Corrupt => Some(false),
+        ReadResult::Missing => None,
+    };
     if PRELOAD_READ_ONLY.load(Ordering::Relaxed) { return translate(container); }
     // Miss path: coalesce concurrent misses for the same shader cache path so
     // only one thread translates and enqueues the background write; waiters
@@ -900,29 +909,41 @@ fn cached_with_manifest(
         tracing::trace!(key = %key.to_hex(), "shader cache: coalesced miss");
         return Ok(shader);
     }
-    let replace = match cache.read_bytes_checked(&key) {
-        ReadResult::Hit(bytes) => {
-            if verify_digest(&bytes)
-                && let Some(shader) = decode(&bytes)
-            {
-                *slot = Some(bytes);
-                HITS.fetch_add(1, Ordering::Relaxed);
-                if digest_lookup.is_some() {
-                    digest_manifest::note_digest_hit();
+    let gen_after = cache.write_generation(&key);
+    let replace = if gen_before == gen_after {
+        match first_unusable {
+            Some(true) => true,
+            Some(false) => {
+                cache.note_corrupt_read(&key);
+                true
+            }
+            None => false,
+        }
+    } else {
+        match cache.read_bytes_checked(&key) {
+            ReadResult::Hit(bytes) => {
+                if verify_digest(&bytes)
+                    && let Some(shader) = decode(&bytes)
+                {
+                    *slot = Some(bytes);
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    if digest_lookup.is_some() {
+                        digest_manifest::note_digest_hit();
+                    }
+                    tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
+                    return Ok(shader);
                 }
-                tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
-                return Ok(shader);
+                if !verify_digest(&bytes) {
+                    digest_manifest::note_digest_corrupt_rejected();
+                }
+                true
             }
-            if !verify_digest(&bytes) {
-                digest_manifest::note_digest_corrupt_rejected();
+            ReadResult::Corrupt => {
+                cache.note_corrupt_read(&key);
+                true
             }
-            true
+            ReadResult::Missing => false,
         }
-        ReadResult::Corrupt => {
-            cache.note_corrupt_read(&key);
-            true
-        }
-        ReadResult::Missing => false,
     };
     let shader = translate(container)?;
     let encoded = {

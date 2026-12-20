@@ -134,7 +134,7 @@ enum DirectWaitOutcome {
 fn run_direct_wait_loop(
     mut observed: u64,
     expected: u64,
-    mut wait_fn: impl FnMut(u64) -> bool,
+    mut wait_fn: impl FnMut(u64) -> Result<bool, u32>,
     mut load_fn: impl FnMut() -> u64,
     mut on_missed: impl FnMut(u64, u64),
 ) -> (DirectWaitOutcome, u64, u64) {
@@ -142,7 +142,17 @@ fn run_direct_wait_loop(
     let mut missed_wakes = 0u64;
     loop {
         let prev = observed;
-        let woken = wait_fn(prev);
+        let woken = match wait_fn(prev) {
+            Ok(woken) => woken,
+            Err(code) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(
+                    win32_error = code,
+                    "hook: WaitOnAddress failed, using the original fence wait (said once)"
+                ));
+                return (DirectWaitOutcome::Fallback, timeouts, missed_wakes);
+            }
+        };
         observed = load_fn();
         if observed == u64::MAX {
             return (DirectWaitOutcome::Fallback, timeouts, missed_wakes);
@@ -275,8 +285,19 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe {
+        let wait = unsafe {
             xiaohu_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, timeout_ms)
+        };
+        let woken = match wait {
+            Ok(woken) => woken,
+            Err(code) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(
+                    win32_error = code,
+                    "hook: WaitOnAddress failed, using the original fence wait (said once)"
+                ));
+                return fallback();
+            }
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
@@ -440,17 +461,18 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+/// pool sizes in the retail build to hold the scene's and the interface's
+/// planes, preventing the `+0x247AF2D` (`exit -2147483645`) assert at
+/// `System Init`. Returns whether the pool holds both.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) -> bool {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
-        return;
+        return false;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
+    // Stock Series S @ 1920x1080 already holds both.
+    if series_s && (w, h) == (1920, 1080) {
+        return true;
     }
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
@@ -474,15 +496,17 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
                 width = w,
                 height = h,
                 pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
+                "hook: UI memory pool patched"
             );
             crate::outln!(
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
                 pool >> 20
             );
+            true
         }
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+            false
         }
     }
 }
@@ -831,6 +855,92 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
             "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
             p.rva
         ),
+    }
+}
+
+/// Keeps the title's take of a frame batch context from breaking on an
+/// empty pool, in the image at `base`, if it is a build we have it for
+/// (`xiaohu_game::hooks::FrameBatchTake`, issue #2989): the take's breakpoint
+/// is caught and the take sent back to its test once a context is back
+/// (`xiaohu_loader::frame_batch_take`). Call before the title runs.
+/// Registration adds a process-wide exception callback, so it is placed only
+/// where the image's own code matches the table byte for byte, and the
+/// handler acts on that one breakpoint with the pool reading empty: every
+/// other exception goes on to the search as it would, including a debugger's
+/// breakpoint anywhere else.
+pub fn frame_batch_take(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a take that finds the frame batch pool empty breaks the title (#2989)";
+    let Some(t) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batch_take.as_ref()) else {
+        tracing::debug!("hook: none for this build (frame batch take): {WITHOUT}");
+        return;
+    };
+    let (retest, breaks) = (base + t.retest.rva, base + t.breaks);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the test's bytes and the int3 lie in its code.
+    let (test, int3) = unsafe { (std::slice::from_raw_parts(retest as *const u8, t.retest.old.len()), *(breaks as *const u8)) };
+    if test != t.retest.old || int3 != 0xCC {
+        tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the take's test or its int3 is not the code expected; {WITHOUT}",
+            t.retest.rva
+        );
+        return;
+    }
+    let take = xiaohu_loader::frame_batch_take::EmptyTake {
+        pool: base + t.pool,
+        free_head: t.free_head,
+        free_index: t.free_index,
+        free_none: t.free_none,
+        breaks,
+        retest,
+        empty_rsi: t.empty_rsi,
+    };
+    // SAFETY: the bytes just compared are the take's test of the head (rcx
+    // and rax only) and the int3 it jumps to; `pool` is the image's pointer
+    // to the pool, which once made stays committed.
+    use xiaohu_loader::frame_batch_take::Install;
+    match unsafe { xiaohu_loader::frame_batch_take::install(take) } {
+        Install::Done => tracing::info!(
+            site = format_args!("{:#x}", t.breaks),
+            "hook: a frame batch take that finds the pool empty waits for a context and tests again (#2989)"
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame batch take already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            t.breaks
+        ),
+    }
+}
+
+#[cfg(test)]
+mod frame_batch_take_tests {
+    use super::RETAIL_BUILD;
+
+    /// The table's test of the head says what its fields say: the load of
+    /// the pool's pointer (RIP-relative), the head's offset, the empty
+    /// index compared, and the `je` to the int3.
+    #[test]
+    fn the_takes_test_names_the_pool_the_head_and_the_int3() {
+        let t = xiaohu_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.frame_batch_take).expect("the build's entry");
+        let code = t.retest.old;
+        let rel = |at: usize| i32::from_le_bytes(code[at..at + 4].try_into().unwrap()) as i64;
+        assert_eq!(code.len(), 22);
+        // mov rcx, [rip+disp32]: the pointer to the pool.
+        assert_eq!(&code[..3], &[0x48, 0x8B, 0x0D]);
+        assert_eq!(t.retest.rva as i64 + 7 + rel(3), t.pool as i64);
+        // mov rax, [rcx+disp8]: the head. disp8 is signed, not a byte value.
+        assert_eq!(&code[7..10], &[0x48, 0x8B, 0x41]);
+        assert_eq!(code[10] as i8 as i64, t.free_head as i64);
+        // cmp eax, imm32: the empty index, inside the index bits. imm32 is an
+        // unsigned immediate, not a sign-extended number.
+        assert_eq!(code[11], 0x3D);
+        assert_eq!(
+            u32::from_le_bytes(code[12..16].try_into().unwrap()) as u64,
+            t.free_none
+        );
+        assert_eq!(t.free_none & t.free_index, t.free_none);
+        // je rel32 to the int3.
+        assert_eq!(&code[16..18], &[0x0F, 0x84]);
+        assert_eq!(t.retest.rva as i64 + 22 + rel(18), t.breaks as i64);
     }
 }
 
@@ -4934,7 +5044,7 @@ mod tests {
                 let (woken, next_val) = steps[i];
                 idx.set(i + 1);
                 current.set(next_val);
-                woken
+                Ok(woken)
             },
             || current.get(),
             |prev, cur| missed_log.push((prev, cur)),
@@ -4952,7 +5062,7 @@ mod tests {
             25,
             |_prev| {
                 cur2.set(25);
-                false
+                Ok(false)
             },
             || cur2.get(),
             |prev, cur| missed2.push((prev, cur)),
@@ -4966,13 +5076,25 @@ mod tests {
         let (outcome3, timeouts3, missed_count3) = run_direct_wait_loop(
             0,
             1,
-            |_| true,
+            |_| Ok(true),
             || u64::MAX,
             |_, _| panic!("sentinel must not count as missed wake"),
         );
         assert_eq!(outcome3, DirectWaitOutcome::Fallback);
         assert_eq!(timeouts3, 0);
         assert_eq!(missed_count3, 0);
+
+        // WaitOnAddress error triggers fallback immediately without checking the value.
+        let (outcome4, timeouts4, missed_count4) = run_direct_wait_loop(
+            0,
+            1,
+            |_| Err(87),
+            || panic!("error must fall back before loading"),
+            |_, _| panic!("error must not count as missed wake"),
+        );
+        assert_eq!(outcome4, DirectWaitOutcome::Fallback);
+        assert_eq!(timeouts4, 0);
+        assert_eq!(missed_count4, 0);
     }
 
     #[test]

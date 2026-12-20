@@ -1674,7 +1674,7 @@ pub(crate) fn take_snapshots() {
     }
     RACE[6].fetch_add(snaps.len() as u64, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    let _timed = Timed(std::time::Instant::now(), 9);
+    let _timed = crate::copystat::deep_checks().then(|| Timed(std::time::Instant::now(), 9));
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
     wide(copy_jobs(snaps));
@@ -1748,10 +1748,12 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
+            let waiting = crate::copystat::deep_checks().then(std::time::Instant::now);
             let g = m.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
-            SNAP_STATS[slot].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Some(waiting) = waiting {
+                SNAP_STATS[slot].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = slot;
             g
@@ -2667,7 +2669,9 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it).
+/// these grew with it). Dispatched onto the background `xiaohu-memory-report`
+/// thread so neither the working-set walk nor the disk/owner queries run on
+/// the presenting thread.
 pub(crate) fn memory_line() {
     crate::indirect_prof::report();
     const EVERY_MS: u64 = 60_000;
@@ -2677,6 +2681,14 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    if crate::memdiag::enabled() {
+        crate::memdiag::schedule(|| emit_memory_line(true));
+    } else {
+        emit_memory_line(false);
+    }
+}
+
+fn emit_memory_line(with_memdiag: bool) {
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {
@@ -2687,16 +2699,18 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let proc_mem = crate::host::process_memory();
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
-        crate::host::private_resident() >> 20,
+        "memory: process {}; host copies of title memory {} alive {} MB; placed textures kept \
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
+        crate::host::resident_field(proc_mem.private_resident),
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        crate::host::commit_fields(proc_mem.private_commit, crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -2722,6 +2736,9 @@ pub(crate) fn memory_line() {
         numbered[5] >> 20,
     );
     crate::longrun::line();
+    if with_memdiag {
+        crate::memdiag::log_after_memory_line(proc_mem);
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3427,9 +3444,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        // A buffer object's copy: shaders writing it is a fault of the
-        // class's rule. The object leaves the class (mirrored from its next
-        // lookup); what these shaders write stays in this copy.
+        // UAV paths evict before resolving the copy. This fallback protects
+        // later lookups if an uploaded copy still reaches a shader store.
+        // It cannot redirect stores already targeting this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);

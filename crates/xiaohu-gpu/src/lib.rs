@@ -211,6 +211,7 @@ pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod memdiag;
 mod shadow;
 mod safecopy;
 mod staging;
@@ -247,13 +248,14 @@ pub use perf_flags::{
     format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
 };
 pub use host::{
-    WindowMessageHandler, alt_enter, apply_host_f32tof16, apply_host_native16, apply_window_icon,
-    card_mapped_path, dispatch_presenter_message, dxgi_budget_mb, erase_background,
-    forget_title_window, is_borderless, is_noted_title_window, is_title_window,
-    native16_env_override, note_title_window, on_alt_enter, on_every_report, on_failure,
-    on_frame_thread, on_presenter_message, on_report, on_window_close, on_wine, presentation_hwnd,
-    probe_device_f32tof16, probe_device_native16, raytracing_tier_current, raytracing_tier_text,
-    report_removed_device, set_borderless, set_startup_borderless, window_destroyed,
+    AllocatorCommit, TitleMemorySnapshot, WindowMessageHandler, alt_enter, apply_host_f32tof16,
+    apply_host_native16, apply_window_icon, card_mapped_path, dispatch_presenter_message,
+    dxgi_budget_mb, erase_background, forget_title_window, is_borderless, is_noted_title_window,
+    is_title_window, native16_env_override, note_title_window, on_allocator_commit, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    on_title_memory, on_window_close, on_wine, presentation_hwnd, probe_device_f32tof16,
+    probe_device_native16, raytracing_tier_current, raytracing_tier_text, report_removed_device,
+    set_borderless, set_startup_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;

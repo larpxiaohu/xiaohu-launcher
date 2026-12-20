@@ -93,6 +93,103 @@ fn cli_about() -> String {
     )
 }
 
+#[cfg(feature = "mimalloc")]
+mod mimalloc_stats {
+    // Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc-stats.h`,
+    // `MI_STAT_VERSION == 5`).
+    const MI_STAT_VERSION: usize = 5;
+    const MI_BIN_HUGE: usize = 73;
+    const MI_CBIN_COUNT: usize = 6;
+
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    struct MiSubprocId(*mut std::ffi::c_void);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MiStatCount {
+        total: i64,
+        peak: i64,
+        current: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MiStatCounter {
+        total: i64,
+    }
+
+    #[repr(C)]
+    struct MiStats {
+        size: usize,
+        version: usize,
+        pages: MiStatCount,
+        reserved: MiStatCount,
+        committed: MiStatCount,
+        _rest_fields: [u8; 456],
+        _stat_reserved: [MiStatCount; 4],
+        _stat_counter_reserved: [MiStatCounter; 4],
+        _malloc_bins: [MiStatCount; MI_BIN_HUGE + 1],
+        _page_bins: [MiStatCount; MI_BIN_HUGE + 1],
+        _chunk_bins: [MiStatCount; MI_CBIN_COUNT],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<MiStats>() == 4368);
+        assert!(std::mem::offset_of!(MiStats, reserved) == 40);
+        assert!(std::mem::offset_of!(MiStats, committed) == 64);
+    };
+
+    unsafe extern "C" {
+        fn mi_subproc_main() -> MiSubprocId;
+        fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
+    }
+
+    pub(super) fn commit() -> Option<xiaohu_gpu::AllocatorCommit> {
+        // SAFETY: `MiStats` is plain POD data where all-zero is valid; `size` and
+        // `version` are set before calling mimalloc, which validates both.
+        let mut stats: MiStats = unsafe { std::mem::zeroed() };
+        stats.size = size_of::<MiStats>();
+        stats.version = MI_STAT_VERSION;
+        // SAFETY: `mi_subproc_main()` returns the main subprocess id and `stats` is
+        // a writable, properly sized `MiStats` on this stack.
+        let ok = unsafe { mi_subproc_stats_get_exclusive(mi_subproc_main(), &mut stats) };
+        if !ok {
+            return None;
+        }
+        Some(xiaohu_gpu::AllocatorCommit {
+            committed: stats.committed.current.max(0) as u64,
+            reserved: stats.reserved.current.max(0) as u64,
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mimalloc_commit_reports_committed_and_reserved_bytes() {
+        let before = commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
+        let buf = vec![0x5Au8; 16 << 20];
+        std::hint::black_box(&buf);
+        let during = commit().expect("mimalloc stats stay readable");
+        assert!(during.committed >= before.committed, "{before:?} -> {during:?}");
+        assert!(during.committed >= 16 << 20, "{during:?}");
+        assert!(during.reserved >= during.committed, "{during:?}");
+        drop(buf);
+    }
+}
+
+/// Reads mimalloc's subprocess-level committed and reserved bytes with a single
+/// lock-free copy (`mi_subproc_stats_get_exclusive`, ~1 us, no heap walk).
+pub(crate) fn mimalloc_commit() -> Option<xiaohu_gpu::AllocatorCommit> {
+    #[cfg(feature = "mimalloc")]
+    {
+        mimalloc_stats::commit()
+    }
+    #[cfg(not(feature = "mimalloc"))]
+    {
+        None
+    }
+}
 #[derive(Parser)]
 #[command(
     name = "xiaohu",

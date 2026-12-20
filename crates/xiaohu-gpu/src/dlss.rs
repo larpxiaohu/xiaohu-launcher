@@ -1140,17 +1140,31 @@ fn parse_auto_exposure(val: Option<&str>) -> Option<bool> {
 
 /// Whether the title's FidelityFX reactive mask (`0xD8`) is forwarded to NGX
 /// as `DLSS.Input.Bias.Current.Color.Mask` (on by default; set
-/// `XIAOHU_DLSS_REACTIVE=0` or `VICTORY_DLSS_REACTIVE=0` to disable for A/B testing).
+/// `XIAOHU_DLSS_REACTIVE=0`, `VICTORY_DLSS_REACTIVE=0`,
+/// `XIAOHU_DLSS_BIAS_MASK=0`, or `VICTORY_DLSS_BIAS_MASK=0` to disable for
+/// A/B testing).
 fn reactive_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        parse_reactive_enabled(env_var("VICTORY_DLSS_REACTIVE", "XIAOHU_DLSS_REACTIVE").as_deref())
+        let val = env_var("VICTORY_DLSS_REACTIVE", "XIAOHU_DLSS_REACTIVE")
+            .or_else(|| env_var("VICTORY_DLSS_BIAS_MASK", "XIAOHU_DLSS_BIAS_MASK"));
+        let on = parse_reactive_enabled(val.as_deref());
+        if !on {
+            tracing::info!(
+                "DLSS: the title's reactive mask is not given to super resolution (XIAOHU_DLSS_REACTIVE / XIAOHU_DLSS_BIAS_MASK)"
+            );
+        }
+        on
     })
 }
 
 fn parse_reactive_enabled(val: Option<&str>) -> bool {
-    !val.map(str::trim)
-        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    !val.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
 }
 
 /// Returns the `ExposureTexture` pointer to pass to NGX: always null when the
@@ -4515,6 +4529,8 @@ mod tests {
         assert!(!parse_reactive_enabled(Some("0")));
         assert!(!parse_reactive_enabled(Some(" off ")));
         assert!(!parse_reactive_enabled(Some("false")));
+        assert!(!parse_reactive_enabled(Some("no")));
+        assert!(!parse_reactive_enabled(Some(" NO ")));
 
         let dummy = 0x1234usize as *mut c_void;
         assert!(effective_exposure(true, Some(dummy)).is_null());

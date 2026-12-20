@@ -297,6 +297,35 @@ pub(crate) struct Texture {
     flags: u32,
 }
 
+/// Both layouts allow shader reads, but only the direct one allows depth reads.
+/// They are distinct even when the title mentions only the shared access.
+pub(crate) fn generic_read(layout: u32) -> bool {
+    matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+}
+
+/// Move one plane/mip/slice to the incoming layout named by a title barrier.
+/// `(sync, access)` is the consumer barrier's before-side so sequential
+/// barriers stay compatible (`SYNC_NONE` is widened to `SYNC_ALL`/`ACCESS_COMMON`).
+/// The recording list holds the texture through submission.
+pub(crate) fn read_bridge(
+    texture: &ID3D12Resource,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    (sync, access): (u32, u32),
+) -> Option<Texture> {
+    // NONE starts a new execution scope, or is widened on the consumer too.
+    let (sync, access) = if sync == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (sync, access) };
+    (actual != expected && generic_read(actual) && generic_read(expected)).then(|| Texture {
+        sync: [SYNC_ALL, sync],
+        access: [ACCESS_COMMON, access],
+        layout: [actual, expected],
+        resource: texture.as_raw(),
+        sub: [index, 0, 0, 0, 0, 0],
+        flags: 0,
+    })
+}
+
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
@@ -587,6 +616,30 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
         _ => false,
+    }
+}
+
+/// Visit just the flattened indices covered by a host barrier in plane order.
+pub(crate) fn for_subresources(shape: [u32; 3], sub: [u32; 6], mut visit: impl FnMut(u32)) {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return;
+    };
+    if sub[1] == 0 {
+        if sub[0] == u32::MAX {
+            (0..total).for_each(visit);
+        } else if sub[0] < total {
+            visit(sub[0]);
+        }
+        return;
+    }
+    let range = |at: usize, limit| sub[at]..sub[at].saturating_add(sub[at + 1]).min(limit);
+    for plane in range(4, planes) {
+        for slice in range(2, slices) {
+            for mip in range(0, mips) {
+                visit((plane * slices + slice) * mips + mip);
+            }
+        }
     }
 }
 
@@ -1687,6 +1740,7 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    repairs: Vec<(usize, Texture)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
@@ -1761,6 +1815,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.repairs.clear();
     read.says.clear();
     read.twins.clear();
     read.twin_uavs.clear();
@@ -1785,13 +1840,18 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
         // A texture group can insert twin copies ahead of this batch.
         let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let track_layouts = crate::copystat::deep_checks();
         #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
+        let mut details = track_layouts.then(|| {
+            // Lock order: pairs before objects.
+            let pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+            let objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+            (pairs, objects)
+        });
         #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
+        let mut details = details.as_mut().map(|(pairs, objects)| {
+            (pairs.get_or_insert_with(Default::default), objects.get_or_insert_with(Default::default))
+        });
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -1810,7 +1870,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
-                        {
+                        if let Some((pairs, objects)) = &mut details {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
@@ -1826,7 +1886,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
                     for r in records {
                         #[cfg(feature = "diagnostics")]
-                        {
+                        if let Some((pairs, _)) = &mut details {
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
@@ -3750,6 +3810,7 @@ fn read_fused_with(
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.repairs.clear();
     read.says.clear();
     read.twins.clear();
     read.twin_uavs.clear();
@@ -4023,14 +4084,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                         && read.copies.len() == read.textures.len()
                         && read.says.iter().enumerate().all(|(i, &(at, _, _))| at == i)))
                 {
-                    list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
+                    list.stated_batch_owned(&mut read.copies, &mut read.textures, &read.says, &mut read.repairs);
                 } else {
-                    list.stated_batch(&read.copies, &read.textures, &read.says);
+                    list.stated_batch(&read.copies, &mut read.textures, &read.says, &mut read.repairs);
                 }
             }
         } else {
-            for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
-                list.stated(&read.copies[at], texture, written, terminal);
+            for (i, (texture, &(at, written, terminal))) in read.textures.iter_mut().zip(&read.says).enumerate() {
+                list.stated_mut(&read.copies[at], texture, written, terminal, i, &mut read.repairs);
+            }
+        }
+        let had_repairs = !read.repairs.is_empty();
+        // Insert backwards so the original batch indices remain valid.
+        for (at, bridge) in read.repairs.drain(..).rev() {
+            read.textures.insert(at, bridge);
+            for index in read.zeroed.iter_mut().chain(&mut read.copied).chain(&mut read.poisoned) {
+                if *index >= at {
+                    *index += 1;
+                }
             }
         }
         if !merge_shapes.is_empty() {
@@ -4041,7 +4112,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        dirty_stages::prune_batch(list, &mut read.kept, &mut read.textures);
+        if had_repairs {
+            dirty_stages::prune_batch(list, &mut read.kept, &mut []);
+        } else {
+            dirty_stages::prune_batch(list, &mut read.kept, &mut read.textures);
+        }
         let empty = read.kept.is_empty() && read.textures.is_empty();
         if !empty {
             if !read.kept.is_empty() {
@@ -5078,13 +5153,17 @@ pub(crate) struct Marks {
 }
 
 #[cfg(feature = "diagnostics")]
-fn marks(list: &HostList) -> std::sync::MutexGuard<'_, Marks> {
+fn marks(list: &HostList) -> Option<std::sync::MutexGuard<'_, Marks>> {
+    // Gate both sides here so no list queues uses that submission won't drain.
+    if !crate::copystat::deep_checks() {
+        return None;
+    }
     let mut marks = list.barrier_marks();
     let id = list.id();
     if marks.id != id {
         *marks = Marks { id, ..Default::default() };
     }
-    marks
+    Some(marks)
 }
 
 /// Diagnostics: the layouts a title call states of its textures are kept
@@ -5096,7 +5175,7 @@ fn stated(list: &HostList, read: &Read) {
     if read.told.is_empty() && read.ranged_named.is_empty() {
         return;
     }
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     for &(resource, after) in &read.told {
         marks.stated.insert(resource, Some(after));
     }
@@ -5163,7 +5242,7 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
     use stats::Moved;
     let site = (at.file(), at.line());
     let said = {
-        let mut marks = marks(list);
+        let Some(mut marks) = marks(list) else { return };
         let Some(&said) = marks.stated.get(&resource) else {
             marks.pending.push((resource, wanted, site));
             return;
@@ -5181,7 +5260,7 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
 pub(crate) fn submitted(list: &HostList) {
     use stats::Moved;
     let (pending, stated) = {
-        let mut marks = marks(list);
+        let Some(mut marks) = marks(list) else { return };
         let stated: Vec<(usize, Option<u32>)> = marks.stated.iter().map(|(&r, &s)| (r, s)).collect();
         (std::mem::take(&mut marks.pending), stated)
     };
@@ -5229,7 +5308,7 @@ fn count_move(said: Option<u32>, wanted: u32, site: (&'static str, u32), classes
 #[cfg(feature = "diagnostics")]
 pub(crate) fn recorded(list: &HostList, site: usize) {
     stats::add(site, 1);
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     marks.since_draw += 1;
     marks.calls += 1;
 }
@@ -5238,23 +5317,28 @@ pub(crate) fn recorded(list: &HostList, site: usize) {
 /// legacy barriers): for [`epochs`] only.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn other_barrier(list: &HostList) {
-    marks(list).calls += 1;
+    if let Some(mut marks) = marks(list) {
+        marks.calls += 1;
+    }
 }
 
 /// A title barrier call with an entry ordering execute-indirect after it,
 /// or a sync 0x420, was recorded into `list`: for [`epochs`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn title_ordered_indirect(list: &HostList) {
-    marks(list).ordering += 1;
+    if let Some(mut marks) = marks(list) {
+        marks.ordering += 1;
+    }
 }
 
 /// The barrier calls of any kind recorded into `list` so far, and the
 /// title's calls ordering execute-indirect ([`Marks`]): what
-/// `crate::draw::State`'s count of unordered views compares.
+/// `crate::draw::State`'s count of unordered views compares. Absent when
+/// the checks are disabled.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn epochs(list: &HostList) -> (u64, u64) {
-    let marks = marks(list);
-    (marks.calls, marks.ordering)
+pub(crate) fn epochs(list: &HostList) -> Option<(u64, u64)> {
+    let marks = marks(list)?;
+    Some((marks.calls, marks.ordering))
 }
 
 /// A draw into the target set `targets` (a key of its handles) is
@@ -5263,7 +5347,7 @@ pub(crate) fn epochs(list: &HostList) -> (u64, u64) {
 /// the draws could have shared).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn drawn(list: &HostList, targets: u64) {
-    let mut marks = marks(list);
+    let Some(mut marks) = marks(list) else { return };
     if marks.targets == targets {
         stats::add(stats::BETWEEN_DRAWS, u64::from(marks.since_draw));
     }
@@ -5759,6 +5843,31 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn only_deep_checks_collect_marks_and_submission_drains_uses() {
+        let enabled = xiaohu_core::switch::on("XIAOHU_DIAG_CHECKS");
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut batch = Read::default();
+        batch.told.push((11, 0));
+        batch.ranged_named.push(12);
+        stated(&list, &batch);
+        used(&list, 13, 0, std::panic::Location::caller());
+        recorded(&list, stats::SITE_TITLE);
+        other_barrier(&list);
+        title_ordered_indirect(&list);
+        drawn(&list, 42);
+        assert_eq!(epochs(&list), enabled.then_some((2, 1)));
+        {
+            let marks = list.barrier_marks();
+            assert_eq!(marks.stated.len(), if enabled { 2 } else { 0 });
+            assert_eq!(marks.pending.len(), usize::from(enabled));
+            assert_eq!(marks.targets, if enabled { 42 } else { 0 });
+        }
+        submitted(&list);
+        assert!(list.barrier_marks().pending.is_empty());
+    }
+
     #[test]
     fn rt_fast_barrier_globals_are_spec_valid_and_omit_graphics_stages() {
         use crate::host::pix_test_support::MockListPixOp::*;
@@ -5956,12 +6065,46 @@ mod tests {
     }
 
     #[test]
+    fn depth_ranges_visit_only_covered_mips_slices_and_planes() {
+        let indices = |sub| {
+            let mut out = Vec::new();
+            for_subresources([3, 2, 2], sub, |i| out.push(i));
+            out
+        };
+        assert_eq!(indices(WHOLE), (0..12).collect::<Vec<_>>());
+        assert_eq!(indices([8, 0, 0, 0, 0, 0]), [8]);
+        assert_eq!(indices([1, u32::MAX, 1, 1, 0, 2]), [4, 5, 10, 11]);
+        assert_eq!(indices([0, 1, 0, 2, 1, 1]), [6, 9]);
+        assert!(indices([12, 0, 0, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn depth_shader_reads_bridge_only_distinct_generic_layouts_per_plane() {
+        let copy = crate::resource::copyback_tests::host_texture();
+        let direct = made_in(state_layout(0x20 | 0x80), false);
+        let shader = made_in(state_layout(0x80), false);
+        assert_eq!((direct, shader), (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ));
+        for (index, (from, to)) in [(0, (direct, shader)), (1, (shader, direct))] {
+            let b = read_bridge(&copy.texture, index, from, to, (SYNC_NONE, ACCESS_NO_ACCESS)).expect("distinct read layouts");
+            assert_eq!(b.layout, [from, to]);
+            assert_eq!(b.sub, [index, 0, 0, 0, 0, 0]);
+            assert_eq!(b.sync, [SYNC_ALL; 2]);
+            assert_eq!(b.access, [ACCESS_COMMON; 2]);
+            let narrow = (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+            let b = read_bridge(&copy.texture, index, from, to, narrow).unwrap();
+            assert_eq!((b.sync[1], b.access[1]), narrow);
+            assert!(read_bridge(&copy.texture, index, from, from, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+            assert!(read_bridge(&copy.texture, index, LAYOUT_UNDEFINED, to, (SYNC_NONE, ACCESS_NO_ACCESS)).is_none());
+        }
+    }
+
+    #[test]
     fn stated_batch_keeps_copy_indices_and_last_layout_in_recorded_order() {
         let (list, _) = crate::host::pix_test_support::mock_host_list();
         let copies = [crate::resource::copyback_tests::host_texture(), crate::resource::copyback_tests::host_texture()];
-        let textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
+        let mut textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
         let says = [(1, true, false), (0, true, true), (1, false, true)];
-        list.stated_batch(&copies, &textures, &says);
+        list.stated_batch(&copies, &mut textures, &says, &mut Vec::new());
         assert_eq!(list.layout_now(&copies[0]), Some(3));
         assert_eq!(list.layout_now(&copies[1]), Some(7));
         assert_eq!(copies[1].layout_of(0), Some(0), "submission has not run yet");

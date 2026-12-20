@@ -52,6 +52,7 @@ mod clwb_patch;
 mod console_insn;
 mod crash;
 mod detour;
+pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;
 mod after;

@@ -4172,11 +4172,14 @@ impl HostHeap {
                 if tag == VIEW_TAG && key == prev_made {
                     let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
                     if for_draw {
+                        let stores = by == By::HeapPass || crate::draw::shader_stores();
                         if !need_view {
-                            if super::view_generation_alive(i, generation) {
+                            if !stores && super::view_generation_alive(i, generation) {
                                 return (None, entry, None, false);
                             }
-                        } else if let Some(view) = view_at(i, generation) {
+                        } else if let Some(view) = view_at(i, generation)
+                            && !(stores && matches!(view, View::Unordered(..) | View::Placed(true, ..)))
+                        {
                             return (Some(view), entry, None, false);
                         }
                     } else if !need_view
@@ -4207,7 +4210,14 @@ impl HostHeap {
         // returned `View`, `matches!(again, Again::No)`, and `prev_made == key != 0`, check the
         // lock-free generation mirror instead of locking `VIEWS` in `view_at`.
         let copy_mode = crate::perf_flags::fast_view_copy();
-        if !need_view && matches!(again, Again::No) && copy_mode != crate::perf_flags::SwitchMode::Off && tag == VIEW_TAG && key != 0 && prev_made == key {
+        if !need_view
+            && !(for_draw && (by == By::HeapPass || crate::draw::shader_stores()))
+            && matches!(again, Again::No)
+            && copy_mode != crate::perf_flags::SwitchMode::Off
+            && tag == VIEW_TAG
+            && key != 0
+            && prev_made == key
+        {
             let alive = super::view_generation_alive(i, generation);
             if copy_mode == crate::perf_flags::SwitchMode::On && alive {
                 if !for_draw && crate::texevents::holding_count() > 0 {
@@ -4274,12 +4284,39 @@ impl HostHeap {
         } else {
             None
         };
+        // A selected copy bypasses the lookup in make_with, and a matching
+        // installed slot can bypass descriptor creation altogether.
+        // Computed heap indices have no per-stage table walk. Their pass
+        // (`Again::Pick` or `By::HeapPass`) must prepare for stores because
+        // later stages share the selection.
+        let stores = pick.is_some() || by == By::HeapPass || (for_draw && crate::draw::shader_stores());
+        let writable = stores && matches!(view, Some(View::Unordered(..) | View::Placed(true, ..)));
+        // The background pre-resolve worker never evicts uploaded buffer objects
+        // (which may have open write locks) and never publishes an uploaded copy
+        // for a writable buffer UAV; defer it to the foreground pass.
+        if preresolve_only && writable && view.as_ref().is_some_and(View::is_buffer) {
+            return (None, None, None, true);
+        }
+        let find_slot = |base, width| {
+            resolve_buffer_slot(None, base, width, writable, crate::shadow::find)
+        };
+        // A table outside the bound heap uses the title slot directly.
+        // An unchanged record may still show the upload from a prior read.
+        if writable && pick.is_none() && prev_made == key
+            && let Some((base, width)) = view.as_ref().and_then(|v| buffer_extent_with_range(v, None))
+        {
+            let wanted = find_slot(base, width);
+            if !force && installed.current(index, key, wanted.as_ref()) {
+                return (view, entry, None, false);
+            }
+            selected = Some(((base, width), wanted));
+        }
         if let Some((base, width)) = drain_watch.and_then(|w| w.extent) {
-            let wanted = crate::shadow::find(base, width);
+            let wanted = find_slot(base, width);
             if !placed_pass && installed.current(index, key, wanted.as_ref()) {
                 return (view, entry, None, false);
             }
-            selected = Some(wanted);
+            selected = Some(((base, width), wanted));
         }
         let mut replacement = None;
         // A placed create forces a remake even for the same record. Its
@@ -4291,7 +4328,7 @@ impl HostHeap {
             if (replacement.is_none() || installed.refused.contains_key(&index))
                 && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = view.as_ref().and_then(buffer_watch)
             {
-                let wanted = crate::shadow::find(base, width);
+                let wanted = find_slot(base, width);
                 if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
                     return (view, entry, None, false);
                 }
@@ -4317,7 +4354,7 @@ impl HostHeap {
             if prev_made == key && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = out.watch {
                 // A table bind may have made this slot before the very first
                 // pass. Compare against what was installed, never a prior pass.
-                let wanted = crate::shadow::find(base, width);
+                let wanted = find_slot(base, width);
                 // Lock order: making stripe, then the short admission lock.
                 match self.buffer_users.pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS) {
                     Selection::Keep { shadow, retry } => {
@@ -4327,7 +4364,7 @@ impl HostHeap {
                     }
                     Selection::Replace(permit, wanted) => {
                         replacement = Some(permit);
-                        selected = Some(wanted);
+                        selected = Some(((base, width), wanted));
                     }
                 }
             }
@@ -4632,11 +4669,15 @@ impl HostHeap {
                     extent,
                     capture_buffer,
                     &mut failure,
-                    |address, len| {
-                        let shadow = match selected {
-                            Some(wanted) => wanted.map(crate::shadow::Found::Shared),
-                            None => find_buffer(address, len),
-                        }?;
+                    |address, len, unordered| {
+                        let preselected = selected.map(|(ext, w)| (ext, w.map(crate::shadow::Found::Shared)));
+                        let shadow = resolve_buffer_slot(
+                            preselected,
+                            address,
+                            len,
+                            unordered && stores,
+                            find_buffer,
+                        )?;
                         shown = Some(Arc::clone(&shadow));
                         Some(shadow)
                     },
@@ -7289,7 +7330,30 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
-    make_with_buffer_ext(view, at, None, false, &mut None, find_buffer).0
+    make_with_buffer_ext(view, at, None, false, &mut None, |address, len, unordered| {
+        resolve_buffer_slot(None, address, len, unordered && crate::draw::shader_stores(), find_buffer)
+    })
+    .0
+}
+
+/// Preselection already evicted writable overlaps before lookup. Only the
+/// same extent can reuse that result, including a lookup that found no copy.
+fn resolve_buffer_slot<T>(
+    selected: Option<((u64, u64), Option<T>)>,
+    address: u64,
+    len: u64,
+    writable: bool,
+    find: impl FnOnce(u64, u64) -> Option<T>,
+) -> Option<T> {
+    match selected {
+        Some((sel_extent, wanted)) if sel_extent == (address, len) => wanted,
+        _ => {
+            if writable {
+                crate::bufobj::shader_writes(address, len);
+            }
+            find(address, len)
+        }
+    }
 }
 
 /// [`make`] returning the [`PrefoundBuffer`] resolved during buffer-view creation
@@ -7300,7 +7364,9 @@ pub(super) fn make_with_buffer_for_stage(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> (Option<(Kept, u32)>, Option<PrefoundBuffer>) {
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
-    make_with_buffer_ext(view, at, None, true, &mut None, find_buffer)
+    make_with_buffer_ext(view, at, None, true, &mut None, |address, len, unordered| {
+        resolve_buffer_slot(None, address, len, unordered && crate::draw::shader_stores(), find_buffer)
+    })
 }
 
 fn make_with_buffer_ext(
@@ -7309,7 +7375,7 @@ fn make_with_buffer_ext(
     extent: Option<(u64, u64)>,
     capture_buffer: bool,
     failure: &mut Option<BufferFailure>,
-    find: impl FnOnce(u64, u64) -> Option<crate::shadow::Found>,
+    find: impl FnOnce(u64, u64, bool) -> Option<crate::shadow::Found>,
 ) -> (Option<(Kept, u32)>, Option<PrefoundBuffer>) {
     let Some(host) = host() else {
         return (None, None);
@@ -7322,7 +7388,7 @@ fn make_with_buffer_ext(
                              srv_override: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
                              uav_override: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
                              words: &[u32; 10]| {
-        let Some(shadow) = find(address, len) else {
+        let Some(shadow) = find(address, len, unordered) else {
             null_buffer(buffer_null::NO_COPY);
             let prefound = capture_buffer.then_some(PrefoundBuffer {
                 range,
@@ -12551,7 +12617,7 @@ mod drawstat_tests {
 
 #[cfg(test)]
 mod draw_bind_host_tests {
-    use super::{D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, typed_store_support, typed_store_with};
+    use super::{D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, resolve_buffer_slot, typed_store_support, typed_store_with};
     use std::sync::atomic::AtomicU8;
     use std::sync::{Arc, Mutex, TryLockError, mpsc};
     use std::time::Duration;
@@ -12702,5 +12768,35 @@ mod draw_bind_host_tests {
             "legacy mutex must be released after None probe returns false"
         );
         assert!(typed_store_with(10, false, &fast, &overflow, &legacy, |_| Some(true)));
+    }
+
+    #[test]
+    fn selected_buffer_slot_skips_duplicate_eviction_only_when_extent_matches() {
+        let backing = Box::new([0u8; 64]);
+        let start = backing.as_ptr() as usize;
+        let addr = start as u64;
+        let _guard = crate::bufobj::TestUploaded::register(start, backing.len());
+        let selected = Some(((addr, 64), Some("preselected")));
+        assert_eq!(
+            resolve_buffer_slot(selected, addr, 64, true, |_, _| panic!("duplicate lookup")),
+            Some("preselected")
+        );
+        assert!(crate::bufobj::in_one(start, 64), "duplicate eviction");
+    }
+
+    #[test]
+    fn buffer_uav_evicts_before_lookup_for_new_or_changed_extents() {
+        let backing = Box::new([0u8; 64]);
+        let start = backing.as_ptr() as usize;
+        let addr = start as u64;
+        for selected in [None, Some(((addr, 32), Some("short"))), Some(((addr + 16, 64), Some("shifted")))] {
+            let _guard = crate::bufobj::TestUploaded::register(start, backing.len());
+            let find = |a, len| {
+                assert_eq!((a, len), (addr, 64));
+                Some(if crate::bufobj::in_one(start, 64) { "uploaded" } else { "mirror" })
+            };
+            assert_eq!(resolve_buffer_slot(None, addr, 64, false, find), Some("uploaded"));
+            assert_eq!(resolve_buffer_slot(selected, addr, 64, true, find), Some("mirror"));
+        }
     }
 }

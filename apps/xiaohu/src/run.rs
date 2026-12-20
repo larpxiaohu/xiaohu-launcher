@@ -377,6 +377,8 @@ pub fn run(
             tracing::warn!(why, "pause menu: installation skipped");
         }
     }
+    // Register the binary's mimalloc subprocess commit reader for the periodic memory report.
+    xiaohu_gpu::on_allocator_commit(crate::mimalloc_commit);
     // Release any active DualSense adaptive triggers if `run` returns normally or unwinds.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
@@ -394,6 +396,8 @@ pub fn run(
         "vsync          {}",
         xiaohu_gpu::dxgi::vsync_status_line(xiaohu_gpu::dxgi::vsync_requested())
     );
+    // Without a chosen size the title keeps its own pool and planes, at 3840x2160
+    // too: that is the way back when it stops at start.
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -403,7 +407,10 @@ pub fn run(
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
             crate::outln!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            let holds_both = crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            if interface_plane_at_4k(series_s, res, holds_both) {
+                xiaohu_hle::settings::interface_plane_at_4k();
+            }
         }
     } else if matches!(console, Console::SeriesS) && series_s_output_cap() {
         // Opt-in: without it the display takes the size of the title's largest
@@ -450,6 +457,7 @@ pub fn run(
     ) {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
+    crate::hooks::frame_batch_take(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -579,6 +587,21 @@ pub fn run(
     xiaohu_gpu::present_trace::flush();
     xiaohu_core::logging::flush();
     Ok(())
+}
+
+/// Whether the title is to give the interface a plane of its own at Series X's
+/// stock output size; at the others the settings turn it on by themselves.
+fn interface_plane_at_4k(series_s: bool, chosen: (u32, u32), pool_holds_both: bool) -> bool {
+    pool_holds_both && !series_s && chosen == (3840, 2160)
+}
+
+#[cfg(test)]
+#[test]
+fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
+    assert!(interface_plane_at_4k(false, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (3840, 2160), false));
+    assert!(!interface_plane_at_4k(true, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {

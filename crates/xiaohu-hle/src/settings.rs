@@ -2732,10 +2732,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
                 if (w, h) != (3840, 2160) {
-                    write(block, 0x638, Kind::Bool, 1.0);
-                    let legacy = legacy_ui_size(None);
-                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
-                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
+                    put_interface_plane(block, legacy_ui_size(None));
                 }
             }
             Target::UpscalerScale
@@ -2770,6 +2767,25 @@ fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
     (title_value > limit).then_some(limit)
 }
 
+static INTERFACE_PLANE_AT_4K: AtomicBool = AtomicBool::new(false);
+
+/// Gives the interface a plane of its own at Series X's stock output too, so
+/// that frame generation gets the scene alone. Call only once the title's
+/// UI memory pool holds the plane: the title stops at start otherwise.
+pub fn interface_plane_at_4k() {
+    INTERFACE_PLANE_AT_4K.store(true, Ordering::Relaxed);
+}
+
+/// # Safety
+/// As [`write`].
+unsafe fn put_interface_plane(block: *mut u8, size: (u32, u32)) {
+    // SAFETY: the caller's block; the offsets lie inside it.
+    unsafe {
+        write(block, 0x638, Kind::Bool, 1.0);
+        write(block, 0x63C, Kind::U32, f64::from(size.0));
+        write(block, 0x640, Kind::U32, f64::from(size.1));
+    }
+}
 /// The render scale's choice of value `value` as a fraction (its text,
 /// `2/3`), if one is set.
 fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
@@ -2844,6 +2860,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if INTERFACE_PLANE_AT_4K.load(Ordering::Relaxed) {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { put_interface_plane(block, (3840, 2160)) };
+        if first {
+            ours.push("interface plane 3840x2160".to_owned());
         }
     }
     if let Some(scale) = draw_scale {
@@ -4288,11 +4311,79 @@ mod tests {
         assert!(super::title_values_line(&[]).ends_with("values: "));
     }
 
+    #[test]
+    fn a_chosen_4k_is_told_apart_from_the_default() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let requested = |text: &str| {
+            let running = parse(def, text).expect("a value of the row");
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![Opt {
+                    def,
+                    wanted: running,
+                    running,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: super::Source::Default,
+                }],
+                extras: Vec::new(),
+                unknown_keys: Vec::new(),
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let size = super::requested_resolution();
+            state().take();
+            size
+        };
+        assert_eq!(requested("default"), None);
+        assert_eq!(requested("3840x2160"), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn applying_turns_the_interface_plane_on_at_4k_only_when_asked() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let apply = |asked: bool| {
+            super::INTERFACE_PLANE_AT_4K.store(asked, Ordering::Relaxed);
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: Vec::new(),
+                extras: Vec::new(),
+                unknown_keys: Vec::new(),
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let plane = unsafe {
+                applying(block);
+                let word = |at| super::read(block, at, xiaohu_game::settings::Kind::U32) as u32;
+                (block.add(0x638).read(), word(0x63C), word(0x640))
+            };
+            super::INTERFACE_PLANE_AT_4K.store(false, Ordering::Relaxed);
+            state().take();
+            plane
+        };
+        assert_eq!(apply(false), (0, 0, 0));
+        assert_eq!(apply(true), (1, 3840, 2160));
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first.
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
         let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

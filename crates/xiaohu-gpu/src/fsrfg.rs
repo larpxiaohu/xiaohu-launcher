@@ -41,7 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::core::Interface;
 
@@ -139,17 +140,10 @@ fn debug_flags() -> u32 {
 
 /// Selects the FidelityFX backbuffer transfer function and `[min, max]` luminance
 /// range for SDR, HDR10 PQ (`R10G10B10A2_UNORM`), or linear scRGB (`R16G16B16A16_FLOAT`).
+#[cfg(test)]
 fn transfer_and_luminance(format: DXGI_FORMAT, hdr10_active: bool, display_nits: Option<[f32; 3]>) -> (u32, [f32; 2]) {
-    if hdr(format) {
-        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-        // as they are in the runtime's linear colour.
-        (TRANSFER_SCRGB, [0.0, 80.0])
-    } else if hdr10_active && format == DXGI_FORMAT_R10G10B10A2_UNORM {
-        let luminance = display_nits.map(|[min, max, _]| [min, max]).unwrap_or([0.001, 1000.0]);
-        (TRANSFER_PQ, luminance)
-    } else {
-        (TRANSFER_SRGB, [0.0, 0.0])
-    }
+    let transfer = transfer_for(format, hdr10_active);
+    (transfer, luminance_for(transfer, display_nits))
 }
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -251,13 +245,35 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+) -> u32 {
+    flags_for(
+        depth_inverted,
+        vectors_jittered,
+        vectors_at_output,
+        picture,
+        crate::hdr::hdr_active(),
+    )
+}
+
+fn flags_for(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    hdr_active: bool,
+) -> u32 {
+    let transfer = transfer_for(picture, hdr_active);
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (transfer != TRANSFER_SRGB, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -266,11 +282,39 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+/// The transfer function the FSR runtime uses for the current swap-chain
+/// picture. Half-float is linear scRGB. A 10-bit picture is PQ only while
+/// our swap chain has successfully entered HDR10; otherwise it remains sRGB.
+fn transfer_for(picture: DXGI_FORMAT, hdr_active: bool) -> u32 {
+    if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        TRANSFER_SCRGB
+    } else if hdr_active
+        && (picture == DXGI_FORMAT_R10G10B10A2_UNORM || picture == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+    {
+        TRANSFER_PQ
+    } else {
+        TRANSFER_SRGB
+    }
+}
+
+fn transfer(picture: DXGI_FORMAT) -> u32 {
+    transfer_for(picture, crate::hdr::hdr_active())
+}
+
+/// The luminance range, in nits, matching the transfer function.
+fn luminance_for(transfer: u32, display: Option<[f32; 3]>) -> [f32; 2] {
+    match transfer {
+        TRANSFER_SCRGB => [0.0, 80.0],
+        TRANSFER_PQ => display
+            .map(|[min, max, _]| [min, max])
+            .filter(|[min, max]| min.is_finite() && max.is_finite() && *min >= 0.0 && *max > *min)
+            .unwrap_or([0.01, 1000.0]),
+        _ => [0.0, 0.0],
+    }
+}
+
+fn luminance(transfer: u32) -> [f32; 2] {
+    luminance_for(transfer, crate::hdr::display_info())
 }
 
 /// A frame generation context of the runtime's.
@@ -440,12 +484,10 @@ impl Context {
         };
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let is_ml = ffx::parse_semver(&provider).is_some_and(|(maj, _, _)| maj >= 4);
-        let color_mode = if hdr(format) {
-            "scRGB"
-        } else if crate::hdr::hdr_active() && format == DXGI_FORMAT_R10G10B10A2_UNORM {
-            "HDR10 PQ"
-        } else {
-            "SDR"
+        let color_mode = match transfer(format) {
+            TRANSFER_SCRGB => "scRGB",
+            TRANSFER_PQ => "HDR10 PQ",
+            _ => "SDR",
         };
         tracing::info!(
             provider = %provider,
@@ -538,8 +580,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (transfer, luminance) =
-            transfer_and_luminance(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
+        let transfer = transfer(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -548,7 +589,7 @@ impl Context {
             count: 1,
             reset: f.reset,
             transfer,
-            luminance,
+            luminance: luminance(transfer),
             rect,
             frame,
         };
@@ -697,7 +738,7 @@ mod tests {
         assert!(fsr4_format_supported(DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(!fsr4_format_supported(DXGI_FORMAT_R16G16B16A16_FLOAT));
 
-        // HIGH_DYNAMIC_RANGE is set ONLY for linear float scRGB, never HDR10 PQ.
+        // With HDR10 inactive, 10-bit stays SDR; half-float is always scRGB HDR.
         assert_eq!(flags(true, false, false, DXGI_FORMAT_R10G10B10A2_UNORM) & HIGH_DYNAMIC_RANGE, 0);
         assert_ne!(flags(true, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT) & HIGH_DYNAMIC_RANGE, 0);
 
@@ -785,5 +826,62 @@ mod tests {
         });
         assert_eq!(res.as_deref(), Ok("ctx-default"));
         assert_eq!(tried, vec![Some(30), None]);
+    }
+
+    #[test]
+    fn frame_generation_transfer_tracks_the_active_swap_chain_colour_space() {
+        assert_eq!(
+            transfer_for(DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            TRANSFER_SCRGB,
+        );
+        assert_eq!(
+            transfer_for(DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            TRANSFER_PQ,
+        );
+        assert_eq!(
+            transfer_for(DXGI_FORMAT_R10G10B10A2_TYPELESS, true),
+            TRANSFER_PQ,
+        );
+        assert_eq!(
+            transfer_for(DXGI_FORMAT_R10G10B10A2_UNORM, false),
+            TRANSFER_SRGB,
+        );
+        assert_eq!(
+            transfer_for(DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            TRANSFER_SRGB,
+        );
+    }
+
+    #[test]
+    fn frame_generation_flags_and_luminance_match_the_transfer_function() {
+        let hdr10 = flags_for(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, true);
+        assert_ne!(hdr10 & HIGH_DYNAMIC_RANGE, 0);
+        let scrgb = flags_for(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        assert_ne!(scrgb & HIGH_DYNAMIC_RANGE, 0);
+        let sdr = flags_for(false, false, false, DXGI_FORMAT_R10G10B10A2_UNORM, false);
+        assert_eq!(sdr & HIGH_DYNAMIC_RANGE, 0);
+        assert_eq!(
+            flags_for(true, true, true, DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            DEPTH_INVERTED
+                | MOTION_VECTORS_JITTERED
+                | MOTION_VECTORS_AT_OUTPUT
+                | HIGH_DYNAMIC_RANGE,
+        );
+
+        assert_eq!(luminance_for(TRANSFER_SCRGB, None), [0.0, 80.0]);
+        assert_eq!(
+            luminance_for(TRANSFER_PQ, Some([0.05, 600.0, 450.0])),
+            [0.05, 600.0]
+        );
+        assert_eq!(luminance_for(TRANSFER_PQ, None), [0.01, 1000.0]);
+        assert_eq!(luminance_for(TRANSFER_PQ, Some([-1.0, 1000.0, 800.0])), [0.01, 1000.0]);
+        assert_eq!(
+            luminance_for(TRANSFER_PQ, Some([0.0, 0.0, 0.0])),
+            [0.01, 1000.0]
+        );
+        assert_eq!(
+            luminance_for(TRANSFER_SRGB, Some([0.05, 600.0, 450.0])),
+            [0.0, 0.0]
+        );
     }
 }

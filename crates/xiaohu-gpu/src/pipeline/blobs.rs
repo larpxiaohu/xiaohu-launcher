@@ -453,7 +453,34 @@ fn is_identity_warm_map_name(name: &str) -> bool {
         && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn touch_warm_map_modified(path: &Path) {
+fn touch_warm_map_modified(dir: &Path, path: &Path) {
+    // Recency matters only relative to the other identities. Avoid dirtying
+    // the file's mtime when it is already strictly newest.
+    let Ok(ours) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return;
+    };
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own_name = path.file_name();
+    if !entries.any(|entry| {
+        let Ok(entry) = entry else { return false };
+        let file_name = entry.file_name();
+        if Some(file_name.as_os_str()) == own_name {
+            return false;
+        }
+        if !file_name.to_str().is_some_and(is_identity_warm_map_name) {
+            return false;
+        }
+        entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+            .is_some_and(|other| other >= ours)
+    }) {
+        return;
+    }
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
@@ -642,7 +669,7 @@ impl WarmMap {
         let mut matched_current = false;
         if accept_existing {
             if let Some(n) = read_warm_map_into(&path, &fingerprint, &mut shards) {
-                touch_warm_map_modified(&path);
+                touch_warm_map_modified(dir, &path);
                 loaded = n;
                 matched_current = n > 0;
             } else {
@@ -4556,6 +4583,17 @@ pub(super) mod tests {
         assert!(carry_reload.is_none());
         assert_eq!(wm_reload.lookup(&pk_keep), Some(bk_keep));
         assert_eq!(wm_reload.lookup(&pk_changed), None);
+
+        // Reusing the already-newest warm-map must not dirty its mtime; loading
+        // an older one refreshes its mtime so pruning order stays accurate.
+        let new_path = warm_map_identity_path(&dir, &fp_new);
+        set_mtime(&new_path, 50);
+        let newest_before = std::fs::metadata(&new_path).unwrap().modified().unwrap();
+        let _ = WarmMap::load_for_dir_with_carry(&dir, fp_new, true, false);
+        assert_eq!(std::fs::metadata(&new_path).unwrap().modified().unwrap(), newest_before);
+        let old_before = std::fs::metadata(&old_path).unwrap().modified().unwrap();
+        let _ = WarmMap::load_for_dir_with_carry(&dir, fp_old, true, false);
+        assert!(std::fs::metadata(&old_path).unwrap().modified().unwrap() > old_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

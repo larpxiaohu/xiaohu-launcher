@@ -272,7 +272,7 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool, const FLUSH_INDIRECT: bo
     }
     settle(this);
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::copystat::deep_checks().then(std::time::Instant::now);
     if crate::perf_flags::list_state_unlocked() {
         // SAFETY: the title passes one of our lists; D3D12 command-list recording is
         // strictly single-threaded per list and never overlaps with submission/reset
@@ -311,7 +311,9 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool, const FLUSH_INDIRECT: bo
         drop(guard);
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    if let Some(started) = started {
+        crate::copystat::recorded(started);
+    }
 }
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
@@ -2436,7 +2438,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.cut_units = 0;
         if let Some(host) = list.host.as_deref() {
             #[cfg(feature = "diagnostics")]
-            let started = std::time::Instant::now();
+            let started = crate::copystat::deep_checks().then(std::time::Instant::now);
             let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
             host.reset();
@@ -2447,7 +2449,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             state.set_list_kind(list.kind);
             state.reset(pipeline);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::recorded(started);
+            if let Some(started) = started {
+                crate::copystat::recorded(started);
+            }
         }
         return S_OK;
     }
@@ -2498,7 +2502,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if let Some(host) = list.host.as_deref() {
             #[cfg(feature = "diagnostics")]
-            let started = std::time::Instant::now();
+            let started = crate::copystat::deep_checks().then(std::time::Instant::now);
             let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
             host.reset();
@@ -2509,11 +2513,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             state.set_list_kind(list.kind);
             state.reset(pipeline);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::recorded(started);
+            if let Some(started) = started {
+                crate::copystat::recorded(started);
+            }
         }
     } else if let Some(host) = host_list(this) {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::copystat::deep_checks().then(std::time::Instant::now);
         // SAFETY: the title passes one of our lists.
         let list_kind = unsafe { (*this.cast::<List>()).kind };
         let state_lock = unsafe { &(*this.cast::<List>()).state };
@@ -2528,7 +2534,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
         drop(state);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::recorded(started);
+        if let Some(started) = started {
+            crate::copystat::recorded(started);
+        }
     }
     S_OK
 }

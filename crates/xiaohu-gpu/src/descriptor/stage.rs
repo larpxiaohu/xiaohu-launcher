@@ -431,6 +431,8 @@ pub(crate) struct Framed {
     range: (u64, u64),
     /// [`SEQ`] when its making began.
     stamp: u64,
+    /// Whether this framed resolution already names a non-uploaded shadow copy.
+    store_ready: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
     view: View,
@@ -1068,6 +1070,8 @@ pub(crate) struct Kept {
     /// texture view with no host-tracked copy, alias, twin, or placed target,
     /// for which `draw::readable` performs zero host-side work.
     is_noop_texture: bool,
+    /// A buffer UAV view is resolved for a store, or already names a host copy that is not uploaded.
+    store_ready: bool,
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -2135,7 +2139,7 @@ pub(crate) unsafe fn resolve_placed_handle(
     if handle.serial == 0 {
         let ptr = handle.ptr.cast::<Kept>();
         let k: &Kept = live_ref(ptr);
-        if k.met.load(Acquire) {
+        if k.met.load(Acquire) || !kept_view_usable(k.store_ready) {
             return None;
         }
         if touch_used {
@@ -2148,6 +2152,9 @@ pub(crate) unsafe fn resolve_placed_handle(
             return None;
         }
         let ptr = handle.ptr.cast::<Framed>();
+        if !kept_view_usable(live_ref(ptr).store_ready) {
+            return None;
+        }
         Some(Taken { shows: Shows::Framed(ptr), found: Found::Fallback, made: false })
     }
 }
@@ -2313,6 +2320,7 @@ impl Taken {
             is_buffer_only: false,
             is_texture,
             is_noop_texture,
+            store_ready: true,
             texture: is_noop_texture.then(|| super::host::TextureUse {
                 placed: None,
                 side: super::host::TextureSide::default(),
@@ -2406,7 +2414,9 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
 fn take_carried(c: &Carried) -> Option<Taken> {
     let heap = heap()?;
     let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
-    (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
+    (!framed.is_null() && live_ref(framed).slot == c.slot
+        && kept_view_usable(live_ref(framed).store_ready))
+        .then(|| Taken::framed(framed, Found::Carried, false))
 }
 
 /// The frame number a use is noted at.
@@ -2422,12 +2432,43 @@ fn touch(used: &AtomicU64, now: u64) {
     }
 }
 
+/// A second lookup can race a change of copy. Only trust a non-uploaded
+/// answer if it is the resource the descriptor actually shows.
+fn store_ready_for_view(view: &View, resource: &super::host::Kept, resolved: Option<&Resolved>) -> bool {
+    !matches!(view, View::Unordered(..) | View::Placed(true, ..))
+        || crate::draw::shader_stores()
+        || resolved.is_some_and(|(copy, _, _)| !copy.uploaded() && resource.as_ref() == Some(&copy.buffer))
+}
+
+/// Give the test buffer the same table entry a streamed piece carries.
+#[cfg(test)]
+pub(crate) fn name_test_piece(handle: u64, place: u64) {
+    let r = super::staged_record(handle).unwrap();
+    let (entry, generation) = named(u64::from(r.generation) << 32 | u64::from(r.i), place).unwrap();
+    super::write_words(handle, r.i, r.generation, Some(entry_words(&r, entry, generation)));
+}
+
+/// Eviction retires the newly made slot while the recording list still holds it.
+#[cfg(test)]
+pub(crate) fn retired_store_slot(index: u32, mirror: &crate::shadow::Shadow) -> bool {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.ended.iter().any(|(_, ended)| {
+        matches!(ended, Ended::Kept(k) if k.staged.index == index && k.store_ready
+            && k.staged.resource.as_ref() == Some(&mirror.buffer))
+    })
+}
+
+fn kept_view_usable(store_ready: bool) -> bool {
+    store_ready || !crate::draw::shader_stores()
+}
+
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
+        && kept_view_usable(k.store_ready)
         && match words {
             Some(words) => k.key == words,
             None => (k.key >> 32) as u32 == generation,
@@ -2460,7 +2501,7 @@ fn kept_answering_probed(e: &Entry, key: u64, generation: u32, words: Option<u64
         Some(w) => k.key == w,
         None => (k.key >> 32) as u32 == generation,
     };
-    (k.staged.index == key as u32 && key_ok).then_some(kept)
+    (k.staged.index == key as u32 && kept_view_usable(k.store_ready) && key_ok).then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -2696,6 +2737,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 let heap = heap()?;
                 if let Some(f) = m.fallback.get(&key)
                     && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+                    && kept_view_usable(f.store_ready)
                 {
                     count(N::FallbackFound);
                     return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
@@ -2729,6 +2771,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             let heap = heap()?;
             if let Some(f) = m.fallback.get(&key)
                 && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+                && kept_view_usable(f.store_ready)
             {
                 count(N::FallbackFound);
                 return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
@@ -2763,7 +2806,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
-        if !found.met.load(Acquire) {
+        if !found.met.load(Acquire) && kept_view_usable(found.store_ready) {
             touch(&found.used, now);
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
@@ -2922,6 +2965,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let store_ready = !buffer || store_ready_for_view(&view, &resource, resolved.as_ref());
     let staged = Staged {
         slot,
         index: heap.base + slot,
@@ -2951,6 +2995,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         is_buffer_only,
         is_texture,
         is_noop_texture,
+        store_ready,
         texture,
         range,
         stamp,
@@ -3166,6 +3211,7 @@ impl Mine {
         })
         .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
         .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let store_ready = store_ready_for_view(&view, &resource, resolved.as_ref());
         let framed = Framed {
             view,
             slot,
@@ -3173,6 +3219,7 @@ impl Mine {
             range,
             stamp,
             resolved,
+            store_ready,
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
@@ -4575,6 +4622,7 @@ mod tests {
             is_buffer_only: false,
             is_texture: false,
             is_noop_texture: false,
+            store_ready: true,
             texture: None,
             range,
             stamp: 0,
@@ -5483,6 +5531,7 @@ mod tests {
                     resolved: None,
                     range: (0, 64),
                     stamp: 0,
+                    store_ready: true,
                     #[cfg(feature = "diagnostics")]
                     why: 0,
                     view: View::Shader(0, None),

@@ -4267,47 +4267,263 @@ pub(crate) fn cpu_percent() -> Option<(f32, f32)> {
     shown
 }
 
+/// The memory line's commit fields, appended after its other fields (tools
+/// read the line by its fields, so the earlier ones keep their words): the
+/// process's commit (its private bytes), then the system's commit and
+/// limit when the system said them. A commit the counters did not give is
+/// said as not available: a 0 would read as a process that commits nothing.
+pub(crate) fn commit_fields(process: Option<u64>, system: Option<(u64, u64)>) -> String {
+    let process = match process {
+        Some(bytes) => format!("; process commit {} MB", bytes >> 20),
+        None => "; process commit not available".to_owned(),
+    };
+    match system {
+        Some((used, limit)) => format!("{process}; system commit {} of {} MB", used >> 20, limit >> 20),
+        None => format!("{process}; system commit unknown"),
+    }
+}
+
+/// The memory line's first field: the process's private memory that is in
+/// the PC's physical memory, or that the system did not say it
+/// ([`ProcessMemory::private_resident`]).
+pub(crate) fn resident_field(resident: Option<u64>) -> String {
+    match resident {
+        Some(bytes) => format!("{} MB private and resident", bytes >> 20),
+        None => "private and resident not available".to_owned(),
+    }
+}
+
+/// The same memory in GB to one decimal, for the line that closes the
+/// making of the pipelines, or that the system did not say it.
+pub(crate) fn resident_gb(resident: Option<u64>) -> String {
+    match resident {
+        Some(bytes) => format!("{:.1}", bytes as f64 / 1e9),
+        None => "not available".to_owned(),
+    }
+}
+
+/// One snapshot of the process's memory counters from `K32GetProcessMemoryInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessMemory {
+    /// Private memory resident in physical RAM (`PrivateWorkingSetSize`).
+    /// `None` when the system did not say it: the counters could not be
+    /// read, or only their short form was filled, whose `PagefileUsage` is
+    /// not that memory. On Windows it is commit (every page committed,
+    /// touched or not, and whatever else the system charges to the
+    /// process). Under Wine on Linux it is the anonymous memory resident or
+    /// swapped out. Either way it is said as the commit and not here.
+    pub(crate) private_resident: Option<u64>,
+    /// Private committed bytes (`PagefileUsage`); `None` when the counters
+    /// could not be read.
+    pub(crate) private_commit: Option<u64>,
+    /// Shared committed bytes (`SharedCommitUsage`, Windows 10 22H2+); `None`
+    /// when the OS does not fill `PROCESS_MEMORY_COUNTERS_EX2`.
+    pub(crate) shared_commit: Option<u64>,
+    /// Total process page faults (soft + hard, 32-bit wrapping `PageFaultCount`),
+    /// or `None` if `K32GetProcessMemoryInfo` failed. `None` under Wine too,
+    /// which never counts them and leaves the field 0.
+    pub(crate) page_faults: Option<u32>,
+}
+
+/// Reads the process's resident, private-commit, shared-commit and page-fault
+/// counters in one `K32GetProcessMemoryInfo` call (a working-set walk in the
+/// kernel, so off the frame's path: [`private_bytes`]).
+///
+/// Uses `PROCESS_MEMORY_COUNTERS_EX2` (Windows 10 22H2+); a system that fills
+/// only the short form leaves `PrivateWorkingSetSize` 0 or refuses the longer
+/// struct, and the short form is read ([`process_memory_from`]).
+pub(crate) fn process_memory() -> ProcessMemory {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Verified against Windows SDK `10.0.22621.0\um\psapi.h` (`PROCESS_MEMORY_COUNTERS_EX2`).
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<PROCESS_MEMORY_COUNTERS_EX2>() == 96);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PageFaultCount) == 4);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PagefileUsage) == 56);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, PrivateWorkingSetSize) == 80);
+        assert!(std::mem::offset_of!(PROCESS_MEMORY_COUNTERS_EX2, SharedCommitUsage) == 88);
+    };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process; `PROCESS_MEMORY_COUNTERS_EX2` begins as
+    // `PROCESS_MEMORY_COUNTERS` and `cb` names its whole size.
+    let filled = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+    } != 0;
+    let long = filled.then(|| LongCounters {
+        private_working_set: c.PrivateWorkingSetSize as u64,
+        pagefile: c.PagefileUsage as u64,
+        shared_commit: c.SharedCommitUsage,
+        page_faults: c.PageFaultCount,
+    });
+    let short = || {
+        // The short form, which every system fills.
+        let mut short = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized `PROCESS_MEMORY_COUNTERS`.
+        let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut short, short.cb) } != 0;
+        filled.then(|| ShortCounters { pagefile: short.PagefileUsage as u64, page_faults: short.PageFaultCount })
+    };
+    let mut memory = process_memory_from(long, short);
+    // Wine fills these counters from the process's status file, which has no
+    // fault count: `PageFaultCount` stays 0 there, and is not said as one.
+    if on_wine() {
+        memory.page_faults = None;
+    }
+    memory
+}
+
+/// The long form of the process's counters, as the system filled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LongCounters {
+    private_working_set: u64,
+    pagefile: u64,
+    shared_commit: u64,
+    page_faults: u32,
+}
+
+/// The short form of the process's counters, as the system filled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortCounters {
+    pagefile: u64,
+    page_faults: u32,
+}
+
+/// The snapshot one read of the counters gives. The long form is taken when
+/// it carries a private working set; `short` is read only otherwise. From
+/// the short form the commit is known and the resident memory is not
+/// ([`ProcessMemory::private_resident`]). When the short read fails after a
+/// long form that was read without a private working set, that long form's
+/// leading fields still give the commit and the fault count. With neither
+/// form nothing is known, and nothing is said as 0.
+fn process_memory_from(long: Option<LongCounters>, short: impl FnOnce() -> Option<ShortCounters>) -> ProcessMemory {
+    if let Some(long) = long.filter(|long| long.private_working_set != 0) {
+        return ProcessMemory {
+            private_resident: Some(long.private_working_set),
+            private_commit: Some(long.pagefile),
+            shared_commit: Some(long.shared_commit),
+            page_faults: Some(long.page_faults),
+        };
+    }
+    let (pagefile, page_faults) = match (short(), long) {
+        (Some(short), _) => (short.pagefile, short.page_faults),
+        (None, Some(long)) => (long.pagefile, long.page_faults),
+        (None, None) => {
+            return ProcessMemory { private_resident: None, private_commit: None, shared_commit: None, page_faults: None };
+        }
+    };
+    ProcessMemory {
+        private_resident: None,
+        private_commit: Some(pagefile),
+        shared_commit: None,
+        page_faults: Some(page_faults),
+    }
+}
+
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). The private bytes are not that on
-/// Windows: they count every page committed, touched or not, and whatever
-/// else the system charges to the process's commit. Windows reports the
-/// private working set in the longer form of the counters
-/// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
-/// fills only the short form leaves the field 0, or refuses the longer
-/// one, and the private bytes stand in: an older Windows, and Wine, whose
-/// private bytes are the anonymous memory resident or swapped out, so the
-/// same thing already.
-pub(crate) fn private_resident() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
-    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
-    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        _page_faults: u32,
-        _before: [usize; 6],
-        pagefile: usize,
-        _between: [usize; 2],
-        private_working_set: usize,
-        _shared_commit: u64,
+/// path: [`private_bytes`]). `None` when the system did not say it
+/// ([`ProcessMemory::private_resident`]).
+pub(crate) fn private_resident() -> Option<u64> {
+    process_memory().private_resident
+}
+
+/// Cumulative write I/O of this process (`GetProcessIoCounters`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessIo {
+    /// Total bytes transferred by write operations (`WriteTransferCount`).
+    pub(crate) write_bytes: u64,
+    /// Total write I/O operations (`WriteOperationCount`).
+    pub(crate) write_ops: u64,
+}
+
+/// Reads this process's cumulative write I/O (`GetProcessIoCounters`), or
+/// `None` if the OS call fails. Single fast kernel query (~1-2 us, no working
+/// set walk).
+///
+/// `None` under Wine too. Wine answers the call with every counter 0 and
+/// counts nothing, and a 0 here would read as "xiaohu wrote nothing".
+pub(crate) fn process_io() -> Option<ProcessIo> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS};
+    if on_wine() {
+        return None;
     }
-    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-    // SAFETY: our own process; the structure begins as the short form does
-    // and `cb` says its whole size, which is what the call may fill.
-    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if filled && c.private_working_set != 0 {
-        return c.private_working_set as u64;
-    }
-    // The short form, which every system fills.
-    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: as above; the short form is the structure's beginning, up
-    // to the peak of `PagefileUsage`.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.pagefile as u64
+    // Verified against Windows SDK `10.0.22621.0\um\winnt.h` (`_IO_COUNTERS`).
+    const _: () = {
+        assert!(size_of::<IO_COUNTERS>() == 48);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteOperationCount) == 8);
+        assert!(std::mem::offset_of!(IO_COUNTERS, WriteTransferCount) == 32);
+    };
+    let mut io = IO_COUNTERS::default();
+    // SAFETY: our own process handle and a writable `IO_COUNTERS` on this stack.
+    let ok = unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io) } != 0;
+    ok.then_some(ProcessIo {
+        write_bytes: io.WriteTransferCount,
+        write_ops: io.WriteOperationCount,
+    })
+}
+
+/// Snapshot of title memory as `xiaohu-hle`'s `xmem` counts it, for the
+/// once-a-minute memory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleMemorySnapshot {
+    /// Whether `XIAOHU_TITLE_MEMORY=title` tracks the `XMemVirtualAlloc`
+    /// reservations; `false` under the default `XIAOHU_TITLE_MEMORY=process`.
+    pub tracks_reservations: bool,
+    /// Total title memory (`XMemVirtualAlloc` reservations + `XMemAllocDefault`
+    /// heap + physical pages). `None` where the reservations are not tracked,
+    /// and also where they are tracked and no walk of them has completed yet:
+    /// [`Self::tracks_reservations`] tells the two apart.
+    pub tracked_total: Option<u64>,
+    /// Live `XMemAllocDefault` heap blocks in bytes (always counted).
+    pub heap: u64,
+    /// Live `XMemAllocatePhysicalPages` bytes (always counted).
+    pub physical: u64,
+}
+
+static TITLE_MEMORY: OnceLock<fn() -> TitleMemorySnapshot> = OnceLock::new();
+
+/// Registers the runtime's reader of title memory (`xiaohu-hle` `xmem`) for the
+/// periodic memory report.
+pub fn on_title_memory(read: fn() -> TitleMemorySnapshot) {
+    let _ = TITLE_MEMORY.set(read);
+}
+
+pub(crate) fn title_memory() -> Option<TitleMemorySnapshot> {
+    TITLE_MEMORY.get().map(|read| read())
+}
+
+/// The Rust global allocator's own commit and reservation figures (e.g. from
+/// mimalloc's subprocess stats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatorCommit {
+    /// Bytes currently committed by the allocator.
+    pub committed: u64,
+    /// Bytes currently reserved by the allocator.
+    pub reserved: u64,
+}
+
+static ALLOCATOR_COMMIT: OnceLock<fn() -> Option<AllocatorCommit>> = OnceLock::new();
+
+/// Registers the binary's reader of global-allocator commit (`mimalloc`) for the
+/// periodic memory report.
+pub fn on_allocator_commit(read: fn() -> Option<AllocatorCommit>) {
+    let _ = ALLOCATOR_COMMIT.set(read);
+}
+
+pub(crate) fn allocator_commit() -> Option<AllocatorCommit> {
+    ALLOCATOR_COMMIT.get().and_then(|read| read())
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -6597,6 +6813,22 @@ impl TwinSyncTracker {
     }
 }
 
+struct IncomingRead {
+    key: usize,
+    index: u32,
+    layout: u32,
+    before: (u32, u32),
+}
+
+#[derive(Default)]
+struct DepthReads {
+    /// First depth read barriers without a prior statement on this list.
+    incoming: Vec<IncomingRead>,
+    /// Latest partial depth statement per plane/mip/slice. A later whole
+    /// statement supersedes these indices without walking the map.
+    partial: FastMap<(usize, u32), usize>,
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -6639,6 +6871,13 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// Depth-read reconciliation metadata (incoming cross-list reads and latest
+    /// partial depth entries). Lock order: `named`, then `entries`, then `depth_reads`.
+    depth_reads: Mutex<DepthReads>,
+    /// True when `depth_reads` may be non-empty (`XIAOHU_HOSTLIST_CLEAR_FAST`).
+    has_depth_reads: std::sync::atomic::AtomicBool,
+    /// True when `depth_reads.incoming` is non-empty, visible at submission.
+    has_incoming_reads: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -6907,6 +7146,14 @@ struct Named {
     alias_copy: AliasCopyState,
     /// Whether this list has a write or write-layout barrier for the copy.
     write: bool,
+    /// The place in `entries` of its last barrier of the whole texture, while
+    /// no barrier of a part of it came after.
+    whole_at: Option<usize>,
+    /// Last whole statement even if followed by a partial one.
+    depth_whole: Option<usize>,
+    /// Whether this list recorded a depth-stencil view use (`DEPTH_WRITE` or
+    /// `DEPTH_READ`) on this copy (`HostList::uses`).
+    depth_used: bool,
     /// Whether this list brackets a read-only texture in a layer-owned
     /// temporary layout transition (e.g. DLSS moving a reactive mask to SRV
     /// and back around evaluation).
@@ -6924,6 +7171,9 @@ impl Named {
             write_epoch: 0,
             alias_copy: AliasCopyState::default(),
             write: false,
+            whole_at: None,
+            depth_whole: None,
+            depth_used: false,
             bracket: false,
         }
     }
@@ -7228,7 +7478,7 @@ struct PlanePass {
     gpu: u64,
     step: u32,
     slots: std::sync::Arc<PlaneSlotPool>,
-    made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+    made: PlanePipelines,
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -7262,7 +7512,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
-                made: Mutex::default(),
+                made: PlanePipelines::default(),
             })
         }
     })
@@ -7327,15 +7577,41 @@ const PLANE_PREWARM_TARGETS: &[(bool, i32)] = &[
     (true, 45),  // DXGI_FORMAT_D24_UNORM_S8_UINT + PLANE_STEPS
 ];
 
+type PlaneSlot = std::sync::Arc<OnceLock<Option<PlanePipeline>>>;
+
+#[derive(Default)]
+struct PlanePipelines(Mutex<Vec<(bool, i32, PlaneSlot)>>);
+
+impl PlanePipelines {
+    fn get(
+        &self,
+        steps: bool,
+        format: i32,
+        make: impl FnOnce() -> Option<PlanePipeline>,
+    ) -> Option<PlanePipeline> {
+        let slot = {
+            let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, slot)) = made.iter().find(|m| (m.0, m.1) == (steps, format)) {
+                if let Some(result) = slot.get() {
+                    return result.clone();
+                }
+                slot.clone()
+            } else {
+                let slot = std::sync::Arc::new(OnceLock::new());
+                made.push((steps, format, slot.clone()));
+                slot
+            }
+        };
+        // Initialization, including a cached failure, only blocks this key.
+        slot.get_or_init(make).clone()
+    }
+}
+
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
-            return pipeline.clone();
-        }
-        let pipeline = match Self::make(steps, format) {
+        self.made.get(steps, format.0, || match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -7346,9 +7622,7 @@ impl PlanePass {
                 );
                 None
             }
-        };
-        made.push((steps, format.0, pipeline.clone()));
-        pipeline
+        })
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
@@ -7429,7 +7703,7 @@ impl PlanePass {
     fn prewarm_common(&self, device: &ID3D12Device) -> usize {
         use windows::core::s;
         let missing: Vec<(bool, i32)> = {
-            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made.0.lock().unwrap_or_else(|e| e.into_inner());
             PLANE_PREWARM_TARGETS
                 .iter()
                 .copied()
@@ -7472,12 +7746,20 @@ impl PlanePass {
         let mut inserted = 0usize;
         let mut dropped = Vec::new();
         {
-            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = self.made.0.lock().unwrap_or_else(|e| e.into_inner());
             for (steps, fmt, pipeline) in built {
-                if made.iter().any(|m| (m.0, m.1) == (steps, fmt)) {
-                    dropped.push(pipeline);
+                if let Some((_, _, slot)) = made.iter().find(|m| (m.0, m.1) == (steps, fmt)) {
+                    if let Err(unused) = slot.set(Some(pipeline)) {
+                        if let Some(unused) = unused {
+                            dropped.push(unused);
+                        }
+                    } else {
+                        inserted += 1;
+                    }
                 } else {
-                    made.push((steps, fmt, Some(pipeline)));
+                    let slot = std::sync::Arc::new(OnceLock::new());
+                    let _ = slot.set(Some(pipeline));
+                    made.push((steps, fmt, slot));
                     inserted += 1;
                 }
             }
@@ -7755,6 +8037,28 @@ mod plane_pass_slot_pool_tests {
 
     use super::execute_own_retirement_tests::StateGuard;
     use super::*;
+
+    #[test]
+    fn plane_compilation_releases_the_cache_and_remembers_failures_per_key() {
+        let pipelines = PlanePipelines::default();
+        for (steps, format) in [(true, 1), (false, 1), (true, 2)] {
+            let mut compiled = false;
+            assert!(
+                pipelines
+                    .get(steps, format, || {
+                        assert!(
+                            pipelines.0.try_lock().is_ok(),
+                            "shared cache held during compilation"
+                        );
+                        compiled = true;
+                        None
+                    })
+                    .is_none()
+            );
+            assert!(compiled);
+            assert!(pipelines.get(steps, format, || panic!("retried failed key")).is_none());
+        }
+    }
 
     struct MockOverflowHeap {
         slots: u32,
@@ -8710,6 +9014,7 @@ thread_local! {
 /// chunks touched by late fills, and their barriers.
 #[derive(Default)]
 struct PreludeBufs {
+    reads: Vec<crate::barriers::Texture>,
     twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
     chunks: Vec<(usize, usize)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
@@ -9379,12 +9684,12 @@ fn plane_prewarm_builds_and_deduplicates_all_depth_stencil_targets_on_warp() {
             step: device.GetDescriptorHandleIncrementSize(kind),
             views,
             slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
-            made: Mutex::default(),
+            made: PlanePipelines::default(),
         }
     };
     assert_eq!(pass.prewarm_common(&device), 3);
     assert_eq!(pass.prewarm_common(&device), 0, "second prewarm call must deduplicate");
-    assert_eq!(pass.made.lock().unwrap().len(), 3);
+    assert_eq!(pass.made.0.lock().unwrap().len(), 3);
 }
 
 #[cfg(test)]
@@ -14462,6 +14767,9 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                depth_reads: Mutex::default(),
+                has_depth_reads: std::sync::atomic::AtomicBool::new(false),
+                has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
@@ -19453,6 +19761,7 @@ impl Host {
             crate::indirect_batch::poll_shared_notes();
         }
         let mut batch_prelude_until = 0usize;
+        let mut bridged: FastMap<usize, Option<crate::poolheap::PoolSpan>> = FastMap::default();
         for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             if timed {
@@ -19492,6 +19801,7 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             let first = lists.len();
             firsts.push(first);
+            let mut list_start = first;
             if let Some(init_textures) = pool_init_mid.remove(&i) {
                 let use_compute_list = late && queue == crate::queues::COMPUTE && crate::queues::compute_typed();
                 if let Some(init_cmd) = self.pool_init_list(
@@ -19510,6 +19820,7 @@ impl Host {
                     // `ExecuteCommandLists` scope and never collides with a
                     // `SYNC_NONE` `LAYOUT_UNDEFINED` barrier in `runs[i]`.
                     scopes.cut(lists.len());
+                    list_start = lists.len();
                 }
             }
             let repeat = list.repeat();
@@ -19526,7 +19837,9 @@ impl Host {
                 }
                 lists.push(Some(sync));
             }
-            let prelude = if batch_light && i >= batch_prelude_until && !list.released() {
+            let released = list.released();
+            bridged.clear();
+            let prelude = if batch_light && i >= batch_prelude_until && !released {
                 let mut jobs = crate::indirect_batch::prelude_jobs(list);
                 if !jobs.is_empty() {
                     let span = crate::indirect_batch::coalesce_prelude_span(runs.len(), i, |k| {
@@ -19549,11 +19862,23 @@ impl Host {
                     }
                     batch_prelude_until = span;
                 }
-                list.prelude_with_batch(&mut noted, &jobs)
+                list.prelude_with_batch(&mut noted, &jobs, released, &mut bridged)
             } else {
-                list.prelude(&mut noted)
+                list.prelude(&mut noted, released, &mut bridged)
             };
             if let Some(prelude) = prelude {
+                // Name the prelude separately: a consumer starting with NONE
+                // must cut after its bridge, even for an earlier submission.
+                // Mark cross-queue bracket ordering only for textures that
+                // actually emitted a prelude layout bridge.
+                if !bridged.is_empty() {
+                    noted.moves.extend(bridged.keys().copied());
+                    scopes.title(
+                        list_start,
+                        bridged.iter().map(|(&key, &span)| (key, [false; 2], span)),
+                    );
+                    list_start = lists.len() + 1;
+                }
                 if drop_active {
                     drop_slots.push(DropSlot::opaque());
                 }
@@ -19563,7 +19888,7 @@ impl Host {
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
-            if list.released() {
+            if released {
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -19585,7 +19910,7 @@ impl Host {
                 // runs, so its names cannot end an execution scope.
                 {
                     let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
-                    scopes.title(first, named.iter().map(|(&key, n)| (key, n.none, n._copy.pool_span())));
+                    scopes.title(list_start, named.iter().map(|(&key, n)| (key, n.none, n._copy.pool_span())));
                 }
                 list.layouts_submitted();
                 if drop_active {
@@ -20959,6 +21284,13 @@ impl HostList {
         if !clear_fast || mask & CLEAR_ENTRIES != 0 {
             self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if !clear_fast || self.has_depth_reads.swap(false, Ordering::Relaxed) {
+            let mut depth_reads = self.depth_reads.lock().unwrap_or_else(|e| e.into_inner());
+            depth_reads.incoming.clear();
+            depth_reads.partial.clear();
+            self.has_depth_reads.store(false, Ordering::Relaxed);
+        }
+        self.has_incoming_reads.store(false, Ordering::Relaxed);
         if !clear_fast || self.has_away.swap(false, Ordering::Relaxed) {
             self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.has_away.store(false, Ordering::Relaxed);
@@ -21170,6 +21502,9 @@ impl HostList {
                     false
                 };
                 n.write |= write;
+                if wanted & (0x10 | 0x20) != 0 {
+                    n.depth_used = true;
+                }
                 let need_wrote = writes_copyback && n.wrote_resource != resource as usize;
                 if need_wrote {
                     n.wrote_resource = resource as usize;
@@ -21245,6 +21580,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if wanted & (0x10 | 0x20) != 0 {
+                n.depth_used = true;
+            }
             if rebuild_mode.active() {
                 if plain_read {
                     rl_slot.store(ptr, Ordering::Relaxed);
@@ -21305,6 +21643,82 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
+    fn record_stated_entry(
+        &self,
+        named: &mut FastMap<usize, Named>,
+        entries: &[ (std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32) ],
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &mut crate::barriers::Texture,
+        written: bool,
+        terminal: bool,
+        mut repairs: Option<(usize, &mut Vec<(usize, crate::barriers::Texture)>)>,
+    ) {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let n = named.entry(key).or_insert_with(|| Named::of(copy));
+        if written {
+            n.write_epoch = n.write_epoch.wrapping_add(1);
+        }
+        n.write |= written;
+        n.none[1] |= terminal;
+        let depth = !self.compute_list && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 != 0;
+        let whole = is_all_subresources(barrier.sub);
+        let read = depth && repairs.is_some() && crate::barriers::generic_read(barrier.layout[0]);
+        if depth && (read || !whole) {
+            // A DSV draw before the first statement may already need DEPTH_READ.
+            // Keep the direct superset through that draw, including on planes
+            // without a previous statement in a partially covered texture.
+            // Pure SRV/copy reads do not need DEPTH_READ and keep their layout.
+            if read && n.depth_used && n.depth_whole.is_none() {
+                barrier.layout[0] = crate::barriers::LAYOUT_DIRECT_GENERIC_READ;
+                barrier.sync[0] = crate::barriers::SYNC_ALL;
+                barrier.access[0] = crate::barriers::ACCESS_COMMON;
+            }
+            let layout = barrier.layout[0];
+            let mut depth_reads = self.depth_reads.lock().unwrap_or_else(|e| e.into_inner());
+            let DepthReads { incoming: incoming_reads, partial: partial_depth } = &mut *depth_reads;
+            let start = incoming_reads.len();
+            let before = (barrier.sync[0], barrier.access[0]);
+            crate::barriers::for_subresources(copy.shape(), barrier.sub, |index| {
+                let part = if whole {
+                    if n.whole_at.is_some() { None } else { partial_depth.get(&(key, index)).copied() }
+                } else {
+                    partial_depth.insert((key, index), entries.len())
+                };
+                if !read {
+                    return;
+                }
+                if let Some(at) = part.max(n.depth_whole) {
+                    if let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, entries[at].2, layout, before) {
+                        barrier.sync[0] = bridge.sync[1];
+                        barrier.access[0] = bridge.access[1];
+                        n.bracket = true;
+                        if let Some((at_index, ref mut out)) = repairs {
+                            out.push((at_index, bridge));
+                        }
+                    }
+                } else {
+                    incoming_reads.push(IncomingRead { key, index, layout, before });
+                }
+            });
+            if !whole || incoming_reads.len() != start {
+                self.has_depth_reads.store(true, Ordering::Relaxed);
+            }
+            if incoming_reads.len() != start {
+                // One widened barrier may span both incoming and repaired planes.
+                for incoming in &mut incoming_reads[start..] {
+                    incoming.before = (barrier.sync[0], barrier.access[0]);
+                }
+                self.has_incoming_reads.store(true, Ordering::Relaxed);
+            }
+        }
+        n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
+        let entry_idx = entries.len();
+        n.whole_at = whole.then_some(entry_idx);
+        if depth && whole {
+            n.depth_whole = n.whole_at;
+        }
+    }
+
     /// A title barrier updates its host copy's scope and leaves its subresources
     /// in `barrier.layout[1]` at submission. `terminal` is the after-side before
     /// allowing work of the layer's in this list; `written` is for cross-queue order.
@@ -21322,17 +21736,44 @@ impl HostList {
         {
             self.invalidate_twin_for(std::sync::Arc::as_ptr(copy) as usize);
         }
+        let mut barrier = *barrier;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_stated_entry(&mut named, &entries, copy, &mut barrier, written, terminal, None);
+        entries.push((copy.clone(), barrier.sub, barrier.layout[1]));
+    }
+
+    /// Mutable variant of [`HostList::stated`] for title barrier batches when
+    /// `XIAOHU_FAST_BARRIERS` is off or verifying, reconciling depth-read
+    /// layouts identically to [`HostList::stated_batch`].
+    pub(crate) fn stated_mut(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &mut crate::barriers::Texture,
+        written: bool,
+        terminal: bool,
+        at_index: usize,
+        repairs: &mut Vec<(usize, crate::barriers::Texture)>,
+    ) {
+        self.mark_clear(CLEAR_NAMED | CLEAR_ENTRIES);
+        if self.has_synced_twins()
+            && (barrier.layout[0] == crate::barriers::LAYOUT_UNDEFINED
+                || barrier.layout[1] == crate::barriers::LAYOUT_UNDEFINED)
         {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
-            if written {
-                n.write_epoch = n.write_epoch.wrapping_add(1);
-            }
-            n.write |= written;
-            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
-            n.none[1] |= terminal;
+            self.invalidate_twin_for(std::sync::Arc::as_ptr(copy) as usize);
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_stated_entry(
+            &mut named,
+            &entries,
+            copy,
+            barrier,
+            written,
+            terminal,
+            Some((at_index, repairs)),
+        );
+        entries.push((copy.clone(), barrier.sub, barrier.layout[1]));
     }
 
     /// Batched [`HostList::stated`] for all texture entries of one barrier-group call:
@@ -21341,9 +21782,11 @@ impl HostList {
     pub(crate) fn stated_batch(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
-        textures: &[crate::barriers::Texture],
+        textures: &mut [crate::barriers::Texture],
         says: &[(usize, bool, bool)],
+        repairs: &mut Vec<(usize, crate::barriers::Texture)>,
     ) {
+        debug_assert_eq!(textures.len(), says.len());
         if textures.is_empty() {
             return;
         }
@@ -21357,25 +21800,21 @@ impl HostList {
                 }
             }
         }
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            for (texture, &(at, written, terminal)) in textures.iter().zip(says) {
-                let copy = &copies[at];
-                let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
-                if written {
-                    n.write_epoch = n.write_epoch.wrapping_add(1);
-                }
-                n.write |= written;
-                n.none[0] |= texture.sync[0] == crate::barriers::SYNC_NONE;
-                n.none[1] |= terminal;
-            }
-        }
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.reserve(textures.len());
-            for (texture, &(at, _, _)) in textures.iter().zip(says) {
-                entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
-            }
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.reserve(textures.len());
+        for (i, (barrier, &(at, written, terminal))) in textures.iter_mut().zip(says).enumerate() {
+            let copy = &copies[at];
+            self.record_stated_entry(
+                &mut named,
+                &entries,
+                copy,
+                barrier,
+                written,
+                terminal,
+                Some((i, repairs)),
+            );
+            entries.push((copy.clone(), barrier.sub, barrier.layout[1]));
         }
     }
 
@@ -21385,9 +21824,11 @@ impl HostList {
     pub(crate) fn stated_batch_owned(
         &self,
         copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
-        textures: &[crate::barriers::Texture],
+        textures: &mut [crate::barriers::Texture],
         says: &[(usize, bool, bool)],
+        repairs: &mut Vec<(usize, crate::barriers::Texture)>,
     ) {
+        debug_assert_eq!(textures.len(), says.len());
         if textures.is_empty() {
             return;
         }
@@ -21401,25 +21842,22 @@ impl HostList {
                 }
             }
         }
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.reserve(textures.len());
+        for (i, ((copy, barrier), &(_, written, terminal))) in
+            copies.drain(..).zip(textures.iter_mut()).zip(says).enumerate()
         {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            for (texture, &(at, written, terminal)) in textures.iter().zip(says) {
-                let copy = &copies[at];
-                let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
-                if written {
-                    n.write_epoch = n.write_epoch.wrapping_add(1);
-                }
-                n.write |= written;
-                n.none[0] |= texture.sync[0] == crate::barriers::SYNC_NONE;
-                n.none[1] |= terminal;
-            }
-        }
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.reserve(textures.len());
-            for (copy, texture) in copies.drain(..).zip(textures.iter()) {
-                entries.push((copy, texture.sub, texture.layout[1]));
-            }
+            self.record_stated_entry(
+                &mut named,
+                &entries,
+                &copy,
+                barrier,
+                written,
+                terminal,
+                Some((i, repairs)),
+            );
+            entries.push((copy, barrier.sub, barrier.layout[1]));
         }
     }
 
@@ -21770,9 +22208,15 @@ impl HostList {
 
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
-        self.prelude_with_batch(noted, &[])
+    /// reads goes into `noted`. Also reconcile incoming depth layouts
+    /// unless this list was released and will not execute.
+    fn prelude(
+        &self,
+        noted: &mut PreludeNotes,
+        released: bool,
+        bridged: &mut FastMap<usize, Option<crate::poolheap::PoolSpan>>,
+    ) -> Option<ID3D12CommandList> {
+        self.prelude_with_batch(noted, &[], released, bridged)
     }
 
     /// As [`Self::prelude`], also recording any prelude-hoisted light batch
@@ -21783,12 +22227,16 @@ impl HostList {
         &self,
         noted: &mut PreludeNotes,
         batch_jobs: &[crate::indirect_batch::PreludeJob],
+        released: bool,
+        bridged: &mut FastMap<usize, Option<crate::poolheap::PoolSpan>>,
     ) -> Option<ID3D12CommandList> {
         let _zone = xiaohu_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
         let check_twins = scratch_twin();
-        if !check_twins && fills.is_empty() && batch_jobs.is_empty() {
+        // The list is closed and cannot be reset until submission completes.
+        let incoming = !released && self.has_incoming_reads.load(Ordering::Relaxed);
+        if !check_twins && fills.is_empty() && batch_jobs.is_empty() && !incoming {
             return None;
         }
         // The list's scratch chunks in the card's memory ([`scratch_twin`]):
@@ -21798,8 +22246,24 @@ impl HostList {
         // The vectors are the thread's, kept with their capacity from one
         // prelude to the next, as this path runs for every list submitted.
         let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        bufs.reads.clear();
         bufs.twins.clear();
         bufs.chunks.clear();
+        // Earlier submitted lists have published their final layouts. Lock
+        // order: `named`, then `depth_reads`, then texture layouts.
+        if incoming {
+            let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let depth_reads = self.depth_reads.lock().unwrap_or_else(|e| e.into_inner());
+            for &IncomingRead { key, index, layout, before } in &depth_reads.incoming {
+                let copy = &named[&key]._copy;
+                if let Some(actual) = copy.layout_of(index)
+                    && let Some(bridge) = crate::barriers::read_bridge(&copy.texture, index, actual, layout, before)
+                {
+                    bridged.entry(key).or_insert_with(|| copy.pool_span());
+                    bufs.reads.push(bridge);
+                }
+            }
+        }
         if check_twins {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
@@ -21809,11 +22273,11 @@ impl HostList {
                 }
             }
         }
-        if fills.is_empty() && batch_jobs.is_empty() && bufs.twins.is_empty() {
+        if fills.is_empty() && batch_jobs.is_empty() && bufs.twins.is_empty() && bufs.reads.is_empty() {
             PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
         }
-        let PreludeBufs { twins, chunks, barriers } = &mut bufs;
+        let PreludeBufs { reads, twins, chunks, barriers } = &mut bufs;
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list(self.compute))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
@@ -21823,6 +22287,7 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
+                crate::barriers::record_textures(list, reads);
                 // The scratch in the card's memory: what the CPU wrote, up
                 // from its upload buffer (in the common state, as every
                 // buffer is at a submission's start, taken to the copy
@@ -21914,6 +22379,7 @@ impl HostList {
         }
         self.closed_side(LEASE_PRELUDE);
         // The buffers' references are let go; only the capacity is kept.
+        bufs.reads.clear();
         bufs.twins.clear();
         bufs.chunks.clear();
         bufs.barriers.clear();
@@ -27964,6 +28430,107 @@ mod meter_tests {
         fn enter(&self, _: &Id) {}
 
         fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            commit_fields(Some(mb(6_144)), Some((mb(21_500), mb(26_169)))),
+            "; process commit 6144 MB; system commit 21500 of 26169 MB"
+        );
+        assert_eq!(commit_fields(Some(mb(6_144)), None), "; process commit 6144 MB; system commit unknown");
+        assert_eq!(
+            commit_fields(None, Some((mb(21_500), mb(26_169)))),
+            "; process commit not available; system commit 21500 of 26169 MB"
+        );
+    }
+
+    #[test]
+    fn the_long_counters_give_resident_memory_and_commit_apart() {
+        let long =
+            LongCounters { private_working_set: 10 << 30, pagefile: 21 << 30, shared_commit: 243 << 20, page_faults: 7 };
+        let mem = process_memory_from(Some(long), || panic!("the short form is not read when the long one answers"));
+        assert_eq!(
+            mem,
+            ProcessMemory {
+                private_resident: Some(10 << 30),
+                private_commit: Some(21 << 30),
+                shared_commit: Some(243 << 20),
+                page_faults: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_form_read_gives_commit_and_no_resident_memory() {
+        let short = ShortCounters { pagefile: 21 << 30, page_faults: 7 };
+        // The long form refused, and the long form filled with no private
+        // working set: both fall to the short form.
+        let empty = LongCounters { private_working_set: 0, pagefile: 21 << 30, shared_commit: 0, page_faults: 7 };
+        for long in [None, Some(empty)] {
+            let mem = process_memory_from(long, || Some(short));
+            assert_eq!(mem.private_resident, None, "commit is not resident memory: {long:?}");
+            assert_eq!(mem.private_commit, Some(21 << 30));
+            assert_eq!(mem.shared_commit, None);
+            assert_eq!(mem.page_faults, Some(7));
+        }
+        assert_eq!(resident_field(None), "private and resident not available");
+        assert_eq!(resident_gb(None), "not available");
+    }
+
+    #[test]
+    fn a_long_form_without_a_working_set_keeps_its_commit_when_the_short_read_fails() {
+        let empty = LongCounters { private_working_set: 0, pagefile: 21 << 30, shared_commit: 0, page_faults: 7 };
+        let mem = process_memory_from(Some(empty), || None);
+        assert_eq!(
+            mem,
+            ProcessMemory {
+                private_resident: None,
+                private_commit: Some(21 << 30),
+                shared_commit: None,
+                page_faults: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn counters_that_cannot_be_read_are_not_available_and_not_zero() {
+        let mem = process_memory_from(None, || None);
+        assert_eq!(
+            mem,
+            ProcessMemory { private_resident: None, private_commit: None, shared_commit: None, page_faults: None }
+        );
+        assert_eq!(resident_field(mem.private_resident), "private and resident not available");
+        assert_eq!(resident_gb(mem.private_resident), "not available");
+        assert_eq!(commit_fields(mem.private_commit, None), "; process commit not available; system commit unknown");
+    }
+
+    #[test]
+    fn resident_memory_that_was_read_keeps_the_fields_words() {
+        assert_eq!(resident_field(Some(10_153 << 20)), "10153 MB private and resident");
+        assert_eq!(resident_gb(Some(10_200_000_000)), "10.2");
+    }
+
+    #[test]
+    fn the_process_and_system_commit_are_read() {
+        assert!(private_bytes() > 0);
+        let mem = process_memory();
+        assert!(mem.private_commit.is_some_and(|bytes| bytes > 0), "{mem:?}");
+        // A system without the long counters gives no resident memory; one
+        // that gives it never gives 0.
+        assert_ne!(mem.private_resident, Some(0), "{mem:?}");
+        if on_wine() {
+            // Wine answers the fault count and the I/O counters with a 0 it
+            // never counts. Both are not available there, and never 0.
+            assert_eq!(mem.page_faults, None, "{mem:?}");
+            assert_eq!(process_io(), None);
+        } else {
+            assert!(mem.page_faults.is_some(), "{mem:?}");
+            assert!(process_io().is_some(), "GetProcessIoCounters succeeds on this process");
+        }
+        let (used, limit) = system_commit().expect("the system's commit");
+        assert!(used > 0 && used <= limit, "{used} of {limit}");
     }
 
     #[test]
@@ -38457,6 +39024,66 @@ mod heap_pass_order_tests {
         a.clear();
         assert_eq!(heap_pass_needs(&[&a]), (0, 0));
     }
+
+    #[test]
+    fn depth_read_upgrade_requires_dsv_use_and_brackets_only_on_actual_bridge() {
+        let depth = crate::resource::copyback_tests::depth_host_texture();
+        let make_read_barrier = || {
+            let mut b = crate::barriers::Texture::stated_written(
+                depth.texture.as_raw(),
+                false,
+                crate::barriers::LAYOUT_GENERIC_READ,
+                crate::barriers::LAYOUT_COPY_SOURCE,
+            );
+            b.sync = [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COPY];
+            b.access = [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE];
+            b
+        };
+
+        // 1. Pure SRV read before first barrier keeps LAYOUT_GENERIC_READ,
+        //    narrow sync, and leaves `bracket = false` (no spurious cross-queue wait).
+        let (srv_list, _log) = pix_test_support::mock_host_list();
+        srv_list.uses(std::ptr::null(), &depth, 0x40 | 0x80);
+        let mut srv_barriers = [make_read_barrier()];
+        let mut repairs = Vec::new();
+        srv_list.stated_batch(std::slice::from_ref(&depth), &mut srv_barriers, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+        assert_eq!(srv_barriers[0].layout[0], crate::barriers::LAYOUT_GENERIC_READ);
+        assert_eq!(srv_barriers[0].sync[0], crate::barriers::SYNC_COMPUTE_SHADING);
+        assert_eq!(srv_list.test_named_state(&depth).unwrap().1, false, "unbridged incoming read must not set bracket");
+
+        // 2. A read-only DSV use (DEPTH_READ = 0x20) before the first barrier
+        //    upgrades to LAYOUT_DIRECT_GENERIC_READ with SYNC_ALL/ACCESS_COMMON,
+        //    still without prematurely setting `bracket` at record time.
+        let (dsv_list, _log) = pix_test_support::mock_host_list();
+        dsv_list.uses(std::ptr::null(), &depth, 0x20);
+        let mut dsv_barriers = [make_read_barrier()];
+        repairs.clear();
+        dsv_list.stated_batch(std::slice::from_ref(&depth), &mut dsv_barriers, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+        assert_eq!(dsv_barriers[0].layout[0], crate::barriers::LAYOUT_DIRECT_GENERIC_READ);
+        assert_eq!(dsv_barriers[0].sync[0], crate::barriers::SYNC_ALL);
+        assert_eq!(dsv_barriers[0].access[0], crate::barriers::ACCESS_COMMON);
+        assert_eq!(dsv_list.test_named_state(&depth).unwrap().1, false);
+
+        // 3. An intra-list mismatch emits per-plane bridges AND marks `bracket`.
+        let (intra_list, _log) = pix_test_support::mock_host_list();
+        let mut enter_direct = [crate::barriers::Texture::stated_written(
+            depth.texture.as_raw(),
+            false,
+            crate::barriers::LAYOUT_COMMON,
+            crate::barriers::LAYOUT_DIRECT_GENERIC_READ,
+        )];
+        enter_direct[0].sync = [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL];
+        enter_direct[0].access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
+        repairs.clear();
+        intra_list.stated_batch(std::slice::from_ref(&depth), &mut enter_direct, &[(0, false, false)], &mut repairs);
+        assert!(repairs.is_empty());
+        let mut mismatch = [make_read_barrier()];
+        intra_list.stated_batch(std::slice::from_ref(&depth), &mut mismatch, &[(0, false, false)], &mut repairs);
+        assert_eq!(repairs.len(), 2, "both depth and stencil planes bridged");
+        assert_eq!(intra_list.test_named_state(&depth).unwrap().1, true, "emitted intra-list bridge sets bracket");
+    }
 }
 
 #[cfg(test)]
@@ -38868,6 +39495,9 @@ pub(crate) mod pix_test_support {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            depth_reads: Mutex::default(),
+            has_depth_reads: std::sync::atomic::AtomicBool::new(false),
+            has_incoming_reads: std::sync::atomic::AtomicBool::new(false),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_open_uses: std::sync::atomic::AtomicBool::new(false),

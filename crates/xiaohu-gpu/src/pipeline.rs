@@ -76,6 +76,7 @@ pub(crate) struct Shader {
     /// A program in the title's dependent depth/culling chain.
     pub(crate) cull: bool,
     container: Vec<u8>,
+    builder: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -158,6 +159,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                     hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
                     cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                     container: bytes.to_vec(),
+                    builder: OnceLock::new(),
                     translated: OnceLock::new(),
                     quad: OnceLock::new(),
                     native_meta: OnceLock::new(),
@@ -189,6 +191,7 @@ pub(super) fn shader_ephemeral(stage: &'static str, bytes: &[u8], full: blake3::
         hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
         cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
         container: bytes.to_vec(),
+        builder: OnceLock::new(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
         native_meta: OnceLock::new(),
@@ -245,6 +248,9 @@ pub(crate) struct Code {
     /// A leaf lock: no other lock is taken, nothing is translated and
     /// nothing is freed while it is held.
     bytes: Mutex<Option<Arc<[u8]>>>,
+    // A weak reference lets the last reader release a failed attempt and
+    // never keeps evicted bytes alive on behalf of the shader table.
+    reload: Mutex<std::sync::Weak<OnceLock<Result<Arc<[u8]>, String>>>>,
 }
 
 impl Code {
@@ -259,6 +265,7 @@ impl Code {
             digest: OnceLock::new(),
             len: bytes.len(),
             bytes: Mutex::new(Some(bytes)),
+            reload: Mutex::default(),
         }
     }
 
@@ -285,9 +292,25 @@ impl Code {
 
     /// The code, from memory, or else from `again` (a new translation of the
     /// same program) if its digest is this one's; kept in memory again
-    /// then. The lock is not held while `again` runs: two readers can both
-    /// translate, and the second keeps the first one's bytes.
+    /// then. Concurrent readers share the same attempt, including errors.
     fn get_or_reload(&self, again: impl FnOnce() -> Result<Code, String>) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = self.resident() {
+            return Ok(bytes);
+        }
+        let flight = {
+            let mut reload = self.reload.lock().unwrap_or_else(|e| e.into_inner());
+            reload.upgrade().unwrap_or_else(|| {
+                let flight = Arc::new(OnceLock::new());
+                *reload = Arc::downgrade(&flight);
+                flight
+            })
+        };
+        // Console-layout translate_again can reach probe_view_limit's Once-guarded CreateDescriptorHeap.
+        flight.get_or_init(|| self.reload_once(again)).clone()
+    }
+
+    fn reload_once(&self, again: impl FnOnce() -> Result<Code, String>) -> Result<Arc<[u8]>, String> {
+        // A previous flight may have finished between the miss and registration.
         if let Some(bytes) = self.resident() {
             return Ok(bytes);
         }
@@ -301,9 +324,7 @@ impl Code {
             ));
         }
         let mut kept = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(first) = kept.as_ref() {
-            return Ok(Arc::clone(first));
-        }
+        debug_assert!(kept.is_none(), "only one reload flight runs per Code");
         *kept = Some(Arc::clone(&bytes));
         drop(kept);
         KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -674,8 +695,7 @@ impl Shader {
             Ok(_) if again => {
                 RELOADS[0].fetch_add(1, Relaxed);
             }
-            Ok(_) => {}
-            Err(error) => {
+            Err(error) if again => {
                 let failed = RELOADS[1].fetch_add(1, Relaxed) + 1;
                 tracing::warn!(
                     stage = self.stage,
@@ -687,6 +707,7 @@ impl Shader {
                     "shaders: the host code let go from memory could not be made again, the pipeline is refused"
                 );
             }
+            _ => {}
         }
         done
     }
@@ -756,6 +777,7 @@ impl Shader {
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
             container: Vec::new(),
+            builder: OnceLock::new(),
             translated: cell,
             quad: quad_cell,
             native_meta,
@@ -795,6 +817,7 @@ impl Shader {
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
             container: Vec::new(),
+            builder: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
             native_meta,
@@ -971,6 +994,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             hash_u64: first.hash_u64,
             cull: false,
             container: Vec::new(),
+            builder: OnceLock::new(),
             translated,
             quad: OnceLock::new(),
             native_meta,
@@ -1121,12 +1145,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| xiaohu_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(xiaohu_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| xiaohu_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(xiaohu_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -1396,6 +1422,7 @@ mod cullfirst_tests {
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull,
             container: Vec::new(),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             native_meta: OnceLock::new(),
@@ -2161,6 +2188,30 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
     assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
+// Process-wide counters and cached switches need a fresh test process.
+#[cfg(test)]
+fn isolated_pipeline_test(env: &[(&str, &str)], check: impl FnOnce()) {
+    const CHILD: &str = "TEST_XIAOHU_PIPELINE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest thread");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        check();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(test)]
 mod dxil_eviction_tests {
     use super::*;
@@ -2232,6 +2283,74 @@ mod dxil_eviction_tests {
         assert!(t.host.dxil.is_empty());
         assert_eq!(&b.translated().expect("set by for_test").code.resident().expect("kept")[..], &[3; 30][..]);
         assert_eq!(evict_from(&[a, b]), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_readers_share_the_reload_after_eviction() {
+        let code = Code::from_bytes(vec![7; 64]);
+        drop(code.evict());
+        let readers = std::sync::Barrier::new(8);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    readers.wait();
+                    let bytes = code
+                        .get_or_reload(|| {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Ok(Code::from_bytes(vec![7; 64]))
+                        })
+                        .unwrap();
+                    assert_eq!(&*bytes, &[7; 64]);
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn failed_reload_is_counted_once_and_retried_after_the_last_reader() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        isolated_pipeline_test(&[], || {
+            let shader = Shader::for_test(
+                "pixel",
+                "0000000000000001",
+                translated(vec![7; 64], false),
+                None,
+            );
+            let t = shader.translated().unwrap();
+            drop(t.code.evict());
+            // Hold one reader's reference so even late joiners see the same failed flight.
+            let flight = Arc::new(OnceLock::new());
+            *t.code.reload.lock().unwrap() = Arc::downgrade(&flight);
+            let readers = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        readers.wait();
+                        assert!(
+                            shader
+                                .dxil(t, true, false)
+                                .unwrap_err()
+                                .contains("no console program")
+                        );
+                    });
+                }
+            });
+            assert!(matches!(flight.get(), Some(Err(_))));
+            assert_eq!(RELOADS[1].load(Relaxed), 1);
+            drop(flight);
+            assert!(
+                shader
+                    .dxil(t, true, false)
+                    .unwrap_err()
+                    .contains("no console program")
+            );
+            assert_eq!(RELOADS[1].load(Relaxed), 2);
+            let bytes = t.code.get_or_reload(|| Ok(Code::from_bytes(vec![7; 64]))).unwrap();
+            assert_eq!(&*bytes, &[7; 64]);
+        });
     }
 
     #[test]

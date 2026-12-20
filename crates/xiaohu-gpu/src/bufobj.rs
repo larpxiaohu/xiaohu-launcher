@@ -40,8 +40,8 @@
 //! list declares on its copy, a copy of the title's into it, a write of the
 //! layer's into its title memory. The object is mirrored from then on: its
 //! entry gets a mirrored copy at the next lookup (`crate::shadow::lookup`).
-//! What the operation that found it wrote into the uploaded copy is in
-//! neither title memory nor that mirrored copy.
+//! Buffer UAV descriptors and storing root UAVs evict before resolving the
+//! copy. A late leave in gpu_writes cannot recover stores to an uploaded copy.
 //!
 //! **Counts** ([`report`], diagnostics builds): objects alive and the card's
 //! memory their copies hold, creations by heap, candidates left out by
@@ -113,7 +113,7 @@ const OUT_WORDS: [&str; OUTS] = [
 pub(crate) enum Leave {
     /// A read lock on it (the CPU reads GPU output there).
     ReadLock = 1,
-    /// A list declares shader writes to its copy.
+    /// A writable shader view or a declaration of shader writes.
     ShaderWrites = 2,
     /// A copy of the title's (buffer copy, read back) names it as the
     /// destination, or a bottom-of-pipe write lands in it.
@@ -196,7 +196,11 @@ impl Object {
             #[cfg(feature = "diagnostics")]
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
-            chain: crate::writers::title_chain(),
+            chain: if crate::copystat::deep_checks() {
+                crate::writers::title_chain()
+            } else {
+                Default::default()
+            },
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
@@ -904,6 +908,36 @@ pub(crate) fn destination(at: usize, len: usize) {
     leave_over(at, len, Leave::CopyDest);
 }
 
+/// Resolve writable views against the mirror. Leaving at dispatch time
+/// would strand the first shader stores in the uploaded copy.
+#[inline]
+pub(crate) fn shader_writes(address: u64, len: u64) {
+    if let Ok(at) = usize::try_from(address) {
+        leave_over(at, usize::try_from(len).unwrap_or(usize::MAX), Leave::ShaderWrites);
+    }
+}
+
+#[cfg(test)]
+/// Removes the test allocation from the object index on drop.
+pub(crate) struct TestUploaded(usize);
+
+#[cfg(test)]
+impl TestUploaded {
+    /// Register a disjoint allocation for the lifetime of the guard.
+    pub(crate) fn register(start: usize, len: usize) -> Self {
+        let object = Object::new(start, len, 0, 0, Heap::Coherent, false, true);
+        assert!(OBJECTS.insert_borrowed(&object), "test allocation already registered");
+        Self(start)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUploaded {
+    fn drop(&mut self) {
+        OBJECTS.remove_key(self.0, true);
+    }
+}
+
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -1128,7 +1162,9 @@ pub(crate) fn counts_miss(address: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Location<'static>, what: Miss) {
     add(MISS + what as usize, 1);
-    seen::missed(address, address.saturating_add(len.max(1)));
+    if crate::copystat::deep_checks() {
+        seen::missed(address, address.saturating_add(len.max(1)));
+    }
     let first = {
         let mut by = MISSED.lock().unwrap_or_else(|e| e.into_inner());
         match by.iter_mut().find(|e| std::ptr::eq(e.0, who)) {
@@ -1203,7 +1239,7 @@ pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
 
 // ----- The check -----
 
-/// Diagnostics builds: whether each object's title bytes change only at its events: each is hashed at its
+/// With `XIAOHU_DIAG_CHECKS`: whether each object's title bytes change only at its events: each is hashed at its
 /// creation, its uploads and the closes before its first use, and up to 16 MiB a frame hashed again where no
 /// write lock is open; a difference is a write with no event.
 #[cfg(feature = "diagnostics")]
@@ -1245,6 +1281,9 @@ pub(crate) mod check {
 
     /// `object`'s title bytes are as its last event left them: hashed now.
     pub(crate) fn now(object: &Object) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         let sum = read(object);
         if sum.is_none() {
@@ -1255,6 +1294,9 @@ pub(crate) mod check {
 
     /// `bytes`, read from `object`'s title memory just now, went up.
     pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
     }
@@ -1268,6 +1310,9 @@ pub(crate) mod check {
     /// their last event. A lock opened or an event made while hashing
     /// leaves the object unjudged.
     pub(crate) fn sweep() {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let frame = crate::frame::current();
         let from = {
             let mut c = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -1525,6 +1570,29 @@ mod tests {
 
     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
         Object::new(start, len, 0, 0, heap, false, borrowed)
+    }
+
+    #[test]
+    fn shader_writes_leave_only_overlapping_objects() {
+        let idx = ObjectIndex::new();
+        let start = usize::MAX - 64;
+        let objects = [0, 16, 32, 48].map(|offset| {
+            let object = make_obj(start + offset, 16, Heap::Coherent, false);
+            assert!(idx.insert_replacing(&object).is_empty());
+            object
+        });
+        idx.leave_over(start + 17, 0, Leave::ShaderWrites);
+        assert!(objects.iter().all(|o| o.in_class()));
+        idx.leave_over(start + 16, 17, Leave::ShaderWrites);
+        assert!(objects[0].in_class() && objects[3].in_class());
+        for object in &objects[1..3] {
+            assert!(!object.in_class());
+            assert_eq!(object.left.load(Relaxed), Leave::ShaderWrites as u8);
+            assert!(idx.at(object.start).is_some());
+        }
+        idx.leave_over(start + 63, 8, Leave::ShaderWrites);
+        assert!(!objects[3].in_class());
+        assert!(objects[0].in_class());
     }
 
     #[test]

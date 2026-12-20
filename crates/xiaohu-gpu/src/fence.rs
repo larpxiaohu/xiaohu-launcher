@@ -351,21 +351,30 @@ pub(crate) fn wake_address(addr: *const c_void) {
     }
 }
 
-/// Wait for a value change, or the timeout if address waits are unavailable.
+fn address_wait_result(woken: i32, error: impl FnOnce() -> u32) -> Result<bool, u32> {
+    if woken != 0 {
+        return Ok(true);
+    }
+    match error() {
+        windows_sys::Win32::Foundation::ERROR_TIMEOUT => Ok(false),
+        code => Err(code),
+    }
+}
+
+/// Returns true on a wake, false on timeout, or the Win32 error if waiting
+/// failed. Callers must recheck the value even after a successful wake.
 ///
 /// # Safety
 ///
 /// `addr` and `cmp` must be valid, readable, and properly aligned for `size`
 /// bytes for the full duration of the call, and `size` must be one of the
 /// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
-pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
-    if let Some(wait) = address_wait().wait {
-        // SAFETY: the caller passes live equally sized values.
-        unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
-        false
-    }
+pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> Result<bool, u32> {
+    use windows_sys::Win32::Foundation::{ERROR_PROC_NOT_FOUND, GetLastError};
+    let wait = address_wait().wait.ok_or(ERROR_PROC_NOT_FOUND)?;
+    // SAFETY: the caller passes live equally sized values. Read this thread's
+    // last error immediately on failure, before making any other OS call.
+    unsafe { address_wait_result(wait(addr, cmp, size, timeout_ms), || GetLastError()) }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -722,6 +731,15 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    #[test]
+    fn address_wait_retries_only_timeouts_and_wakes() {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_TIMEOUT};
+        assert_eq!(address_wait_result(1, || unreachable!()), Ok(true));
+        assert_eq!(address_wait_result(0, || ERROR_TIMEOUT), Ok(false));
+        assert_eq!(address_wait_result(0, || ERROR_INVALID_PARAMETER), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(address_wait_result(0, || 0), Err(0));
+    }
+
     struct TestFence(This);
     // SAFETY: `Fence` synchronizes all mutable fields via atomics, `Mutex`, and `Condvar`.
     unsafe impl Send for TestFence {}
@@ -1035,7 +1053,7 @@ mod tests {
         let stale: u64 = 0;
         // SAFETY: `addr` is `f`'s live aligned `AtomicU64`; `stale` is a local u64.
         let woken = unsafe { wait_on_address(addr, (&raw const stale).cast(), 8, 5_000) };
-        assert!(woken, "WaitOnAddress must return immediately when *addr != cmp");
+        assert_eq!(woken, Ok(true), "WaitOnAddress must return immediately when *addr != cmp");
 
         // Concurrent check-to-wait rounds: signaller advances via `set`, waking
         // `wait_on_address` via `WakeByAddressAll` without missed wake-ups.
@@ -1089,7 +1107,7 @@ mod tests {
                 let woken = unsafe {
                     wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 5_000)
                 };
-                if !woken {
+                if woken != Ok(true) {
                     woke_without_timeout = false;
                 }
                 observed = value(f_addr.ptr());
@@ -1143,7 +1161,7 @@ mod tests {
                 let woken = unsafe {
                     wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 5_000)
                 };
-                if !woken {
+                if woken != Ok(true) {
                     all_woken = false;
                 }
                 observed = word_w.load(Ordering::Acquire);
@@ -1175,7 +1193,7 @@ mod tests {
                 }
                 // SAFETY: `addr` is `f`'s live aligned `AtomicU64`.
                 let woken = unsafe { wait_on_address(addr, (&raw const observed).cast(), 8, 5_000) };
-                assert!(woken, "direct publish timed out on round {round}");
+                assert_eq!(woken, Ok(true), "direct publish timed out on round {round}");
             }
             signaller.join().unwrap();
         }

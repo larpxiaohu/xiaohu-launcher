@@ -636,6 +636,106 @@ enum FaultAction {
     Handled,
 }
 
+/// A recommit of a placed page that Windows refused: the page's first byte
+/// and the Win32 error of the last try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommitRefused {
+    at: usize,
+    os_error: i32,
+}
+
+/// How a wait for a page that another thread holds in a transition
+/// (`PAGE_DECOMMITTING`, `PAGE_RECOMMITTING`, `PAGE_FREEING`) passes one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPause {
+    /// A spin-loop hint: the holder runs on another processor.
+    Spin,
+    /// The processor goes to another thread ready on it, of any priority.
+    Yield,
+    /// The thread sleeps for a millisecond, so the processor goes to any
+    /// thread, also one the yield cannot reach.
+    Sleep,
+}
+
+/// Spins of a page wait before its first yield. The holders' work between
+/// two states is one `VirtualAlloc` of a page, one `VirtualFree` of a run, or
+/// a free's state change, so a holder that runs on another processor is
+/// usually done within them.
+const WAIT_SPINS: u32 = 64;
+/// Yields of a page wait before it sleeps. A yield hands the processor to
+/// the holder when the holder is ready on it: a waiter bound to the holder's
+/// core at a higher priority would otherwise keep it from running (title
+/// threads are bound to cores, `xiaohu_hle` placement).
+const WAIT_YIELDS: u32 = 64;
+
+/// The pause of a page wait's `look`-th look, counted from 0.
+const fn pause_for(look: u32) -> WaitPause {
+    if look < WAIT_SPINS {
+        WaitPause::Spin
+    } else if look < WAIT_SPINS + WAIT_YIELDS {
+        WaitPause::Yield
+    } else {
+        WaitPause::Sleep
+    }
+}
+
+/// One wait for one page another thread holds: its looks so far.
+struct PageWait {
+    looks: u32,
+}
+
+impl PageWait {
+    const fn new() -> Self {
+        Self { looks: 0 }
+    }
+
+    /// The pause of this look; the next look's comes after it.
+    fn next(&mut self) -> WaitPause {
+        let pause = pause_for(self.looks);
+        self.looks = self.looks.saturating_add(1);
+        pause
+    }
+}
+
+/// Passes one look of a page wait as `pause` says. Safe in the vectored
+/// handler: no lock and no allocation, a spin hint or a single system call.
+fn os_pause(pause: WaitPause) {
+    match pause {
+        WaitPause::Spin => std::hint::spin_loop(),
+        // `SwitchToThread`.
+        WaitPause::Yield => std::thread::yield_now(),
+        // SAFETY: `Sleep` takes a plain duration and touches no memory of ours.
+        WaitPause::Sleep => unsafe { windows_sys::Win32::System::Threading::Sleep(1) },
+    }
+}
+
+/// Tries of a placed page's recommit that Windows refused at its commit
+/// limit, after the first, each after a yield of the processor: a free on
+/// another thread or in another process can give commit back meanwhile.
+/// Another error does not pass with time and is not tried again.
+const PLACED_COMMIT_RETRIES: usize = 3;
+
+/// `attempt`, again after `wait` while it fails at the commit limit
+/// (`code` reads an error's Win32 code), at most [`PLACED_COMMIT_RETRIES`]
+/// times; its last result. Safe in the vectored handler when `attempt` and
+/// `wait` are: no lock and no allocation of its own.
+fn retry_at_commit_limit<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    code: impl Fn(&E) -> Option<i32>,
+    mut wait: impl FnMut(),
+) -> Result<T, E> {
+    let mut result = attempt();
+    for _ in 0..PLACED_COMMIT_RETRIES {
+        match &result {
+            Err(error) if xiaohu_core::commit::is_commitment_limit_code(code(error)) => {}
+            _ => break,
+        }
+        wait();
+        result = attempt();
+    }
+    result
+}
+
 struct FreeClaim {
     first_page: usize,
     last_page: usize,
@@ -738,7 +838,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
         (decommitted, fallback)
     }
 
-    fn clear_range(&self, start: usize, end: usize) -> u64 {
+    fn clear_range(&self, start: usize, end: usize, mut pause: impl FnMut(WaitPause)) -> u64 {
         let clamped_start = start.max(self.base);
         let clamped_end = end.min(self.base.saturating_add(self.len));
         if clamped_start >= clamped_end {
@@ -750,10 +850,11 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
         let last_page = (aligned_end - self.base) / SMALL_PAGE;
         let mut cleared = 0u64;
         for p in first_page..last_page {
+            let mut wait = PageWait::new();
             loop {
                 match self.states[p].load_acquire() {
                     PAGE_COMMITTED | PAGE_FREEING => break,
-                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => std::hint::spin_loop(),
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => pause(wait.next()),
                     PAGE_DECOMMITTED => {
                         if self.states[p].compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_COMMITTED).is_ok() {
                             cleared += SMALL_PAGE as u64;
@@ -767,7 +868,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
         cleared
     }
 
-    fn begin_free_range_with(&self, start: usize, end: usize, mut yield_fn: impl FnMut()) -> Option<FreeClaim> {
+    fn begin_free_range_with(&self, start: usize, end: usize, mut pause: impl FnMut(WaitPause)) -> Option<FreeClaim> {
         let clamped_start = start.max(self.base);
         let clamped_end = end.min(self.base.saturating_add(self.len));
         if clamped_start >= clamped_end {
@@ -783,6 +884,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
         let mut prev_decommitted = Vec::with_capacity(last_page - first_page);
         let mut decommitted_bytes = 0u64;
         for p in first_page..last_page {
+            let mut wait = PageWait::new();
             loop {
                 match self.states[p].load_acquire() {
                     PAGE_COMMITTED => {
@@ -804,9 +906,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
                             break;
                         }
                     }
-                    PAGE_DECOMMITTING | PAGE_RECOMMITTING | PAGE_FREEING => {
-                        yield_fn();
-                    }
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING | PAGE_FREEING => pause(wait.next()),
                     _ => {
                         prev_decommitted.push(false);
                         break;
@@ -847,7 +947,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
 
     /// Recommits any decommitted 4 KiB pages overlapping `[start, end)` by
     /// coalescing contiguous `PAGE_DECOMMITTED` pages into single `VirtualAlloc` calls.
-    fn recommit_range(&self, start: usize, end: usize) -> Result<u64, std::io::Error> {
+    fn recommit_range(&self, start: usize, end: usize, mut pause: impl FnMut(WaitPause)) -> Result<u64, std::io::Error> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let clamped_start = (start & !(SMALL_PAGE - 1)).max(self.base);
         let clamped_end = end
@@ -886,10 +986,11 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
 
         for p in first_page..last_page {
             let mut claimed = false;
+            let mut wait = PageWait::new();
             loop {
                 match self.states[p].load_acquire() {
                     PAGE_COMMITTED | PAGE_FREEING => break,
-                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => std::hint::spin_loop(),
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => pause(wait.next()),
                     PAGE_DECOMMITTED => {
                         if self.states[p].compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_RECOMMITTING).is_ok() {
                             claimed = true;
@@ -913,16 +1014,22 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
         Ok(total_cleared)
     }
 
+    /// The fault at page `page_idx`: waits out another thread's transition
+    /// of the page (`pause` passes each look, [`PageWait`]), recommits it if
+    /// it is decommitted (`commit_fn`, its Win32 error when refused), and says
+    /// whether the access may be retried. Refused: the page stays
+    /// decommitted and the refusal comes back for the caller to count.
     fn fault_recommit_page_with(
         &self,
         page_idx: usize,
-        mut commit_fn: impl FnMut(usize) -> bool,
+        mut commit_fn: impl FnMut(usize) -> Result<(), i32>,
         mut is_resident_fn: impl FnMut(usize) -> bool,
-        mut yield_fn: impl FnMut(),
+        mut pause: impl FnMut(WaitPause),
         mut on_committed: impl FnMut(),
-    ) -> Result<FaultAction, ()> {
+    ) -> Result<FaultAction, CommitRefused> {
         let page_addr = self.base + page_idx * SMALL_PAGE;
         let mut waited = false;
+        let mut wait = PageWait::new();
         loop {
             match self.states[page_idx].load_acquire() {
                 PAGE_COMMITTED => {
@@ -934,7 +1041,7 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
                 }
                 PAGE_DECOMMITTING | PAGE_RECOMMITTING => {
                     waited = true;
-                    yield_fn();
+                    pause(wait.next());
                 }
                 PAGE_DECOMMITTED => {
                     if self.states[page_idx]
@@ -942,12 +1049,12 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
                         .is_err()
                     {
                         waited = true;
-                        yield_fn();
+                        pause(wait.next());
                         continue;
                     }
-                    if !commit_fn(page_addr) {
+                    if let Err(os_error) = commit_fn(page_addr) {
                         self.states[page_idx].store_release(PAGE_DECOMMITTED);
-                        return Err(());
+                        return Err(CommitRefused { at: page_addr, os_error });
                     }
                     // Release: publish `PAGE_COMMITTED` before `on_committed()` decrements
                     // `PLACED_DECOMMITTED_NOW` so fast-path never skips active recommits.
@@ -971,6 +1078,89 @@ static PLACED_DECOMMITTED_EVER: AtomicU64 = AtomicU64::new(0);
 static PLACED_RECOMMITTED_ALLOC: AtomicU64 = AtomicU64::new(0);
 static PLACED_DECOMMIT_FAULTS: AtomicU64 = AtomicU64::new(0);
 static PLACED_INFO_SAID: AtomicBool = AtomicBool::new(false);
+static PLACED_REFUSALS: PlacedRefusals = PlacedRefusals::new();
+static PLACED_REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Recommits of placed pages that Windows refused, after their retries:
+/// counted, and the first kept to be said. Written in the vectored handler.
+struct PlacedRefusals {
+    count: AtomicU64,
+    first: Mutex<Option<CommitRefused>>,
+}
+
+impl PlacedRefusals {
+    const fn new() -> Self {
+        Self { count: AtomicU64::new(0), first: Mutex::new(None) }
+    }
+
+    /// Counts `refused`, and keeps it if it is the first; the refusals so
+    /// far. Never waits: a writer that finds the lock taken only counts.
+    fn note(&self, refused: CommitRefused) -> u64 {
+        // `try_lock`: the vectored handler never waits. The lock is held only
+        // for a copy, by code that touches no arena page, so the faulting
+        // thread is never its holder.
+        match self.first.try_lock() {
+            Ok(mut first) => {
+                first.get_or_insert(refused);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().get_or_insert(refused);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // Relaxed: a statistic; `first` is published by its lock.
+        self.count.fetch_add(1, Relaxed).saturating_add(1)
+    }
+
+    fn count(&self) -> u64 {
+        self.count.load(Relaxed)
+    }
+
+    /// The first refusal kept; `None` before any.
+    fn first(&self) -> Option<CommitRefused> {
+        *self.first.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A placed page's recommit of `len` bytes that Windows refused: counted
+/// ([`PLACED_REFUSALS`]) and recorded for the crash report, which an access
+/// the fault handler passes on ends in. Safe in the vectored handler: it
+/// says nothing ([`say_placed_refusal`] does, outside it).
+fn placed_commit_refused(refused: CommitRefused, len: usize) {
+    PLACED_REFUSALS.note(refused);
+    xiaohu_core::commit::record_failure(xiaohu_core::commit::Subsystem::Pager, refused.at, len, refused.os_error);
+}
+
+/// Says the first refused recommit of a placed page, once in the process.
+/// Not in the vectored handler: it logs.
+fn say_placed_refusal() {
+    if PLACED_REFUSALS.count() == 0 || PLACED_REFUSAL_SAID.load(Relaxed) {
+        return;
+    }
+    let Some(first) = PLACED_REFUSALS.first() else {
+        return;
+    };
+    if PLACED_REFUSAL_SAID.swap(true, Relaxed) {
+        return;
+    }
+    let at_limit = xiaohu_core::commit::is_commitment_limit_code(Some(first.os_error));
+    let figures = xiaohu_core::commit::system_commit_mib();
+    tracing::error!(
+        at = format_args!("{:#x}", first.at),
+        error = std::io::Error::from_raw_os_error(first.os_error).to_string(),
+        committed_mib = figures.map(|f| f.committed_mib),
+        limit_mib = figures.map(|f| f.limit_mib),
+        "streamed memory: Windows refused to commit again a page of a loaded texture that was given back to the \
+         system; the access that needed it fails, and a fault there ends the process{} (said once; the count is on \
+         the placed-texture pages line)",
+        if at_limit {
+            ". Close other applications, free disk space on the page file drive, or increase the Windows paging \
+             file size"
+        } else {
+            ""
+        },
+    );
+}
 
 fn placed_map_snapshot() -> Option<Arc<PlacedDecommitMap>> {
     PLACED_MAP.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -984,7 +1174,7 @@ fn clear_placed_range(start: usize, end: usize) -> u64 {
     let Some(map) = placed_map_snapshot() else {
         return 0;
     };
-    let cleared = map.clear_range(start, end);
+    let cleared = map.clear_range(start, end, os_pause);
     if cleared > 0 {
         // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
         PLACED_DECOMMITTED_NOW.fetch_sub(cleared, Ordering::Release);
@@ -1000,7 +1190,7 @@ fn recommit_placed_range(start: usize, end: usize) -> Result<u64, std::io::Error
     let Some(map) = placed_map_snapshot() else {
         return Ok(0);
     };
-    map.recommit_range(start, end)
+    map.recommit_range(start, end, os_pause)
 }
 
 fn begin_free_placed_range(start: usize, end: usize) -> Option<(Arc<PlacedDecommitMap>, FreeClaim)> {
@@ -1009,29 +1199,33 @@ fn begin_free_placed_range(start: usize, end: usize) -> Option<(Arc<PlacedDecomm
         return None;
     }
     let map = placed_map_snapshot()?;
-    let claim = map.begin_free_range_with(start, end, std::hint::spin_loop)?;
+    let claim = map.begin_free_range_with(start, end, os_pause)?;
     Some((map, claim))
 }
 
 /// Ensures any placed-decommitted pages overlapping `[at, at + len)` are
 /// recommitted before a kernel-mode or runtime write bypasses the VEH.
+/// Refused at the commit limit it tries again ([`retry_at_commit_limit`]);
+/// still refused, it is counted, recorded for the crash report and said once,
+/// and the write meets the uncommitted page (a kernel write fails, a write
+/// of ours faults into the handler, which tries again).
 pub(crate) fn recommit_placed_range_for_write(at: usize, len: usize) {
+    // Acquire: pairs with Release updates in decommit/recommit before inspecting states.
     if len == 0 || PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0 {
         return;
     }
     let end = at.saturating_add(len);
-    if let Err(error) = recommit_placed_range(at, end) {
-        tracing::warn!(
-            at = format_args!("{at:#x}"),
-            len = format_args!("{len:#x}"),
-            %error,
-            "placed-page recommit before runtime write failed"
-        );
+    // Each try resumes where the last stopped: runs it committed stay so.
+    let result =
+        retry_at_commit_limit(|| recommit_placed_range(at, end), std::io::Error::raw_os_error, std::thread::yield_now);
+    if let Err(error) = result {
+        placed_commit_refused(CommitRefused { at, os_error: error.raw_os_error().unwrap_or(0) }, len);
+        say_placed_refusal();
     }
 }
 
 fn install_placed_fault_handler() -> bool {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, GetLastError, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
@@ -1115,20 +1309,35 @@ fn install_placed_fault_handler() -> bool {
                         || prot == PAGE_EXECUTE_READ
                 }
             };
-            match map.fault_recommit_page_with(
-                page_idx,
-                |page_addr| !VirtualAlloc(page_addr as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null(),
-                is_resident,
-                std::hint::spin_loop,
-                || {
-                    // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
-                    PLACED_DECOMMITTED_NOW.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
-                    PLACED_DECOMMIT_FAULTS.fetch_add(1, Relaxed);
-                    COMMITTED.fetch_add(SMALL_PAGE as u64, Relaxed);
-                },
-            ) {
+            // Refused at the commit limit: again after a yield, a few times,
+            // with no lock held and nothing allocated; still refused, counted
+            // and recorded for the crash report this fault, passed on, ends in.
+            let commit = |page_addr: usize| {
+                retry_at_commit_limit(
+                    || {
+                        if VirtualAlloc(page_addr as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                            // A Win32 error code; `as` keeps its bits for the commit record.
+                            Err(GetLastError() as i32)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |&code| Some(code),
+                    std::thread::yield_now,
+                )
+            };
+            match map.fault_recommit_page_with(page_idx, commit, is_resident, os_pause, || {
+                // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
+                PLACED_DECOMMITTED_NOW.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
+                PLACED_DECOMMIT_FAULTS.fetch_add(1, Relaxed);
+                COMMITTED.fetch_add(SMALL_PAGE as u64, Relaxed);
+            }) {
                 Ok(FaultAction::Handled) => EXCEPTION_CONTINUE_EXECUTION,
-                Ok(FaultAction::NotOurs) | Err(()) => EXCEPTION_CONTINUE_SEARCH,
+                Ok(FaultAction::NotOurs) => EXCEPTION_CONTINUE_SEARCH,
+                Err(refused) => {
+                    placed_commit_refused(refused, SMALL_PAGE);
+                    EXCEPTION_CONTINUE_SEARCH
+                }
             }
         }
     }
@@ -2367,7 +2576,7 @@ fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CAT
     if own == 0 {
         return title;
     }
-    if kept >= asked {
+    if kept > asked {
         return title.map(|c| ratio(c, asked, own) & !0xFFFF);
     }
     // The large ones in the pool's ratio, or in that of what the small
@@ -3891,6 +4100,7 @@ impl State {
         what: &str,
         warm_cap: Option<u64>,
         check_in_flight: bool,
+        reap: &mut crate::texevents::UnmapReap,
     ) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
@@ -3960,7 +4170,7 @@ impl State {
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
-        crate::texevents::unmapped(at, PAGE);
+        reap.extend(crate::texevents::unmapped(at, PAGE));
         FreedSlots::single(s.gpu, MAX_REUSABLE_SLOTS as u32)
     }
 
@@ -3994,8 +4204,15 @@ impl State {
     }
 
     #[cfg(test)]
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
-        self.unslot_with_cap(t, address, n, what, None, true)
+    fn unslot(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        reap: &mut crate::texevents::UnmapReap,
+    ) -> FreedSlots {
+        self.unslot_with_cap(t, address, n, what, None, true, reap)
     }
 }
 
@@ -4484,7 +4701,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let allow_reclaim = if warm_on { attempt < MAX_RECLAIM_RETRIES } else { true };
         let t = Locked::take();
         // SAFETY: by the contract.
-        let (handed, pending) = unsafe { alloc_map_locked(&t, map, est, warm_cap, allow_reclaim) };
+        let (handed, pending, reap) = unsafe { alloc_map_locked(&t, map, est, warm_cap, allow_reclaim) };
         // However the hand-out ended, when loans are enabled the title gets its
         // lock back with the budget settled by the pause and the card's room as
         // they are now: a look or a change of the pause that came while it ran,
@@ -4496,6 +4713,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // refused hand-out yields or parks, and must not hold any lock while it does.
         drop(t);
         finish_decommits(pending);
+        reap.reap();
         match handed {
             Handed::Done => {
                 reset_refusal_spin();
@@ -4558,7 +4776,7 @@ unsafe fn alloc_map_locked(
     (virtuals, physicals, blocks, total): (usize, usize, u64, u64),
     warm_cap: Option<u64>,
     allow_reclaim: bool,
-) -> (Handed, Option<PendingBatch>) {
+) -> (Handed, Option<PendingBatch>, crate::texevents::UnmapReap) {
     let count = virtuals + physicals;
     // SAFETY: the map's chunks, by the contract.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
@@ -4579,7 +4797,7 @@ unsafe fn alloc_map_locked(
     if cur_used.checked_add(total).is_none_or(|need| need > cap) && (!loan_on || excess != 0 || !t.lend(total)) {
         t.starve();
         refuse(Refusal::Budget, total);
-        return (Handed::RefusedBudget, None);
+        return (Handed::RefusedBudget, None, crate::texevents::UnmapReap::default());
     }
     let mut g = state();
     if g.is_none() {
@@ -4587,7 +4805,7 @@ unsafe fn alloc_map_locked(
             t.unlend(before);
         }
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return (Handed::NoArena, None);
+        return (Handed::NoArena, None, crate::texevents::UnmapReap::default());
     }
     let mut done = 0;
     let mut refused = None;
@@ -4665,6 +4883,7 @@ unsafe fn alloc_map_locked(
         done += 1;
     }
     if need_reclaim {
+        let mut reap = crate::texevents::UnmapReap::default();
         let pending = if let Some(st) = g.as_mut() {
             for i in (0..done).rev() {
                 let s = size(i);
@@ -4678,6 +4897,7 @@ unsafe fn alloc_map_locked(
                         "a reclaim rollback's hand-out back",
                         warm_cap,
                         false,
+                        &mut reap,
                     );
                 } else {
                     let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
@@ -4699,7 +4919,7 @@ unsafe fn alloc_map_locked(
         if loan_on {
             t.unlend(before);
         }
-        return (Handed::ReclaimAndRetry, pending);
+        return (Handed::ReclaimAndRetry, pending, reap);
     }
     if done < count {
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
@@ -4707,6 +4927,7 @@ unsafe fn alloc_map_locked(
         // keeps only what its small pages did.
         let used_before = t.used();
         let mut freed_slots = FreedSlots::default();
+        let mut reap = crate::texevents::UnmapReap::default();
         let pending = if let Some(st) = g.as_mut() {
             for i in (0..done).rev() {
                 let s = size(i);
@@ -4720,6 +4941,7 @@ unsafe fn alloc_map_locked(
                         "a refused map's hand-out back",
                         warm_cap,
                         false,
+                        &mut reap,
                     ));
                 } else {
                     // A block handed out in this call was never charged to the
@@ -4763,7 +4985,7 @@ unsafe fn alloc_map_locked(
         }
         // The decommits, wake, and backoff wait for the caller, which first gives the
         // title its lock back ([`alloc_map`]).
-        return (Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots }, pending);
+        return (Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots }, pending, reap);
     }
     let pending = g.as_mut().and_then(State::take_pending);
     drop(g);
@@ -4781,7 +5003,7 @@ unsafe fn alloc_map_locked(
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    (Handed::Done, pending)
+    (Handed::Done, pending, crate::texevents::UnmapReap::default())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -4813,12 +5035,13 @@ pub unsafe fn free_map(map: *mut u8) {
     };
     let used_before = t.used();
     let mut freed_slots = FreedSlots::default();
+    let mut reap = crate::texevents::UnmapReap::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        freed_slots.merge(trim_with_cap(st, &t, at, size, kept, warm_cap));
+        freed_slots.merge(trim_with_cap(st, &t, at, size, kept, warm_cap, &mut reap));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -4840,6 +5063,7 @@ pub unsafe fn free_map(map: *mut u8) {
                 "a map's small chunk",
                 warm_cap,
                 true,
+                &mut reap,
             ));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
@@ -4855,7 +5079,7 @@ pub unsafe fn free_map(map: *mut u8) {
         t.set_used(t.used().saturating_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            crate::texevents::unmapped(at, bytes as usize);
+            reap.extend(crate::texevents::unmapped(at, bytes as usize));
         }
     }
     let pending = st.take_pending();
@@ -4868,6 +5092,7 @@ pub unsafe fn free_map(map: *mut u8) {
     drop(g);
     drop(t);
     finish_decommits(pending);
+    reap.reap();
     notify_freed(freed_budget, freed_slots);
 }
 
@@ -4883,6 +5108,7 @@ fn trim_with_cap(
     size: u64,
     kept: u16,
     warm_cap: Option<u64>,
+    reap: &mut crate::texevents::UnmapReap,
 ) -> FreedSlots {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
@@ -4914,7 +5140,7 @@ fn trim_with_cap(
                 breach(format_args!("a trim address overflows; the kept slots are not changed"));
                 return FreedSlots::default();
             };
-            return st.unslot_with_cap(t, trim_at, 16 - u32::from(kept & 0xF), "a trim", warm_cap, true);
+            return st.unslot_with_cap(t, trim_at, 16 - u32::from(kept & 0xF), "a trim", warm_cap, true, reap);
         }
         return FreedSlots::default();
     }
@@ -4941,14 +5167,22 @@ fn trim_with_cap(
             "a trim of a small chunk",
             warm_cap,
             true,
+            reap,
         );
     }
     FreedSlots::default()
 }
 
 #[cfg(test)]
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
-    trim_with_cap(st, t, at, size, kept, None)
+fn trim(
+    st: &mut State,
+    t: &Locked,
+    at: usize,
+    size: u64,
+    kept: u16,
+    reap: &mut crate::texevents::UnmapReap,
+) -> FreedSlots {
+    trim_with_cap(st, t, at, size, kept, None, reap)
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -5015,6 +5249,69 @@ static SLOTS_HELD_SETTLED_EVER: AtomicU64 = AtomicU64::new(0);
 static SLOT_PROTECT_INFO_SAID: AtomicBool = AtomicBool::new(false);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// The open streamed arena's `[base, end)` address span, or `None` while
+/// closed.
+pub(crate) fn arena_range() -> Option<(usize, usize)> {
+    // Acquire: pairs with Release store of `ARENA[1]` in `open()` / `close_current_arena_locked()`.
+    let len = ARENA[1].load(Ordering::Acquire);
+    if len == 0 {
+        return None;
+    }
+    let base = ARENA[0].load(Relaxed);
+    let end = base.checked_add(len)?;
+    (base != 0 && end > base).then_some((base, end))
+}
+
+/// The streamed memory arena's commit and placed-texture decommit figures,
+/// for the once-a-minute memory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// Bytes currently committed inside the arena.
+    pub(crate) committed: u64,
+    /// Bytes currently handed out to the title (`State::counted`).
+    pub(crate) handed_out: u64,
+    /// Committed bytes retained in the warm reuse pool (`State::warm.bytes()`).
+    pub(crate) warm_pool: u64,
+    /// Blocks waiting for in-flight storage reads before reuse/decommit.
+    pub(crate) resting_blocks: u64,
+    /// Committed bytes held by those resting blocks.
+    pub(crate) resting_bytes: u64,
+    /// Loaded placed-texture bytes currently decommitted.
+    pub(crate) placed_decommitted_now: u64,
+    /// Cumulative loaded placed-texture bytes ever decommitted.
+    pub(crate) placed_decommitted_ever: u64,
+    /// Cumulative bytes recommitted by the allocator on block reuse.
+    pub(crate) placed_recommitted: u64,
+    /// Cumulative page faults on decommitted placed-texture pages.
+    pub(crate) placed_faults: u64,
+}
+
+/// Reads [`Snapshot`]: the allocator's own figures under `STATE`, held for
+/// two field reads and one pass over the resting blocks that sums their
+/// bytes, with no call (once a minute, from the memory report's thread),
+/// the rest from the counters. Returns `None` while the arena is closed.
+pub(crate) fn snapshot() -> Option<Snapshot> {
+    let (handed_out, warm_pool, resting_blocks, resting_bytes) = {
+        let st = state();
+        let st = st.as_ref()?;
+        let resting_bytes = st
+            .resting
+            .iter()
+            .fold(0u64, |sum, &(_, _, committed)| sum.saturating_add(u64::from(committed).saturating_mul(PAGE as u64)));
+        (st.counted, st.warm.bytes(), st.resting.len() as u64, resting_bytes)
+    };
+    Some(Snapshot {
+        committed: COMMITTED.load(Relaxed),
+        handed_out,
+        warm_pool,
+        resting_blocks,
+        resting_bytes,
+        placed_decommitted_now: PLACED_DECOMMITTED_NOW.load(Relaxed),
+        placed_decommitted_ever: PLACED_DECOMMITTED_EVER.load(Relaxed),
+        placed_recommitted: PLACED_RECOMMITTED_ALLOC.load(Relaxed),
+        placed_faults: PLACED_DECOMMIT_FAULTS.load(Relaxed),
+    })
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -5385,18 +5682,23 @@ pub(crate) fn line(frames: f64) {
         let placed_now = PLACED_DECOMMITTED_NOW.load(Relaxed);
         let recommits = PLACED_RECOMMITTED_ALLOC.load(Relaxed);
         let faults = PLACED_DECOMMIT_FAULTS.load(Relaxed);
+        let refused = PLACED_REFUSALS.count();
         let msg = format!(
-            "streamed memory: placed-texture pages decommitted {:.1} MB now ({:.1} MB ever, {:.1} MB recommitted by allocator, {} page faults)",
+            "streamed memory: placed-texture pages decommitted {:.1} MB now ({:.1} MB ever, {:.1} MB recommitted by allocator, {} page faults, {} recommits refused by Windows)",
             mb(placed_now),
             mb(placed_ever),
             mb(recommits),
             faults,
+            refused,
         );
         if !PLACED_INFO_SAID.swap(true, Relaxed) {
             tracing::info!("{msg}");
         } else {
             tracing::debug!("{msg}");
         }
+        // A refusal in the fault handler, which cannot log, that the
+        // process outlived (the access was caught by the title).
+        say_placed_refusal();
     }
     let protect_checks = SLOTS_PROTECT_CHECKS_EVER.load(Relaxed);
     if protect_checks > 0 && slot_protect_enabled() {
@@ -5541,6 +5843,14 @@ mod tests {
         // At the title's pool, 3977 MB, the large ones keep the pool's ratio.
         let got = category_budgets(title, 2000 * MB, 3977 * MB);
         assert_eq!(got[0], ((1029 * MB as u128 * 2000 / 3977) as u64) & !0xFFFF);
+        // At exact equality, the small categories still fit and stay intact;
+        // the large categories take zero rather than scaling every category.
+        let small_total = title[5..].iter().sum::<u64>();
+        let exact = category_budgets(title, small_total, 3977 * MB);
+        assert_eq!(exact[5..], title[5..]);
+        assert!(exact[..5].iter().all(|&c| c == 0));
+        assert_eq!(sum(exact), small_total);
+
         // A pool too small for the small ones alone lowers all in its ratio.
         let tiny = category_budgets(title, 100 * MB, 3977 * MB);
         assert!(sum(tiny) <= 100 * MB);
@@ -5828,6 +6138,7 @@ mod tests {
         static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
         static COUNTERS: OnceLock<Title> = OnceLock::new();
         extern "system" fn unlock(_: usize) {}
+        let mut reap = crate::texevents::UnmapReap::default();
         let t = Locked(COUNTERS.get_or_init(|| Title {
             lock: 0,
             lock_fn: 0,
@@ -5856,16 +6167,18 @@ mod tests {
 
             if trim_block {
                 st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
-                trim(&mut st, &t, aligned, PAGE as u64, 15);
+                trim(&mut st, &t, aligned, PAGE as u64, 15, &mut reap);
             } else {
                 st.set_small(0, Small { gpu: false, used: 0b11, held: 0 });
-                st.unslot(&t, at, 1, "test");
+                st.unslot(&t, at, 1, "test", &mut reap);
             }
             assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
             assert_eq!(st.slots_or_drain(&t, 1, false, 0, 0, false, false), Ok(at));
             assert_eq!(piece.with_source(at, 48, || Some(())), None);
             assert_eq!(st.counted, PAGE as u64);
         }
+        drop(t);
+        reap.reap();
     }
 
     #[test]
@@ -6274,6 +6587,27 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
+    }
+
+    #[test]
+    fn free_map_drops_gpu_texture_after_both_pager_locks() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(2, 2 * PAGE as u64);
+        let mut map = single_physical_map(PAGE as u64);
+        // SAFETY: the map describes one GPU page in the live test arena.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let entry = crate::texevents::test_register_entry(map_dest(&map) as u64, PAGE as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        entry.on_drop(move || {
+            let state_free = STATE.try_lock().is_ok();
+            // Acquire pairs with test_unlock's Release of the title lock.
+            let title_free = !TEST_TITLE_LOCK.load(Ordering::Acquire);
+            let _ = tx.send((state_free, title_free));
+        });
+        // SAFETY: return the live map exactly once, with its arena still open.
+        unsafe { free_map(map.as_mut_ptr()) };
+        let locks = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("GPU owner reaped");
+        assert_eq!(locks, (true, true), "state and title locks at Hosted::drop");
     }
 
 
@@ -8175,6 +8509,7 @@ mod tests {
         // without changing `used`, while allocating a new small page is refused.
         let near_cap = 2 * PAGE as u64 - PAGE as u64 / 2;
         TEST_USED.store(near_cap, Relaxed);
+        let mut reap = crate::texevents::UnmapReap::default();
         {
             let t = Locked::take();
             let mut g = state();
@@ -8186,9 +8521,10 @@ mod tests {
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
             assert_eq!(st.slots_or_drain(&t, 1, true, 0, 0, false, false), Err(Refusal::Budget));
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
-            st.unslot(&t, reused, 1, "test slot reuse cleanup");
+            st.unslot(&t, reused, 1, "test slot reuse cleanup", &mut reap);
             assert_eq!(TEST_USED.load(Relaxed), near_cap);
         }
+        reap.reap();
         // SAFETY: as above.
         assert!(!unsafe { alloc_map(gpu_small.as_mut_ptr()) });
         assert_eq!(TEST_USED.load(Relaxed), near_cap);
@@ -8386,33 +8722,35 @@ mod tests {
         assert!(unsafe { alloc_map(block_b.as_mut_ptr()) });
         let addr_a = map_dest(&block_a);
 
+        let mut reap = crate::texevents::UnmapReap::default();
         {
             let t = Locked::take();
             let mut g = state();
             let st = g.as_mut().expect("arena open");
 
-            trim(st, &t, addr_a, u64::MAX, 1);
+            trim(st, &t, addr_a, u64::MAX, 1, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
-            trim(st, &t, addr_a, PAGE as u64, 17);
+            trim(st, &t, addr_a, PAGE as u64, 17, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 2);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
-            trim(st, &t, usize::MAX - 100, (2 * SLOT) as u64, 1);
+            trim(st, &t, usize::MAX - 100, (2 * SLOT) as u64, 1, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 4);
             assert_eq!(st.blocks.len(), 2);
             assert!(st.small.is_empty());
 
             // Positive control: valid 8-slot trim converts `block_a` to a small page.
-            trim(st, &t, addr_a, PAGE as u64, 8);
+            trim(st, &t, addr_a, PAGE as u64, 8, &mut reap);
             assert_eq!(BREACHES.load(Relaxed), breaches_before + 4);
             assert_eq!(st.blocks.len(), 1);
             assert_eq!(st.small.len(), 1);
-            st.unslot(&t, addr_a, 8, "test cleanup");
+            st.unslot(&t, addr_a, 8, "test cleanup", &mut reap);
         }
+        reap.reap();
 
         // SAFETY: `block_b` is live.
         unsafe { free_map(block_b.as_mut_ptr()) };
@@ -9471,10 +9809,10 @@ mod tests {
                     while !st.1 {
                         st = cv.wait(st).unwrap();
                     }
-                    true
+                    Ok(())
                 },
                 |_| false,
-                std::hint::spin_loop,
+                |_| std::hint::spin_loop(),
                 || {
                     // Release: pairs with Acquire/Relaxed post-join check.
                     dec_now_f.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
@@ -9593,10 +9931,10 @@ mod tests {
                         st = cv.wait(st).unwrap();
                     }
                     events_f.lock().unwrap().push("veh_commit");
-                    true
+                    Ok(())
                 },
                 |_| false,
-                std::hint::spin_loop,
+                |_| std::hint::spin_loop(),
                 || {
                     dec_now_f.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
                     committed_f.fetch_add(SMALL_PAGE as u64, Relaxed);
@@ -9621,7 +9959,7 @@ mod tests {
 
         let free_handle = std::thread::spawn(move || {
             let claim = map_free
-                .begin_free_range_with(0x10000, 0x11000, || {
+                .begin_free_range_with(0x10000, 0x11000, |_| {
                     free_entered_t.store(true, Relaxed);
                     std::thread::yield_now();
                 })
@@ -9669,7 +10007,7 @@ mod tests {
         assert!(fb0.is_empty());
 
         let claim = map
-            .begin_free_range_with(0x10000, 0x11000, std::hint::spin_loop)
+            .begin_free_range_with(0x10000, 0x11000, |_| std::hint::spin_loop())
             .expect("free claim");
         assert_eq!(map.states[0].load_acquire(), PAGE_FREEING);
 
@@ -9678,10 +10016,10 @@ mod tests {
             0,
             |_| {
                 commit_calls += 1;
-                true
+                Ok(())
             },
             |_| false,
-            std::hint::spin_loop,
+            |_| std::hint::spin_loop(),
             || {},
         );
         assert_eq!(res, Ok(FaultAction::NotOurs));
@@ -9693,6 +10031,280 @@ mod tests {
         assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
         assert_eq!(dec_now.load(Relaxed), 0);
         assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    // Win32 error codes (winerror.h): ERROR_COMMITMENT_LIMIT, ERROR_INVALID_ADDRESS.
+    const TEST_COMMIT_LIMIT: i32 = 1455;
+    const TEST_INVALID_ADDRESS: i32 = 487;
+
+    #[test]
+    fn placed_fault_refused_commit_stays_decommitted_and_returns_the_error() {
+        let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, 2 * SMALL_PAGE);
+        let (now, ever) = (AtomicU64::new(0), AtomicU64::new(0));
+        let committed = AtomicU64::new(2 * SMALL_PAGE as u64);
+        // Page 1 decommitted; page 0, committed, a decoy the fault must leave.
+        let (d, fb) = map.decommit_range_with(0x11000, 0x12000, &now, &ever, &committed, |_, _| true);
+        assert_eq!((d, fb.len()), (SMALL_PAGE as u64, 0));
+
+        let (mut tries, mut waits, mut committed_calls) = (0, 0, 0);
+        let res = map.fault_recommit_page_with(
+            1,
+            |_| {
+                retry_at_commit_limit(
+                    || {
+                        tries += 1;
+                        Err::<(), i32>(TEST_COMMIT_LIMIT)
+                    },
+                    |&code| Some(code),
+                    || waits += 1,
+                )
+            },
+            |_| false,
+            |_| panic!("no other thread holds the page"),
+            || committed_calls += 1,
+        );
+        assert_eq!(res, Err(CommitRefused { at: 0x11000, os_error: TEST_COMMIT_LIMIT }));
+        assert_eq!(map.states[1].load_acquire(), PAGE_DECOMMITTED, "a refused page stays decommitted");
+        assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+        assert_eq!(tries, 4, "the first try and three retries at the commit limit");
+        assert_eq!(waits, 3, "a wait before each retry");
+        assert_eq!(committed_calls, 0, "nothing counted as committed");
+
+        // Positive control: with commit to be had again, the next fault recommits.
+        let res = map.fault_recommit_page_with(1, |_| Ok(()), |_| false, |_| panic!("not held"), || {
+            committed_calls += 1
+        });
+        assert_eq!(res, Ok(FaultAction::Handled));
+        assert_eq!(map.states[1].load_acquire(), PAGE_COMMITTED);
+        assert_eq!(committed_calls, 1);
+    }
+
+    #[test]
+    fn placed_commit_is_tried_again_only_at_the_commit_limit() {
+        let (mut tries, mut waits) = (0, 0);
+        let res = retry_at_commit_limit(
+            || {
+                tries += 1;
+                if tries < 3 { Err(TEST_COMMIT_LIMIT) } else { Ok(tries) }
+            },
+            |&code: &i32| Some(code),
+            || waits += 1,
+        );
+        assert_eq!((res, tries, waits), (Ok(3), 3, 2), "refused twice at the limit, then granted");
+
+        let (mut tries, mut waits) = (0, 0);
+        let res = retry_at_commit_limit(
+            || {
+                tries += 1;
+                Err::<(), i32>(TEST_INVALID_ADDRESS)
+            },
+            |&code: &i32| Some(code),
+            || waits += 1,
+        );
+        assert_eq!((res, tries, waits), (Err(TEST_INVALID_ADDRESS), 1, 0), "another error does not pass with time");
+
+        let (mut tries, mut waits) = (0, 0);
+        let res = retry_at_commit_limit(
+            || {
+                tries += 1;
+                Err::<(), std::io::Error>(std::io::Error::other("no Win32 code"))
+            },
+            std::io::Error::raw_os_error,
+            || waits += 1,
+        );
+        assert!(res.is_err());
+        assert_eq!((tries, waits), (1, 0), "an error with no Win32 code is not tried again");
+    }
+
+    #[test]
+    fn placed_refusals_count_each_and_keep_the_first_without_waiting() {
+        let refusals = PlacedRefusals::new();
+        assert_eq!((refusals.count(), refusals.first()), (0, None));
+        let a = CommitRefused { at: 0x11000, os_error: TEST_COMMIT_LIMIT };
+        let b = CommitRefused { at: 0x22000, os_error: TEST_INVALID_ADDRESS };
+        assert_eq!(refusals.note(a), 1);
+        assert_eq!(refusals.note(b), 2);
+        assert_eq!(refusals.first(), Some(a), "the first refusal is the one said");
+        // A writer that finds the lock held (as the handler can) only counts.
+        let held = refusals.first.lock().unwrap();
+        assert_eq!(refusals.note(b), 3);
+        drop(held);
+        assert_eq!((refusals.count(), refusals.first()), (3, Some(a)));
+    }
+
+    /// The write path meets a page Windows will not commit: the commit is
+    /// refused, counted and recorded for the crash report with the write's
+    /// address and the OS error, and the page stays decommitted.
+    #[test]
+    fn placed_write_recommit_refused_is_counted_and_recorded() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        /// Puts the placed map and the decommitted count back and releases
+        /// the reservation, also when an assertion fails.
+        struct Restore {
+            base: usize,
+            prev: Option<Arc<PlacedDecommitMap>>,
+            decommitted: u64,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *PLACED_MAP.write().unwrap_or_else(|e| e.into_inner()) = self.prev.take();
+                PLACED_DECOMMITTED_NOW.fetch_sub(self.decommitted, Ordering::Release);
+                // SAFETY: `base` is the placeholder reserved below, released once.
+                unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // A placeholder: address space of ours that cannot be committed, so
+        // the recommit fails every time and no other thread is handed it.
+        // SAFETY: reserves address space only.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        if base == 0 {
+            eprintln!("skipped: this host gives no placeholder reservation (VirtualAlloc2)");
+            return;
+        }
+        let map = Arc::new(PlacedDecommitMap::new(base, PAGE));
+        let prev = PLACED_MAP.write().unwrap_or_else(|e| e.into_inner()).replace(Arc::clone(&map));
+        let mut restore = Restore { base, prev, decommitted: 0 };
+
+        // The setup's premise: a commit there is refused, with a Win32 code.
+        // SAFETY: a page of the placeholder above; nothing is committed.
+        let ok = !unsafe { VirtualAlloc((base + SMALL_PAGE) as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE) }
+            .is_null();
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if ok || code == 0 {
+            eprintln!("skipped: this host commits in a placeholder, so no commit can be made to fail here");
+            return;
+        }
+
+        // Page 1 decommitted (its state only); page 0 a committed decoy.
+        let now0 = PLACED_DECOMMITTED_NOW.load(Relaxed);
+        let (ever, committed) = (AtomicU64::new(0), AtomicU64::new(PAGE as u64));
+        let (d, _) = map.decommit_range_with(
+            base + SMALL_PAGE,
+            base + 2 * SMALL_PAGE,
+            &PLACED_DECOMMITTED_NOW,
+            &ever,
+            &committed,
+            |_, _| true,
+        );
+        assert_eq!(d, SMALL_PAGE as u64);
+        restore.decommitted = d;
+
+        let (at, len) = (base + SMALL_PAGE + 16, 32);
+        recommit_placed_range_for_write(at, len);
+
+        let failure = xiaohu_core::commit::last_failure().expect("the refusal is recorded for the crash report");
+        assert_eq!(failure.subsystem, xiaohu_core::commit::Subsystem::Pager);
+        assert_eq!((failure.at, failure.len, failure.os_error), (at, len, code));
+        assert_eq!(map.states[1].load_acquire(), PAGE_DECOMMITTED, "a refused page stays decommitted");
+        assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+        assert!(PLACED_REFUSALS.count() >= 1, "the refusal is counted");
+        assert_eq!(PLACED_DECOMMITTED_NOW.load(Relaxed), now0 + d, "nothing was counted as recommitted");
+    }
+
+    /// One processor shared by a page wait and the thread that holds the
+    /// page, bound to it at a lower priority: the holder runs only when the
+    /// waiter gives the processor up. After [`OneCore::STARVED`] spins in a
+    /// row the model lets the holder run anyway, as Windows eventually boosts
+    /// a starved thread (after seconds), and notes that the waiter starved it.
+    struct OneCore<'a> {
+        map: &'a PlacedDecommitMap<AtomicU8>,
+        page: usize,
+        holder_leaves: u8,
+        spins: u32,
+        starved: bool,
+        done: bool,
+    }
+
+    impl<'a> OneCore<'a> {
+        const STARVED: u32 = 1_000_000;
+
+        fn new(map: &'a PlacedDecommitMap<AtomicU8>, page: usize, holder_leaves: u8) -> Self {
+            Self { map, page, holder_leaves, spins: 0, starved: false, done: false }
+        }
+
+        fn pause(&mut self, pause: WaitPause) {
+            assert!(!self.done, "the waiter looked again after the holder finished and the page changed");
+            match pause {
+                WaitPause::Spin => {
+                    self.spins += 1;
+                    if self.spins >= Self::STARVED {
+                        self.starved = true;
+                        self.holder_runs();
+                    }
+                }
+                WaitPause::Yield | WaitPause::Sleep => self.holder_runs(),
+            }
+        }
+
+        fn holder_runs(&mut self) {
+            self.map.states[self.page].store_release(self.holder_leaves);
+            self.done = true;
+        }
+    }
+
+    #[test]
+    fn placed_fault_wait_gives_the_processor_to_the_page_holder() {
+        // A fault on a page another thread is decommitting, on the holder's core.
+        let fault = |old_waiter: bool| {
+            let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE);
+            assert!(map.states[0].compare_exchange_acqrel(PAGE_COMMITTED, PAGE_DECOMMITTING).is_ok());
+            let mut core = OneCore::new(&map, 0, PAGE_DECOMMITTED);
+            let res = map.fault_recommit_page_with(
+                0,
+                |_| Ok(()),
+                |_| false,
+                |pause| core.pause(if old_waiter { WaitPause::Spin } else { pause }),
+                || {},
+            );
+            assert_eq!(res, Ok(FaultAction::Handled));
+            assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+            (core.starved, core.spins)
+        };
+        // Positive control: the waiter before the fix spun on every look, and
+        // the model sees it keep the holder off the processor.
+        assert_eq!(fault(true), (true, OneCore::STARVED));
+        assert_eq!(fault(false), (false, WAIT_SPINS), "the processor is given up after the short spin");
+    }
+
+    #[test]
+    fn placed_free_wait_gives_the_processor_to_the_page_holder() {
+        // A free of a page another thread is recommitting, on the holder's core.
+        let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE);
+        map.states[0].store_release(PAGE_RECOMMITTING);
+        let mut core = OneCore::new(&map, 0, PAGE_COMMITTED);
+        let claim = map.begin_free_range_with(0x10000, 0x11000, |pause| core.pause(pause)).expect("free claim");
+        assert_eq!((core.starved, core.spins), (false, WAIT_SPINS));
+        assert_eq!(claim.prev_decommitted, vec![false]);
+        assert_eq!(map.states[0].load_acquire(), PAGE_FREEING);
+    }
+
+    #[test]
+    fn page_wait_spins_then_yields_then_sleeps() {
+        let mut wait = PageWait::new();
+        let looks: Vec<WaitPause> = (0..200).map(|_| wait.next()).collect();
+        assert!(looks[..64].iter().all(|&p| p == WaitPause::Spin), "64 spins first");
+        assert!(looks[64..128].iter().all(|&p| p == WaitPause::Yield), "then 64 yields");
+        assert!(looks[128..].iter().all(|&p| p == WaitPause::Sleep), "then sleeps");
+        // A wait that has looked for ever keeps sleeping: the count saturates.
+        let mut long = PageWait { looks: u32::MAX };
+        assert_eq!((long.next(), long.next()), (WaitPause::Sleep, WaitPause::Sleep));
     }
 
     #[test]
@@ -10319,5 +10931,35 @@ mod tests {
         IN_FLIGHT_RANGES.replace(None);
         // SAFETY: live map.
         unsafe { free_map(live.as_mut_ptr()) };
+    }
+
+    #[test]
+    fn the_snapshot_follows_what_is_handed_out_and_what_the_warm_pool_keeps() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _headroom = with_headroom(Some(8 << 30));
+        let arena = TestArena::open(4, 16 * PAGE as u64);
+        let _warm = with_warm_pool(true);
+        assert!(arena_range().is_some());
+        let s0 = snapshot().expect("arena open");
+        assert_eq!(s0.handed_out, 0);
+        assert_eq!(s0.warm_pool, 0);
+        assert_eq!(s0.resting_blocks, 0);
+
+        let mut map = map_of(&[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let s1 = snapshot().expect("arena open");
+        assert_eq!(s1.handed_out, 2 * PAGE as u64);
+        assert_eq!(s1.warm_pool, 0);
+
+        // SAFETY: live map.
+        unsafe { free_map(map.as_mut_ptr()) };
+        let s2 = snapshot().expect("arena open");
+        assert_eq!(s2.handed_out, 0);
+        assert_eq!(s2.warm_pool, 2 * PAGE as u64);
+
+        drop(arena);
+        assert!(snapshot().is_none(), "closed arena returns None");
+        assert!(arena_range().is_none());
     }
 }
