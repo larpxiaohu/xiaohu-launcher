@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use xiaohu_game::hooks::{Function, HeapEvents, ViewItems};
+use xiaohu_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
 use xiaohu_hle::heapfeed::{self, Event};
 
 /// `XIAOHU_HEAP_EVENTS_FAST` (or `VICTORY_HEAP_EVENTS_FAST`, default ON):
@@ -285,6 +285,19 @@ mod pool_tests {
     use super::{AtomicUsize, Ordering, Pool};
 
     #[test]
+    fn record_writes_follow_the_live_extent_and_skip_the_empty_record() {
+        let r = xiaohu_game::hooks::hooks(xiaohu_game::KNOWN_BUILDS[0].blake3).unwrap().heap_events.unwrap().record_pool;
+        let address = |index, bytes| super::record_address(&r, index, 77, 0x1000, 48, bytes);
+        assert_eq!(address(19_999, 960_000), Some(0x1000 + 959_952));
+        assert_eq!(address(20_000, 960_000), None);
+        assert_eq!(address(0x8000_0000 | 39_999, 1_920_000), Some(0x1000 + 1_919_952));
+        assert_eq!(address(40_000, 1_920_000), None);
+        assert_eq!(address(0x8000_0000 | 77, 1_920_000), None);
+        assert_eq!(address(0x1_FFFF, 1_920_000), None);
+        assert_eq!(super::record_address(&r, 1, 77, usize::MAX - 60, 48, 960_000), None);
+    }
+
+    #[test]
     fn mark_selects_only_aligned_pages_inside_the_pool() {
         let pool = Pool {
             base: 0x1000,
@@ -521,7 +534,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -530,6 +543,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        crate::record_room::refused(),
     );
 }
 
@@ -1567,6 +1581,22 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
+// The reserved index names an unchanged record. The allocator wrote to
+// scratch instead, so feeding that index would report a fictitious write.
+fn record_address(r: &RecordPool, result: u64, none: u32, records: usize, stride: usize, bytes: usize) -> Option<usize> {
+    let index = result & r.index_mask;
+    if index == u64::from(none) & r.index_mask || records == 0 || stride < r.record {
+        return None;
+    }
+    let offset = (index as usize).checked_mul(stride)?;
+    if offset.checked_add(r.record)? > bytes {
+        return None;
+    }
+    let address = records.checked_add(offset)?;
+    address.checked_add(r.record)?;
+    Some(address)
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
@@ -1584,16 +1614,17 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
     let result = original(set);
     if writes {
-        // SAFETY: the title's global, the pool's descriptor (read only when
-        // not 0): its records' base and stride.
+        // SAFETY: the layout size and reserved index are fixed before
+        // rebuilds start. The descriptor, when present, supplies base and stride.
         unsafe {
             let pool: usize = global(image + r.pool);
             if pool != 0 {
                 let records: usize = load(pool + r.records_at);
                 let stride = load::<u32>(pool + r.stride_at) as usize;
-                let index = (result & r.index_mask) as usize;
-                if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                let bytes = global::<u32>(image + r.bytes) as usize;
+                let none = global::<u32>(image + r.none);
+                if let Some(address) = record_address(r, result, none, records, stride, bytes) {
+                    heapfeed::written(address, r.record, Event::RecordPool);
                 }
             }
         }

@@ -610,6 +610,7 @@ pub fn resetting_scope() -> ResetScope {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     LAST_RENDER_OUTPUT_W.store(0, Relaxed);
+    crate::discard_zero::on_frame_reset();
     let own_now = OWN_SCALE.load(Relaxed);
     let own_was = OWN_TAKEN.swap(own_now, Relaxed);
     let asked = asked_for();
@@ -695,6 +696,14 @@ fn rearm_pending_history_reset() {
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+}
+
+/// Pure calculation of the render size on the path DLSS, FSR or XeSS answers
+/// for an output of `width` x `height` (no side effects; safe for logging/UI).
+pub fn preview_render_size(width: i32, height: i32) -> (i32, i32) {
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = xiaohu_core::upscale::lit_scale(width, height, asked);
+    xiaohu_core::upscale::scaled_size(width, height, scale)
 }
 
 /// The render size on the path DLSS, FSR or XeSS answers for an output of
@@ -3793,8 +3802,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+        let found = (input_resource(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let (Some(color_res), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -3825,6 +3834,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let safe_jitter = sanitize_jitter(jitter);
         let mv_scale = sanitize_mv_scale(scale);
         let (pre_exp, dt_ms) = sanitize_scalars(pre_exposure, frame_ms);
+        let mut sanitized_color: Option<ID3D12Resource> = None;
 
         // Opt-in shadows-only NVIDIA DLSS Ray Reconstruction (`XIAOHU_DLSS_RR_SHADOWS=1`).
         // Off by default; skipped immediately when off or refused/turned off by the VRAM guard.
@@ -3920,6 +3930,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 drop(old_rr);
                 if let Some(rr_feature) = rr_feature {
+                    if sanitized_color.is_none() {
+                        sanitized_color =
+                            crate::upscale_sanitize::record(list, state, color_res, render, pre_exp, "DLSS");
+                    }
+                    let color_raw = sanitized_color.as_ref().map_or(color_res.as_raw(), Interface::as_raw);
                     crate::cardzones::own(list, CARD_UPSCALING);
                     let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                     let exposure_raw = effective_exposure(rr_feature.auto_exposure, exposure);
@@ -3931,7 +3946,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let rr_reset = rr_feature
                             .history
                             .needs_reset_at(dispatch, reset || crate::dlss_rr::is_switching_path(true), now_us);
-                        map.set_resource(c"Color", color);
+                        map.set_resource(c"Color", color_raw);
                         map.set_resource(c"Output", out);
                         map.set_resource(c"Depth", depth);
                         map.set_resource(c"MotionVectors", vectors);
@@ -4039,6 +4054,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let asked = SrShape { render, output: upscale, auto_exposure, preset: wanted_preset };
         let create = SrShape { render: wanted_render, output: upscale, auto_exposure, preset: wanted_preset };
         let Some(feature) = ensure_feature(ngx, ctx, list, state, asked, create) else { return };
+        if sanitized_color.is_none() {
+            sanitized_color = crate::upscale_sanitize::record(list, state, color_res, render, pre_exp, "DLSS");
+        }
+        let color = sanitized_color.as_ref().map_or(color_res.as_raw(), Interface::as_raw);
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let exposure_raw = effective_exposure(feature.auto_exposure, exposure);

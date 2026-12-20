@@ -1227,6 +1227,9 @@ impl Shader {
         if passes & super::bitcode::opt::FOLD != 0 && super::shader_fp_clean() {
             passes |= super::bitcode::opt::FP_CLEAN;
         }
+        if super::shader_plain_branch() {
+            passes |= super::bitcode::opt::PLAIN_BRANCH;
+        }
         let dxil_opt = super::dxil_opt_effective();
         let d2 = super::shader_d2();
         if passes != 0 || dxil_opt != 0 {

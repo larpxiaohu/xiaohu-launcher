@@ -218,7 +218,7 @@ void main(
     if ((c4 & 0x10000000u) == 0u)
     {
         uint totalMeshlets = meshHdr.x & 0x1ffffu;
-        meshletIdx = (totalMeshlets > gid) ? gid : 0u;
+        meshletIdx = (totalMeshlets > gid) ? (gid & 0x1ffffu) : 0u;
     }
     else
     {

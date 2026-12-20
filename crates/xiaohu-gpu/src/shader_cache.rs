@@ -13,7 +13,9 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+pub mod digest_manifest;
 mod reuse;
+pub use digest_manifest::{ManifestBuildStats, build_manifest_from_shaders_file};
 pub use reuse::reuse_preload_entries;
 
 use std::collections::{BTreeMap, HashMap};
@@ -153,6 +155,7 @@ pub(crate) fn flush_writer() {
             );
         }
     }
+    digest_manifest::log_summary_once();
 }
 
 static PRELOAD_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -222,10 +225,13 @@ struct SettingsKeyInputs<'a> {
     amd_wave32_lane_mask: bool,
     amd_loop_exit: bool,
     amd_join_edges: bool,
+    amd_scalar_clamp: bool,
+    amd_rq_lane_guard: bool,
     shader_cfg_simplify: bool,
     shader_float_bitcast_opt: bool,
     shader_known_bits: bool,
     shader_fp_clean: bool,
+    shader_plain_branch: bool,
     defer_pixel_discards: bool,
     amd_no_live_quads: Option<&'a str>,
     intel_forms: u8,
@@ -327,6 +333,10 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_AMD_LOOP_EXIT",
     "XIAOHU_AMD_NO_LIVE_QUADS",
     "VICTORY_AMD_NO_LIVE_QUADS",
+    "XIAOHU_AMD_RQ_LANE_GUARD",
+    "VICTORY_AMD_RQ_LANE_GUARD",
+    "XIAOHU_AMD_SCALAR_CLAMP",
+    "VICTORY_AMD_SCALAR_CLAMP",
     "XIAOHU_AMD_WAVE32_FALLBACK",
     "VICTORY_AMD_WAVE32_FALLBACK",
     "XIAOHU_AMD_WAVE32_LANE_MASK",
@@ -343,6 +353,8 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_KNOWN_BITS",
     "XIAOHU_SHADER_FP_CLEAN",
     "VICTORY_SHADER_FP_CLEAN",
+    "XIAOHU_SHADER_PLAIN_BRANCH",
+    "VICTORY_SHADER_PLAIN_BRANCH",
     "XIAOHU_HOST_NATIVE16",
     "XIAOHU_HOST_F32TOF16",
     "XIAOHU_USER_DATA_DENSE",
@@ -426,6 +438,13 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.ps_keep_waterfall_enabled {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
+    // Recorded only when on, so the keys of other hosts (NVIDIA) stay byte-identical.
+    if settings.amd_scalar_clamp {
+        hash_tagged(hash, b"opt", b"amd_scalar_clamp", &[1]);
+    }
+    if settings.amd_rq_lane_guard {
+        hash_tagged(hash, b"opt", b"amd_rq_lane_guard", &[1]);
+    }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
@@ -456,6 +475,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.shader_fp_clean {
         hash_tagged(hash, b"opt", b"shader_fp_clean", &[1]);
+    }
+    if settings.shader_plain_branch {
+        hash_tagged(hash, b"opt", b"shader_plain_branch", &[1]);
     }
     if let Some(mode) = settings.sampler_sec_bias {
         hash_tagged(hash, b"opt", b"sampler_sec_bias", mode.as_bytes());
@@ -524,10 +546,13 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         amd_wave32_lane_mask: xiaohu_shader::emit::amd_wave32_lane_mask(),
         amd_loop_exit: xiaohu_shader::emit::amd_loop_exit(),
         amd_join_edges: xiaohu_shader::emit::amd_join_edges(),
+        amd_scalar_clamp: xiaohu_shader::emit::amd_scalar_clamp(),
+        amd_rq_lane_guard: xiaohu_shader::emit::amd_rq_lane_guard(),
         shader_cfg_simplify: xiaohu_shader::emit::shader_cfg_simplify(),
         shader_float_bitcast_opt: xiaohu_shader::emit::shader_float_bitcast_opt(),
         shader_known_bits: xiaohu_shader::emit::shader_known_bits(),
         shader_fp_clean: xiaohu_shader::emit::shader_fp_clean(),
+        shader_plain_branch: xiaohu_shader::emit::shader_plain_branch(),
         defer_pixel_discards: xiaohu_shader::emit::defer_pixel_discards(),
         amd_no_live_quads: quads.as_deref(),
         intel_forms: xiaohu_shader::emit::intel_forms(),
@@ -588,10 +613,45 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+fn log_amd_translator_guards_once() {
+    if xiaohu_shader::emit::amd_scalar_clamp() {
+        let (mem_sites, buf_sites) = xiaohu_shader::emit::amd_scalar_clamp_counts();
+        if mem_sites + buf_sites > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    mem_sites,
+                    buf_sites,
+                    "XIAOHU_AMD_SCALAR_CLAMP=1: clamped translated scalar memory/buffer addresses"
+                );
+            });
+        }
+    }
+    if xiaohu_shader::emit::amd_rq_lane_guard() {
+        let (rq_attrs, lds_fences) = xiaohu_shader::emit::amd_rq_lane_guard_counts();
+        if rq_attrs + lds_fences > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    rq_attrs,
+                    lds_fences,
+                    "XIAOHU_AMD_RQ_LANE_GUARD=1: guarded RayQuery attribute loads and Wave32 cross-lane LDS sync"
+                );
+            });
+        }
+    }
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| xiaohu_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let res = xiaohu_shader::emit::translate(c).map_err(|e| e.to_string());
+        if res.is_ok() {
+            log_amd_translator_guards_once();
+        }
+        res
+    };
     // Reflect the live thread-local `hw_rt_lift()` state in the per-call cache id
     // (because `build()` hashes the startup env switch once in a `OnceLock`), so
     // an active replacement translating under `with_hw_rt_lift(false, ...)` never
@@ -668,6 +728,36 @@ fn translation(
 
 /// Converter version for shader cache entries (v2 distinguishes 32-lane hosts).
 const SHADER_CACHE_VERSION: u32 = 2;
+/// Converter version for output-digest shader cache entries (`XIAOHU_SHADER_DIGEST_KEEP=1`).
+const SHADER_DIGEST_CACHE_VERSION: u32 = 3;
+const SHADER_DIGEST_KEY_DOMAIN: &[u8] = b"xiaohu-shader-digest-v1";
+
+fn digest_cache_key(
+    id: &'static str,
+    settings_digest: &[u8; 32],
+    expected_digest: &[u8; 16],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> CacheKey {
+    let wave_b = [u8::from(wave32)];
+    let diag_b = [u8::from(diagnostics)];
+    CacheKey::from_parts(
+        id,
+        SHADER_DIGEST_CACHE_VERSION,
+        &[
+            SHADER_DIGEST_KEY_DOMAIN,
+            SHADER_CACHE_FORMAT_TAG,
+            &settings_digest[..],
+            &expected_digest[..],
+            &wave_b,
+            &diag_b,
+            &rules[..],
+            container,
+        ],
+    )
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -685,26 +775,103 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let active = digest_manifest::active_profile();
+    cached_with_manifest(
+        cache,
+        id,
+        build,
+        wave32,
+        diagnostics,
+        rules,
+        container,
+        active,
+        digest_manifest::trip_canary,
+        translate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_with_manifest(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    active: Option<&digest_manifest::ActiveDigestProfile>,
+    on_canary_mismatch: impl FnOnce(&[u8; 32], &[u8; 16], &[u8; 16]),
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     let wave_b = [u8::from(wave32)];
     let diag_b = [u8::from(diagnostics)];
-    let key = {
-        let _zone = xiaohu_tracy::zone!("shader cache: key");
+    let digest_lookup = if let Some(active) = active {
+        if let Some(variant) = digest_manifest::DigestVariant::from_cache_id(id) {
+            let container_hash = *blake3::hash(container).as_bytes();
+            match active.profile.lookup(&container_hash, variant) {
+                Some(expected) => Some((container_hash, active.settings_digest, expected)),
+                None => {
+                    digest_manifest::note_digest_fallback();
+                    None
+                }
+            }
+        } else {
+            digest_manifest::note_digest_fallback();
+            None
+        }
+    } else {
+        None
+    };
+
+    let source_key = || {
         CacheKey::from_parts(
             id,
             SHADER_CACHE_VERSION,
             &[&build[..], &wave_b, &diag_b, &rules[..], container],
         )
     };
+    let key = {
+        let _zone = xiaohu_tracy::zone!("shader cache: key");
+        match digest_lookup {
+            Some((_, settings_digest, expected)) => digest_cache_key(
+                id,
+                &settings_digest,
+                &expected,
+                wave32,
+                diagnostics,
+                rules,
+                container,
+            ),
+            None => source_key(),
+        }
+    };
+    let verify_digest = |bytes: &[u8]| -> bool {
+        match digest_lookup {
+            Some((_, _, expected)) => digest_manifest::output_digest_of(bytes) == expected,
+            None => true,
+        }
+    };
     // Single-syscall hit path: read directly without a redundant `is_file()` stat.
     {
         let _zone = xiaohu_tracy::zone!("shader cache: read");
         if let ReadResult::Hit(bytes) = cache.read_bytes_checked(&key) {
-            if let Some(shader) = decode(&bytes) {
-                HITS.fetch_add(1, Ordering::Relaxed);
-                tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
-                return Ok(shader);
+            if verify_digest(&bytes) {
+                if let Some(shader) = decode(&bytes) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    if digest_lookup.is_some() {
+                        digest_manifest::note_digest_hit();
+                    }
+                    tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
+                    return Ok(shader);
+                }
+                tracing::debug!(key = %key.to_hex(), "shader cache: entry unreadable, translated again");
+            } else {
+                digest_manifest::note_digest_corrupt_rejected();
+                tracing::debug!(
+                    key = %key.to_hex(),
+                    "shader cache: output-digest entry failed self-verification, translating again"
+                );
             }
-            tracing::debug!(key = %key.to_hex(), "shader cache: entry unreadable, translated again");
             if !PRELOAD_READ_ONLY.load(Ordering::Relaxed) { cache.remove(&key); }
         }
     }
@@ -716,19 +883,31 @@ fn cached(
     let flight = ShaderFlight::new(&path);
     let mut slot = flight.slot().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(bytes) = slot.as_deref()
+        && verify_digest(bytes)
         && let Some(shader) = decode(bytes)
     {
         HITS.fetch_add(1, Ordering::Relaxed);
+        if digest_lookup.is_some() {
+            digest_manifest::note_digest_hit();
+        }
         tracing::trace!(key = %key.to_hex(), "shader cache: coalesced miss");
         return Ok(shader);
     }
     let replace = match cache.read_bytes_checked(&key) {
         ReadResult::Hit(bytes) => {
-            if let Some(shader) = decode(&bytes) {
+            if verify_digest(&bytes)
+                && let Some(shader) = decode(&bytes)
+            {
                 *slot = Some(bytes);
                 HITS.fetch_add(1, Ordering::Relaxed);
+                if digest_lookup.is_some() {
+                    digest_manifest::note_digest_hit();
+                }
                 tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
                 return Ok(shader);
+            }
+            if !verify_digest(&bytes) {
+                digest_manifest::note_digest_corrupt_rejected();
             }
             true
         }
@@ -743,10 +922,23 @@ fn cached(
         let _zone = xiaohu_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
+    let (write_key, write_replace) = match digest_lookup {
+        Some((container_hash, _, expected)) => {
+            let actual = digest_manifest::output_digest_of(&encoded);
+            if actual == expected {
+                digest_manifest::note_digest_miss();
+                (key, replace)
+            } else {
+                on_canary_mismatch(&container_hash, &expected, &actual);
+                (source_key(), true)
+            }
+        }
+        None => (key, replace),
+    };
     *slot = Some(encoded.clone());
-    enqueue_write(cache, key, encoded, replace);
+    enqueue_write(cache, write_key, encoded, write_replace);
     MISSES.fetch_add(1, Ordering::Relaxed);
-    tracing::trace!(key = %key.to_hex(), "shader cache: translated and cached");
+    tracing::trace!(key = %write_key.to_hex(), "shader cache: translated and cached");
     Ok(shader)
 }
 

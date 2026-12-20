@@ -391,6 +391,9 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// Maximum byte size accepted by [`call_stub_sized`].
+const MAX_SIZED_STUB: usize = 256;
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`
@@ -403,15 +406,36 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
-    if !(5..=MAX_DISPLACED).contains(&old.len()) {
-        return Err(DetourError::Length(old.len()));
-    }
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
+    // SAFETY: forwarded with identical contract.
+    unsafe { call_stub_sized(target, old, stub, false) }
+}
+
+/// Like [`call_stub`], allowing stubs up to 256 bytes and choosing either a
+/// relative `call` (`is_jump == false`, opcode `0xE8`) or tail `jmp`
+/// (`is_jump == true`, opcode `0xE9`) over `old` (`5..=MAX_DISPLACED` bytes).
+///
+/// # Safety
+/// Same contract as [`call_stub`]; when `is_jump` is true, `stub` must return
+/// to the function's caller or jump back into the function itself.
+pub unsafe fn call_stub_sized(
+    target: usize,
+    old: &[u8],
+    stub: &[u8],
+    is_jump: bool,
+) -> Result<(), DetourError> {
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > MAX_SIZED_STUB {
+        return Err(DetourError::Length(stub.len()));
+    }
+    let room = stub.len().max(SLOT).next_multiple_of(16);
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -431,12 +455,12 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
-        pages[index].1 = used + SLOT;
+        pages[index].1 = used + room;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
-    new[0] = 0xE8;
+    new[0] = if is_jump { 0xE9 } else { 0xE8 };
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

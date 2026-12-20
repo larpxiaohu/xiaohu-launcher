@@ -453,6 +453,17 @@ pub(crate) fn resolve() {
     effective();
 }
 
+/// Pre-compiles whichever indirect batch-clamp compute pipeline is active
+/// (`XIAOHU_HELPER_PREWARM`). Does nothing and returns `false` when batch
+/// clamping is off.
+pub(crate) fn prewarm() -> bool {
+    match effective() {
+        EffectiveMode::Off => false,
+        EffectiveMode::Standard => pipeline().is_some(),
+        EffectiveMode::Light => light_pipeline().is_some(),
+    }
+}
+
 /// What the check makes of one record ([`check`]).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

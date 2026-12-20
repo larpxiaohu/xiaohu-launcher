@@ -597,7 +597,11 @@ void comp_main()
                                     while (_q1.Proceed())
                                     {
                                     }
+#ifndef XIAOHU_COMMITTED_GUARD
                                     if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                    [branch] if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                     {
                                         float2 _bary1 = _q1.CommittedTriangleBarycentrics();
                                         _1150 = asuint(_q1.CommittedRayT());

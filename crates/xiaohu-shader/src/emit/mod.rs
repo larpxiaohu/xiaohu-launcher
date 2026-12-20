@@ -143,10 +143,11 @@ pub use direct::{
 };
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
-pub use bitcode::opt::{fp_clean_stats, known_bits_stats};
+pub use bitcode::opt::{fp_clean_stats, known_bits_stats, plain_branch_stats};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
     INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
+    committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
     host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
     host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_user_zero,
     nvidia_user_zero_override, parse_nvidia_user_zero_override, parse_table_atomics_scope,
@@ -847,6 +848,9 @@ pub(crate) fn env_var_os(xiaohu: &str, victory: &str) -> Option<std::ffi::OsStri
 /// Whether the host GPU adapter is an AMD Radeon GPU (`VendorId == 0x1002`),
 /// reported by the GPU host once the D3D12 device is created.
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host GPU adapter is a GFX12-class (RDNA 4) AMD GPU, reported
+/// by the GPU host once the D3D12 device is created.
+static HOST_IS_AMD_GFX12: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`),
 /// reported by the GPU host once the D3D12 device is created.
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -862,6 +866,18 @@ pub fn set_host_is_amd(is_amd: bool) {
 /// Returns whether the active host GPU is AMD.
 pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the active host GPU is a GFX12-class (RDNA 4) AMD GPU
+/// (called once by `xiaohu-gpu` during device creation, before shader
+/// translation or cache keying).
+pub fn set_host_is_amd_gfx12(is_gfx12: bool) {
+    HOST_IS_AMD_GFX12.store(is_gfx12, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the active host GPU is a GFX12-class (RDNA 4) AMD GPU.
+pub fn host_is_amd_gfx12() -> bool {
+    HOST_IS_AMD_GFX12.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Records whether the active host GPU is Intel (called once by `xiaohu-gpu`
@@ -1436,6 +1452,175 @@ pub fn amd_join_edges() -> bool {
     resolve_amd_bool(ovr, true)
 }
 
+fn shader_plain_branch_override() -> Option<bool> {
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_SHADER_PLAIN_BRANCH", "VICTORY_SHADER_PLAIN_BRANCH");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
+/// Pure resolver for `XIAOHU_SHADER_PLAIN_BRANCH` / `VICTORY_SHADER_PLAIN_BRANCH`:
+/// explicit `=0`/`=1` override wins, otherwise ON on native Windows AMD hardware
+/// GPUs and OFF on NVIDIA, Intel, software/WARP, and Wine.
+pub fn parse_shader_plain_branch_for(value: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
+    parse_bool_override(value).unwrap_or(is_amd && !on_wine)
+}
+
+/// Whether the AMD branch-condition canonicalization pass
+/// (`bitcode::opt::PLAIN_BRANCH`: `CondBr(xor(c, true), t, f)` -> `CondBr(c, f, t)`)
+/// is enabled. Avoids `amdxc64.dll` RDNA miscompilations causing black terrain and
+/// stretched geometry while keeping NVIDIA output and cache keys byte-identical.
+/// Default: ON on Windows AMD, OFF on NVIDIA/Intel/WARP/Wine.
+/// Override: `XIAOHU_SHADER_PLAIN_BRANCH=0|1` (alias `VICTORY_SHADER_PLAIN_BRANCH`).
+pub fn shader_plain_branch() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_PLAIN_BRANCH.get() {
+        return v;
+    }
+    resolve_amd_bool(shader_plain_branch_override(), true)
+}
+
+/// Reason why `XIAOHU_SHADER_PLAIN_BRANCH` is enabled or disabled on the current host,
+/// for startup INFO logging.
+pub fn shader_plain_branch_reason() -> &'static str {
+    match shader_plain_branch_override() {
+        Some(true) => "env_on",
+        Some(false) => "env_off",
+        None => {
+            if host_on_wine() {
+                "wine_off"
+            } else if host_is_amd() {
+                "amd_default"
+            } else {
+                "default_off"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_plain_branch<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_PLAIN_BRANCH.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_PLAIN_BRANCH.replace(Some(on)));
+    f()
+}
+
+/// Whether translated scalar (uniform) buffer and memory addresses are clamped
+/// to valid bounds on GFX12-class (RDNA 4) AMD GPUs (`[64 KiB, 128 GiB)` for
+/// 64-bit scalar memory VAs, non-wrapping offsets for scalar buffer loads, and
+/// hard bounds on unbounded root CBVs/SRVs).
+///
+/// Default: ON on GFX12-class AMD GPUs, OFF on NVIDIA, Intel, and pre-RDNA 4
+/// AMD GPUs. Override: `XIAOHU_AMD_SCALAR_CLAMP=0|1` (alias
+/// `VICTORY_AMD_SCALAR_CLAMP`).
+pub fn amd_scalar_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_SCALAR_CLAMP.get() {
+        return v;
+    }
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_SCALAR_CLAMP", "VICTORY_AMD_SCALAR_CLAMP");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    ovr.unwrap_or_else(host_is_amd_gfx12)
+}
+
+static AMD_SCALAR_CLAMP_MEM_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AMD_SCALAR_CLAMP_BUF_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_amd_scalar_clamp_mem() {
+    AMD_SCALAR_CLAMP_MEM_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_amd_scalar_clamp_buf() {
+    AMD_SCALAR_CLAMP_BUF_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts of scalar memory VA sites and scalar buffer load sites clamped by
+/// `XIAOHU_AMD_SCALAR_CLAMP` during shader translation in this process.
+pub fn amd_scalar_clamp_counts() -> (u64, u64) {
+    (
+        AMD_SCALAR_CLAMP_MEM_SITES.load(std::sync::atomic::Ordering::Relaxed),
+        AMD_SCALAR_CLAMP_BUF_SITES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Whether lifted `RayQuery` attribute loads enforce an active/traced-lane
+/// guard (so inactive or untraced lanes never query uninitialized handles,
+/// including across `Merged` query joins) and unsplit compute shaders with
+/// unbarriered cross-lane LDS reads/writes emit a group-shared memory fence
+/// (`dx.op.barrier(8)`).
+///
+/// Default: ON on AMD GPUs, OFF on NVIDIA/Intel. Override:
+/// `XIAOHU_AMD_RQ_LANE_GUARD=0|1` (alias `VICTORY_AMD_RQ_LANE_GUARD`).
+pub fn amd_rq_lane_guard() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_RQ_LANE_GUARD.get() {
+        return v;
+    }
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_RQ_LANE_GUARD", "VICTORY_AMD_RQ_LANE_GUARD");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, false)
+}
+
+static AMD_RQ_LANE_GUARD_ATTRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AMD_RQ_LANE_GUARD_LDS_FENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_amd_rq_lane_guard_attr() {
+    AMD_RQ_LANE_GUARD_ATTRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_amd_rq_lane_guard_lds() {
+    AMD_RQ_LANE_GUARD_LDS_FENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts of guarded `RayQuery` attribute loads and Wave32 cross-lane LDS
+/// group-shared fences emitted by `XIAOHU_AMD_RQ_LANE_GUARD` in this process.
+pub fn amd_rq_lane_guard_counts() -> (u64, u64) {
+    (
+        AMD_RQ_LANE_GUARD_ATTRS.load(std::sync::atomic::Ordering::Relaxed),
+        AMD_RQ_LANE_GUARD_LDS_FENCES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_amd_scalar_clamp<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_AMD_SCALAR_CLAMP.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_AMD_SCALAR_CLAMP.replace(Some(on)));
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_amd_rq_lane_guard<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_AMD_RQ_LANE_GUARD.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_AMD_RQ_LANE_GUARD.replace(Some(on)));
+    f()
+}
+
 #[cfg(test)]
 pub(crate) fn with_amd_heap_index_split<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Guard(Option<bool>);
@@ -1472,6 +1657,12 @@ thread_local! {
     pub(crate) static TEST_AMD_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`amd_join_edges`], for its thread only.
     pub(crate) static TEST_AMD_JOIN_EDGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`shader_plain_branch`], for its thread only.
+    pub(crate) static TEST_SHADER_PLAIN_BRANCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_scalar_clamp`], for its thread only.
+    pub(crate) static TEST_AMD_SCALAR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_rq_lane_guard`], for its thread only.
+    pub(crate) static TEST_AMD_RQ_LANE_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {

@@ -184,6 +184,26 @@ pub fn explicit_on(value: Option<&OsStr>) -> bool {
     })
 }
 
+/// Read a numeric switch from a value already read; `name` is only for the warning.
+pub fn number_in<T: std::str::FromStr>(name: &str, value: Option<&OsStr>) -> Option<T> {
+    let raw = value?;
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("{name}: {raw:?} is not Unicode text, its default is kept");
+        return None;
+    };
+    let trimmed = unquoted_once(text);
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<T>() {
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("{name}: {raw:?} is not a valid number, its default is kept");
+            None
+        }
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so

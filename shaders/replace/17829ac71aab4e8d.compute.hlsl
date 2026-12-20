@@ -566,7 +566,11 @@ void comp_main()
                                 }
                             }
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                             if (rq1_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                            [branch] if (rq1_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                             {
                                 rq1_contribution = rq1.CommittedInstanceContributionToHitGroupIndex();
                                 rq1_geometry = rq1.CommittedGeometryIndex();

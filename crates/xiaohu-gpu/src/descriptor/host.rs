@@ -787,8 +787,15 @@ pub(crate) struct HostHeap {
     made_locks: Box<[MadeStripe]>,
     /// Set by the heap's first foreground buffer view pass
     /// ([`HostHeap::close_preresolve`]): the background pre-resolve worker
-    /// makes no slot of this heap any more.
+    /// makes no slot of this heap any more (unless safely re-armed during a
+    /// non-3D loading gap under `XIAOHU_PRERESOLVE_WORLD_GATE`).
     preresolve_closed: AtomicBool,
+    /// Set whenever pre-resolve may have materialized slots ahead of the next
+    /// foreground pass (initial load or `XIAOHU_PRERESOLVE_WORLD_GATE` re-arm),
+    /// cleared only after that foreground pass finishes publishing refreshes:
+    /// forces sibling recorders on the transition frame to wait on `WHOLE_PASS`
+    /// rather than bypassing via `XIAOHU_HEAP_PASS_CLAIM_EARLY`.
+    preresolve_sync_pending: AtomicBool,
     ahead_slot: AheadSlot,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
@@ -1680,6 +1687,7 @@ impl HostHeap {
             heap_view_tried: Mutex::new(false),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::default())).collect(),
             preresolve_closed: AtomicBool::new(false),
+            preresolve_sync_pending: AtomicBool::new(!sampler),
             ahead_slot: AheadSlot::new(),
             stripes,
             made: (0..count as usize)
@@ -3962,6 +3970,48 @@ impl HostHeap {
         self.preresolve_closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Re-opens this view heap to the background pre-resolve worker during a
+    /// verified non-3D loading gap (`XIAOHU_PRERESOLVE_WORLD_GATE`). Must be
+    /// called under `draw`'s `HEAP_PICKS` after [`Self::arm_preresolve_sync_pending`]
+    /// and only when no foreground pass is active and at least
+    /// `PRERESOLVE_WORLD_GATE_IDLE_FRAMES` frames have passed with no
+    /// `heap_buffers` pass.
+    pub(crate) fn reopen_preresolve(&self) {
+        self.preresolve_closed.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Marks that a foreground pass must publish refreshes for pre-resolved
+    /// slots before sibling recording threads may proceed past `WHOLE_PASS`
+    /// (`XIAOHU_PRERESOLVE_WORLD_GATE`). Returns the previous flag value so a
+    /// rejected Dekker re-arm check can cleanly revert its tentative store.
+    pub(crate) fn arm_preresolve_sync_pending(&self) -> bool {
+        self.preresolve_sync_pending.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Clears [`Self::preresolve_sync_pending`] once the foreground pass has
+    /// closed pre-resolve, published refreshes, and updated `COMPLETED`.
+    pub(crate) fn clear_preresolve_sync_pending(&self) {
+        if self.preresolve_sync_pending.load(std::sync::atomic::Ordering::Relaxed) {
+            self.preresolve_sync_pending.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether a foreground pass still needs to synchronize sibling recorders
+    /// behind pre-resolved slots (`XIAOHU_PRERESOLVE_WORLD_GATE`). Uses `SeqCst`
+    /// to pair with [`Self::arm_preresolve_sync_pending`] and `HEAP_PASS_CLAIMED`
+    /// in the Dekker handoff barrier.
+    #[inline]
+    pub(crate) fn preresolve_sync_pending(&self) -> bool {
+        self.preresolve_sync_pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Direct reference to the `preresolve_sync_pending` atomic for
+    /// `HeapPass::begin_tracked`'s Dekker check (`XIAOHU_PRERESOLVE_WORLD_GATE`).
+    #[inline]
+    pub(crate) fn preresolve_sync_flag(&self) -> &AtomicBool {
+        &self.preresolve_sync_pending
+    }
+
     /// Background-worker variant of [`HostHeap::mirror_heap_slot_batched`]
     /// (`XIAOHU_HEAP_PASS_PRERESOLVE`): must be called on the thread marked
     /// via `shadow::set_preresolve_worker_thread()`. Defers un-mirrored
@@ -6114,7 +6164,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(fed.clone());
     }
-    let seq_before = crate::descriptor::stage::seq();
+    let seq_before = crate::descriptor::stage::buffer_seq();
     let frame_before = crate::frame::current();
     COPY_MEMO.with(|m| {
         m.borrow_mut().get_or_insert_with(
@@ -6123,7 +6173,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             frame_before,
             address,
             len,
-            crate::descriptor::stage::seq,
+            crate::descriptor::stage::buffer_seq,
             crate::frame::current,
             |shadow| shadow.used_again(),
             crate::shadow::find,

@@ -135,6 +135,124 @@ pub(crate) fn mips_wave_barriers() -> bool {
     MIPS_WAVE_BARRIERS.get().copied().unwrap_or(false)
 }
 
+static STREAM_FAST: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_STREAM_FAST` (alias `VICTORY_STREAM_FAST`) on the startup
+/// thread (default OFF).
+///
+/// When enabled, activates streaming I/O fast paths: direct plain-file reads
+/// into held mip buffers (skipping the bounce buffer and copy), per-slice
+/// bitmask mip completion tracking in `mips::Change`, and `FILE_FLAG_NO_BUFFERING`
+/// unbuffered retry on failed zlib reads.
+pub fn init_stream_fast() {
+    env_bool_default_off_with_alias(
+        &STREAM_FAST,
+        "XIAOHU_STREAM_FAST",
+        "VICTORY_STREAM_FAST",
+        "direct plain-file mip reads, per-slice mip completion masks, and unbuffered zlib retry",
+    );
+}
+
+#[inline]
+pub fn stream_fast() -> bool {
+    STREAM_FAST.get().copied().unwrap_or(false)
+}
+
+static PAGER_SLOT_PROTECT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_PAGER_SLOT_PROTECT` (alias `VICTORY_PAGER_SLOT_PROTECT`)
+/// on the startup thread (default ON).
+///
+/// Keeps released or trimmed 4 KiB slots in a shared small page out of reuse
+/// while an async DirectStorage write still overlaps them, preventing a live
+/// data race when a sibling chunk keeps the 64 KiB page alive. Set `0` to
+/// restore immediate slot reuse.
+pub fn init_pager_slot_protect() {
+    env_bool_with_alias(
+        &PAGER_SLOT_PROTECT,
+        "XIAOHU_PAGER_SLOT_PROTECT",
+        "VICTORY_PAGER_SLOT_PROTECT",
+        "protect shared 4 KiB pager slots while DirectStorage writes are in flight",
+    );
+}
+
+#[inline]
+pub fn pager_slot_protect() -> bool {
+    PAGER_SLOT_PROTECT.get().copied().unwrap_or(true)
+}
+
+mod stream_fast_counters {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    pub(super) static DIRECT_MIP_READS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DIRECT_MIP_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MASK_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MASK_PIECES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ZLIB_DIRECT_RETRIES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ZLIB_DIRECT_RECOVERED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static INFO_SAID: AtomicBool = AtomicBool::new(false);
+}
+
+#[inline]
+pub fn note_stream_fast_direct_mip_read(bytes: u64) {
+    stream_fast_counters::DIRECT_MIP_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    stream_fast_counters::DIRECT_MIP_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn note_stream_fast_mask_completion(pieces: u64) {
+    stream_fast_counters::MASK_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    stream_fast_counters::MASK_PIECES.fetch_add(pieces, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn note_stream_fast_zlib_direct_retry(recovered: bool) {
+    stream_fast_counters::ZLIB_DIRECT_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if recovered {
+        stream_fast_counters::ZLIB_DIRECT_RECOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Emits one INFO summary line per run once `XIAOHU_STREAM_FAST` has handled
+/// streaming work (and DEBUG on later ticks), proving the fast paths ran with
+/// live counts.
+pub fn maybe_log_stream_fast_summary() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stream_fast() {
+        return;
+    }
+    let direct_reads = stream_fast_counters::DIRECT_MIP_READS.load(Relaxed);
+    let mask_completions = stream_fast_counters::MASK_COMPLETIONS.load(Relaxed);
+    let zlib_retries = stream_fast_counters::ZLIB_DIRECT_RETRIES.load(Relaxed);
+    if direct_reads == 0 && mask_completions == 0 && zlib_retries == 0 {
+        return;
+    }
+    let direct_mb = stream_fast_counters::DIRECT_MIP_BYTES.load(Relaxed) as f64 / (1024.0 * 1024.0);
+    let mask_pieces = stream_fast_counters::MASK_PIECES.load(Relaxed);
+    let zlib_recovered = stream_fast_counters::ZLIB_DIRECT_RECOVERED.load(Relaxed);
+    if !stream_fast_counters::INFO_SAID.swap(true, Relaxed) {
+        tracing::info!(
+            direct_mip_reads = direct_reads,
+            direct_mip_mb = format_args!("{direct_mb:.1}"),
+            mask_completions,
+            mask_pieces,
+            zlib_direct_retries = zlib_retries,
+            zlib_direct_recovered = zlib_recovered,
+            "stream_fast: streaming I/O fast paths active (XIAOHU_STREAM_FAST=1)"
+        );
+    } else {
+        tracing::debug!(
+            direct_mip_reads = direct_reads,
+            direct_mip_mb = format_args!("{direct_mb:.1}"),
+            mask_completions,
+            mask_pieces,
+            zlib_direct_retries = zlib_retries,
+            zlib_direct_recovered = zlib_recovered,
+            "stream_fast: streaming I/O fast paths totals"
+        );
+    }
+}
+
 static ASYNC_PAGING: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_ASYNC_PAGING` once at startup (default ON since 3.2.4;
@@ -394,6 +512,32 @@ pub fn alias_share_by_need() -> bool {
     ALIAS_SHARE_BY_NEED.get().copied().unwrap_or(false)
 }
 
+static CARDMEM_FAST_LOWER: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_CARDMEM_FAST_LOWER` (alias `VICTORY_CARDMEM_FAST_LOWER`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, `cardmem`'s streaming pressure uses a 3x faster recovery
+/// window (150 calm frames vs 450), a smoother per-band drop curve that
+/// changes each band by at most 1 mip per step while keeping the nearest band
+/// untouched through level 2, a two-tier card pressure floor (level 2 in the
+/// `(target, budget]` margin, up to level 4 on sustained hard budget overruns
+/// to relieve WDDM paging), and confirms card-room recovery even while the
+/// streaming pool cache stays >= 90% full.
+pub fn init_cardmem_fast_lower() {
+    env_bool_default_off_with_alias(
+        &CARDMEM_FAST_LOWER,
+        "XIAOHU_CARDMEM_FAST_LOWER",
+        "VICTORY_CARDMEM_FAST_LOWER",
+        "faster card-memory pressure recovery and near-budget curve",
+    );
+}
+
+#[inline]
+pub fn cardmem_fast_lower() -> bool {
+    CARDMEM_FAST_LOWER.get().copied().unwrap_or(false)
+}
+
 static ALIAS_INIT: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_ALIAS_INIT` (alias `VICTORY_ALIAS_INIT`) on the startup
@@ -609,6 +753,55 @@ pub fn init_barrier_dirty_stages() {
 #[inline]
 pub fn barrier_dirty_stages() -> bool {
     BARRIER_DIRTY_STAGES.get().copied().unwrap_or(false)
+}
+
+static INDIRECT_CLAMP_NARROW: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_INDIRECT_CLAMP_NARROW` (alias `VICTORY_INDIRECT_CLAMP_NARROW`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, narrows title buffer barriers that solely feed `EXECUTE_INDIRECT`
+/// (and our indirect-argument clamp compute reads) to buffer-writing stages only
+/// (`ALL_SHADING | COPY | CLEAR_UAV` on direct lists, `COMPUTE_SHADING | COPY |
+/// CLEAR_UAV` on compute lists — skipping color/depth attachment and RTAS drains),
+/// and uses a resource-scoped `D3D12_BUFFER_BARRIER` on the clamp scratch buffer
+/// after `record_clamp_at` / batch clamp / mesh sanitizer dispatches.
+pub fn init_indirect_clamp_narrow() {
+    env_bool_default_off_with_alias(
+        &INDIRECT_CLAMP_NARROW,
+        "XIAOHU_INDIRECT_CLAMP_NARROW",
+        "VICTORY_INDIRECT_CLAMP_NARROW",
+        "narrow barriers around indirect-argument clamp compute passes",
+    );
+}
+
+#[inline]
+pub fn indirect_clamp_narrow() -> bool {
+    INDIRECT_CLAMP_NARROW.get().copied().unwrap_or(false)
+}
+
+static RT_SHADOW_PRODUCT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_RT_SHADOW_PRODUCT` (alias `VICTORY_RT_SHADOW_PRODUCT`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, installs the local-light RT shadow unpack and product-mode
+/// composite pass (combining primary 6-bit sqrt RT local shadows with the
+/// secondary hair/non-BVH shadow layer via multiplicative transmittance and
+/// shadowed OOB tile fallback). Only takes effect when `rt_local_shadows` is
+/// enabled in title settings; when off, zero title bytes are patched.
+pub fn init_rt_shadow_product() {
+    env_bool_default_off_with_alias(
+        &RT_SHADOW_PRODUCT,
+        "XIAOHU_RT_SHADOW_PRODUCT",
+        "VICTORY_RT_SHADOW_PRODUCT",
+        "local-light RT shadow unpack and product-mode composite",
+    );
+}
+
+#[inline]
+pub fn rt_shadow_product() -> bool {
+    RT_SHADOW_PRODUCT.get().copied().unwrap_or(false)
 }
 
 static THIN_POOL_SPLIT_INIT: OnceLock<bool> = OnceLock::new();
@@ -907,6 +1100,59 @@ pub fn tex_worker_pools() -> bool {
     TEX_WORKER_POOLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static VRAM_STOCK_INIT: OnceLock<bool> = OnceLock::new();
+static VRAM_STOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_VRAM_STOCK` (alias `VICTORY_VRAM_STOCK`) on the startup
+/// thread (default OFF).
+///
+/// When enabled, samples live DXGI local/shared headroom every 250 ms with a
+/// 64 MiB slab-quantized hysteresis stock controller that adapts kept-texture
+/// cache ceilings, idle spare heap/staging stock, and over-budget streaming
+/// admission to real DXGI budget changes (including other apps' VRAM use)
+/// without lowering kept-texture or streaming budgets while there is room.
+pub fn init_vram_stock() {
+    let on = env_bool_default_off_with_alias(
+        &VRAM_STOCK_INIT,
+        "XIAOHU_VRAM_STOCK",
+        "VICTORY_VRAM_STOCK",
+        "dynamic DXGI VRAM stock budget for kept textures, spares, and streaming",
+    );
+    VRAM_STOCK.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn vram_stock() -> bool {
+    VRAM_STOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static UPLOAD_PREP_OFFTHREAD_INIT: OnceLock<()> = OnceLock::new();
+
+/// `XIAOHU_UPLOAD_PREP_OFFTHREAD` (alias `VICTORY_UPLOAD_PREP_OFFTHREAD`) is
+/// hard-disabled due to a CPU/GPU race found in review. The environment
+/// variable is ignored; if set, an INFO line is logged once at startup.
+pub fn init_upload_prep_offthread() {
+    UPLOAD_PREP_OFFTHREAD_INIT.get_or_init(|| {
+        for name in ["XIAOHU_UPLOAD_PREP_OFFTHREAD", "VICTORY_UPLOAD_PREP_OFFTHREAD"] {
+            if let Ok(raw) = std::env::var(name)
+                && !raw.trim().is_empty()
+            {
+                tracing::info!(
+                    switch = name,
+                    value = raw,
+                    "perf: XIAOHU_UPLOAD_PREP_OFFTHREAD is hard-disabled and ignored (CPU/GPU race)"
+                );
+                break;
+            }
+        }
+    });
+}
+
+#[inline(always)]
+pub fn upload_prep_offthread() -> bool {
+    false
+}
+
 static SAMPLER_SANITIZE_INIT: OnceLock<bool> = OnceLock::new();
 static SAMPLER_SANITIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -1115,9 +1361,83 @@ pub fn init_capture_async() {
 pub fn capture_async() -> bool {
     CAPTURE_ASYNC.get().copied().unwrap_or(false)
 }
+
+static PRERESOLVE_WORLD_GATE_INIT: OnceLock<bool> = OnceLock::new();
+static PRERESOLVE_WORLD_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_PRERESOLVE_WORLD_GATE` (alias `VICTORY_PRERESOLVE_WORLD_GATE`)
+/// on the startup thread (default ON since 3.4: fixes the 3.3.10 world-entry
+/// heap pass of 30-47 ms; `=0` restores the exact old behaviour).
+///
+/// When on (and `XIAOHU_HEAP_PASS_PRERESOLVE` is active), the heap-pass
+/// pre-resolve worker still retires on the first foreground pass (keeping
+/// steady-state 3D rendering race- and contention-free) and safely re-arms
+/// during multi-frame non-3D loading gaps (such as the save-game load between
+/// the 3D main menu and first world frame) once a bulk burst of buffer-view
+/// writes arrives, retiring again on the first 3D frame with sibling recorders
+/// synchronized behind the resumed pass's refresh. Exact old `s-prefix`
+/// behaviour when off.
+pub fn init_preresolve_world_gate() {
+    let on = env_bool_with_alias(
+        &PRERESOLVE_WORLD_GATE_INIT,
+        "XIAOHU_PRERESOLVE_WORLD_GATE",
+        "VICTORY_PRERESOLVE_WORLD_GATE",
+        "re-arm heap pre-resolve worker during loading gaps and retire on 3D resume",
+    );
+    PRERESOLVE_WORLD_GATE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn preresolve_world_gate() -> bool {
+    PRERESOLVE_WORLD_GATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WATCH_INDEX_NO_STALL_INIT: OnceLock<bool> = OnceLock::new();
+static WATCH_INDEX_NO_STALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resolve `XIAOHU_WATCH_INDEX_NO_STALL` (alias `VICTORY_WATCH_INDEX_NO_STALL`)
+/// on the startup thread (default OFF).
+///
+/// When on, `Picks::name_changed` uses a chunked sorted interval index that
+/// handles `by_watch` insertions and removals incrementally in O(log N) without
+/// periodic full `WatchIndex::build` rebuild stalls, and answers `changes.taken`
+/// and wide (`> 256` ranges) queries through the index instead of falling back
+/// to an O(|by_watch|) full hash-map scan. Exact old `WatchIndex` path when off.
+pub fn init_watch_index_no_stall() {
+    let on = env_bool_default_off_with_alias(
+        &WATCH_INDEX_NO_STALL_INIT,
+        "XIAOHU_WATCH_INDEX_NO_STALL",
+        "VICTORY_WATCH_INDEX_NO_STALL",
+        "stall-free chunked WatchIndex for heap_buffers gather queries",
+    );
+    WATCH_INDEX_NO_STALL.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+pub fn watch_index_no_stall() -> bool {
+    WATCH_INDEX_NO_STALL.load(std::sync::atomic::Ordering::Relaxed)
+}
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
 mod startup_test;
+
+#[test]
+fn preresolve_world_gate_startup_thread() {
+    startup_test::check(
+        "XIAOHU_PRERESOLVE_WORLD_GATE",
+        init_preresolve_world_gate,
+        preresolve_world_gate,
+    );
+}
+
+#[test]
+fn watch_index_no_stall_startup_thread() {
+    startup_test::check(
+        "XIAOHU_WATCH_INDEX_NO_STALL",
+        init_watch_index_no_stall,
+        watch_index_no_stall,
+    );
+}
 
 #[test]
 fn ambient_gather_tile128_startup_thread() {
@@ -1765,6 +2085,100 @@ fn barrier_dirty_stages_victory_alias() {
 }
 
 #[test]
+fn indirect_clamp_narrow_startup_thread() {
+    startup_test::check(
+        "XIAOHU_INDIRECT_CLAMP_NARROW",
+        init_indirect_clamp_narrow,
+        indirect_clamp_narrow,
+    );
+}
+
+#[test]
+fn indirect_clamp_narrow_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_INDIRECT_CLAMP_NARROW_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_INDIRECT_CLAMP_NARROW_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_INDIRECT_CLAMP_NARROW")
+                .env_remove("VICTORY_INDIRECT_CLAMP_NARROW");
+            if let Some(v) = primary {
+                child.env("XIAOHU_INDIRECT_CLAMP_NARROW", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_INDIRECT_CLAMP_NARROW", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(indirect_clamp_narrow).join().unwrap());
+    init_indirect_clamp_narrow();
+    assert_eq!(std::thread::spawn(indirect_clamp_narrow).join().unwrap(), expect);
+}
+
+#[test]
+fn rt_shadow_product_startup_thread() {
+    startup_test::check(
+        "XIAOHU_RT_SHADOW_PRODUCT",
+        init_rt_shadow_product,
+        rt_shadow_product,
+    );
+}
+
+#[test]
+fn rt_shadow_product_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_RT_SHADOW_PRODUCT_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_RT_SHADOW_PRODUCT_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_RT_SHADOW_PRODUCT")
+                .env_remove("VICTORY_RT_SHADOW_PRODUCT");
+            if let Some(v) = primary {
+                child.env("XIAOHU_RT_SHADOW_PRODUCT", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_RT_SHADOW_PRODUCT", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(rt_shadow_product).join().unwrap());
+    init_rt_shadow_product();
+    assert_eq!(std::thread::spawn(rt_shadow_product).join().unwrap(), expect);
+}
+
+#[test]
 fn thin_pool_split_startup_thread() {
     startup_test::check(
         "XIAOHU_THIN_POOL_SPLIT",
@@ -1951,6 +2365,86 @@ fn vram_watermarks_startup_thread() {
         init_vram_watermarks,
         vram_watermarks,
     );
+}
+#[test]
+fn vram_stock_startup_thread() {
+    startup_test::check(
+        "XIAOHU_VRAM_STOCK",
+        init_vram_stock,
+        vram_stock,
+    );
+}
+#[test]
+fn vram_stock_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_VRAM_STOCK_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_VRAM_STOCK_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_VRAM_STOCK")
+                .env_remove("VICTORY_VRAM_STOCK");
+            if let Some(v) = primary {
+                child.env("XIAOHU_VRAM_STOCK", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_VRAM_STOCK", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(vram_stock).join().unwrap());
+    init_vram_stock();
+    assert_eq!(std::thread::spawn(vram_stock).join().unwrap(), expect);
+}
+#[test]
+fn upload_prep_offthread_hard_disabled() {
+    const CHILD: &str = "XIAOHU_TEST_UPLOAD_PREP_OFFTHREAD_DISABLED";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>); 4] = [
+            (None, None),
+            (Some("1"), None),
+            (None, Some("1")),
+            (Some("on"), Some("true")),
+        ];
+        for (primary, alias) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env_remove("XIAOHU_UPLOAD_PREP_OFFTHREAD")
+                .env_remove("VICTORY_UPLOAD_PREP_OFFTHREAD");
+            if let Some(v) = primary {
+                child.env("XIAOHU_UPLOAD_PREP_OFFTHREAD", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_UPLOAD_PREP_OFFTHREAD", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "hard-disabled case primary={primary:?} alias={alias:?} failed"
+            );
+        }
+        return;
+    }
+    assert!(!std::thread::spawn(upload_prep_offthread).join().unwrap());
+    init_upload_prep_offthread();
+    assert!(!std::thread::spawn(upload_prep_offthread).join().unwrap());
 }
 #[test]
 fn vram_watermarks_victory_alias() {
@@ -4838,6 +5332,7 @@ pub(crate) fn recorder_fast() -> bool {
 thread_local! {
     static COPY_PRE_SEND_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static FED_MAPPED_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static EPOCH_NARROW_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -4848,6 +5343,44 @@ pub(crate) fn set_copy_pre_send_for_test(value: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn set_fed_mapped_for_test(value: Option<bool>) {
     FED_MAPPED_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+#[cfg(test)]
+pub(crate) fn set_epoch_narrow_for_test(value: Option<bool>) {
+    EPOCH_NARROW_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+/// Opt-in narrowed buffer-sequence invalidation (`XIAOHU_EPOCH_NARROW` /
+/// `VICTORY_EPOCH_NARROW`, default OFF; `1` turns it on):
+/// keeps texture-registry (`texevents::told`) and texture-object
+/// (`resource::object_changed`) address notifications from bumping the
+/// buffer-only sequence counter (`descriptor::stage::buffer_seq()`), so
+/// buffer-only caches (`Memo`, VB/IB `InputKey`, `StateIndirectCache`,
+/// TLS `INDIRECT_RANGES`, `PromotedStageCache::cbv_stage_seq`, `CopyMemo`,
+/// and fed-heap `byte_view_slots`) are not flushed by texture streaming.
+/// Staged texture views, `stage::seq()`, `stage::changes_in`, `stage::moved()`,
+/// `PromotedStageCache::srv_stage_seq`, and `StageSkipKey` remain on the full
+/// sequence. With the switch off, `buffer_seq()` returns `seq()` unchanged.
+#[inline]
+pub(crate) fn epoch_narrow() -> bool {
+    #[cfg(test)]
+    if let Some(v) = EPOCH_NARROW_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_EPOCH_NARROW").ok();
+        let v = std::env::var("VICTORY_EPOCH_NARROW").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_EPOCH_NARROW",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
 }
 
 /// Opt-in copy-queue pre-send (`XIAOHU_COPY_PRE_SEND` / `VICTORY_COPY_PRE_SEND`,
@@ -4963,6 +5496,53 @@ pub(crate) fn warm_map_carry() -> bool {
     })
 }
 
+/// Scoped pipeline warm-manifest identity (`XIAOHU_CACHE_KEY_SCOPED` /
+/// `VICTORY_CACHE_KEY_SCOPED`, default OFF): hashes only `xiaohu-shader`'s
+/// transitive dependency closure in `Cargo.lock`, translator sources/settings,
+/// descriptor-affecting pipeline sources, and evaluated format/RT-slot tables
+/// instead of the entire workspace `Cargo.lock` and all 39 `PIPELINE_SOURCES`.
+#[inline]
+pub(crate) fn cache_key_scoped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_CACHE_KEY_SCOPED").ok();
+        let v = std::env::var("VICTORY_CACHE_KEY_SCOPED").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_CACHE_KEY_SCOPED",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Per-program verified shader output-digest manifest lookup
+/// (`XIAOHU_SHADER_DIGEST_KEEP` / `VICTORY_SHADER_DIGEST_KEEP`, default OFF):
+/// when a verified output-digest manifest matches the current translator build
+/// and live translation settings, keys covered base/quad shader translations
+/// by their verified 128-bit `VSH1` output digest so translator edits keep
+/// unchanged programs warm on disk across updates.
+#[inline]
+pub(crate) fn shader_digest_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_SHADER_DIGEST_KEEP").ok();
+        let v = std::env::var("VICTORY_SHADER_DIGEST_KEEP").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_SHADER_DIGEST_KEEP",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
 /// Weighted shader-compile permits (`XIAOHU_COMPILE_PERMITS` /
 /// `VICTORY_COMPILE_PERMITS`, default OFF): gates cold driver PSO compiles by
 /// DXIL IR byte size and live available physical/commit memory, caps concurrent
@@ -4985,6 +5565,103 @@ pub(crate) fn compile_permits() -> bool {
         if on {
             tracing::info!(
                 "pipelines (XIAOHU_COMPILE_PERMITS): weighted IR-size + available-memory compile permits active (urgent/inline priority, heavy-shader & live-play concurrency caps)"
+            );
+        }
+        on
+    })
+}
+
+/// Dynamic Reflex CPU-bound pause (`XIAOHU_REFLEX_CPU_PAUSE` /
+/// `VICTORY_REFLEX_CPU_PAUSE`, default OFF): pauses NVIDIA driver low-latency
+/// sleep mode (`NvAPI_D3D_SetSleepMode` with `low_latency=0, boost=0`) and
+/// skips pre-tick `NvAPI_D3D_Sleep` while live `NvAPI_D3D_GetLatency` GPU-busy
+/// telemetry shows the game is CPU-bound (88%/96% GPU-busy hysteresis),
+/// keeping PCL markers active and resuming immediately when GPU-bound or
+/// under Frame Generation / frame caps.
+#[inline]
+pub(crate) fn reflex_cpu_pause() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_REFLEX_CPU_PAUSE").ok();
+        let v = std::env::var("VICTORY_REFLEX_CPU_PAUSE").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_REFLEX_CPU_PAUSE",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Hardened 32,768-bucket atomic slot filter in `texevents`
+/// (`XIAOHU_TEXEVENTS_FILTER` / `VICTORY_TEXEVENTS_FILTER`, default OFF):
+/// single-atomic Fibonacci-hashed bucket probe with saturating RMW counts,
+/// zero-gap `by_handle <-> lingering` transfers, and pre-lock RAII slot claims
+/// so concurrent teardowns on overlapping descriptor heaps skip the registry
+/// lock safely without racing insertions or releases.
+#[inline]
+pub(crate) fn texevents_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_TEXEVENTS_FILTER").ok();
+        let v = std::env::var("VICTORY_TEXEVENTS_FILTER").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_TEXEVENTS_FILTER",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Re-entry-safe bounded thread-local scratch lists and fast non-SipHash maps
+/// in `shadow.rs` hot paths (`XIAOHU_SHADOW_TLS` / `VICTORY_SHADOW_TLS`,
+/// default OFF): eliminates per-refresh `Vec` and 64 KiB page-buffer heap
+/// churn across `update`, `merge_under_writes`, `update_pieces`, and
+/// `copy_stale_pieces`, bounds retained TLS capacity to 256 KiB per slot,
+/// and switches `PreparedStore` / `windows_held` off SipHash.
+#[inline]
+pub(crate) fn shadow_tls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_SHADOW_TLS").ok();
+        let v = std::env::var("VICTORY_SHADOW_TLS").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_SHADOW_TLS",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+/// Warm startup pipeline worker scaling (`XIAOHU_WARM_WORKERS_SCALE` /
+/// `VICTORY_WARM_WORKERS_SCALE`, default OFF): when the warm manifest loads
+/// with entries during startup hold, scales temporary blob-loading workers up
+/// to `min(logical_cpus, 24)` budgeted by `min(avail_phys, avail_commit)`
+/// (1.5 GiB per running worker + 3 GiB floor + 512 MiB per extra worker) and
+/// retires them automatically if the hold ends or > 8 cold compiles occur.
+#[inline]
+pub(crate) fn warm_workers_scale() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_WARM_WORKERS_SCALE").ok();
+        let v = std::env::var("VICTORY_WARM_WORKERS_SCALE").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_WARM_WORKERS_SCALE",
+                value = raw,
+                "unrecognized switch value; leaving off"
             );
         }
         on
@@ -5049,6 +5726,58 @@ pub(crate) fn first_use_manifest_mode() -> &'static FirstUseManifestMode {
 #[inline]
 pub(crate) fn first_use_manifest() -> bool {
     !matches!(first_use_manifest_mode(), FirstUseManifestMode::Off)
+}
+
+/// Source mode for `XIAOHU_ARCHIVE_PRECOMPILE` (alias `VICTORY_ARCHIVE_PRECOMPILE`,
+/// default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArchivePrecompileMode {
+    Off,
+    Default,
+    File(std::path::PathBuf),
+}
+
+pub(crate) fn parse_archive_precompile_mode(
+    primary: Option<&str>,
+    alias: Option<&str>,
+) -> ArchivePrecompileMode {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(v) = raw else {
+        return ArchivePrecompileMode::Off;
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" | "none" => ArchivePrecompileMode::Off,
+        "1" | "on" | "true" | "yes" | "default" => ArchivePrecompileMode::Default,
+        _ => ArchivePrecompileMode::File(std::path::PathBuf::from(v)),
+    }
+}
+
+/// Archive-backed pipeline precompile mode (`XIAOHU_ARCHIVE_PRECOMPILE` /
+/// `VICTORY_ARCHIVE_PRECOMPILE`, default OFF).
+///
+/// When enabled, reads shader containers directly from the title's own shader
+/// archive (`shaders.rpf`, plus embedded containers in title binaries when
+/// needed) and precompiles graphics/mesh/compute pipelines + quad variants at
+/// startup/loading (and in offline `preload`) even on a fresh/cold cache with
+/// no prior `created-pipelines.bin` / `created-shaders.bin`, linking them at
+/// runtime by exact pipeline key.
+#[inline]
+pub(crate) fn archive_precompile_mode() -> &'static ArchivePrecompileMode {
+    static MODE: OnceLock<ArchivePrecompileMode> = OnceLock::new();
+    MODE.get_or_init(|| {
+        let x = std::env::var("XIAOHU_ARCHIVE_PRECOMPILE").ok();
+        let v = std::env::var("VICTORY_ARCHIVE_PRECOMPILE").ok();
+        parse_archive_precompile_mode(x.as_deref(), v.as_deref())
+    })
+}
+
+/// Whether `XIAOHU_ARCHIVE_PRECOMPILE` is enabled (built-in or explicit recipe path).
+#[inline]
+pub fn archive_precompile() -> bool {
+    !matches!(archive_precompile_mode(), ArchivePrecompileMode::Off)
 }
 /// Skip the allocator budget query when its result cannot affect mip eviction.
 pub(crate) fn trim_budget_on_demand() -> bool {
@@ -5825,6 +6554,7 @@ mod tests {
         assert!(!super::recorder_fast());
         assert!(!super::copy_pre_send());
         assert!(!super::fed_mapped());
+        assert!(!super::epoch_narrow());
         assert!(!super::cold_smooth());
         assert!(!super::compile_permits());
         assert!(!super::first_use_manifest());
@@ -5843,6 +6573,23 @@ mod tests {
         assert_eq!(
             super::parse_first_use_manifest_mode(Some("shaders/custom.txt"), None),
             super::FirstUseManifestMode::File(std::path::PathBuf::from("shaders/custom.txt"))
+        );
+        assert!(!super::archive_precompile());
+        assert_eq!(
+            super::parse_archive_precompile_mode(None, None),
+            super::ArchivePrecompileMode::Off
+        );
+        assert_eq!(
+            super::parse_archive_precompile_mode(Some("0"), Some("1")),
+            super::ArchivePrecompileMode::Off
+        );
+        assert_eq!(
+            super::parse_archive_precompile_mode(None, Some("on")),
+            super::ArchivePrecompileMode::Default
+        );
+        assert_eq!(
+            super::parse_archive_precompile_mode(Some("shaders/custom.bin"), None),
+            super::ArchivePrecompileMode::File(std::path::PathBuf::from("shaders/custom.bin"))
         );
     }
 
@@ -7309,6 +8056,55 @@ pub fn cmd_prewarm() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// XIAOHU_HELPER_PREWARM (default off)
+// ---------------------------------------------------------------------------
+
+static HELPER_PREWARM_ONCE: OnceLock<bool> = OnceLock::new();
+static HELPER_PREWARM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn parse_helper_prewarm_env(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> bool {
+    xiaohu_core::switch::asked_either_in(
+        "XIAOHU_HELPER_PREWARM",
+        primary,
+        "VICTORY_HELPER_PREWARM",
+        alias,
+    )
+    .unwrap_or(false)
+}
+
+/// Reads, latches, and logs once per run `XIAOHU_HELPER_PREWARM` (alias
+/// `VICTORY_HELPER_PREWARM`, default off): pre-compiles lazy layer helper
+/// shaders (`indirect::clamp`, `PlanePass` depth-twin PSOs, `mesh_sanitizer`,
+/// active `indirect_batch` clamp, `card_ready`) and pre-creates the 16 MiB
+/// raw-memory directory (`memory::Memory`) on `alloc_bg` during loading so
+/// they do not stall recording threads on the first 3D frame.
+pub fn init_helper_prewarm() {
+    let on = *HELPER_PREWARM_ONCE.get_or_init(|| {
+        let on = parse_helper_prewarm_env(
+            std::env::var_os("XIAOHU_HELPER_PREWARM").as_deref(),
+            std::env::var_os("VICTORY_HELPER_PREWARM").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "perf: pre-compile lazy layer helper shaders and raw-memory directory during loading on alloc_bg (XIAOHU_HELPER_PREWARM)"
+        );
+        on
+    });
+    HELPER_PREWARM.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether load-time layer helper shader & raw-memory directory pre-warming is
+/// active (`XIAOHU_HELPER_PREWARM`, default off).
+#[inline(always)]
+pub fn helper_prewarm() -> bool {
+    HELPER_PREWARM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
 // XIAOHU_MESH_WARM_EARLY (default off; cap 64..=2048, default 640 when 1/on)
 // ---------------------------------------------------------------------------
 
@@ -7664,4 +8460,266 @@ fn mesh_warm_early_defaults_off_and_parses_cap_and_alias() {
     assert_eq!(parse(None, Some("1024")), 1024);
     assert_eq!(parse(Some("9999"), None), MESH_WARM_EARLY_MAX_CAP);
     assert_eq!(parse(Some("512"), Some("128")), 512);
+}
+
+#[cfg(test)]
+#[test]
+fn helper_prewarm_defaults_off_and_parses_alias() {
+    use std::ffi::OsStr;
+
+    assert!(!helper_prewarm());
+    let parse = |p: Option<&str>, a: Option<&str>| {
+        parse_helper_prewarm_env(p.map(OsStr::new), a.map(OsStr::new))
+    };
+    assert!(!parse(None, None));
+    assert!(!parse(Some(""), Some("")));
+    assert!(!parse(Some("0"), Some("1")));
+    assert!(!parse(Some("off"), Some("1")));
+    assert!(!parse(Some("bogus"), Some("1")));
+    assert!(parse(Some("1"), None));
+    assert!(parse(Some("on"), None));
+    assert!(parse(None, Some("true")));
+    assert!(parse(Some(""), Some("yes")));
+}
+
+// ============================================================================
+// XIAOHU_HEAP_GROW_AHEAD (default off)
+// ============================================================================
+
+/// Default active-pool usage percentage watermark (`75%`) that triggers
+/// background pre-creation of one spare heap under `XIAOHU_HEAP_GROW_AHEAD`.
+pub(crate) const HEAP_GROW_AHEAD_WATERMARK_DEFAULT: u64 = 75;
+/// Minimum accepted percentage watermark for `XIAOHU_HEAP_GROW_AHEAD`.
+pub(crate) const HEAP_GROW_AHEAD_WATERMARK_MIN: u64 = 50;
+/// Maximum accepted percentage watermark for `XIAOHU_HEAP_GROW_AHEAD`.
+pub(crate) const HEAP_GROW_AHEAD_WATERMARK_MAX: u64 = 95;
+
+static HEAP_GROW_AHEAD_INIT: OnceLock<u64> = OnceLock::new();
+static HEAP_GROW_AHEAD_WATERMARK_PCT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn resolve_heap_grow_ahead<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (u64, Option<&'a str>) {
+    let pick = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = pick else {
+        return (0, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return (0, None);
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        return (HEAP_GROW_AHEAD_WATERMARK_DEFAULT, None);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => (0, None),
+        Ok(pct) => (
+            pct.clamp(HEAP_GROW_AHEAD_WATERMARK_MIN, HEAP_GROW_AHEAD_WATERMARK_MAX),
+            None,
+        ),
+        Err(_) => (0, Some(raw)),
+    }
+}
+
+/// Initializes `XIAOHU_HEAP_GROW_AHEAD` (alias `VICTORY_HEAP_GROW_AHEAD`,
+/// default off) on the startup thread and logs its state once.
+pub fn init_heap_grow_ahead() {
+    let pct = *HEAP_GROW_AHEAD_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_HEAP_GROW_AHEAD").ok();
+        let alias = std::env::var("VICTORY_HEAP_GROW_AHEAD").ok();
+        let (pct, bad) = resolve_heap_grow_ahead(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_HEAP_GROW_AHEAD: unrecognized value (defaulting to off; use 0, 1, or 50..=95)"
+            );
+        }
+        tracing::info!(
+            on = pct > 0,
+            watermark_pct = pct,
+            "perf: background watermark heap grow-ahead (XIAOHU_HEAP_GROW_AHEAD)"
+        );
+        pct
+    });
+    HEAP_GROW_AHEAD_WATERMARK_PCT.store(pct, std::sync::atomic::Ordering::Release);
+}
+
+/// Usage percentage watermark (`50..=95`, `0` = off) for `XIAOHU_HEAP_GROW_AHEAD`.
+#[inline(always)]
+pub fn heap_grow_ahead_watermark_pct() -> u64 {
+    HEAP_GROW_AHEAD_WATERMARK_PCT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `XIAOHU_HEAP_GROW_AHEAD` (background watermark pre-creation of at
+/// most one spare heap, pressure-gated via `cardmem`) is enabled. Default off.
+#[inline(always)]
+pub fn heap_grow_ahead() -> bool {
+    heap_grow_ahead_watermark_pct() > 0
+}
+
+// ============================================================================
+// XIAOHU_SWEEP_BUDGET (default off = 0 us)
+// ============================================================================
+
+/// Default per-frame `Host::sweep` time budget (`500 us`) when
+/// `XIAOHU_SWEEP_BUDGET=1` (or `on`/`true`/`yes`).
+pub(crate) const SWEEP_BUDGET_DEFAULT_US: u64 = 500;
+
+static SWEEP_BUDGET_INIT: OnceLock<u64> = OnceLock::new();
+static SWEEP_BUDGET_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn resolve_sweep_budget<'a>(
+    primary: Option<&'a str>,
+    alias: Option<&'a str>,
+) -> (u64, Option<&'a str>) {
+    let pick = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw) = pick else {
+        return (0, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return (0, None);
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        return (SWEEP_BUDGET_DEFAULT_US, None);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => (0, None),
+        Ok(us) => (us.min(SUBMIT_SWEEP_BUDGET_MAX_US), None),
+        Err(_) => (0, Some(raw)),
+    }
+}
+
+/// Initializes `XIAOHU_SWEEP_BUDGET` (alias `VICTORY_SWEEP_BUDGET`,
+/// default off = `0`) on the startup thread and logs its state once.
+pub fn init_sweep_budget() {
+    let us = *SWEEP_BUDGET_INIT.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SWEEP_BUDGET").ok();
+        let alias = std::env::var("VICTORY_SWEEP_BUDGET").ok();
+        let (us, bad) = resolve_sweep_budget(primary.as_deref(), alias.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                value = raw,
+                "XIAOHU_SWEEP_BUDGET: unrecognized value (defaulting to off = 0 us; use 0, 1, or integer microseconds)"
+            );
+        }
+        tracing::info!(
+            on = us > 0,
+            budget_us = us,
+            "perf: per-frame budgeted Host::sweep (XIAOHU_SWEEP_BUDGET)"
+        );
+        us
+    });
+    SWEEP_BUDGET_US.store(us, std::sync::atomic::Ordering::Release);
+}
+
+/// Configured per-frame `Host::sweep` budget in microseconds (`0` = off).
+#[inline(always)]
+pub fn sweep_budget_us() -> u64 {
+    SWEEP_BUDGET_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Active `Host::sweep` microsecond budget from either `XIAOHU_SWEEP_BUDGET`
+/// (per-frame, preferred when non-zero) or `XIAOHU_SUBMIT_SWEEP_BUDGET`
+/// (per-submit legacy fallback). Returns `0` when both are off.
+#[inline(always)]
+pub fn effective_sweep_budget_us() -> u64 {
+    let frame_us = sweep_budget_us();
+    if frame_us > 0 {
+        frame_us
+    } else {
+        submit_sweep_budget_us()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn heap_grow_ahead_defaults_off_and_parses_watermark_and_alias() {
+    assert!(!heap_grow_ahead());
+    assert_eq!(heap_grow_ahead_watermark_pct(), 0);
+    assert_eq!(resolve_heap_grow_ahead(None, None), (0, None));
+    assert_eq!(resolve_heap_grow_ahead(Some(""), Some("  ")), (0, None));
+    for off in ["0", "off", "FALSE", "no"] {
+        assert_eq!(resolve_heap_grow_ahead(Some(off), Some("1")), (0, None));
+        assert_eq!(resolve_heap_grow_ahead(None, Some(off)), (0, None));
+    }
+    for on in ["1", "on", "TRUE", "yes"] {
+        assert_eq!(
+            resolve_heap_grow_ahead(Some(on), None),
+            (HEAP_GROW_AHEAD_WATERMARK_DEFAULT, None)
+        );
+        assert_eq!(
+            resolve_heap_grow_ahead(None, Some(on)),
+            (HEAP_GROW_AHEAD_WATERMARK_DEFAULT, None)
+        );
+    }
+    assert_eq!(resolve_heap_grow_ahead(Some("70"), None), (70, None));
+    assert_eq!(resolve_heap_grow_ahead(None, Some("85")), (85, None));
+    assert_eq!(
+        resolve_heap_grow_ahead(Some("20"), None),
+        (HEAP_GROW_AHEAD_WATERMARK_MIN, None)
+    );
+    assert_eq!(
+        resolve_heap_grow_ahead(Some("99"), None),
+        (HEAP_GROW_AHEAD_WATERMARK_MAX, None)
+    );
+    assert_eq!(
+        resolve_heap_grow_ahead(Some("bogus"), Some("1")),
+        (0, Some("bogus"))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn sweep_budget_defaults_off_and_parses_bool_and_microseconds() {
+    assert_eq!(sweep_budget_us(), 0);
+    assert_eq!(effective_sweep_budget_us(), 0);
+    assert_eq!(resolve_sweep_budget(None, None), (0, None));
+    assert_eq!(resolve_sweep_budget(Some(""), Some("")), (0, None));
+    for off in ["0", "off", "false", "no"] {
+        assert_eq!(resolve_sweep_budget(Some(off), Some("500")), (0, None));
+    }
+    for on in ["1", "on", "true", "yes"] {
+        assert_eq!(
+            resolve_sweep_budget(Some(on), None),
+            (SWEEP_BUDGET_DEFAULT_US, None)
+        );
+        assert_eq!(
+            resolve_sweep_budget(None, Some(on)),
+            (SWEEP_BUDGET_DEFAULT_US, None)
+        );
+    }
+    assert_eq!(resolve_sweep_budget(Some("250"), None), (250, None));
+    assert_eq!(resolve_sweep_budget(None, Some("750")), (750, None));
+    assert_eq!(
+        resolve_sweep_budget(Some("99999999"), None),
+        (SUBMIT_SWEEP_BUDGET_MAX_US, None)
+    );
+    assert_eq!(
+        resolve_sweep_budget(Some("bogus"), Some("500")),
+        (0, Some("bogus"))
+    );
 }

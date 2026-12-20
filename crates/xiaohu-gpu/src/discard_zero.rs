@@ -17,13 +17,18 @@
 //!
 //! Modes (`XIAOHU_DISCARD_ZERO` / `VICTORY_DISCARD_ZERO`):
 //! - `0` / `off` (default): disabled; exact existing barrier path unchanged.
-//! - `1` / `on` / `skip` / `uav`: skip zero-fill for verified `UNORDERED_ACCESS`
-//!   transient render-graph classes proven overwritten-before-read. All
-//!   `SHADER_RESOURCE` / read-only discards, unlisted classes, typeless
-//!   formats, multi-mip compositing textures, and half-resolution
-//!   `R11G11B10_FLOAT` reflection radiance stay zeroed.
-//! - `aggressive`: additionally skip verified `SHADER_RESOURCE` classes (still
-//!   enforcing every hard safety exclusion).
+//! - `1` / `on` / `skip` / `uav`: skip zero-fill for verified single-mip,
+//!   single-layer 2D `UNORDERED_ACCESS` full/half render-resolution transient
+//!   classes proven overwritten-before-read. All `SHADER_RESOURCE` / read-only
+//!   discards, unlisted classes, typeless formats, multi-mip textures
+//!   (including half-res 4-mip `RGBA16F` skin scattering and compositing
+//!   chains), 3D/array textures, `R32_UINT` (castable to `R9G9B9E5` radiance),
+//!   `R8G8_UNORM`, half-res `R11G11B10_FLOAT` reflection radiance, and
+//!   quarter-res `R11G11B10_FLOAT` lens-flare targets stay zeroed. The
+//!   `LAYOUT_UNDEFINED -> target` `DISCARD` barrier is always kept so AMD
+//!   RDNA 2/3 DCC metadata resets cleanly.
+//! - `aggressive`: accepted for compatibility; all `SHADER_RESOURCE` and
+//!   hard-protected classes remain zeroed.
 //! - `poison` (or `poison:skipped` / `poison:uav`): fill every class that `1`
 //!   would skip with a loud HDR magenta colour (`POISON_COLOR`) instead of
 //!   skipping or zeroing, while keeping required/unlisted classes zeroed. If
@@ -48,17 +53,44 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
 };
 
-/// Loud, finite HDR magenta colour used by `ClearRenderTargetView` in poison
-/// modes. Clamps to `(1.0, 0.0, 1.0, 1.0)` in UNORM formats, stays finite and
-/// unmistakable in FP16 (`max 65504`) and R11G11B10F (`max 65024`), and
-/// converts to non-zero finite integers in UINT/SINT formats without triggering
-/// NaN guards.
-pub(crate) const POISON_COLOR: [f32; 4] = [4096.0, 0.0, 4096.0, 1.0];
+/// Default loud, finite HDR magenta colour used by `ClearRenderTargetView` in
+/// poison modes for 1/3/4-channel float/UNORM formats (`[4095, 0, 4095, 0.5]`).
+/// Clamps to `(1.0, 0.0, 1.0, 0.5)` in UNORM formats, stays finite and
+/// unmistakable in FP16 (`max 65504`) and R11G11B10F (`max 65024`), and uses
+/// `alpha = 0.5` so neither `a` nor `1.0 - a` masks out the magenta RGB.
+pub(crate) const POISON_COLOR: [f32; 4] = [4095.0, 0.0, 4095.0, 0.5];
+
+/// Format-aware poison clear colour for `ClearRenderTargetView`.
+///
+/// A single `[4096, 0, 4096, 1]` constant leaves blind spots on skipped classes:
+/// - `R16_UINT` receives `0x1000` (bits `0..11` all zero!).
+/// - `R16G16_FLOAT` receives `0.0` in channel `.g`/`.y`.
+/// - `A = 1.0` cancels `1.0 - a` blends.
+///
+/// Choosing per format fills every bit of `R8_UINT`/`R16_UINT`, fills both
+/// channels of 2-channel float/UNORM formats, and keeps finite HDR magenta
+/// with `A = 0.5` on colour formats.
+pub(crate) fn poison_color_for(format: u32) -> [f32; 4] {
+    match format {
+        // DXGI_FORMAT_*_UINT (R32G32B32A32/R32G32B32/R16G16B16A16/R32G32/
+        // R10G10B10A2/R8G8B8A8/R16G16/R32/R8G8/R16/R8_UINT): sets all bits
+        // in R8_UINT (0xFF) and R16_UINT (0xFFFF) so low-bit masks/indices
+        // cannot read as zero.
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => [65535.0; 4],
+        // DXGI_FORMAT_*_SINT: non-zero finite positive integer in every width.
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => [127.0; 4],
+        // Two-channel float/UNORM/SNORM (R32G32F, R16G16F/UNORM/SNORM,
+        // R8G8_UNORM/SNORM): poison both R and G so `.y`/`.g` is never 0.0.
+        16 | 34 | 35 | 37 | 49 | 51 => [4095.0, 4095.0, 4095.0, 1.0],
+        _ => POISON_COLOR,
+    }
+}
 
 /// 32-bit repeating word written into the lazily allocated poison copy buffer
-/// for non-RT `Taken::Copied` textures in poison mode (`0x4400_4400`: finite
-/// `513.0625` as FP32, `(4.0, 4.0)` as FP16, non-zero in UNORM8/16 & UINT).
-pub(crate) const POISON_COPY_WORD: u32 = 0x4400_4400;
+/// for non-RT `Taken::Copied` textures in poison mode (`0x4455_4455`: bytes
+/// `[0x55, 0x44, 0x55, 0x44]` with no zero bytes, finite `853.07` as FP32,
+/// `(4.33, 4.33)` as FP16, and non-zero low bits in UNORM8/16 and UINT8/16).
+pub(crate) const POISON_COPY_WORD: u32 = 0x4455_4455;
 
 /// Operating mode selected by `XIAOHU_DISCARD_ZERO` / `VICTORY_DISCARD_ZERO`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,7 +215,8 @@ pub(crate) fn mode() -> DiscardZeroMode {
 /// Normalized target layout category for discard classification.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum AfterLayout {
-    /// `LAYOUT_UNORDERED_ACCESS` (`0x3`) or `LAYOUT_DIRECT_UNORDERED_ACCESS` (`0x14`).
+    /// `LAYOUT_UNORDERED_ACCESS` (`0x3`), `LAYOUT_DIRECT_UNORDERED_ACCESS`
+    /// (`0x14`), or `LAYOUT_COMPUTE_UNORDERED_ACCESS` (`0x1a`).
     Uav,
     /// `LAYOUT_SHADER_RESOURCE` (`0x6`), `LAYOUT_DIRECT_SHADER_RESOURCE` (`0x15`),
     /// or `LAYOUT_COMPUTE_SHADER_RESOURCE` (`0x1b`).
@@ -196,7 +229,7 @@ impl AfterLayout {
     #[inline]
     pub(crate) fn from_d3d12(layout: u32) -> Self {
         match layout {
-            3 | 20 => Self::Uav,
+            3 | 20 | 26 => Self::Uav,
             6 | 21 | 27 => Self::Srv,
             other => Self::Other(other),
         }
@@ -247,42 +280,25 @@ impl TexClass {
     }
 }
 
-/// Rounding rule when dividing render or output dimensions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Rounding {
-    /// Accept both `floor(base / k)` and `ceil(base / k)`.
-    Either,
-    Floor,
-    Ceil,
-}
-
 /// Extent rule for one axis (`width` or `height`) in the built-in skip table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExtentRule {
-    RenderDiv(u32, Rounding),
-    OutputDiv(u32, Rounding),
-    Fixed(u32),
+    /// Accept both `floor(render / k)` and `ceil(render / k)`.
+    RenderDiv(u32),
 }
 
 impl ExtentRule {
-    fn resolve(self, render: u32, output: u32) -> [Option<u32>; 2] {
-        let div = |base: u32, k: u32, rounding: Rounding| -> [Option<u32>; 2] {
-            if base == 0 || k == 0 {
-                return [None, None];
-            }
-            let fl = base / k;
-            let ce = base.div_ceil(k);
-            let nz = |v: u32| (v > 0).then_some(v);
-            match rounding {
-                Rounding::Either if fl != ce => [nz(fl), nz(ce)],
-                Rounding::Either | Rounding::Floor => [nz(fl), None],
-                Rounding::Ceil => [nz(ce), None],
-            }
-        };
+    fn resolve(self, render: u32) -> [Option<u32>; 2] {
         match self {
-            Self::RenderDiv(k, r) => div(render, k, r),
-            Self::OutputDiv(k, r) => div(output, k, r),
-            Self::Fixed(n) => [(n > 0).then_some(n), None],
+            Self::RenderDiv(k) => {
+                if render == 0 || k == 0 {
+                    return [None, None];
+                }
+                let fl = render / k;
+                let ce = render.div_ceil(k);
+                let nz = |v: u32| (v > 0).then_some(v);
+                if fl != ce { [nz(fl), nz(ce)] } else { [nz(fl), None] }
+            }
         }
     }
 }
@@ -299,7 +315,7 @@ struct ClassRule {
     layout: AfterLayout,
 }
 
-/// Convenience constructors for readable `const` rules.
+/// Convenience constructor for readable `const` rules.
 const fn uav(
     format: u32,
     width: ExtentRule,
@@ -311,186 +327,64 @@ const fn uav(
     ClassRule { format, width, height, depth, mips, layers, layout: AfterLayout::Uav }
 }
 
-const fn srv(
-    format: u32,
-    width: ExtentRule,
-    height: ExtentRule,
-    depth: u32,
-    mips: u32,
-    layers: u32,
-) -> ClassRule {
-    ClassRule { format, width, height, depth, mips, layers, layout: AfterLayout::Srv }
-}
+const R1: ExtentRule = ExtentRule::RenderDiv(1);
+const R2: ExtentRule = ExtentRule::RenderDiv(2);
 
-const R1: ExtentRule = ExtentRule::RenderDiv(1, Rounding::Either);
-const R2: ExtentRule = ExtentRule::RenderDiv(2, Rounding::Either);
-const R4_FL: ExtentRule = ExtentRule::RenderDiv(4, Rounding::Floor);
-const R4_CE: ExtentRule = ExtentRule::RenderDiv(4, Rounding::Ceil);
-const R8_CE: ExtentRule = ExtentRule::RenderDiv(8, Rounding::Ceil);
-const R16_FL: ExtentRule = ExtentRule::RenderDiv(16, Rounding::Floor);
-const R16_CE: ExtentRule = ExtentRule::RenderDiv(16, Rounding::Ceil);
-const R32_FL: ExtentRule = ExtentRule::RenderDiv(32, Rounding::Floor);
-const R32_CE: ExtentRule = ExtentRule::RenderDiv(32, Rounding::Ceil);
-const R64_CE: ExtentRule = ExtentRule::RenderDiv(64, Rounding::Ceil);
-const O1: ExtentRule = ExtentRule::OutputDiv(1, Rounding::Either);
-const O2: ExtentRule = ExtentRule::OutputDiv(2, Rounding::Either);
-const O4: ExtentRule = ExtentRule::OutputDiv(4, Rounding::Either);
-const O8: ExtentRule = ExtentRule::OutputDiv(8, Rounding::Either);
-const O16: ExtentRule = ExtentRule::OutputDiv(16, Rounding::Either);
-const fn fx(n: u32) -> ExtentRule {
-    ExtentRule::Fixed(n)
-}
-
-// DXGI format constants used by transient render-graph targets.
-const F_R32G32B32A32_FLOAT: u32 = 2;
+// DXGI format constants used by transient render-graph targets and hard exclusions.
 const F_R16G16B16A16_FLOAT: u32 = 10;
-const F_R16G16B16A16_SNORM: u32 = 13;
-const F_R32G32_FLOAT: u32 = 16;
-const F_R32G32_UINT: u32 = 17;
 const F_R10G10B10A2_UNORM: u32 = 24;
 const F_R11G11B10_FLOAT: u32 = 26;
 const F_R8G8B8A8_UNORM: u32 = 28;
 const F_R16G16_FLOAT: u32 = 34;
-const F_R16G16_UNORM: u32 = 35;
 const F_R32_FLOAT: u32 = 41;
 const F_R32_UINT: u32 = 42;
 const F_R8G8_UNORM: u32 = 49;
-const F_R8G8_SNORM: u32 = 51;
-const F_R16_FLOAT: u32 = 54;
-const F_R16_UNORM: u32 = 56;
 const F_R16_UINT: u32 = 57;
 const F_R8_UNORM: u32 = 61;
 const F_R8_UINT: u32 = 62;
 const F_B5G5R5A1_UNORM: u32 = 86;
-const F_B4G4R4A4_UNORM: u32 = 115;
 
-/// Verified `UNORDERED_ACCESS` transient render-graph classes proven
-/// overwritten-before-read across scene lighting, reflections, GI, shadow/tile
-/// classification, and post-processing.
+/// Verified single-mip, single-layer 2D `UNORDERED_ACCESS` full-screen and
+/// half-screen compute targets proven overwritten across every texel before any
+/// read in every frame.
 ///
-/// Explicitly EXCLUDES:
-/// - `R11G11B10_FLOAT` at `r/2 x r/2` (`mips=1, layers=1`): half-resolution
-///   reflection radiance reads unwritten texels (also blocked by `hard_must_zero`).
-/// - All typeless formats (including `R8G8B8A8_TYPELESS` material-compositing
-///   albedo targets) and all multi-mip `RGBA8`/square compositing textures
-///   (also blocked by `hard_must_zero`).
+/// Explicitly EXCLUDES (and enforced by `hard_must_zero` so no rule can bypass):
+/// - Half-resolution `RGBA16F` 4-mip pyramid (`r/2`, including 16-px rounded
+///   sizes): skin scattering reads unwritten/weighted texels (`0 * NaN` survives
+///   `exp(-alpha)`), causing multicolored skin glitter and 8-px bands.
+/// - Quarter-resolution `R11G11B10_FLOAT` 1-mip (`o/4` and `r/4`): lens-flare /
+///   glare passes leave unwritten texels, causing single-frame sunset flashes.
+/// - Half-resolution `R11G11B10_FLOAT` 1-mip (`r/2`): reflection radiance reads
+///   unwritten texels (night water fringes).
+/// - All multi-mip pyramids/atlases (`mips > 1`), all 3D volumes/froxels/LUTs
+///   (`depth > 1`), all cubemaps/arrays (`layers > 1`), all `SHADER_RESOURCE` /
+///   non-UAV discards (cannot prove write-before-read on cuts/menus/loading),
+///   all typeless formats, `R32_UINT` (view-cast to `R9G9B9E5` radiance where
+///   finite poison `4096` has exponent 0), `R8G8_UNORM` (partial-coverage mask
+///   format), output-relative post-process targets (`O2`/`O4`/`O8`/`O16`),
+///   quarter/tile/culling buffers, conditional passes, and fixed-size atlases.
 const VERIFIED_UAV_RULES: &[ClassRule] = &[
-    // --- Full render-resolution (r x r) UAV targets ---
+    // --- Full render-resolution (r x r, 2D, 1 mip, 1 layer) UAV targets ---
     uav(F_R16G16B16A16_FLOAT, R1, R1, 1, 1, 1),
     uav(F_R11G11B10_FLOAT, R1, R1, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, R1, R1, 1, 6, 1),
     uav(F_R32_FLOAT, R1, R1, 1, 1, 1),
-    uav(F_R32_UINT, R1, R1, 1, 1, 1),
     uav(F_R8G8B8A8_UNORM, R1, R1, 1, 1, 1),
     uav(F_R10G10B10A2_UNORM, R1, R1, 1, 1, 1),
     uav(F_R8_UNORM, R1, R1, 1, 1, 1),
-    uav(F_R8G8_UNORM, R1, R1, 1, 1, 1),
     uav(F_B5G5R5A1_UNORM, R1, R1, 1, 1, 1),
-    uav(F_R32G32_UINT, R1, R1, 1, 1, 1),
     uav(F_R8_UINT, R1, R1, 1, 1, 1),
     uav(F_R16_UINT, R1, R1, 1, 1, 1),
-    // --- Half render-resolution (r/2 x r/2) UAV targets (NO R11G11B10F mips=1!) ---
-    uav(F_R32_UINT, R2, R2, 1, 1, 1),
+    // --- Half render-resolution (r/2 x r/2, 2D, 1 mip, 1 layer) UAV targets ---
     uav(F_R32_FLOAT, R2, R2, 1, 1, 1),
-    uav(F_R32_FLOAT, R2, R2, 1, 2, 1),
     uav(F_R16G16_FLOAT, R2, R2, 1, 1, 1),
-    uav(F_R16G16B16A16_FLOAT, R2, R2, 1, 4, 1),
     uav(F_R16_UINT, R2, R2, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, R2, R2, 1, 5, 1),
-    uav(F_R16_FLOAT, R2, R2, 1, 1, 1),
-    uav(F_R8G8_UNORM, R2, R2, 1, 1, 1),
-    // --- Quarter / tile / froxel render-relative UAV targets ---
-    uav(F_R32_UINT, R4_FL, R1, 1, 1, 1),
-    uav(F_R32_UINT, R4_CE, R4_CE, 1, 1, 1),
-    uav(F_R32_UINT, R8_CE, R8_CE, 13, 1, 1),
-    uav(F_R32_UINT, R8_CE, R8_CE, 1, 1, 1),
-    uav(F_R16G16_FLOAT, R8_CE, R8_CE, 1, 1, 1),
-    uav(F_R16_UINT, R8_CE, R8_CE, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, R16_CE, R16_CE, 68, 1, 1),
-    uav(F_R10G10B10A2_UNORM, R16_CE, R16_CE, 68, 1, 1),
-    uav(F_R32_UINT, R16_CE, R16_CE, 68, 1, 1),
-    uav(F_R32_UINT, R32_CE, R32_CE, 192, 1, 1),
-    uav(F_R16_FLOAT, R32_FL, R32_FL, 64, 1, 1),
-    uav(F_R8_UNORM, R32_FL, R32_FL, 64, 1, 1),
-    uav(F_R32_UINT, R16_CE, R16_CE, 1, 1, 1),
-    uav(F_R32_UINT, R32_CE, R32_CE, 1, 1, 1),
-    uav(F_R16_FLOAT, R16_CE, R16_CE, 1, 5, 1),
-    uav(F_R11G11B10_FLOAT, R16_CE, R16_CE, 1, 1, 1),
-    uav(F_R16G16_FLOAT, R16_FL, R16_FL, 1, 1, 1),
-    uav(F_R8_UINT, R16_CE, R16_CE, 1, 1, 1),
-    uav(F_R32G32_FLOAT, R32_CE, R32_CE, 1, 1, 1),
-    uav(F_R16_FLOAT, R32_FL, R32_FL, 1, 1, 1),
-    uav(F_R32_UINT, R64_CE, R64_CE, 1, 1, 1),
-    uav(F_R8_UINT, R32_CE, R32_CE, 1, 1, 1),
-    uav(F_R16_UINT, R64_CE, R64_CE, 1, 1, 1),
-    uav(F_R8_UNORM, R16_CE, R16_CE, 1, 1, 1),
-    // --- Output-relative UAV targets (hard_must_zero blocks any r/2 radiance overlap) ---
-    uav(F_R11G11B10_FLOAT, O2, O2, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, O4, O4, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, O4, O4, 1, 8, 1),
-    uav(F_R11G11B10_FLOAT, O8, O8, 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, O16, O16, 1, 1, 1),
-    // --- Fixed-size UAV targets (shadow/tile/GI/sky/LUT/cubemaps) ---
-    uav(F_R8_UINT, fx(4096), fx(2832), 1, 1, 1),
-    uav(F_R8_UINT, fx(4096), fx(4608), 1, 1, 1),
-    uav(F_R32_UINT, fx(2048), fx(2048), 1, 1, 1),
-    uav(F_R32G32B32A32_FLOAT, fx(512), fx(512), 1, 1, 1),
-    uav(F_R16_UNORM, fx(1024), fx(4096), 1, 3, 1),
-    uav(F_R16G16B16A16_FLOAT, fx(256), fx(256), 1, 1, 1),
-    uav(F_R32_UINT, fx(2048), fx(360), 1, 1, 1),
-    uav(F_R32_UINT, fx(2048), fx(256), 1, 1, 1),
-    uav(F_R8G8_UNORM, fx(2048), fx(2048), 1, 1, 1),
-    uav(F_R16G16B16A16_FLOAT, fx(33), fx(33), 33, 1, 1),
-    uav(F_R16G16_FLOAT, fx(66), fx(66), 66, 1, 1),
-    uav(F_R16G16_FLOAT, fx(256), fx(256), 1, 1, 1),
-    uav(F_R32G32_FLOAT, fx(512), fx(512), 1, 1, 1),
-    uav(F_R32G32B32A32_FLOAT, fx(256), fx(256), 1, 1, 1),
-    uav(F_R16_UNORM, fx(512), fx(2048), 1, 3, 1),
-    uav(F_R16_UNORM, fx(768), fx(3072), 1, 3, 1),
-    uav(F_R16G16B16A16_SNORM, fx(256), fx(256), 1, 8, 1),
-    uav(F_R16G16B16A16_FLOAT, fx(384), fx(384), 1, 1, 1),
-    uav(F_R16G16_UNORM, fx(256), fx(1024), 1, 8, 1),
-    uav(F_R32_FLOAT, fx(512), fx(512), 1, 1, 1),
-    uav(F_R8G8_UNORM, fx(1024), fx(1024), 1, 6, 1),
-    uav(F_R16G16_UNORM, fx(128), fx(512), 1, 8, 1),
-    uav(F_R32_UINT, fx(128), fx(128), 1, 1, 6),
-    uav(F_R10G10B10A2_UNORM, fx(128), fx(128), 1, 1, 6),
-    uav(F_R16_FLOAT, fx(256), fx(256), 1, 1, 1),
-    uav(F_R8G8_SNORM, fx(256), fx(256), 1, 8, 1),
-    uav(F_R32G32_UINT, fx(330), fx(330), 1, 1, 1),
-    uav(F_R11G11B10_FLOAT, fx(32), fx(16), 64, 1, 1),
-    uav(F_R8G8B8A8_UNORM, fx(32), fx(16), 64, 1, 1),
-    uav(F_R16_FLOAT, fx(32), fx(16), 64, 1, 1),
-    uav(F_R32_UINT, fx(64), fx(64), 1, 1, 6),
-    uav(F_R10G10B10A2_UNORM, fx(64), fx(64), 1, 1, 6),
-    uav(F_R16G16B16A16_FLOAT, fx(64), fx(64), 64, 1, 1),
-    uav(F_R8G8B8A8_UNORM, fx(256), fx(256), 1, 1, 1),
-    uav(F_R8G8B8A8_UNORM, fx(256), fx(256), 16, 1, 1),
-    uav(F_R8_UNORM, fx(256), fx(256), 1, 1, 1),
-    uav(F_R32_UINT, fx(11520), fx(135), 1, 1, 1),
-    uav(F_R8_UINT, fx(11520), fx(135), 1, 1, 1),
-    uav(F_R16_UINT, fx(11520), fx(135), 1, 1, 1),
 ];
 
-/// Optional `SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`) skip candidates,
-/// enabled ONLY under `XIAOHU_DISCARD_ZERO=aggressive` (and tested with
-/// `XIAOHU_DISCARD_ZERO=poison:aggressive`). Kept out of `=1` / `=skip` so
-/// optional SRV read-before-write passes (such as Series S focus view) always
-/// stay zeroed under the standard opt-in mode.
-const EXTRA_SRV_RULES: &[ClassRule] = &[
-    srv(F_R16G16_UNORM, O1, O1, 1, 1, 1),
-    srv(F_R8G8B8A8_UNORM, fx(1320), fx(1320), 1, 1, 1),
-    srv(F_R16G16B16A16_FLOAT, fx(2048), fx(2048), 1, 1, 1),
-    srv(F_R16G16_FLOAT, fx(2048), fx(2048), 1, 1, 1),
-    srv(F_R8_UNORM, R1, R1, 1, 1, 1),
-    srv(F_R8_UINT, R1, R1, 1, 1, 1),
-    srv(F_B4G4R4A4_UNORM, R1, R1, 1, 1, 1),
-    srv(F_R32_FLOAT, R2, R2, 1, 1, 1),
-    srv(F_R16_FLOAT, fx(1024), fx(1024), 1, 1, 1),
-    srv(F_R8G8_UNORM, R1, R1, 1, 1, 1),
-    srv(F_R8_UINT, fx(4096), fx(4608), 1, 1, 1),
-    srv(F_R32_UINT, fx(11520), fx(135), 1, 1, 1),
-];
+/// `SHADER_RESOURCE` (`LAYOUT_UNDEFINED -> LAYOUT_SHADER_RESOURCE`) discards
+/// enter a read-only layout directly and are not provably written before read
+/// across cuts, menus, loading screens, resizes, or optional passes; kept empty
+/// and additionally blocked by [`hard_must_zero`].
+const EXTRA_SRV_RULES: &[ClassRule] = &[];
 
 /// Returns `true` if `format` is a `DXGI_FORMAT_*_TYPELESS` format.
 #[inline]
@@ -501,48 +395,77 @@ fn is_typeless(format: u32) -> bool {
     )
 }
 
+/// Returns `true` if `(w, h)` matches `base / div` under floor, ceil, or
+/// 16-pixel tile alignment (`next_multiple_of(16)` of floor or ceil).
+fn matches_scaled_extent(w: u32, h: u32, base: (u32, u32), div: u32) -> bool {
+    if base.0 == 0 || base.1 == 0 || div == 0 {
+        return false;
+    }
+    let axis = |val: u32, side: u32| -> bool {
+        let fl = side / div;
+        let ce = side.div_ceil(div);
+        let fl16 = fl.next_multiple_of(16);
+        let ce16 = ce.next_multiple_of(16);
+        val == fl || val == ce || (fl > 0 && val == fl16) || (ce > 0 && val == ce16)
+    };
+    axis(w, base.0) && axis(h, base.1)
+}
+
 /// Hard safety exclusions checked BEFORE any skip-list lookup and enforced
 /// during table resolution so no rule can ever override them:
 /// 1. All typeless formats (including `R8G8B8A8_TYPELESS` material-compositing
 ///    albedo targets whose missed clears caused purple/rainbow surfaces).
-/// 2. Multi-mip `RGBA8`/`BGRA8` textures and large square full-mip-chain
-///    compositing textures (`width == height >= 512 && mips >= 9`).
-/// 3. Half-resolution `R11G11B10_FLOAT` (`26`, `depth=1, mips=1, layers=1`)
-///    reflection radiance, which reads unwritten texels (night water fringes).
-/// 4. Any layout outside `Uav` / `Srv` (`COMMON`, `GENERIC_READ`, `COPY_SOURCE`).
-pub(crate) fn hard_must_zero(class: &TexClass, render: (u32, u32)) -> bool {
+/// 2. Any layout outside `Uav` (`Srv`, `COMMON`, `GENERIC_READ`, `COPY_SOURCE`):
+///    an `UNDEFINED -> SRV` discard enters a read-only layout directly and is
+///    not provably written before read across cuts/menus/loading/optional passes.
+/// 3. Half-resolution 4-mip `RGBA16F` (`10`, skin scattering pyramid at `r/2`
+///    and 16-px rounded extents) and ALL multi-mip textures (`mips > 1`,
+///    including compositing chains, bloom/reflection pyramids, and shadow/normal
+///    atlases).
+/// 4. All 3D volumes (`depth > 1`) and array/cubemap textures (`layers > 1`).
+/// 5. `R32_UINT` (`42`, view-cast to `R9G9B9E5_SHAREDEXP` reflection/GI radiance
+///    where finite poison `4096` has exponent 0) and `R8G8_UNORM` (`49`, format
+///    of known partial-coverage full-res mask targets).
+/// 6. Half-resolution `R11G11B10_FLOAT` (`26`, `depth=1, mips=1, layers=1`)
+///    reflection radiance at `r/2` (floor, ceil, and 16-px rounded).
+/// 7. Quarter-resolution `R11G11B10_FLOAT` (`26`, `depth=1, mips=1, layers=1`)
+///    lens-flare / glare targets at both `o/4` and `r/4` (floor, ceil, and
+///    16-px rounded; leaving uncleared causes single-frame sunset color flashes).
+pub(crate) fn hard_must_zero(class: &TexClass, render: (u32, u32), output: (u32, u32)) -> bool {
     if is_typeless(class.format) {
         return true;
     }
-    if matches!(class.layout, AfterLayout::Other(_)) {
+    if !matches!(class.layout, AfterLayout::Uav) {
         return true;
     }
-    // Material-compositing albedo/tint mip chains must always keep their clear.
-    if class.depth == 1 && class.mips > 1 && matches!(class.format, 27 | 28 | 29 | 87 | 91) {
-        return true;
-    }
-    if class.depth == 1
-        && class.width >= 512
-        && class.width == class.height
-        && class.mips >= 9
-    {
-        return true;
-    }
-    // Half-resolution reflection radiance: must keep zeroing at both floor and
-    // ceil of render/2 regardless of render/output scale ratio.
-    if class.format == F_R11G11B10_FLOAT
+    // Explicit guard for half-resolution 4-mip RGBA16F skin scattering pyramid
+    // (including 16-px rounded extents like 1136x640), plus all multi-mip chains.
+    if class.format == F_R16G16B16A16_FLOAT
         && class.depth == 1
-        && class.mips == 1
+        && class.mips == 4
         && class.layers == 1
-        && render.0 > 0
-        && render.1 > 0
+        && (matches_scaled_extent(class.width, class.height, render, 2)
+            || matches_scaled_extent(class.width, class.height, output, 2))
     {
-        let hw_fl = render.0 / 2;
-        let hw_ce = render.0.div_ceil(2);
-        let hh_fl = render.1 / 2;
-        let hh_ce = render.1.div_ceil(2);
-        if (class.width == hw_fl || class.width == hw_ce)
-            && (class.height == hh_fl || class.height == hh_ce)
+        return true;
+    }
+    if class.mips > 1 {
+        return true;
+    }
+    if class.depth > 1 || class.layers > 1 {
+        return true;
+    }
+    if matches!(class.format, F_R32_UINT | F_R8G8_UNORM) {
+        return true;
+    }
+    if class.format == F_R11G11B10_FLOAT && class.depth == 1 && class.mips == 1 && class.layers == 1 {
+        // Half-resolution reflection radiance (`r/2`, including 16-px rounding).
+        if matches_scaled_extent(class.width, class.height, render, 2) {
+            return true;
+        }
+        // Quarter-resolution sunset lens-flare / glare buffer (`o/4` and `r/4`).
+        if matches_scaled_extent(class.width, class.height, output, 4)
+            || matches_scaled_extent(class.width, class.height, render, 4)
         {
             return true;
         }
@@ -552,11 +475,11 @@ pub(crate) fn hard_must_zero(class: &TexClass, render: (u32, u32)) -> bool {
 
 /// Resolved per-resolution skip table: maps each skippable `TexClass` to
 /// `true` if it belongs to the standard UAV skip list, or `false` if it is an
-/// aggressive-only SRV candidate.
+/// aggressive-only candidate.
 struct ResolvedTable {
     render: (u32, u32),
     output: (u32, u32),
-    /// `true` = standard UAV skip class, `false` = aggressive SRV class.
+    /// `true` = standard UAV skip class, `false` = aggressive-only class.
     skippable: HashMap<TexClass, bool>,
 }
 
@@ -568,8 +491,8 @@ impl ResolvedTable {
         }
         let mut insert_rules = |rules: &[ClassRule], is_standard_uav: bool| {
             for rule in rules {
-                for w in rule.width.resolve(render.0, output.0).into_iter().flatten() {
-                    for h in rule.height.resolve(render.1, output.1).into_iter().flatten() {
+                for w in rule.width.resolve(render.0).into_iter().flatten() {
+                    for h in rule.height.resolve(render.1).into_iter().flatten() {
                         let class = TexClass {
                             format: rule.format,
                             width: w,
@@ -579,7 +502,7 @@ impl ResolvedTable {
                             layers: rule.layers,
                             layout: rule.layout,
                         };
-                        if !hard_must_zero(&class, render) {
+                        if !hard_must_zero(&class, render, output) {
                             skippable
                                 .entry(class)
                                 .and_modify(|std| *std |= is_standard_uav)
@@ -595,7 +518,7 @@ impl ResolvedTable {
     }
 
     fn decide(&self, mode: DiscardZeroMode, class: &TexClass) -> (Act, ClassifyBucket) {
-        if hard_must_zero(class, self.render) {
+        if hard_must_zero(class, self.render, self.output) {
             let act = if mode == DiscardZeroMode::PoisonAll {
                 Act::Poison
             } else {
@@ -667,6 +590,7 @@ enum ClassifyBucket {
     Skipped,
     Poisoned,
     MustZero,
+    GraceZeroed,
     ZeroedListed,
     Unlisted,
 }
@@ -689,73 +613,251 @@ fn unpack_sizes(packed: u64) -> ((u32, u32), (u32, u32)) {
     )
 }
 
-static PACKED_SIZES: AtomicU64 = AtomicU64::new(0);
-static LAST_RENDER: AtomicU64 = AtomicU64::new(0);
-static LAST_OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// Resolves the effective `(render, output)` pair and whether it came from an
+/// explicit upscaler report (`true`) or a verified 1:1 native-scene fallback
+/// (`false`).
+///
+/// Only falls back to `(output, output)` when `allow_native_fallback` is true
+/// (the title's temporal scene scale was explicitly patched to `1.0` via
+/// `XIAOHU_NATIVE_SCENE=1` or native ultrawide, and no layer upscaler is
+/// active). With `XIAOHU_UPSCALER=off` on stock 16:9 the title's own TAA2
+/// renders at `2/3` of output, NOT `(output, output)`, so falling back
+/// unconditionally would skip output-resolution post targets (`O1`/`O2`).
+fn effective_sizes(
+    explicit_render: (u32, u32),
+    output: (u32, u32),
+    allow_native_fallback: bool,
+) -> ((u32, u32), (u32, u32), bool) {
+    if output.0 == 0 || output.1 == 0 {
+        return ((0, 0), (0, 0), false);
+    }
+    if explicit_render.0 > 0
+        && explicit_render.1 > 0
+        && explicit_render.0 <= output.0
+        && explicit_render.1 <= output.1
+    {
+        (explicit_render, output, true)
+    } else if allow_native_fallback {
+        (output, output, false)
+    } else {
+        ((0, 0), (0, 0), false)
+    }
+}
+
+/// Number of full subsequent frames after any resolution change or upscaler
+/// frame reset during which every pooled discard stays zeroed (guards the
+/// transition frames after a resize or live mode switch; `arm_grace` adds `1`
+/// so an event at `Host::present` at the end of frame `N` still covers `N+1`
+/// and `N+2`).
+const POST_RESIZE_ZERO_FRAMES: u64 = 2;
+
+/// Lock-free tracker for active `(render, output)` sizes, native no-upscaler
+/// fallback, and the post-resize zeroing grace window.
+struct SizeTracker {
+    packed_sizes: AtomicU64,
+    explicit_render: AtomicU64,
+    last_output: AtomicU64,
+    from_upscaler: AtomicBool,
+    zero_until_frame: AtomicU64,
+}
+
+impl SizeTracker {
+    const fn new() -> Self {
+        Self {
+            packed_sizes: AtomicU64::new(0),
+            explicit_render: AtomicU64::new(0),
+            last_output: AtomicU64::new(0),
+            from_upscaler: AtomicBool::new(false),
+            zero_until_frame: AtomicU64::new(0),
+        }
+    }
+
+    fn arm_grace(&self, frame: u64) {
+        self.zero_until_frame
+            .fetch_max(frame.saturating_add(POST_RESIZE_ZERO_FRAMES + 1), Relaxed);
+    }
+
+    fn in_grace(&self, frame: u64) -> bool {
+        let until = self.zero_until_frame.load(Relaxed);
+        until != 0 && frame < until
+    }
+
+    fn publish_sizes(&self, render: (u32, u32), output: (u32, u32), frame: u64) {
+        if render.0 == 0 || render.1 == 0 || output.0 == 0 || output.1 == 0 {
+            return;
+        }
+        let packed = pack_sizes(render, output);
+        if packed == 0 {
+            return;
+        }
+        if self.packed_sizes.load(Relaxed) == packed && self.from_upscaler.load(Relaxed) {
+            return;
+        }
+        self.explicit_render
+            .store((u64::from(render.0) << 32) | u64::from(render.1), Relaxed);
+        self.last_output
+            .store((u64::from(output.0) << 32) | u64::from(output.1), Relaxed);
+        self.from_upscaler.store(true, Relaxed);
+        let prev = self.packed_sizes.swap(packed, Relaxed);
+        if prev != 0 && prev != packed {
+            self.arm_grace(frame);
+        }
+    }
+
+    fn note_render_size(&self, width: u32, height: u32, fallback_output: Option<(u32, u32)>, frame: u64) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.explicit_render
+            .store((u64::from(width) << 32) | u64::from(height), Relaxed);
+        let out = {
+            let p = self.last_output.load(Relaxed);
+            if p != 0 {
+                ((p >> 32) as u32, (p & 0xffff_ffff) as u32)
+            } else if let Some(o) = fallback_output {
+                o
+            } else {
+                return;
+            }
+        };
+        let (eff_r, eff_o, from_up) = effective_sizes((width, height), out, false);
+        let packed = pack_sizes(eff_r, eff_o);
+        if packed != 0 {
+            self.from_upscaler.store(from_up, Relaxed);
+            let prev = self.packed_sizes.swap(packed, Relaxed);
+            if prev != 0 && prev != packed {
+                self.arm_grace(frame);
+            }
+        }
+    }
+
+    fn note_output_size(&self, width: u32, height: u32, allow_native_fallback: bool, frame: u64) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let packed_out = (u64::from(width) << 32) | u64::from(height);
+        let cur_out = self.last_output.load(Relaxed);
+        let cur_packed = self.packed_sizes.load(Relaxed);
+        if cur_out == packed_out {
+            if cur_packed != 0 {
+                return;
+            }
+            if !allow_native_fallback && self.explicit_render.load(Relaxed) == 0 {
+                return;
+            }
+        }
+        let prev_out = self.last_output.swap(packed_out, Relaxed);
+        let output_changed = prev_out != 0 && prev_out != packed_out;
+        if output_changed {
+            // Invalidate any render size published for the old output resolution
+            // (whether the output shrank or grew) and arm the post-resize grace window.
+            self.explicit_render.store(0, Relaxed);
+            self.arm_grace(frame);
+        }
+        let r = self.explicit_render.load(Relaxed);
+        let mut explicit = if r != 0 {
+            ((r >> 32) as u32, (r & 0xffff_ffff) as u32)
+        } else {
+            (0, 0)
+        };
+        if explicit.0 > width || explicit.1 > height {
+            self.explicit_render.store(0, Relaxed);
+            explicit = (0, 0);
+        }
+        let (eff_r, eff_o, from_up) = effective_sizes(explicit, (width, height), allow_native_fallback);
+        let packed = pack_sizes(eff_r, eff_o);
+        self.from_upscaler.store(from_up, Relaxed);
+        let prev = self.packed_sizes.swap(packed, Relaxed);
+        if prev != 0 && prev != packed {
+            self.arm_grace(frame);
+        }
+    }
+
+    fn on_frame_reset(&self, frame: u64) {
+        self.explicit_render.store(0, Relaxed);
+        self.from_upscaler.store(false, Relaxed);
+        self.packed_sizes.store(0, Relaxed);
+        self.arm_grace(frame);
+    }
+
+    fn current_packed(&self) -> u64 {
+        self.packed_sizes.load(Relaxed)
+    }
+
+    fn source_label(&self) -> &'static str {
+        if self.from_upscaler.load(Relaxed) { "upscaler" } else { "native" }
+    }
+}
+
+static SIZES: SizeTracker = SizeTracker::new();
+/// Set only when startup explicitly patched the title's stock `2/3` temporal
+/// scale to `1.0` (`XIAOHU_NATIVE_SCENE=1` or native ultrawide), proving that
+/// upscaler-off frames actually render at `(output, output)`.
+static ALLOW_NATIVE_FALLBACK: AtomicBool = AtomicBool::new(false);
 static SHARED_TABLE: Mutex<Option<(u64, Arc<ResolvedTable>)>> = Mutex::new(None);
 
 thread_local! {
     static TLS_TABLE: RefCell<Option<(u64, Arc<ResolvedTable>)>> = const { RefCell::new(None) };
 }
 
-/// Publishes the title's current `(render, output)` resolution pair.
-/// Lock-free no-op when unchanged.
+/// Signals that the title's stock `2/3` temporal scene scale was patched to
+/// `1.0` (`XIAOHU_NATIVE_SCENE=1` or native ultrawide), allowing native
+/// `(output, output)` fallback when no layer upscaler is active.
+pub fn enable_native_scene_fallback() {
+    ALLOW_NATIVE_FALLBACK.store(true, Relaxed);
+}
+
+/// Publishes the title's current `(render, output)` resolution pair from an
+/// upscaler (`dlss::render_size`, `dlss::dispatch`). No-op when off or unchanged.
 pub(crate) fn publish_sizes(render: (u32, u32), output: (u32, u32)) {
-    if render.0 > 0 && render.1 > 0 {
-        LAST_RENDER.store((u64::from(render.0) << 32) | u64::from(render.1), Relaxed);
+    if mode().is_off() {
+        return;
     }
-    if output.0 > 0 && output.1 > 0 {
-        LAST_OUTPUT.store((u64::from(output.0) << 32) | u64::from(output.1), Relaxed);
-    }
-    let packed = pack_sizes(render, output);
-    if PACKED_SIZES.load(Relaxed) != packed {
-        PACKED_SIZES.store(packed, Relaxed);
-    }
+    SIZES.publish_sizes(render, output, crate::frame::current());
 }
 
 /// Publishes the title's render size (e.g. from TAA2 / own upscaler), pairing
-/// it with the last known output size or the swapchain output size.
+/// it with the last known output size or the host picture/swapchain output size.
 pub(crate) fn note_render_size(width: u32, height: u32) {
-    if width == 0 || height == 0 {
+    if mode().is_off() {
         return;
     }
-    LAST_RENDER.store((u64::from(width) << 32) | u64::from(height), Relaxed);
-    let out = {
-        let p = LAST_OUTPUT.load(Relaxed);
-        if p != 0 {
-            ((p >> 32) as u32, (p & 0xffff_ffff) as u32)
-        } else if let Some([ow, oh]) = crate::host::output_size() {
-            (ow, oh)
-        } else {
-            return;
-        }
-    };
-    let packed = pack_sizes((width, height), out);
-    if packed != 0 && PACKED_SIZES.load(Relaxed) != packed {
-        PACKED_SIZES.store(packed, Relaxed);
-    }
+    let fallback = crate::host::picture_size()
+        .or_else(crate::host::output_size)
+        .map(|[w, h]| (w, h));
+    SIZES.note_render_size(width, height, fallback, crate::frame::current());
 }
 
-/// Publishes a host swapchain output size update; updates the active pair if a
-/// render size is already known and fits within the new output size.
+/// Publishes the title's output (primary-plane) size from presentation or
+/// swap-chain creation/resize.
+///
+/// When an upscaler has published a valid render size for this output size,
+/// keeps `(explicit_render, (width, height))`. Falls back to native
+/// `((width, height), (width, height))` ONLY when no layer upscaler is active
+/// AND the title's temporal scene scale was explicitly patched to `1.0`
+/// ([`enable_native_scene_fallback`]); otherwise keeps `packed_sizes == 0` so
+/// stock `2/3` TAA2 and pre-dispatch/post-reset upscaled frames never skip
+/// output-resolution post-processing targets. No-op when off or unchanged.
 pub(crate) fn note_output_size(width: u32, height: u32) {
-    if width == 0 || height == 0 {
+    if mode().is_off() {
         return;
     }
-    LAST_OUTPUT.store((u64::from(width) << 32) | u64::from(height), Relaxed);
-    let r = LAST_RENDER.load(Relaxed);
-    if r == 0 {
+    let allow_native = ALLOW_NATIVE_FALLBACK.load(Relaxed) && !crate::dlss::answers();
+    SIZES.note_output_size(width, height, allow_native, crate::frame::current());
+}
+
+/// Clears cached render sizes on a live upscaler/mode/resolution frame reset
+/// (`dlss::resetting`) and arms the post-resize zeroing grace window so stale
+/// dimensions never misclassify textures across a mode switch.
+pub(crate) fn on_frame_reset() {
+    if mode().is_off() {
         return;
     }
-    let render = ((r >> 32) as u32, (r & 0xffff_ffff) as u32);
-    let packed = pack_sizes(render, (width, height));
-    if packed != 0 && PACKED_SIZES.load(Relaxed) != packed {
-        PACKED_SIZES.store(packed, Relaxed);
-    }
+    SIZES.on_frame_reset(crate::frame::current());
 }
 
 fn current_table() -> Arc<ResolvedTable> {
-    let key = PACKED_SIZES.load(Relaxed);
+    let key = SIZES.current_packed();
     TLS_TABLE.with(|cell| {
         if let Some((cached_key, table)) = cell.borrow().as_ref()
             && *cached_key == key
@@ -773,13 +875,13 @@ fn current_table() -> Arc<ResolvedTable> {
                 let built = Arc::new(ResolvedTable::build(render, output));
                 if key != 0 && !mode().is_off() {
                     let uav_count = built.skippable.values().filter(|&&is_uav| is_uav).count();
-                    let srv_count = built.skippable.len().saturating_sub(uav_count);
+                    let source = SIZES.source_label();
                     tracing::info!(
                         mode = mode().as_str(),
+                        source,
                         render = format_args!("{}x{}", render.0, render.1),
                         output = format_args!("{}x{}", output.0, output.1),
                         uav_classes = uav_count,
-                        srv_classes = srv_count,
                         "discard-zero: resolved skip table for title sizes (unlisted and hard-protected classes stay zeroed)"
                     );
                 }
@@ -855,6 +957,7 @@ static ZEROED_BYTES: AtomicU64 = AtomicU64::new(0);
 static POISONED_COUNT: AtomicU64 = AtomicU64::new(0);
 static POISONED_BYTES: AtomicU64 = AtomicU64::new(0);
 static MUST_ZERO_COUNT: AtomicU64 = AtomicU64::new(0);
+static GRACE_ZEROED_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNLISTED_COUNT: AtomicU64 = AtomicU64::new(0);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -894,6 +997,9 @@ fn record_sample(
         ClassifyBucket::MustZero => {
             MUST_ZERO_COUNT.fetch_add(1, Relaxed);
         }
+        ClassifyBucket::GraceZeroed => {
+            GRACE_ZEROED_COUNT.fetch_add(1, Relaxed);
+        }
         ClassifyBucket::Unlisted => {
             UNLISTED_COUNT.fetch_add(1, Relaxed);
         }
@@ -918,9 +1024,11 @@ fn record_sample(
         let pc = POISONED_COUNT.load(Relaxed);
         let pb = POISONED_BYTES.load(Relaxed);
         let mz = MUST_ZERO_COUNT.load(Relaxed);
+        let gz = GRACE_ZEROED_COUNT.load(Relaxed);
         let ul = UNLISTED_COUNT.load(Relaxed);
         tracing::info!(
             mode = active_mode.as_str(),
+            source = SIZES.source_label(),
             render = format_args!("{}x{}", render.0, render.1),
             output = format_args!("{}x{}", output.0, output.1),
             frames = frames as u64,
@@ -934,6 +1042,7 @@ fn record_sample(
             poisoned_per_frame = format_args!("{:.1}", per(pc)),
             poisoned_mib_per_frame = format_args!("{:.1}", mib(pb)),
             must_zero = mz,
+            grace_zeroed = gz,
             unlisted = ul,
             "discard-zero: first {REPORT_AT} pooled discards classified (said once)"
         );
@@ -983,7 +1092,16 @@ pub(crate) fn classify(
         };
     };
     let table = current_table();
-    let (act, bucket) = table.decide(active_mode, &class);
+    let (act, bucket) = if SIZES.in_grace(crate::frame::current()) {
+        let act = if active_mode == DiscardZeroMode::PoisonAll {
+            Act::Poison
+        } else {
+            Act::Zero
+        };
+        (act, ClassifyBucket::GraceZeroed)
+    } else {
+        table.decide(active_mode, &class)
+    };
     if record_stats && TOTAL_SEEN.load(Relaxed) < REPORT_AT {
         let bytes = subresource_bytes(&class, sub);
         record_sample(active_mode, class, act, bucket, bytes, table.render, table.output);
@@ -999,6 +1117,16 @@ mod tests {
     const BALANCED_4K: ((u32, u32), (u32, u32)) = ((2258, 1270), (3840, 2160));
     const PERF_4K: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
     const NATIVE_1080: ((u32, u32), (u32, u32)) = ((1920, 1080), (1920, 1080));
+    const NATIVE_1440: ((u32, u32), (u32, u32)) = ((2560, 1440), (2560, 1440));
+    const NATIVE_4K: ((u32, u32), (u32, u32)) = ((3840, 2160), (3840, 2160));
+
+    // Additional DXGI format constants used only by unit tests.
+    const F_R32G32B32A32_FLOAT: u32 = 2;
+    const F_R32G32_UINT: u32 = 17;
+    const F_R16G16_UNORM: u32 = 35;
+    const F_R8G8_SNORM: u32 = 51;
+    const F_R16_FLOAT: u32 = 54;
+    const F_R16_UNORM: u32 = 56;
 
     fn tex2d(format: u32, w: u32, h: u32, mips: u32, layout: AfterLayout) -> TexClass {
         TexClass { format, width: w, height: h, depth: 1, mips, layers: 1, layout }
@@ -1033,71 +1161,175 @@ mod tests {
             BALANCED_4K,
             PERF_4K,
             NATIVE_1080,
+            NATIVE_1440,
+            NATIVE_4K,
             ((960, 540), (1920, 1080)),   // 50% scale where r/2 == o/4!
             ((1280, 720), (1920, 1080)),  // 66.7% scale
             ((1706, 960), (2560, 1440)),
             ((2560, 1440), (3840, 2160)),
+            ((3440, 1440), (3440, 1440)),
         ] {
             let table = ResolvedTable::build(render, output);
             for (w, h) in [
                 (render.0 / 2, render.1 / 2),
                 (render.0.div_ceil(2), render.1.div_ceil(2)),
+                ((render.0 / 2).next_multiple_of(16), (render.1 / 2).next_multiple_of(16)),
             ] {
                 for layout in [AfterLayout::Uav, AfterLayout::Srv] {
                     let rad = tex2d(F_R11G11B10_FLOAT, w, h, 1, layout);
-                    assert_eq!(
-                        table.decide(DiscardZeroMode::SkipUav, &rad).0,
-                        Act::Zero,
-                        "radiance {w}x{h} {layout:?} at render {render:?} output {output:?}"
+                    assert!(
+                        hard_must_zero(&rad, render, output),
+                        "radiance {w}x{h} {layout:?} must be hard_must_zero at {render:?}->{output:?}"
                     );
-                    assert_eq!(
-                        table.decide(DiscardZeroMode::SkipAggressive, &rad).0,
-                        Act::Zero,
-                        "aggressive radiance {w}x{h} {layout:?} at render {render:?} output {output:?}"
-                    );
-                    assert_eq!(
-                        table.decide(DiscardZeroMode::PoisonSkippedUav, &rad).0,
-                        Act::Zero,
-                        "poison:skipped must keep required radiance zeroed"
-                    );
-                    assert_eq!(
-                        table.decide(DiscardZeroMode::PoisonAll, &rad).0,
-                        Act::Poison,
-                        "poison:all must poison radiance so verification can confirm visibility"
-                    );
+                    assert_eq!(table.decide(DiscardZeroMode::SkipUav, &rad).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &rad).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &rad).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::PoisonAll, &rad).0, Act::Poison);
                 }
             }
         }
     }
 
     #[test]
-    fn compositing_and_typeless_textures_always_keep_their_clear() {
+    fn half_res_rgba16f_4mip_skin_pyramid_is_always_must_zero() {
+        for (render, output) in [
+            TEST_PC,
+            BALANCED_4K,
+            ((2256, 1264), (3840, 2160)),
+            PERF_4K,
+            NATIVE_1080,
+            NATIVE_1440,
+            NATIVE_4K,
+            ((1280, 720), (3840, 2160)),
+            ((3440, 1440), (3440, 1440)),
+            ((2288, 960), (3440, 1440)),
+            ((5120, 1440), (5120, 1440)),
+        ] {
+            let table = ResolvedTable::build(render, output);
+            for (w, h) in [
+                (render.0 / 2, render.1 / 2),
+                (render.0.div_ceil(2), render.1.div_ceil(2)),
+                ((render.0 / 2).next_multiple_of(16), (render.1 / 2).next_multiple_of(16)),
+                (render.0.div_ceil(2).next_multiple_of(16), render.1.div_ceil(2).next_multiple_of(16)),
+            ] {
+                for layout in [AfterLayout::Uav, AfterLayout::Srv] {
+                    let skin = tex2d(F_R16G16B16A16_FLOAT, w, h, 4, layout);
+                    assert!(
+                        hard_must_zero(&skin, render, output),
+                        "RGBA16F 4-mip {w}x{h} must be hard_must_zero at {render:?}->{output:?}"
+                    );
+                    assert_eq!(table.decide(DiscardZeroMode::SkipUav, &skin).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &skin).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &skin).0, Act::Zero);
+                    assert_eq!(table.decide(DiscardZeroMode::PoisonAll, &skin).0, Act::Poison);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quarter_res_r11g11b10f_1mip_lens_flare_is_always_must_zero_while_full_res_skips() {
+        for (render, output) in [
+            TEST_PC,
+            BALANCED_4K,
+            PERF_4K,
+            NATIVE_1080,
+            NATIVE_1440,
+            NATIVE_4K,
+            ((640, 360), (1920, 1080)),  // 33% Ultra Performance
+            ((1280, 720), (3840, 2160)), // 33% 4K Ultra Performance
+            ((3440, 1440), (3440, 1440)),
+        ] {
+            let table = ResolvedTable::build(render, output);
+            for base in [output, render] {
+                for (w, h) in [
+                    (base.0 / 4, base.1 / 4),
+                    (base.0.div_ceil(4), base.1.div_ceil(4)),
+                    ((base.0 / 4).next_multiple_of(16), (base.1 / 4).next_multiple_of(16)),
+                ] {
+                    for layout in [AfterLayout::Uav, AfterLayout::Srv] {
+                        let flare = tex2d(F_R11G11B10_FLOAT, w, h, 1, layout);
+                        assert!(
+                            hard_must_zero(&flare, render, output),
+                            "quarter R11G11B10F {w}x{h} must be hard_must_zero at {render:?}->{output:?}"
+                        );
+                        assert_eq!(table.decide(DiscardZeroMode::SkipUav, &flare).0, Act::Zero);
+                        assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &flare).0, Act::Zero);
+                        assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &flare).0, Act::Zero);
+                    }
+                }
+            }
+            // Full render-resolution R11G11B10F 1-mip UAV must STILL skip cleanly.
+            let full = tex2d(F_R11G11B10_FLOAT, render.0, render.1, 1, AfterLayout::Uav);
+            assert!(
+                !hard_must_zero(&full, render, output),
+                "full-res R11G11B10F must stay skippable at {render:?}->{output:?}"
+            );
+            assert_eq!(table.decide(DiscardZeroMode::SkipUav, &full).0, Act::Skip);
+        }
+    }
+
+    #[test]
+    fn audited_unprovable_and_hard_protected_classes_always_keep_their_clear() {
         let table = ResolvedTable::build(TEST_PC.0, TEST_PC.1);
-        let protected = [
+        let must_zero = [
             // Typeless material-compositing sRGB+UAV albedo (15-17 Dec purple/rainbow bug)
             tex2d(27, 2048, 2048, 12, AfterLayout::Uav),
             tex2d(27, 1120, 624, 1, AfterLayout::Uav),
             tex2d(27, 2048, 2048, 1, AfterLayout::Srv),
-            // Multi-mip RGBA8/SRGB compositing textures
+            // Multi-mip RGBA8/SRGB compositing textures & multi-mip HDR pyramids
             tex2d(28, 2048, 2048, 12, AfterLayout::Uav),
             tex2d(29, 2048, 2048, 12, AfterLayout::Uav),
-            tex2d(28, 1024, 1024, 10, AfterLayout::Srv),
-            tex2d(28, 512, 512, 4, AfterLayout::Uav),
-            // Large square full-mip-chain textures of any format
-            tex2d(F_R16G16B16A16_FLOAT, 1024, 1024, 10, AfterLayout::Uav),
-            tex2d(F_R8G8_SNORM, 512, 512, 9, AfterLayout::Uav),
+            tex2d(F_R16G16B16A16_FLOAT, 560, 312, 4, AfterLayout::Uav),
+            tex2d(F_R11G11B10_FLOAT, 1120, 624, 6, AfterLayout::Uav),
+            tex2d(F_R11G11B10_FLOAT, 560, 312, 5, AfterLayout::Uav),
+            tex2d(F_R11G11B10_FLOAT, 480, 270, 8, AfterLayout::Uav),
+            tex2d(F_R32_FLOAT, 560, 312, 2, AfterLayout::Uav),
+            tex2d(F_R16_UNORM, 1024, 4096, 3, AfterLayout::Uav),
+            tex2d(F_R8G8_SNORM, 256, 256, 8, AfterLayout::Uav),
+            // Quarter-output lens-flare & output-relative R11G11B10F
+            tex2d(F_R11G11B10_FLOAT, 480, 270, 1, AfterLayout::Uav),
+            // R32_UINT (castable to R9G9B9E5 packed radiance) and R8G8_UNORM (partial mask)
+            tex2d(F_R32_UINT, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R32_UINT, 560, 312, 1, AfterLayout::Uav),
+            tex2d(F_R8G8_UNORM, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R8G8_UNORM, 560, 312, 1, AfterLayout::Uav),
+            // 3D volumes/froxels and 6-face cubemaps
+            TexClass { format: F_R11G11B10_FLOAT, width: 70, height: 39, depth: 68, mips: 1, layers: 1, layout: AfterLayout::Uav },
+            TexClass { format: F_R10G10B10A2_UNORM, width: 128, height: 128, depth: 1, mips: 1, layers: 6, layout: AfterLayout::Uav },
+            // All SRV and non-UAV layouts (read-only / cannot prove write-before-read)
+            tex2d(F_R16G16_UNORM, 1920, 1080, 1, AfterLayout::Srv),
+            tex2d(F_R8_UNORM, 1120, 624, 1, AfterLayout::Srv),
+            tex2d(F_R32_FLOAT, 560, 312, 1, AfterLayout::Srv),
+            tex2d(F_R11G11B10_FLOAT, 1120, 624, 1, AfterLayout::Other(0)),
+            tex2d(F_R11G11B10_FLOAT, 1120, 624, 1, AfterLayout::Other(1)),
             // Other typeless formats
-            tex2d(9, 1120, 624, 1, AfterLayout::Uav),  // R16G16B16A16_TYPELESS
-            tex2d(39, 1120, 624, 1, AfterLayout::Uav), // R32_TYPELESS
-            // Non-UAV/SRV layouts
-            tex2d(F_R11G11B10_FLOAT, 1120, 624, 1, AfterLayout::Other(0)), // COMMON
-            tex2d(F_R11G11B10_FLOAT, 1120, 624, 1, AfterLayout::Other(1)), // GENERIC_READ
+            tex2d(9, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(39, 1120, 624, 1, AfterLayout::Uav),
         ];
-        for c in protected {
-            assert!(hard_must_zero(&c, TEST_PC.0), "must be hard-protected: {c:?}");
+        for c in must_zero {
+            assert!(hard_must_zero(&c, TEST_PC.0, TEST_PC.1), "must be hard-protected: {c:?}");
             assert_eq!(table.decide(DiscardZeroMode::SkipUav, &c).0, Act::Zero, "{c:?}");
             assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &c).0, Act::Zero, "{c:?}");
             assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &c).0, Act::Zero, "{c:?}");
+        }
+
+        // Removed fixed-size atlases, output-relative post buffers, quarter/tile targets,
+        // and conditional passes are unlisted and stay zeroed.
+        let unlisted_zero = [
+            tex2d(F_R8_UINT, 4096, 2832, 1, AfterLayout::Uav),
+            tex2d(F_R8_UINT, 4096, 4608, 1, AfterLayout::Uav),
+            tex2d(F_R32G32B32A32_FLOAT, 512, 512, 1, AfterLayout::Uav),
+            tex2d(F_R32G32_UINT, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R16_FLOAT, 560, 312, 1, AfterLayout::Uav),
+            tex2d(F_R11G11B10_FLOAT, 960, 540, 1, AfterLayout::Uav), // O2
+            tex2d(F_R11G11B10_FLOAT, 240, 135, 1, AfterLayout::Uav), // O8
+            tex2d(F_R11G11B10_FLOAT, 120, 68, 1, AfterLayout::Uav),  // O16
+            tex2d(F_R16G16_FLOAT, 140, 78, 1, AfterLayout::Uav),     // R8 tile
+        ];
+        for c in unlisted_zero {
+            assert_eq!(table.decide(DiscardZeroMode::SkipUav, &c).0, Act::Zero, "unlisted {c:?}");
+            assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &c).0, Act::Zero, "unlisted agg {c:?}");
         }
     }
 
@@ -1107,14 +1339,16 @@ mod tests {
         let skipped_uav = [
             tex2d(F_R16G16B16A16_FLOAT, 1120, 624, 1, AfterLayout::Uav),
             tex2d(F_R11G11B10_FLOAT, 1120, 624, 1, AfterLayout::Uav),
-            tex2d(F_R11G11B10_FLOAT, 1120, 624, 6, AfterLayout::Uav),
             tex2d(F_R32_FLOAT, 1120, 624, 1, AfterLayout::Uav),
-            tex2d(F_R32_UINT, 560, 312, 1, AfterLayout::Uav),
-            tex2d(F_R11G11B10_FLOAT, 560, 312, 5, AfterLayout::Uav), // 5-mip bloom pyramid (not mips=1 radiance)
-            tex2d(F_R8_UINT, 4096, 2832, 1, AfterLayout::Uav),
-            tex2d(F_R8_UINT, 4096, 4608, 1, AfterLayout::Uav),
-            TexClass { format: F_R11G11B10_FLOAT, width: 70, height: 39, depth: 68, mips: 1, layers: 1, layout: AfterLayout::Uav },
-            TexClass { format: F_R32_UINT, width: 128, height: 128, depth: 1, mips: 1, layers: 6, layout: AfterLayout::Uav },
+            tex2d(F_R8G8B8A8_UNORM, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R10G10B10A2_UNORM, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R8_UNORM, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_B5G5R5A1_UNORM, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R8_UINT, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R16_UINT, 1120, 624, 1, AfterLayout::Uav),
+            tex2d(F_R32_FLOAT, 560, 312, 1, AfterLayout::Uav),
+            tex2d(F_R16G16_FLOAT, 560, 312, 1, AfterLayout::Uav),
+            tex2d(F_R16_UINT, 560, 312, 1, AfterLayout::Uav),
         ];
         for c in skipped_uav {
             assert_eq!(table.decide(DiscardZeroMode::SkipUav, &c).0, Act::Skip, "skip {c:?}");
@@ -1122,18 +1356,120 @@ mod tests {
             assert_eq!(table.decide(DiscardZeroMode::Tally, &c).0, Act::Zero, "tally {c:?}");
             assert_eq!(table.decide(DiscardZeroMode::Off, &c).0, Act::Zero, "off {c:?}");
         }
-        // SRV classes stay zeroed under SkipUav/PoisonSkippedUav, and only skip/poison under Aggressive.
-        let srv_target = tex2d(F_R16G16_UNORM, 1920, 1080, 1, AfterLayout::Srv);
-        assert_eq!(table.decide(DiscardZeroMode::SkipUav, &srv_target).0, Act::Zero);
-        assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &srv_target).0, Act::Zero);
-        assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &srv_target).0, Act::Skip);
-        assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedAggressive, &srv_target).0, Act::Poison);
         // Unlisted classes always stay zeroed under SkipUav and SkipAggressive.
         let unlisted = tex2d(F_R16G16B16A16_FLOAT, 777, 555, 1, AfterLayout::Uav);
         assert_eq!(table.decide(DiscardZeroMode::SkipUav, &unlisted).0, Act::Zero);
         assert_eq!(table.decide(DiscardZeroMode::SkipAggressive, &unlisted).0, Act::Zero);
         assert_eq!(table.decide(DiscardZeroMode::PoisonSkippedUav, &unlisted).0, Act::Zero);
         assert_eq!(table.decide(DiscardZeroMode::PoisonUnlisted, &unlisted).0, Act::Poison);
+    }
+
+    #[test]
+    fn native_resolution_without_upscaler_classifies_and_resets_cleanly() {
+        let tracker = SizeTracker::new();
+        assert_eq!(tracker.current_packed(), 0);
+
+        // 0. Stock upscaler-off (2/3 TAA2, allow_native_fallback = false) MUST NOT
+        //    masquerade as native (output, output), which would skip O1/O2 post targets.
+        tracker.note_output_size(1920, 1080, false, 1);
+        assert_eq!(tracker.current_packed(), 0);
+
+        // 1. Verified 1:1 native scene (XIAOHU_NATIVE_SCENE=1 or native ultrawide):
+        //    allow_native_fallback = true resolves (output, output) as "native".
+        tracker.note_output_size(1920, 1080, true, 1);
+        assert_eq!(tracker.source_label(), "native");
+        let (r, o) = unpack_sizes(tracker.current_packed());
+        assert_eq!((r, o), NATIVE_1080);
+        assert!(!tracker.in_grace(1), "initial startup size does not stall first frame");
+
+        // Resolved table at native 1080p skips safe full/half-res UAVs while protecting
+        // half-res radiance, half-res 4-mip RGBA16F, and quarter-res lens-flare.
+        let native_table = ResolvedTable::build(r, o);
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R16G16B16A16_FLOAT, 1920, 1080, 1, AfterLayout::Uav)).0,
+            Act::Skip
+        );
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R11G11B10_FLOAT, 1920, 1080, 1, AfterLayout::Uav)).0,
+            Act::Skip
+        );
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R32_FLOAT, 960, 540, 1, AfterLayout::Uav)).0,
+            Act::Skip
+        );
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R11G11B10_FLOAT, 960, 540, 1, AfterLayout::Uav)).0,
+            Act::Zero,
+            "native half-res radiance must stay zeroed"
+        );
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R16G16B16A16_FLOAT, 960, 540, 4, AfterLayout::Uav)).0,
+            Act::Zero,
+            "native half-res 4-mip RGBA16F must stay zeroed"
+        );
+        assert_eq!(
+            native_table.decide(DiscardZeroMode::SkipUav, &tex2d(F_R11G11B10_FLOAT, 480, 270, 1, AfterLayout::Uav)).0,
+            Act::Zero,
+            "native quarter-res lens-flare must stay zeroed"
+        );
+
+        // 2. Upscaler later activates: publish_sizes overrides native fallback and arms
+        //    grace covering frame 50 plus 2 full subsequent frames (51, 52).
+        tracker.publish_sizes((1120, 624), (1920, 1080), 50);
+        assert_eq!(tracker.source_label(), "upscaler");
+        assert_eq!(unpack_sizes(tracker.current_packed()), TEST_PC);
+        assert!(tracker.in_grace(50));
+        assert!(tracker.in_grace(51));
+        assert!(tracker.in_grace(52));
+        assert!(!tracker.in_grace(53));
+
+        // 3. Steady-state note_output_size at same output preserves the upscaler render size.
+        tracker.note_output_size(1920, 1080, false, 60);
+        assert_eq!(tracker.source_label(), "upscaler");
+        assert_eq!(unpack_sizes(tracker.current_packed()), TEST_PC);
+
+        // 4. Live switch from upscaler -> reset (on_frame_reset): clears stale render size,
+        //    zeroes the transition frame plus 2 full subsequent frames; with allow_native_fallback
+        //    false (upscaler still active or 2/3 TAA2), present keeps packed_sizes == 0.
+        tracker.on_frame_reset(100);
+        assert_eq!(tracker.current_packed(), 0);
+        assert!(tracker.in_grace(100));
+        assert!(tracker.in_grace(101));
+        assert!(tracker.in_grace(102));
+        assert!(!tracker.in_grace(103));
+        tracker.note_output_size(1920, 1080, false, 101);
+        assert_eq!(tracker.current_packed(), 0, "must not fall back to native when unverified");
+        tracker.note_output_size(1920, 1080, true, 101);
+        assert_eq!(tracker.source_label(), "native");
+        assert_eq!(unpack_sizes(tracker.current_packed()), NATIVE_1080);
+        assert!(tracker.in_grace(101), "still zeroed during post-reset grace frame");
+        assert!(tracker.in_grace(102), "second full post-reset frame still zeroed");
+        assert!(!tracker.in_grace(103), "resumes skipping after grace window");
+
+        // 5. Output growth clears stale upscaler explicit_render instead of pairing old
+        //    1120x624 render with new 2560x1440 output.
+        tracker.publish_sizes((1120, 624), (1920, 1080), 150);
+        tracker.note_output_size(2560, 1440, false, 160);
+        assert_eq!(tracker.current_packed(), 0, "output growth clears stale render size");
+        assert!(tracker.in_grace(160));
+        assert!(tracker.in_grace(162));
+        assert!(!tracker.in_grace(163));
+
+        // 6. Shrinking output below a stale upscaler render size clears it cleanly.
+        tracker.publish_sizes((2258, 1270), (3840, 2160), 200);
+        tracker.note_output_size(1920, 1080, true, 210);
+        assert_eq!(tracker.source_label(), "native");
+        assert_eq!(unpack_sizes(tracker.current_packed()), NATIVE_1080);
+        assert!(tracker.in_grace(210));
+        assert!(tracker.in_grace(212));
+        assert!(!tracker.in_grace(213));
+
+        // 7. Frame-0 reset still arms grace.
+        let t0 = SizeTracker::new();
+        t0.on_frame_reset(0);
+        assert!(t0.in_grace(0));
+        assert!(t0.in_grace(2));
+        assert!(!t0.in_grace(3));
     }
 
     #[test]
@@ -1145,9 +1481,15 @@ mod tests {
         ] {
             let table = ResolvedTable::build(render, output);
             assert!(table.skippable.is_empty());
-            let c = tex2d(F_R8_UINT, 4096, 2832, 1, AfterLayout::Uav);
+            let c = tex2d(F_R16G16B16A16_FLOAT, 1120, 624, 1, AfterLayout::Uav);
             assert_eq!(table.decide(DiscardZeroMode::SkipUav, &c).0, Act::Zero);
         }
+        assert_eq!(effective_sizes((0, 0), (0, 0), true), ((0, 0), (0, 0), false));
+        assert_eq!(effective_sizes((0, 0), (2560, 1440), false), ((0, 0), (0, 0), false));
+        assert_eq!(effective_sizes((0, 0), (2560, 1440), true), ((2560, 1440), (2560, 1440), false));
+        assert_eq!(effective_sizes((1706, 960), (2560, 1440), false), ((1706, 960), (2560, 1440), true));
+        assert_eq!(effective_sizes((2560, 1440), (1920, 1080), false), ((0, 0), (0, 0), false));
+        assert_eq!(effective_sizes((2560, 1440), (1920, 1080), true), ((1920, 1080), (1920, 1080), false));
         assert_eq!(pack_sizes((2560, 1440), (1920, 1080)), 0, "render > output rejected");
         assert_eq!(pack_sizes((1120, 624), (1920, 1080)), pack_sizes(TEST_PC.0, TEST_PC.1));
         assert_eq!(unpack_sizes(pack_sizes(TEST_PC.0, TEST_PC.1)), TEST_PC);
@@ -1157,6 +1499,7 @@ mod tests {
     fn layout_normalization_handles_direct_and_compute_variants() {
         assert_eq!(AfterLayout::from_d3d12(3), AfterLayout::Uav);
         assert_eq!(AfterLayout::from_d3d12(20), AfterLayout::Uav);
+        assert_eq!(AfterLayout::from_d3d12(26), AfterLayout::Uav);
         assert_eq!(AfterLayout::from_d3d12(6), AfterLayout::Srv);
         assert_eq!(AfterLayout::from_d3d12(21), AfterLayout::Srv);
         assert_eq!(AfterLayout::from_d3d12(27), AfterLayout::Srv);
@@ -1176,19 +1519,27 @@ mod tests {
     }
 
     #[test]
-    fn builtin_rules_contain_no_typeless_or_compositing_formats() {
+    fn builtin_rules_satisfy_strict_single_mip_2d_uav_and_hard_must_zero_invariants() {
         for rule in VERIFIED_UAV_RULES.iter().chain(EXTRA_SRV_RULES.iter()) {
             assert!(!is_typeless(rule.format), "typeless format {} in built-in rule", rule.format);
-            if matches!(rule.format, 27 | 28 | 29 | 87 | 91) && rule.depth == 1 {
-                assert_eq!(rule.mips, 1, "multi-mip RGBA8/BGRA8 rule forbidden: {rule:?}");
-            }
+            assert_eq!(rule.layout, AfterLayout::Uav, "non-UAV rule forbidden: {rule:?}");
+            assert_eq!(rule.depth, 1, "3D rule forbidden: {rule:?}");
+            assert_eq!(rule.mips, 1, "multi-mip rule forbidden: {rule:?}");
+            assert_eq!(rule.layers, 1, "array/cubemap rule forbidden: {rule:?}");
+            assert!(
+                !matches!(rule.format, F_R32_UINT | F_R8G8_UNORM),
+                "R32_UINT / R8G8_UNORM rule forbidden: {rule:?}"
+            );
         }
         // Every resolved entry in ResolvedTable must also satisfy !hard_must_zero.
-        for (render, output) in [TEST_PC, BALANCED_4K, PERF_4K, NATIVE_1080] {
+        for (render, output) in [TEST_PC, BALANCED_4K, PERF_4K, NATIVE_1080, NATIVE_1440, NATIVE_4K] {
             let table = ResolvedTable::build(render, output);
             assert!(!table.skippable.is_empty());
             for class in table.skippable.keys() {
-                assert!(!hard_must_zero(class, render), "resolved class violates hard_must_zero: {class:?}");
+                assert!(
+                    !hard_must_zero(class, render, output),
+                    "resolved class violates hard_must_zero: {class:?}"
+                );
             }
         }
     }
@@ -1199,6 +1550,15 @@ mod tests {
             assert!(ch.is_finite() && ch >= 0.0 && ch <= 65024.0);
         }
         assert!(POISON_COLOR[0] > 1.0 && POISON_COLOR[2] > 1.0 && POISON_COLOR[1] == 0.0);
+        assert!(POISON_COLOR[3] > 0.0 && POISON_COLOR[3] < 1.0);
+        // R16_UINT / R8_UINT poison sets all low bits (0xFFFF / 0xFF).
+        assert_eq!(poison_color_for(F_R16_UINT)[0] as u16, 0xFFFF);
+        assert_eq!((poison_color_for(F_R8_UINT)[0].min(255.0)) as u8, 0xFF);
+        // R16G16_FLOAT poisons both R and G channels (no zero .g blind spot).
+        let rg = poison_color_for(F_R16G16_FLOAT);
+        assert!(rg[0] > 1.0 && rg[0] <= 65024.0 && rg[1] > 1.0 && rg[1] <= 65024.0);
+        // Copy word has no zero bytes and stays finite as FP32.
+        assert!(POISON_COPY_WORD.to_le_bytes().iter().all(|&b| b != 0));
         let as_f32 = f32::from_bits(POISON_COPY_WORD);
         assert!(as_f32.is_finite() && as_f32 > 1.0);
     }

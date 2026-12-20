@@ -1559,9 +1559,15 @@ impl Pending {
                 },
             )
         } else if carry_blob_only {
-            super::blobs::in_play(waited, || {
+            let verify_began = Instant::now();
+            let res = super::blobs::in_play(waited, || {
                 super::blobs::run_with_mode(warming, true, true, true, host)
-            })
+            });
+            CARRY_VERIFY_US.fetch_add(
+                u64::try_from(verify_began.elapsed().as_micros()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            res
         } else if lazy_compute && compute {
             super::blobs::in_play(waited, || {
                 super::blobs::run_with_mode(warming, true, false, false, host)
@@ -1586,7 +1592,11 @@ impl Pending {
         if passed {
             let taken = self.take_carry_kind();
             if taken != CARRY_NONE {
-                CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                if super::blobs::warm_map_hit(&self.key) {
+                    CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             if self.release_if_unasked(keep_resident) {
                 if warm_skipped {
@@ -2115,11 +2125,17 @@ static CARRY_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static CARRY_RESOLVED: AtomicU64 = AtomicU64::new(0);
 static CARRY_MISSED: AtomicU64 = AtomicU64::new(0);
 static CARRY_LOADED_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static CARRY_VERIFY_US: AtomicU64 = AtomicU64::new(0);
+static CARRY_BG_QUEUED: AtomicU64 = AtomicU64::new(0);
+static CARRY_BG_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static CARRY_BG_DROPPED: AtomicU64 = AtomicU64::new(0);
+static CARRY_SUMMARY_LOGGED: AtomicBool = AtomicBool::new(false);
 static CARRY_SOURCE: OnceLock<String> = OnceLock::new();
 
 /// Partitions carried Tier-2 candidates into how many may be promoted to
 /// resident loading-hold PSOs (bounded by remaining `warm_graphics_cap()`
-/// headroom and commit guard); the rest are warm-map-only re-verified.
+/// headroom and commit guard); the rest are warm-map-only re-verified in the
+/// background after startup hold ends.
 fn split_carry_tier2_budget(
     carry_tier2_len: usize,
     warm_cap: u64,
@@ -2133,25 +2149,41 @@ fn split_carry_tier2_budget(
     carry_tier2_len.min(headroom)
 }
 
-/// Logs one INFO line at the end of startup loading proving
-/// `XIAOHU_WARM_MAP_CARRY` ran and reporting entries carried, resolved from
-/// blobs, and missed (silent when the switch is off).
-fn warm_map_carry_summary_line() {
+/// Logs one INFO line per run when `XIAOHU_WARM_MAP_CARRY` is enabled,
+/// reporting carried, verified, dropped, and active milliseconds spent.
+fn emit_carry_verify_summary_once(status: &str) {
     if !crate::perf_flags::warm_map_carry() {
         return;
     }
+    if CARRY_SUMMARY_LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let carried = CARRY_ENTRIES.load(Ordering::Relaxed);
-    let resolved = CARRY_RESOLVED.load(Ordering::Relaxed);
-    let missed = CARRY_MISSED.load(Ordering::Relaxed);
+    let verified = CARRY_RESOLVED.load(Ordering::Relaxed);
+    let bg_queued = CARRY_BG_QUEUED.load(Ordering::Relaxed);
+    let bg_verified = CARRY_BG_VERIFIED.load(Ordering::Relaxed);
+    let mut bg_dropped = CARRY_BG_DROPPED.load(Ordering::Relaxed);
+    let mut dropped = CARRY_MISSED.load(Ordering::Relaxed);
+    if !CARRY_VERIFY_DONE.load(Ordering::Acquire) {
+        let unaccounted = bg_queued.saturating_sub(bg_verified.saturating_add(bg_dropped));
+        bg_dropped = bg_dropped.saturating_add(unaccounted);
+        dropped = dropped.saturating_add(unaccounted);
+    }
+    let ms = CARRY_VERIFY_US.load(Ordering::Relaxed) / 1000;
     let loaded_resident = CARRY_LOADED_RESIDENT.load(Ordering::Relaxed);
     let source = CARRY_SOURCE.get().map_or("none", String::as_str);
     tracing::info!(
         source,
         carried,
-        resolved_from_blobs = resolved,
-        missed,
+        verified,
+        dropped,
+        ms,
         loaded_resident,
-        "pipelines (XIAOHU_WARM_MAP_CARRY): warm-map carry-over complete"
+        bg_queued,
+        bg_verified,
+        bg_dropped,
+        status,
+        "pipelines (XIAOHU_WARM_MAP_CARRY): warm-map carry-over verification summary"
     );
 }
 
@@ -2160,6 +2192,13 @@ fn warm_map_carry_summary_line() {
 /// compile-droppable graphics pipeline so their draw drops cleanly instead of
 /// freezing for 0.5-4.7 s.
 pub(super) fn compile_begins() {
+    if crate::perf_flags::warm_workers_scale()
+        && WARM_SCALE_ADDED.load(Ordering::Relaxed) > 0
+        && super::blobs::uncached_creations() > WARM_SCALE_UNCACHED_LIMIT
+        && !WARM_SCALE_COLD_WOKE.swap(true, Ordering::Relaxed)
+    {
+        AVAILABLE.notify_all();
+    }
     let ptr = MAKING_HERE.with(std::cell::Cell::get);
     if ptr.is_null() {
         return;
@@ -2787,7 +2826,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
         .map(|(_, avail, _)| avail);
     let phys_low = phys_guard && avail_phys.is_some_and(|p| p < DRAWN_LOW_PHYS_HEADROOM_BYTES);
     let Some(paused) = update_drawn_commit_guard_state(
-        commit.headroom(),
+        commit.growable_headroom(),
         phys_low,
         &DRAWN_COMMIT_LOW,
         &DXIL_EVICTION_ASKED,
@@ -2800,7 +2839,8 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
             page_file_can_grow_mib = commit.growable() >> 20,
-            headroom_mib = commit.headroom() >> 20,
+            live_headroom_mib = commit.live_headroom() >> 20,
+            growable_headroom_mib = commit.growable_headroom() >> 20,
             avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
             floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
             resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
@@ -2812,24 +2852,13 @@ fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
             page_file_can_grow_mib = commit.growable() >> 20,
-            headroom_mib = commit.headroom() >> 20,
+            live_headroom_mib = commit.live_headroom() >> 20,
+            growable_headroom_mib = commit.growable_headroom() >> 20,
             avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
             "pipelines: drawn-pipeline and quad mask variant retention {}",
             if paused { "paused again" } else { "resumed" }
         );
     }
-}
-
-/// Moves `crate::commit_pressure`'s level by `commit`. Called from the
-/// progress thread alone, with no lock held: a rise of the level takes the
-/// mip handles' lock (`crate::mips::trim_kept`).
-fn note_commit_pressure(commit: &SystemCommit) {
-    crate::commit_pressure::note(crate::commit_pressure::Reading {
-        used: commit.used,
-        limit: commit.limit,
-        growth: commit.growable(),
-        headroom: commit.headroom(),
-    });
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for
@@ -2909,17 +2938,7 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
-struct SystemCommit {
-    used: u64,
-    limit: u64,
-    /// The commit limit the page files can grow to: the limit and what
-    /// they can still grow ([`commit_ceiling_cached`]), read at one moment.
-    /// Windows extends a page file below its maximum on demand, so part of
-    /// it is commit the limit does not show yet (#2446); and as a file
-    /// grows, the limit takes what the growth gives up, so the sum stays
-    /// what it was and an older reading of it holds against a fresh limit.
-    ceiling: u64,
-}
+use crate::commit_pressure::Reading as SystemCommit;
 
 /// [`SystemCommit::ceiling`], `limit` (read now) and `xiaohu_core::commit::page_file_growth`
 /// added (reserving 2 GiB on page-file drives), read at most once every
@@ -2970,31 +2989,23 @@ impl SystemCommit {
         })
     }
 
-    /// What the page files can still grow by, as of [`Self::ceiling`].
-    fn growable(&self) -> u64 {
-        self.ceiling.saturating_sub(self.limit)
-    }
-
-    /// The commit still to be had: up to the limit the page files can grow
-    /// to (Windows grows them as commit nears the limit); never less than
-    /// up to the limit now.
-    fn headroom(&self) -> u64 {
-        self.ceiling.max(self.limit).saturating_sub(self.used)
-    }
-
     fn report(&self, threshold: u64, phase: &str) {
         let used_mib = self.used >> 20;
         let limit_mib = self.limit >> 20;
         let page_file_can_grow_mib = self.growable() >> 20;
-        let headroom_mib = self.headroom() >> 20;
-        if self.headroom() < threshold {
+        let live_headroom_mib = self.live_headroom() >> 20;
+        let growable_headroom_mib = self.growable_headroom() >> 20;
+        if self.growable_headroom() < threshold {
             tracing::warn!(
-                phase, used_mib, limit_mib, page_file_can_grow_mib, headroom_mib,
+                phase, used_mib, limit_mib, page_file_can_grow_mib, live_headroom_mib, growable_headroom_mib,
                 warning_below_mib = threshold >> 20,
                 "resident graphics pipelines: Windows commit headroom is low. Close other apps, check the Windows page file, or disable pipeline retention and restart."
             );
         } else {
-            tracing::info!(phase, used_mib, limit_mib, page_file_can_grow_mib, headroom_mib, "resident graphics pipelines: Windows system commit");
+            tracing::info!(
+                phase, used_mib, limit_mib, page_file_can_grow_mib, live_headroom_mib, growable_headroom_mib,
+                "resident graphics pipelines: Windows system commit"
+            );
         }
     }
 }
@@ -4372,23 +4383,27 @@ static LISTED_EARLY: AtomicBool = AtomicBool::new(false);
 /// True once the title has invoked [`created`] at least once.
 static TITLE_CREATED_FIRST: AtomicBool = AtomicBool::new(false);
 
-/// Starts saved-manifest pipeline warmup before the title launches when
-/// `XIAOHU_PIPELINE_AHEAD` is enabled and a saved catalog exists on disk.
-/// Gives manifest blob loading a head start across DLSS init and title boot
-/// without changing `HOLD` / `input_given_at` release semantics.
+/// Starts saved-manifest (or archive-backed, under `XIAOHU_ARCHIVE_PRECOMPILE`)
+/// pipeline warmup before the title launches when `XIAOHU_PIPELINE_AHEAD` or
+/// `XIAOHU_ARCHIVE_PRECOMPILE` is enabled. Gives warmup a head start across
+/// DLSS init and title boot without changing `HOLD` / `input_given_at` release
+/// semantics.
 pub(crate) fn start_listed_early() {
-    if !crate::perf_flags::pipeline_ahead()
+    let archive_on = crate::perf_flags::archive_precompile();
+    if (!crate::perf_flags::pipeline_ahead() && !archive_on)
         || preload_env_enabled()
-        || !super::created::has_saved_catalog()
+        || (!archive_on && !super::created::has_saved_catalog())
     {
         return;
     }
     crate::descriptor::host::probe_view_limit();
     LISTED_EARLY.store(true, Ordering::Release);
     LISTED.call_once(|| {
-        tracing::info!(
-            "pipelines (XIAOHU_PIPELINE_AHEAD): started saved-manifest warmup before title launch"
-        );
+        if crate::perf_flags::pipeline_ahead() {
+            tracing::info!(
+                "pipelines (XIAOHU_PIPELINE_AHEAD): started saved-manifest warmup before title launch"
+            );
+        }
         listed();
     });
 }
@@ -5189,7 +5204,7 @@ fn note_hold_ended() {
     static OPEN: std::sync::Once = std::sync::Once::new();
     OPEN.call_once(|| {
         let cap = world_load_cap(
-            SystemCommit::sample().map(|c| c.headroom()),
+            SystemCommit::sample().map(|c| c.growable_headroom()),
             crate::host::physical_memory(),
         );
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
@@ -5674,12 +5689,499 @@ struct TrickleItem {
 
 struct TricklePlan {
     items: Vec<TrickleItem>,
-    shader_index: super::created::ShaderDiskIndex,
+    shader_index: Arc<super::created::ShaderDiskIndex>,
 }
 
 static TIER2_TRICKLE_PLAN: Mutex<Option<TricklePlan>> = Mutex::new(None);
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 static TRICKLE_STARTED: AtomicBool = AtomicBool::new(false);
+
+struct CarryVerifyItem {
+    key: String,
+    body_offset: u64,
+    body_len: u32,
+    is_quad: bool,
+}
+
+struct CarryVerifyPlan {
+    items: Vec<CarryVerifyItem>,
+    shader_index: Arc<super::created::ShaderDiskIndex>,
+}
+
+static CARRY_VERIFY_PLAN: Mutex<Option<CarryVerifyPlan>> = Mutex::new(None);
+static CARRY_VERIFY_STARTED: AtomicBool = AtomicBool::new(false);
+static CARRY_VERIFY_STOP: AtomicBool = AtomicBool::new(false);
+static CARRY_VERIFY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Minimum free physical RAM (`1.5 GiB`) and free commit (`2.0 GiB`) required
+/// for background warm-map carry verification to continue verifying items.
+const CARRY_VERIFY_MIN_AVAIL_PHYS: u64 = 1536 << 20;
+const CARRY_VERIFY_MIN_AVAIL_COMMIT: u64 = 2 << 30;
+
+/// Bounded per-slice and total pacing configuration for background warm-map
+/// carry-over verification (`XIAOHU_WARM_MAP_CARRY=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CarryVerifyConfig {
+    /// Maximum carried items verified in one uninterrupted slice.
+    slice_max_items: usize,
+    /// Maximum active wall time spent in one uninterrupted slice before yielding.
+    slice_budget: Duration,
+    /// Cooperative yield duration between slices so the background worker never
+    /// competes with the render or main thread.
+    yield_duration: Duration,
+    /// Sleep duration while paused for live title waits, urgent requests,
+    /// startup/phase holds, or memory pressure.
+    pause_sleep: Duration,
+    /// Maximum total active verification time across the run before remaining
+    /// unverified hints are dropped so background CPU stays strictly bounded.
+    max_active_time: Duration,
+    /// Periodic warm-map save cadence (in newly verified items).
+    save_every: u64,
+    /// Maximum ephemeral shader containers retained in the worker-local cache
+    /// before clearing, bounding background RAM overhead.
+    local_shader_cap: usize,
+}
+
+const CARRY_VERIFY_DEFAULT_CONFIG: CarryVerifyConfig = CarryVerifyConfig {
+    slice_max_items: 32,
+    slice_budget: Duration::from_millis(4),
+    yield_duration: Duration::from_millis(16),
+    pause_sleep: Duration::from_millis(50),
+    max_active_time: Duration::from_secs(15),
+    save_every: 1024,
+    local_shader_cap: 2048,
+};
+
+/// Returns `true` when background carry-over verification must pause
+/// immediately so it never contends with rendering, startup, or live compiles.
+fn carry_verify_should_pause(
+    in_wait: u64,
+    has_requested: bool,
+    hold_or_phases: bool,
+    waiting_tier1: u64,
+    commit_low: bool,
+    mem_status: Option<(u64, u64, u64)>,
+) -> bool {
+    if in_wait > 0 || has_requested || hold_or_phases || waiting_tier1 > 0 || commit_low {
+        return true;
+    }
+    if let Some((_, avail_phys, avail_commit)) = mem_status
+        && (avail_phys < CARRY_VERIFY_MIN_AVAIL_PHYS || avail_commit < CARRY_VERIFY_MIN_AVAIL_COMMIT)
+    {
+        return true;
+    }
+    false
+}
+
+/// Outcome of verifying one carried `pending_key` hint against content-keyed
+/// `blobs-*.pak`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarryVerifyOutcome {
+    /// Passed content-addressed blob verification and is live in `WarmMap`.
+    Verified,
+    /// Failed verification (stale blob, missing shader/record, driver changed,
+    /// or run-own sampler) and was dropped without entering `WarmMap`.
+    Dropped,
+}
+
+fn classify_carry_verify_outcome(
+    ok: bool,
+    outcome: super::blobs::BlobMakeOutcome,
+    in_warm_map: bool,
+) -> CarryVerifyOutcome {
+    if !outcome.blob_missed && (outcome.passed || (ok && outcome.from_blob)) && in_warm_map {
+        CarryVerifyOutcome::Verified
+    } else {
+        CarryVerifyOutcome::Dropped
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarryVerifyStopReason {
+    Complete,
+    BudgetCapped,
+    DriverChanged,
+    Stopped,
+}
+
+impl CarryVerifyStopReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::BudgetCapped => "budget_capped",
+            Self::DriverChanged => "driver_changed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CarryVerifyRunStats {
+    verified: u64,
+    dropped: u64,
+    slices: u64,
+    active_us: u64,
+    saves: u64,
+    reason: CarryVerifyStopReason,
+}
+
+/// Executes paced, bounded, pause-aware carry-over verification over `items`.
+/// Every item that fails verification — and any unverified remainder when the
+/// active budget expires, the driver changes, or shutdown is requested — is
+/// dropped and never trusted or inserted into `WarmMap`.
+#[allow(clippy::too_many_arguments)]
+fn run_carry_verify_loop_with_clock<T, FNow, FStop, FDriver, FPause, FVerify, FSave, FSleep>(
+    items: &[T],
+    cfg: CarryVerifyConfig,
+    active_us_counter: Option<&AtomicU64>,
+    mut now: FNow,
+    mut should_stop: FStop,
+    mut driver_changed: FDriver,
+    mut should_pause: FPause,
+    mut verify_one: FVerify,
+    mut on_save: FSave,
+    mut sleep: FSleep,
+) -> CarryVerifyRunStats
+where
+    FNow: FnMut() -> Duration,
+    FStop: FnMut() -> bool,
+    FDriver: FnMut() -> bool,
+    FPause: FnMut() -> bool,
+    FVerify: FnMut(&T) -> CarryVerifyOutcome,
+    FSave: FnMut(),
+    FSleep: FnMut(Duration),
+{
+    let mut verified = 0u64;
+    let mut dropped = 0u64;
+    let mut slices = 0u64;
+    let mut active_us = 0u64;
+    let mut saves = 0u64;
+    let mut since_save = 0u64;
+    let mut idx = 0usize;
+    let max_active_us = u64::try_from(cfg.max_active_time.as_micros()).unwrap_or(u64::MAX);
+    let mut reason = CarryVerifyStopReason::Complete;
+
+    while idx < items.len() {
+        if should_stop() {
+            dropped = dropped.saturating_add((items.len() - idx) as u64);
+            reason = CarryVerifyStopReason::Stopped;
+            break;
+        }
+        if driver_changed() {
+            dropped = dropped.saturating_add((items.len() - idx) as u64);
+            reason = CarryVerifyStopReason::DriverChanged;
+            break;
+        }
+        if active_us >= max_active_us {
+            dropped = dropped.saturating_add((items.len() - idx) as u64);
+            reason = CarryVerifyStopReason::BudgetCapped;
+            break;
+        }
+        let mut aborted_while_paused = false;
+        while should_pause() {
+            if should_stop() {
+                dropped = dropped.saturating_add((items.len() - idx) as u64);
+                reason = CarryVerifyStopReason::Stopped;
+                aborted_while_paused = true;
+                break;
+            }
+            if driver_changed() {
+                dropped = dropped.saturating_add((items.len() - idx) as u64);
+                reason = CarryVerifyStopReason::DriverChanged;
+                aborted_while_paused = true;
+                break;
+            }
+            sleep(cfg.pause_sleep);
+        }
+        if aborted_while_paused {
+            break;
+        }
+
+        let slice_start = now();
+        let mut slice_items = 0usize;
+        let mut paused_mid_slice = false;
+        slices += 1;
+
+        while idx < items.len() && slice_items < cfg.slice_max_items.max(1) {
+            if should_stop() {
+                dropped = dropped.saturating_add((items.len() - idx) as u64);
+                reason = CarryVerifyStopReason::Stopped;
+                idx = items.len();
+                break;
+            }
+            if driver_changed() {
+                dropped = dropped.saturating_add((items.len() - idx) as u64);
+                reason = CarryVerifyStopReason::DriverChanged;
+                idx = items.len();
+                break;
+            }
+            if slice_items > 0 && should_pause() {
+                paused_mid_slice = true;
+                break;
+            }
+            match verify_one(&items[idx]) {
+                CarryVerifyOutcome::Verified => {
+                    verified += 1;
+                    since_save += 1;
+                }
+                CarryVerifyOutcome::Dropped => {
+                    dropped += 1;
+                }
+            }
+            idx += 1;
+            slice_items += 1;
+
+            let slice_elapsed = now().saturating_sub(slice_start);
+            let slice_us = u64::try_from(slice_elapsed.as_micros()).unwrap_or(u64::MAX);
+            if slice_elapsed >= cfg.slice_budget
+                || active_us.saturating_add(slice_us) >= max_active_us
+            {
+                break;
+            }
+        }
+
+        let elapsed_us = u64::try_from(now().saturating_sub(slice_start).as_micros()).unwrap_or(u64::MAX);
+        active_us = active_us.saturating_add(elapsed_us);
+        if let Some(counter) = active_us_counter {
+            counter.fetch_add(elapsed_us, Ordering::Relaxed);
+        }
+
+        if cfg.save_every > 0 && since_save >= cfg.save_every && reason != CarryVerifyStopReason::DriverChanged {
+            on_save();
+            saves += 1;
+            since_save = 0;
+        }
+
+        if idx < items.len() && reason == CarryVerifyStopReason::Complete {
+            if active_us >= max_active_us {
+                dropped = dropped.saturating_add((items.len() - idx) as u64);
+                reason = CarryVerifyStopReason::BudgetCapped;
+                break;
+            }
+            if !paused_mid_slice && !cfg.yield_duration.is_zero() {
+                sleep(cfg.yield_duration);
+            }
+        }
+    }
+
+    if since_save > 0 && reason != CarryVerifyStopReason::DriverChanged {
+        on_save();
+        saves += 1;
+    }
+
+    CarryVerifyRunStats {
+        verified,
+        dropped,
+        slices,
+        active_us,
+        saves,
+        reason,
+    }
+}
+
+/// Spawns the single `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) background worker
+/// that verifies overflow carried warm-map hints (`XIAOHU_WARM_MAP_CARRY=1`)
+/// once startup `HOLD` has ended and `LISTED_QUEUED` is set. Returns `true`
+/// when the worker is running (or was already started) so callers defer the
+/// summary INFO line until background verification finishes or stops.
+fn maybe_start_carry_verify() -> bool {
+    if !crate::perf_flags::warm_map_carry() {
+        return false;
+    }
+    if CARRY_VERIFY_STARTED.load(Ordering::Acquire) {
+        return true;
+    }
+    if HOLD.load(Ordering::Acquire) || !LISTED_QUEUED.load(Ordering::Acquire) {
+        return false;
+    }
+    let plan = {
+        let mut guard = CARRY_VERIFY_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        if CARRY_VERIFY_STARTED.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(plan) = guard.take() else {
+            return false;
+        };
+        if plan.items.is_empty() {
+            return false;
+        }
+        if CARRY_VERIFY_STOP.load(Ordering::Acquire) || super::blobs::driver_changed() {
+            drop(guard);
+            let driver = super::blobs::driver_changed();
+            let dropped = plan.items.len() as u64;
+            CARRY_MISSED.fetch_add(dropped, Ordering::Relaxed);
+            CARRY_BG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+            CARRY_VERIFY_DONE.store(true, Ordering::Release);
+            emit_carry_verify_summary_once(if driver { "driver_changed" } else { "stopped" });
+            return false;
+        }
+        CARRY_VERIFY_STARTED.store(true, Ordering::Release);
+        plan
+    };
+    let item_count = plan.items.len();
+    let spawned = std::thread::Builder::new()
+        .name("xiaohu-pipelines-carry-verify".into())
+        .spawn(move || {
+            xiaohu_core::threads::hint_background();
+            set_current_thread_priority(-1);
+            let Some(mut pipelines_file) = super::created::open_pipelines_file() else {
+                let dropped = plan.items.len() as u64;
+                CARRY_MISSED.fetch_add(dropped, Ordering::Relaxed);
+                CARRY_BG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+                CARRY_VERIFY_DONE.store(true, Ordering::Release);
+                emit_carry_verify_summary_once("open_failed");
+                return;
+            };
+            let mut shaders_file: Option<std::fs::File> = None;
+            let mut local_shaders: HashMap<u64, Arc<Shader>> = HashMap::new();
+            let cfg = CARRY_VERIFY_DEFAULT_CONFIG;
+            let origin = Instant::now();
+            let mut live_dropped = 0u64;
+
+            let stats = run_carry_verify_loop_with_clock(
+                &plan.items,
+                cfg,
+                Some(&CARRY_VERIFY_US),
+                || origin.elapsed(),
+                || CARRY_VERIFY_STOP.load(Ordering::Acquire),
+                super::blobs::driver_changed,
+                || {
+                    carry_verify_should_pause(
+                        IN_WAIT.load(Ordering::Relaxed),
+                        queue_has_requested(),
+                        HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed),
+                        WAITING.load(Ordering::Relaxed),
+                        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                        host_memory_status(),
+                    )
+                },
+                |item| {
+                    if super::blobs::warm_map_hit(&item.key) {
+                        CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                        CARRY_BG_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                        return CarryVerifyOutcome::Verified;
+                    }
+                    if local_shaders.len() >= cfg.local_shader_cap {
+                        local_shaders.clear();
+                    }
+                    let outcome = (|| {
+                        let record_bytes = super::created::read_record_bytes_at(
+                            &mut pipelines_file,
+                            item.body_offset,
+                            item.body_len,
+                        )?;
+                        let listed_rec = super::created::decode_body(&record_bytes)?;
+                        let graphics = listed_rec.graphics();
+                        let shaders: Vec<Arc<Shader>> = listed_rec
+                            .shaders()
+                            .iter()
+                            .map(|&(stage, hash)| {
+                                plan.shader_index.resolve_ephemeral(
+                                    &mut shaders_file,
+                                    stage,
+                                    hash,
+                                    &mut local_shaders,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        if shaders.is_empty()
+                            || left_out(&shaders).is_some()
+                            || super::skipped_shader(&shaders).is_some()
+                        {
+                            return None;
+                        }
+                        let (ok, blob_outcome) = super::blobs::run_with_mode(
+                            true,
+                            true,
+                            true,
+                            true,
+                            || {
+                                HostPipeline::preload_one(
+                                    &shaders,
+                                    graphics.as_deref(),
+                                    item.is_quad,
+                                    &item.key,
+                                )
+                            },
+                        );
+                        Some(classify_carry_verify_outcome(
+                            ok,
+                            blob_outcome,
+                            super::blobs::warm_map_hit(&item.key),
+                        ))
+                    })()
+                    .unwrap_or(CarryVerifyOutcome::Dropped);
+
+                    match outcome {
+                        CarryVerifyOutcome::Verified => {
+                            CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                            CARRY_BG_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        CarryVerifyOutcome::Dropped => {
+                            live_dropped += 1;
+                            CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
+                            CARRY_BG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    outcome
+                },
+                super::blobs::save_warm_map,
+                std::thread::sleep,
+            );
+
+            let remainder_dropped = stats.dropped.saturating_sub(live_dropped);
+            if remainder_dropped > 0 {
+                CARRY_MISSED.fetch_add(remainder_dropped, Ordering::Relaxed);
+                CARRY_BG_DROPPED.fetch_add(remainder_dropped, Ordering::Relaxed);
+            }
+            drop(local_shaders);
+            CARRY_VERIFY_DONE.store(true, Ordering::Release);
+            emit_carry_verify_summary_once(stats.reason.as_str());
+        });
+    if let Err(e) = spawned {
+        CARRY_VERIFY_STARTED.store(false, Ordering::Release);
+        CARRY_VERIFY_DONE.store(true, Ordering::Release);
+        let dropped = item_count as u64;
+        CARRY_MISSED.fetch_add(dropped, Ordering::Relaxed);
+        CARRY_BG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+        tracing::warn!(error = %e, "pipelines: failed to start carry-verify background thread");
+        emit_carry_verify_summary_once("spawn_failed");
+        return false;
+    }
+    true
+}
+
+/// Signals background warm-map carry verification to stop cleanly at shutdown
+/// (never blocking longer than 250 ms) and ensures the summary INFO line is
+/// logged once before caches flush.
+pub(super) fn stop_carry_verify() {
+    if !crate::perf_flags::warm_map_carry() {
+        return;
+    }
+    CARRY_VERIFY_STOP.store(true, Ordering::Release);
+    if let Some(plan) = CARRY_VERIFY_PLAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let unstarted = plan.items.len() as u64;
+        if unstarted > 0 {
+            CARRY_MISSED.fetch_add(unstarted, Ordering::Relaxed);
+            CARRY_BG_DROPPED.fetch_add(unstarted, Ordering::Relaxed);
+        }
+    }
+    if CARRY_VERIFY_STARTED.load(Ordering::Acquire) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !CARRY_VERIFY_DONE.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else {
+        CARRY_VERIFY_DONE.store(true, Ordering::Release);
+    }
+    let carried = CARRY_ENTRIES.load(Ordering::Relaxed);
+    let status = if carried == 0 { "no_carry" } else { "stopped" };
+    emit_carry_verify_summary_once(status);
+}
 
 /// Spawns the single `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) Tier-2 trickle thread
 /// when opted in (`VICTORY_TIER2_TRICKLE=1` / `XIAOHU_TIER2_TRICKLE=1`) once
@@ -5886,6 +6388,161 @@ fn peak_memory() -> Option<(u64, u64)> {
     filled.then_some((c.PeakPagefileUsage as u64, c.PeakWorkingSetSize as u64))
 }
 
+/// Selects archive-backed pipelines (`XIAOHU_ARCHIVE_PRECOMPILE`) whose keys
+/// are not already in `existing_keys` (all Tier-1/first-use/common/compute
+/// recipes on a fresh cold cache; only missing recipes on a partial cache),
+/// extracts their needed DXBC containers from `shaders.rpf` (plus embedded
+/// title binaries), and builds ready-to-queue `Pending` pipelines linked under
+/// exact runtime keys.
+fn collect_archive_listed(
+    existing_keys: &HashSet<[u8; 16]>,
+    with_variant: &HashSet<String>,
+    use_two_tier: bool,
+    prewarm_quads: bool,
+    scan_threads: usize,
+) -> (Vec<(Arc<Pending>, bool, u8)>, Option<super::archive::ArchiveRunStats>) {
+    let started = Instant::now();
+    let Some(table) = super::archive::load_recipes() else {
+        return (Vec::new(), None);
+    };
+    let mut stats = super::archive::ArchiveRunStats {
+        source: table.source,
+        recipes_total: table.recipes.len() as u64,
+        ..Default::default()
+    };
+    if table.recipes.is_empty() {
+        stats.scan_ms = started.elapsed().as_millis() as u64;
+        return (Vec::new(), Some(stats));
+    }
+
+    struct ArchiveCand {
+        recipe_idx: usize,
+        key: String,
+        keep_base: bool,
+        has_quad: bool,
+    }
+
+    let threads = scan_threads.min(table.recipes.len()).max(1);
+    let chunk_size = table.recipes.len().div_ceil(threads);
+    let results: Vec<(u64, Vec<ArchiveCand>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        let mut offset = 0usize;
+        while offset < table.recipes.len() {
+            let end = (offset + chunk_size).min(table.recipes.len());
+            let table_ref = &table;
+            handles.push(s.spawn(move || {
+                xiaohu_core::threads::hint_background();
+                set_current_thread_priority(-1);
+                let mut missing_catalog = 0u64;
+                let mut cands = Vec::new();
+                let mut states = super::created::GraphicsStates::default();
+                for recipe_idx in offset..end {
+                    let Some(item) = table_ref.listed(recipe_idx) else {
+                        continue;
+                    };
+                    let has_graphics = item.has_graphics();
+                    let (graphics, described) = item.graphics_cached(&mut states);
+                    let takes_quad = prewarm_quads
+                        && graphics.as_deref().is_some_and(|g| g.takes_quad_mask());
+                    let key = item.key_with(described.ok_or(""));
+                    drop(graphics);
+                    let Some(k16) = super::created::parse_hex16(&key) else {
+                        continue;
+                    };
+                    if existing_keys.contains(&k16) {
+                        continue;
+                    }
+                    missing_catalog += 1;
+                    let has_quad = has_graphics && (with_variant.contains(&key) || takes_quad);
+                    let is_tier1 = listed_is_tier1(&item, has_graphics, &key);
+                    let keep_base = !use_two_tier || is_tier1;
+                    if keep_base || has_quad {
+                        cands.push(ArchiveCand {
+                            recipe_idx,
+                            key,
+                            keep_base,
+                            has_quad,
+                        });
+                    }
+                }
+                (missing_catalog, cands)
+            }));
+            offset = end;
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut selected_cands = Vec::new();
+    for (miss, cands) in results {
+        stats.recipes_missing_catalog += miss;
+        selected_cands.extend(cands);
+    }
+    stats.recipes_selected = selected_cands.len() as u64;
+    if selected_cands.is_empty() {
+        stats.scan_ms = started.elapsed().as_millis() as u64;
+        return (Vec::new(), Some(stats));
+    }
+
+    let mut wanted: HashSet<u64> = HashSet::new();
+    for cand in &selected_cands {
+        if let Some(item) = table.listed(cand.recipe_idx) {
+            for &(_, short) in item.shaders() {
+                wanted.insert(short);
+            }
+        }
+    }
+    stats.shaders_wanted = wanted.len() as u64;
+
+    let Some(game_dir) = super::archive::resolve_game_dir() else {
+        tracing::warn!(
+            "pipelines (XIAOHU_ARCHIVE_PRECOMPILE): game directory with shaders.rpf not found; skipping archive extraction"
+        );
+        stats.shaders_missing = stats.shaders_wanted;
+        stats.scan_ms = started.elapsed().as_millis() as u64;
+        return (Vec::new(), Some(stats));
+    };
+
+    let mut extracted =
+        super::archive::ExtractedArchiveShaders::extract(&game_dir, &wanted, scan_threads);
+    stats.shaders_from_rpf = extracted.from_rpf as u64;
+    stats.shaders_from_bins = extracted.from_bins as u64;
+    stats.shaders_missing = stats
+        .shaders_wanted
+        .saturating_sub(stats.shaders_from_rpf + stats.shaders_from_bins);
+
+    let mut out: Vec<(Arc<Pending>, bool, u8)> = Vec::with_capacity(selected_cands.len());
+    let mut states = super::created::GraphicsStates::default();
+    for cand in selected_cands {
+        let Some(item) = table.listed(cand.recipe_idx) else {
+            continue;
+        };
+        let shaders: Option<Vec<Arc<Shader>>> = item
+            .shaders()
+            .iter()
+            .map(|&(stage, short)| extracted.resolve(stage, short))
+            .collect();
+        let Some(shaders) = shaders else {
+            continue;
+        };
+        let (graphics, _) = item.graphics_cached(&mut states);
+        let arc = Arc::new(Pending::new_with_key(shaders, graphics, cand.key));
+        if cand.keep_base {
+            out.push((arc.clone(), false, CARRY_NONE));
+            stats.queued += 1;
+        }
+        if cand.has_quad {
+            out.push((Arc::new(Pending::quad_of(&arc)), true, CARRY_NONE));
+            stats.quad_variants += 1;
+            stats.queued += 1;
+        }
+    }
+    stats.scan_ms = started.elapsed().as_millis() as u64;
+    (out, Some(stats))
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     super::blobs::set_preload_priority(true);
@@ -5969,13 +6626,6 @@ fn listed() {
             base_key: String,
             key: String,
             k16: [u8; 16],
-            is_quad: bool,
-        }
-
-        struct CarryVerifyItem {
-            key: String,
-            body_offset: u64,
-            body_len: u32,
             is_quad: bool,
         }
 
@@ -6248,6 +6898,17 @@ fn listed() {
         } else {
             0
         };
+        let (archive_selected, archive_stats) = if crate::perf_flags::archive_precompile() {
+            collect_archive_listed(
+                &all_keys,
+                &with_variant,
+                use_two_tier,
+                prewarm_quads,
+                scan_threads,
+            )
+        } else {
+            (Vec::new(), None)
+        };
         super::created::cache_scanned_pipeline_keys(all_keys, whole, catalog);
 
         // Step 2: Open `created-shaders.bin` ONCE, seed `created` disk shader
@@ -6348,6 +7009,7 @@ fn listed() {
             drop(states);
 
             if !carry_verify_cands.is_empty() {
+                let prep_began = Instant::now();
                 carry_verify_items.reserve(carry_verify_cands.len());
                 for cand in carry_verify_cands {
                     let Some(item) = super::created::decode_record(catalog, cand.body_start, cand.body_end) else {
@@ -6365,6 +7027,10 @@ fn listed() {
                         is_quad: cand.is_quad,
                     });
                 }
+                CARRY_VERIFY_US.fetch_add(
+                    u64::try_from(prep_began.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
             }
 
             if collect_trickle && !raw_tier2.is_empty() {
@@ -6384,7 +7050,7 @@ fn listed() {
             }
 
             let idx = if !tier2_items.is_empty() || !carry_verify_items.is_empty() {
-                Some(stored.into_disk_index())
+                Some(Arc::new(stored.into_disk_index()))
             } else {
                 drop(stored);
                 None
@@ -6398,6 +7064,12 @@ fn listed() {
         drop(ranges);
         drop(catalog_file);
         drop(with_variant);
+        if !archive_selected.is_empty() {
+            raw_selected.extend(archive_selected);
+        }
+        if let Some(ref stats) = archive_stats {
+            super::archive::log_once(stats);
+        }
 
         let tier2_count = tier2_items.len();
 
@@ -6492,13 +7164,17 @@ fn listed() {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let mut newly_queued = 0u64;
             let mut newly_queued_shaders = 0u64;
+            let carry_on = crate::perf_flags::warm_map_carry();
             for p in &ordered {
                 if p.warmed.load(Ordering::Relaxed)
+                    || (carry_on && p.is_resolved())
                     || super::skipped_shader(&p.shaders).is_some()
                     || p.shaders.is_empty()
                 {
                     if p.take_carry_kind() != CARRY_NONE {
-                        if p.warmed.load(Ordering::Relaxed) && super::blobs::warm_map_hit(&p.key) {
+                        if (p.warmed.load(Ordering::Relaxed) || p.get_live().is_some())
+                            && super::blobs::warm_map_hit(&p.key)
+                        {
                             CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
                         } else {
                             CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
@@ -6614,88 +7290,18 @@ fn listed() {
                 "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
             );
         }
-        // Re-verify any overflow carried Tier-2 hints beyond `warm_graphics_cap()`
-        // in parallel against content-keyed `blobs-*.pak` without creating live
-        // PSOs, pinning permanent `SHADERS`, or invoking cold driver compiles.
+        // Hand off any overflow carried Tier-2 hints beyond `warm_graphics_cap()`
+        // to the paced, low-priority background carry-verify worker so startup
+        // (`INPUT.give_early` / `LISTED_QUEUED`) and the render/main threads are
+        // never blocked.
         if !carry_verify_items.is_empty() {
             if let Some(ref shader_index) = disk_shader_index {
-                let verify_threads = (scan_threads / 2).clamp(1, 8).min(carry_verify_items.len());
-                let chunk_size = carry_verify_items.len().div_ceil(verify_threads);
-                std::thread::scope(|s| {
-                    let mut offset = 0usize;
-                    while offset < carry_verify_items.len() {
-                        let end = (offset + chunk_size).min(carry_verify_items.len());
-                        let slice = &carry_verify_items[offset..end];
-                        s.spawn(move || {
-                            xiaohu_core::threads::hint_background();
-                            set_current_thread_priority(-1);
-                            let Some(mut pipelines_file) = super::created::open_pipelines_file() else {
-                                CARRY_MISSED.fetch_add(slice.len() as u64, Ordering::Relaxed);
-                                return;
-                            };
-                            let mut shaders_file: Option<std::fs::File> = None;
-                            let mut local_shaders: HashMap<u64, Arc<Shader>> = HashMap::new();
-                            for item in slice {
-                                let Some(record_bytes) = super::created::read_record_bytes_at(
-                                    &mut pipelines_file,
-                                    item.body_offset,
-                                    item.body_len,
-                                ) else {
-                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                };
-                                let Some(listed_rec) = super::created::decode_body(&record_bytes) else {
-                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                };
-                                let graphics = listed_rec.graphics();
-                                let shaders: Option<Vec<Arc<Shader>>> = listed_rec
-                                    .shaders()
-                                    .iter()
-                                    .map(|&(stage, hash)| {
-                                        shader_index.resolve_ephemeral(
-                                            &mut shaders_file,
-                                            stage,
-                                            hash,
-                                            &mut local_shaders,
-                                        )
-                                    })
-                                    .collect();
-                                let Some(shaders) = shaders else {
-                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                };
-                                if shaders.is_empty()
-                                    || left_out(&shaders).is_some()
-                                    || super::skipped_shader(&shaders).is_some()
-                                {
-                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                let (ok, outcome) = super::blobs::run_with_mode(
-                                    true,
-                                    true,
-                                    true,
-                                    true,
-                                    || {
-                                        HostPipeline::preload_one(
-                                            &shaders,
-                                            graphics.as_deref(),
-                                            item.is_quad,
-                                            &item.key,
-                                        )
-                                    },
-                                );
-                                if outcome.passed || (ok && outcome.from_blob) {
-                                    CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        });
-                        offset = end;
-                    }
-                });
+                CARRY_BG_QUEUED.store(carry_verify_items.len() as u64, Ordering::Relaxed);
+                *CARRY_VERIFY_PLAN.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(CarryVerifyPlan {
+                        items: carry_verify_items,
+                        shader_index: Arc::clone(shader_index),
+                    });
             } else {
                 CARRY_MISSED.fetch_add(carry_verify_items.len() as u64, Ordering::Relaxed);
             }
@@ -6720,6 +7326,7 @@ fn listed() {
         }
         LISTED_QUEUED.store(true, Ordering::Release);
         maybe_start_tier2_trickle();
+        let _ = maybe_start_carry_verify();
 
         // Overlap BELOW_NORMAL unique-shader pretranslation with active D3D12
         // workers so translation and driver compiles pipeline concurrently.
@@ -7126,7 +7733,7 @@ fn progress() {
                         last_commit_sample = Instant::now();
                         if let Some(commit) = &commit {
                             if keep_graphics_pipelines() {
-                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                let low = commit.growable_headroom() < LOW_COMMIT_HEADROOM_BYTES;
                                 if low && !commit_warning_active {
                                     commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                                 }
@@ -7145,7 +7752,7 @@ fn progress() {
                 if pressure_due {
                     last_pressure_sample = Instant::now();
                     if let Some(commit) = &commit {
-                        note_commit_pressure(commit);
+                        crate::commit_pressure::note(*commit);
                     }
                 }
             }
@@ -7241,7 +7848,15 @@ fn progress() {
                         if CARRY_ENTRIES.load(Ordering::Relaxed) > 0 {
                             super::blobs::save_warm_map();
                         }
-                        warm_map_carry_summary_line();
+                        if !maybe_start_carry_verify() {
+                            CARRY_VERIFY_DONE.store(true, Ordering::Release);
+                            let status = if CARRY_ENTRIES.load(Ordering::Relaxed) == 0 {
+                                "no_carry"
+                            } else {
+                                "complete"
+                            };
+                            emit_carry_verify_summary_once(status);
+                        }
                     }
                     log_residency_summary("hold_end");
                     last_residency_log = Instant::now();
@@ -7292,6 +7907,7 @@ fn progress() {
         end_hold();
         super::blobs::set_preload_priority(false);
         maybe_start_tier2_trickle();
+        let _ = maybe_start_carry_verify();
     }
 }
 
@@ -8197,11 +8813,29 @@ fn may_pop_sibling(
 }
 
 fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
+    next_for_worker(index, steady, false)
+}
+
+fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
         if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Relaxed)) {
             queue.done(index);
+            return None;
+        }
+        if warm_extra && super::blobs::uncached_creations() > WARM_SCALE_UNCACHED_LIMIT {
+            queue.done(index);
+            // This retiring worker may have consumed the only wake for a queued job.
+            AVAILABLE.notify_one();
+            static LOGGED_COLD: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_COLD.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    uncached = super::blobs::uncached_creations(),
+                    limit = WARM_SCALE_UNCACHED_LIMIT,
+                    "host pipeline workers (XIAOHU_WARM_WORKERS_SCALE): cache proved cold; retiring extra warm-start workers"
+                );
+            }
             return None;
         }
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
@@ -8490,19 +9124,87 @@ fn default_preload_workers(logical: usize, total_phys: Option<u64>) -> usize {
     }
 }
 
+/// Worker ceiling for archive-backed offline preload (`XIAOHU_ARCHIVE_PRECOMPILE`)
+/// so the standalone shader-preparation pass stays under roughly half of
+/// physical RAM. Reuses [`ram_worker_cap`] and tightens sub-16 GiB hosts where
+/// `ram_worker_cap` floors at 4.
+fn archive_preload_worker_cap(total_phys: Option<u64>) -> usize {
+    let base = ram_worker_cap(total_phys);
+    match total_phys {
+        Some(total) if total > 0 => {
+            // Budget ~1.5 GiB for D3D12 host + extracted archive shaders + pins
+            // and ~1 GiB peak driver-compiler commit per worker to stay under
+            // half of physical RAM.
+            let half_mib = (total >> 20) / 2;
+            let per_worker = half_mib.saturating_sub(1536) / 1024;
+            let half_ram_workers = (per_worker as usize).max(1);
+            base.min(half_ram_workers)
+        }
+        _ => base,
+    }
+}
+
+/// Resolves `(workers, clamped_from, effective_cap)` for offline `preload`.
+///
+/// When `archive_on` is false, preserves the stock offline preload policy
+/// (only `< 20 GiB` low-RAM hosts are capped by [`ram_worker_cap`] unless
+/// forced). When `archive_on` is true (`XIAOHU_ARCHIVE_PRECOMPILE`), caps all
+/// hosts by [`archive_preload_worker_cap`] unless `force` is set so standalone
+/// cold archive preparation stays under roughly half of physical RAM.
+fn resolve_preload_workers_for(
+    logical: usize,
+    env_val: Option<&str>,
+    total_phys: Option<u64>,
+    force: bool,
+    archive_on: bool,
+) -> (usize, Option<usize>, usize) {
+    let ram_cap = if archive_on {
+        archive_preload_worker_cap(total_phys)
+    } else {
+        ram_worker_cap(total_phys)
+    };
+    let default_workers = default_preload_workers(logical, total_phys);
+    let raw = parse_worker_env(default_workers, logical, env_val);
+    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
+    let should_cap = !force && (archive_on || low_ram);
+    let workers = if should_cap {
+        raw.min(ram_cap).max(1)
+    } else {
+        raw
+    };
+    let clamped_from = (workers < raw).then_some(raw);
+    (workers, clamped_from, ram_cap)
+}
+
 /// Worker count for offline `preload`: honors explicit worker env vars
 /// identically to [`worker_count`], otherwise uses [`default_preload_workers`],
-/// caps `<20 GiB` low-RAM hosts by [`ram_worker_cap`] unless forced, and
+/// caps `<20 GiB` low-RAM hosts by [`ram_worker_cap`] (and all hosts by
+/// [`archive_preload_worker_cap`] when `archive_on`) unless forced, and
 /// serializes to `1` on Intel adapters unless explicitly overridden.
-fn preload_worker_counts() -> (usize, usize) {
+fn preload_worker_counts(archive_on: bool) -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let total_phys = host_memory_status().map(|(total, _, _)| total);
-    let ram_cap = ram_worker_cap(total_phys);
-    let default_workers = default_preload_workers(logical, total_phys);
     let env_val = worker_env_val();
-    let mut workers = parse_worker_env(default_workers, logical, env_val.as_deref());
-    if is_low_ram_host() && !worker_count_forced() {
-        workers = workers.min(ram_cap).max(1);
+    let force = worker_count_forced();
+    let (mut workers, clamped_from, ram_cap) =
+        resolve_preload_workers_for(logical, env_val.as_deref(), total_phys, force, archive_on);
+    if archive_on
+        && let Some(requested) = clamped_from
+    {
+        let total_ram_mb = total_phys.map_or(0, |t| t >> 20);
+        tracing::info!(
+            requested,
+            workers,
+            ram_cap,
+            total_ram_mb,
+            "offline preload workers (XIAOHU_ARCHIVE_PRECOMPILE): capped to stay under ~half of physical RAM (set XIAOHU_PIPELINE_WORKERS_FORCE=1 to override)"
+        );
+        if total_ram_mb > 0 {
+            println!(
+                "[preload] memory cap: using {workers} workers (capped from {requested} to stay under ~half of {:.0} GB RAM)",
+                total_ram_mb as f64 / 1024.0
+            );
+        }
     }
     if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
         tracing::info!(
@@ -8511,7 +9213,7 @@ fn preload_worker_counts() -> (usize, usize) {
             "offline preload workers: Intel adapter detected; serializing PSO compilation to 1 worker to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
         );
         return offline_worker_counts(workers, true);
-    } else if env_val.is_none() && !worker_count_forced() && crate::amdgen::amd_worker_cap() && workers > 8 {
+    } else if env_val.is_none() && !force && crate::amdgen::amd_worker_cap() && workers > 8 {
         tracing::info!(
             requested_workers = workers,
             workers = 8,
@@ -8519,7 +9221,13 @@ fn preload_worker_counts() -> (usize, usize) {
         );
         workers = 8;
     }
-    tracing::info!(workers, ram_cap, low_ram = is_low_ram_host(), "offline preload workers: configured");
+    tracing::info!(
+        workers,
+        ram_cap,
+        archive_on,
+        low_ram = is_low_ram_host(),
+        "offline preload workers: configured"
+    );
     offline_worker_counts(workers, false)
 }
 
@@ -8601,12 +9309,251 @@ fn set_current_thread_priority(priority: i32) {
     }
 }
 
+/// Maximum total workers under `XIAOHU_WARM_WORKERS_SCALE=1`.
+const WARM_SCALE_CEILING_MAX: usize = 24;
+/// Free memory kept per already-running worker before granting extra warm workers (1.5 GiB).
+const WARM_SCALE_PHYS_PER_RUNNING: u64 = 1_536 << 20;
+/// Free memory floor kept clear of the compile-memory throttle (3 GiB).
+const WARM_SCALE_RESERVE_FLOOR: u64 = 3 << 30;
+/// Free memory budgeted per additional warm blob-loading worker (512 MiB).
+const WARM_SCALE_BYTES_PER_EXTRA: u64 = 512 << 20;
+/// Cold compiles allowed before extra warm-start workers retire automatically.
+const WARM_SCALE_UNCACHED_LIMIT: u64 = 8;
+
+static WARM_SCALE_ADDED: AtomicUsize = AtomicUsize::new(0);
+static WARM_SCALE_COLD_WOKE: AtomicBool = AtomicBool::new(false);
+
+fn warm_scale_ceiling(
+    logical: usize,
+    explicit_env: bool,
+    intel_serialized: bool,
+    amd_capped: bool,
+) -> Option<usize> {
+    (!explicit_env && !intel_serialized && !amd_capped)
+        .then(|| logical.clamp(2, WARM_SCALE_CEILING_MAX))
+}
+
+fn warm_scale_target(
+    started_total: usize,
+    ceiling: Option<usize>,
+    holding: bool,
+    spawn_failed: bool,
+    uncached: u64,
+    avail_headroom: Option<u64>,
+) -> usize {
+    let (Some(ceiling), Some(headroom)) = (ceiling, avail_headroom) else {
+        return started_total;
+    };
+    if !holding || spawn_failed || uncached > WARM_SCALE_UNCACHED_LIMIT {
+        return started_total;
+    }
+    let kept = (started_total as u64)
+        .saturating_mul(WARM_SCALE_PHYS_PER_RUNNING)
+        .saturating_add(WARM_SCALE_RESERVE_FLOOR);
+    let extra = usize::try_from(headroom.saturating_sub(kept) / WARM_SCALE_BYTES_PER_EXTRA)
+        .unwrap_or(usize::MAX);
+    started_total
+        .saturating_add(extra)
+        .min(ceiling)
+        .max(started_total)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WarmPoolInfo {
+    steady_bg: usize,
+    while_held_bg: usize,
+    urgent_count: usize,
+    explicit_prio: Option<i32>,
+    ceiling: Option<usize>,
+    spawn_failed: bool,
+}
+
+struct WarmScaleRendezvous {
+    pool: Option<WarmPoolInfo>,
+    manifest_entries: Option<usize>,
+    triggered: bool,
+}
+
+impl WarmScaleRendezvous {
+    const fn new() -> Self {
+        Self { pool: None, manifest_entries: None, triggered: false }
+    }
+
+    fn set_pool(&mut self, pool: WarmPoolInfo) -> Option<(WarmPoolInfo, usize)> {
+        self.pool = Some(pool);
+        self.take_ready()
+    }
+
+    fn set_manifest(&mut self, entries: usize) -> Option<(WarmPoolInfo, usize)> {
+        self.manifest_entries = Some(entries);
+        self.take_ready()
+    }
+
+    fn take_ready(&mut self) -> Option<(WarmPoolInfo, usize)> {
+        if self.triggered {
+            return None;
+        }
+        let pool = self.pool?;
+        let entries = self.manifest_entries?;
+        self.triggered = true;
+        Some((pool, entries))
+    }
+}
+
+static WARM_SCALE: Mutex<WarmScaleRendezvous> = Mutex::new(WarmScaleRendezvous::new());
+
+fn spawn_bg_worker(
+    i: usize,
+    steady: usize,
+    explicit: Option<i32>,
+    #[cfg(all(windows, target_arch = "x86_64"))] planned_mask: Option<usize>,
+    warm_extra: bool,
+) -> bool {
+    let name = if warm_extra {
+        format!("xiaohu-pipelines-warm-{i}")
+    } else {
+        format!("xiaohu-pipelines-{i}")
+    };
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        IS_PIPELINE_WORKER.with(|c| c.set(true));
+        xiaohu_core::threads::hint_background();
+        if explicit.is_none() {
+            register_worker(i);
+        }
+        let init_prio = desired_bg_priority(explicit, false);
+        set_current_thread_priority(init_prio);
+        let mut current_prio = Some(init_prio);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mask = planned_mask.filter(|_| affinity::unrestricted_thread());
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let mask = None;
+        loop {
+            let asked = Instant::now();
+            let Some((p, is_requested)) = next_for_worker(i, steady, warm_extra) else {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                return;
+            };
+            let making = Making::new(&p.maker, worker_id(i));
+            let want_prio = desired_bg_priority(
+                explicit,
+                is_requested || p.asked.load(Ordering::Relaxed) != u64::MAX,
+            );
+            if explicit.is_none() && i < BOOSTABLE {
+                current_prio = set_own_priority(
+                    &PRIORITY_LOCKS[i],
+                    &BOOSTED[i],
+                    current_prio,
+                    want_prio,
+                    set_current_thread_priority,
+                );
+            } else if current_prio != Some(want_prio) {
+                set_current_thread_priority(want_prio);
+                current_prio = Some(want_prio);
+            }
+            if !is_requested && !super::blobs::warm_map_hit(&p.key) {
+                pace_worker_compile();
+            }
+            let began = Instant::now();
+            BUSY.fetch_add(1, Ordering::Relaxed);
+            {
+                let _compile = amd_guard::Compile::begin(&p, false);
+                p.make(mask);
+            }
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+            drop(making);
+            if explicit.is_none() && i < BOOSTABLE {
+                current_prio = after_made(&PRIORITY_LOCKS[i], &BOOSTED[i], current_prio);
+            }
+            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+            let making = ns(began.elapsed());
+            WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
+            MAKE_TIMES.add(finished(&p), making);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, warm_extra, "host pipeline workers: one not started");
+        false
+    } else {
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+/// Called from `blobs::warm_map()` when the warm manifest loads with `entries > 0`
+/// and `XIAOHU_WARM_WORKERS_SCALE=1`.
+pub(super) fn on_warm_manifest_loaded(entries: usize) {
+    if entries == 0 || !crate::perf_flags::warm_workers_scale() {
+        return;
+    }
+    let ready = WARM_SCALE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_manifest(entries);
+    if let Some((pool, entries)) = ready {
+        add_warm_scale_workers(pool, entries);
+    }
+}
+
+fn add_warm_scale_workers(pool: WarmPoolInfo, warm_map_entries: usize) {
+    let holding = warming_up() || AT_PHASES.load(Ordering::Relaxed);
+    let headroom = host_memory_status().map(|(_, avail_phys, avail_commit)| avail_phys.min(avail_commit));
+    let uncached = super::blobs::uncached_creations();
+    let started_total = pool.while_held_bg + pool.urgent_count;
+    let target_total = warm_scale_target(
+        started_total,
+        pool.ceiling,
+        holding,
+        pool.spawn_failed,
+        uncached,
+        headroom,
+    );
+    let want_add = target_total
+        .saturating_sub(started_total)
+        .min(BOOSTABLE.saturating_sub(pool.while_held_bg));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let plan = (want_add > 0).then(|| affinity::plan(started_total + want_add));
+    let mut added = 0usize;
+    for k in 0..want_add {
+        let idx = pool.while_held_bg + k;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let planned_mask = plan.as_ref().and_then(|p| p.get(started_total + k).copied());
+        if !spawn_bg_worker(
+            idx,
+            pool.steady_bg,
+            pool.explicit_prio,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            planned_mask,
+            true,
+        ) {
+            break;
+        }
+        added += 1;
+    }
+    if added > 0 {
+        WARM_SCALE_ADDED.fetch_add(added, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+    tracing::info!(
+        added,
+        base_workers = started_total,
+        total_workers = started_total + added,
+        ceiling = ?pool.ceiling,
+        warm_map_entries,
+        holding,
+        uncached,
+        headroom_mb = ?headroom.map(|b| b >> 20),
+        "host pipeline workers (XIAOHU_WARM_WORKERS_SCALE): warm startup scaling evaluated"
+    );
+}
+
 /// Starts the background workers ([`worker_count`]) and dedicated NORMAL-priority
 /// urgent workers on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let mut spawn_failed = false;
         let requested_bg = worker_count();
         crate::perf_flags::env_bool_default_off(
             &FRAME_PSO_BOOST,
@@ -8702,79 +9649,29 @@ fn workers() -> bool {
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline urgent workers: one not started");
+                spawn_failed = true;
             } else {
                 URGENT_WORKERS.fetch_add(1, Ordering::Relaxed);
                 WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
             }
         }
+        let mut started_bg = 0usize;
         for i in 0..while_held {
             #[cfg(all(windows, target_arch = "x86_64"))]
             let planned_mask = plan.get(urgent_count + i).copied();
-            let spawned = std::thread::Builder::new()
-                .name(format!("xiaohu-pipelines-{i}"))
-                .spawn(move || {
-                    IS_PIPELINE_WORKER.with(|c| c.set(true));
-                    xiaohu_core::threads::hint_background();
-                    if explicit.is_none() {
-                        register_worker(i);
-                    }
-                    let init_prio = desired_bg_priority(explicit, false);
-                    set_current_thread_priority(init_prio);
-                    let mut current_prio = Some(init_prio);
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    let mask = planned_mask.filter(|_| affinity::unrestricted_thread());
-                    #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    let mask = None;
-                    loop {
-                        let asked = Instant::now();
-                        let Some((p, is_requested)) = next_for(i, workers) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        };
-                        let making = Making::new(&p.maker, worker_id(i));
-                        let want_prio = desired_bg_priority(
-                            explicit,
-                            is_requested || p.asked.load(Ordering::Relaxed) != u64::MAX,
-                        );
-                        if explicit.is_none() && i < BOOSTABLE {
-                            current_prio = set_own_priority(
-                                &PRIORITY_LOCKS[i],
-                                &BOOSTED[i],
-                                current_prio,
-                                want_prio,
-                                set_current_thread_priority,
-                            );
-                        } else if current_prio != Some(want_prio) {
-                            set_current_thread_priority(want_prio);
-                            current_prio = Some(want_prio);
-                        }
-                        if !is_requested && !super::blobs::warm_map_hit(&p.key) {
-                            pace_worker_compile();
-                        }
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            let _compile = amd_guard::Compile::begin(&p, false);
-                            p.make(mask);
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        drop(making);
-                        if explicit.is_none() && i < BOOSTABLE {
-                            current_prio = after_made(&PRIORITY_LOCKS[i], &BOOSTED[i], current_prio);
-                        }
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        let making = ns(began.elapsed());
-                        WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
-                        MAKE_TIMES.add(finished(&p), making);
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
+            if spawn_bg_worker(
+                i,
+                workers,
+                explicit,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                planned_mask,
+                false,
+            ) {
+                started_bg += 1;
                 running = true;
+            } else {
+                spawn_failed = true;
             }
         }
         tracing::info!(
@@ -8784,6 +9681,28 @@ fn workers() -> bool {
             intel_serialized,
             "host pipeline workers: pool ready"
         );
+        if crate::perf_flags::warm_workers_scale() {
+            let pool = WarmPoolInfo {
+                steady_bg: workers,
+                while_held_bg: started_bg,
+                urgent_count: URGENT_WORKERS.load(Ordering::Relaxed) as usize,
+                explicit_prio: explicit,
+                ceiling: warm_scale_ceiling(
+                    logical,
+                    worker_env_val().is_some(),
+                    intel_serialized,
+                    amd_capped,
+                ),
+                spawn_failed,
+            };
+            let ready = WARM_SCALE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_pool(pool);
+            if let Some((pool, entries)) = ready {
+                add_warm_scale_workers(pool, entries);
+            }
+        }
         running
     })
 }
@@ -11261,10 +12180,15 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let host_mesh_shaders = host.mesh_shaders();
     crate::descriptor::host::probe_view_limit();
 
+    let archive_on = crate::perf_flags::archive_precompile();
     let (translate_workers, workers) = opts.jobs
         .map(|n| offline_worker_counts(n, false))
-        .unwrap_or_else(preload_worker_counts);
-    let processes = intel_preload_processes().filter(|_| super::blobs::preload_cache_available());
+        .unwrap_or_else(|| preload_worker_counts(archive_on));
+    let processes = intel_preload_processes().filter(|_| {
+        super::blobs::preload_cache_available()
+            && super::created::has_saved_catalog()
+            && !archive_on
+    });
     if processes.is_some() {
         super::blobs::stable_preload_order();
     }
@@ -11305,12 +12229,18 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     };
     let mut with_variant = super::created::quads();
     with_variant.extend(common_lists().quads.iter().cloned());
+    if archive_on
+        && let Some(m) = super::first_use::active()
+    {
+        with_variant.extend(m.quad_order.iter().cloned());
+    }
     let bytes = super::created::container_bytes();
     let mut stored = super::created::ListedShaders::new_and_cache_disk(&bytes);
 
     let list_bytes = super::created::list_bytes();
     let mut states = super::created::GraphicsStates::default();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut skipped_catalog_keys: HashSet<String> = HashSet::new();
     let mut work: Vec<(Arc<Pending>, u8)> = Vec::new();
     let mut all_total = 0usize;
     let mut skipped_unsupported = 0usize;
@@ -11329,6 +12259,9 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                 || (has_graphics && drawn_before(&key));
             let wanted = !opts.used_only || is_tier1;
             if !wanted && !has_quad {
+                if archive_on {
+                    skipped_catalog_keys.insert(key);
+                }
                 all_total += 1;
                 return;
             }
@@ -11408,6 +12341,173 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let recipe_bytes = if recipes.is_empty() { Vec::new() } else { list_bytes };
     drop(stored);
     drop(bytes);
+
+    // Under `XIAOHU_ARCHIVE_PRECOMPILE`, populate (or supplement) offline
+    // preload directly from the title's own `shaders.rpf` + shipped recipes so
+    // a fresh install can preload without launching the game first.
+    if archive_on
+        && let Some(table) = super::archive::load_recipes()
+    {
+        let archive_started = Instant::now();
+        let mut astats = super::archive::ArchiveRunStats {
+            source: table.source,
+            recipes_total: table.recipes.len() as u64,
+            ..Default::default()
+        };
+        struct ArchivePreloadCand {
+            recipe_idx: usize,
+            key: String,
+            base_wanted: bool,
+            base_tier: u8,
+            has_quad: bool,
+        }
+        let mut cands = Vec::new();
+        let mut astates = super::created::GraphicsStates::default();
+        for recipe_idx in 0..table.recipes.len() {
+            let Some(item) = table.listed(recipe_idx) else {
+                continue;
+            };
+            let has_graphics = item.has_graphics();
+            let (graphics, described) = item.graphics_cached(&mut astates);
+            let key = item.key_with(described.ok_or(""));
+            if seen.contains(&key) || skipped_catalog_keys.contains(&key) {
+                continue;
+            }
+            astats.recipes_missing_catalog += 1;
+            let has_quad = has_graphics
+                && (with_variant.contains(&key)
+                    || (quad_prewarm()
+                        && graphics.as_deref().is_some_and(|g| g.takes_quad_mask())));
+            drop(graphics);
+            let (base_wanted, base_tier) = if opts.used_only || use_tiered {
+                let is_tier1 = listed_is_tier1_with(&item, has_graphics, &key, only_seen_compute)
+                    || (has_graphics && drawn_before(&key));
+                let wanted = !opts.used_only || is_tier1;
+                if !wanted && !has_quad {
+                    all_total += 1;
+                    continue;
+                }
+                let tier = if use_tiered {
+                    let is_compute =
+                        matches!(item.shaders(), [(stage, _)] if *stage == "compute");
+                    let is_bake = item.shaders().iter().any(|&(_, hash)| {
+                        let hex = super::created::hex_u64(hash);
+                        std::str::from_utf8(&hex)
+                            .is_ok_and(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s))
+                    });
+                    preload_priority_tier(
+                        is_compute,
+                        is_builtin_early_key(&key),
+                        has_graphics && drawn_before(&key),
+                        is_bake,
+                        is_early_key(&key),
+                        is_tier1,
+                    )
+                } else {
+                    PRELOAD_TIER_COMMON
+                };
+                (wanted, tier)
+            } else {
+                (true, PRELOAD_TIER_WORLD)
+            };
+            cands.push(ArchivePreloadCand {
+                recipe_idx,
+                key,
+                base_wanted,
+                base_tier,
+                has_quad,
+            });
+        }
+        astats.recipes_selected = cands.len() as u64;
+        if !cands.is_empty() {
+            let mut wanted_shaders: HashSet<u64> = HashSet::new();
+            for c in &cands {
+                if let Some(item) = table.listed(c.recipe_idx) {
+                    for &(_, short) in item.shaders() {
+                        wanted_shaders.insert(short);
+                    }
+                }
+            }
+            astats.shaders_wanted = wanted_shaders.len() as u64;
+            if let Some(game_dir) = super::archive::resolve_game_dir() {
+                let mut extracted = super::archive::ExtractedArchiveShaders::extract(
+                    &game_dir,
+                    &wanted_shaders,
+                    translate_workers.max(workers),
+                );
+                astats.shaders_from_rpf = extracted.from_rpf as u64;
+                astats.shaders_from_bins = extracted.from_bins as u64;
+                astats.shaders_missing = astats
+                    .shaders_wanted
+                    .saturating_sub(astats.shaders_from_rpf + astats.shaders_from_bins);
+                for c in cands {
+                    let Some(item) = table.listed(c.recipe_idx) else {
+                        continue;
+                    };
+                    let shaders: Option<Vec<Arc<Shader>>> = item
+                        .shaders()
+                        .iter()
+                        .map(|&(stage, short)| extracted.resolve(stage, short))
+                        .collect();
+                    let Some(shaders) = shaders else {
+                        continue;
+                    };
+                    let (graphics, _) = item.graphics_cached(&mut astates);
+                    let p = Arc::new(Pending::new_with_key(shaders, graphics, c.key));
+                    if seen.insert(p.key.clone()) {
+                        all_total += 1;
+                        if c.base_wanted {
+                            if super::host::host_supports_pipeline(
+                                &p.shaders,
+                                p.graphics.is_some(),
+                                false,
+                                host_mesh_shaders,
+                            ) {
+                                work.push((p.clone(), c.base_tier));
+                                astats.queued += 1;
+                            } else {
+                                skipped_unsupported += 1;
+                            }
+                        }
+                    }
+                    if c.has_quad {
+                        let quad = Arc::new(Pending::quad_of(&p));
+                        if seen.insert(quad.key.clone()) {
+                            all_total += 1;
+                            let quad_tier = if use_tiered {
+                                if c.base_tier == PRELOAD_TIER_OPENING {
+                                    PRELOAD_TIER_OPENING
+                                } else {
+                                    PRELOAD_TIER_COMMON
+                                }
+                            } else {
+                                PRELOAD_TIER_WORLD
+                            };
+                            if super::host::host_supports_pipeline(
+                                &quad.shaders,
+                                p.graphics.is_some(),
+                                true,
+                                host_mesh_shaders,
+                            ) {
+                                work.push((quad, quad_tier));
+                                astats.quad_variants += 1;
+                                astats.queued += 1;
+                            } else {
+                                skipped_unsupported += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                astats.shaders_missing = astats.shaders_wanted;
+                tracing::warn!(
+                    "pipelines (XIAOHU_ARCHIVE_PRECOMPILE): game directory with shaders.rpf not found during offline preload"
+                );
+            }
+        }
+        astats.scan_ms = archive_started.elapsed().as_millis() as u64;
+        super::archive::log_once(&astats);
+    }
 
     let total = work.len();
     if skipped_unsupported > 0 {
@@ -12497,15 +13597,41 @@ mod tests {
     }
 
     #[test]
+    fn commit_pressure_distinguishes_modest_and_ample_page_file_growth() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        const GIB: u64 = 1 << 30;
+        let mut level = Normal;
+        for (live, room, expected) in [
+            (12 * GIB / 5, 38 * GIB, Normal),
+            (12 * GIB / 5, 7 * GIB, Tight),
+            (4 * GIB, 9 * GIB, Tight),
+            (4 * GIB, 10 * GIB, Normal),
+            (GIB, GIB, Critical),
+            (GIB, 5 * GIB / 2, Tight),
+            (5 * GIB, 9 * GIB, Normal),
+        ] {
+            let commit = SystemCommit {
+                used: 32 * GIB,
+                limit: 32 * GIB + live,
+                ceiling: 32 * GIB + room,
+            };
+            assert_eq!(drawn_commit_headroom_low(commit.growable_headroom()), room < 4 * GIB);
+            level = commit.level_after(level);
+            assert_eq!(level, expected, "{commit:?}");
+        }
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
         let commit = SystemCommit {
             used: 60 << 30,
             limit: 64 << 30,
             ceiling: 64 << 30,
         };
-        assert_eq!(commit.headroom(), 4 << 30);
+        assert_eq!(commit.growable_headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
-        assert_eq!(over_limit.headroom(), 0);
+        assert_eq!(over_limit.growable_headroom(), 0);
+        assert_eq!(over_limit.live_headroom(), 0);
     }
 
     #[test]
@@ -12525,8 +13651,8 @@ mod tests {
             limit: 40_084 << 20,
             ceiling: (40_084 << 20) + growable,
         };
-        assert!(commit.headroom() > 18 * GIB);
-        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert!(commit.growable_headroom() > 18 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.growable_headroom()));
         assert_eq!(commit.growable(), 16 * GIB);
         assert_eq!(usable_growth(&[pf], |_| Some(25 * GIB), PAGE_FILE_DRIVE_RESERVE), 16 * GIB);
         let nearly_full = usable_growth(&[pf], |_| Some(5 * GIB), PAGE_FILE_DRIVE_RESERVE);
@@ -12535,13 +13661,13 @@ mod tests {
             ceiling: (40_084 << 20) + nearly_full,
             ..commit
         };
-        assert_eq!(commit.headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
-        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert_eq!(commit.growable_headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.growable_headroom()));
         let tighter = SystemCommit {
             used: 41_000 << 20,
             ..commit
         };
-        assert!(drawn_commit_headroom_low(tighter.headroom()));
+        assert!(drawn_commit_headroom_low(tighter.growable_headroom()));
     }
 
     #[test]
@@ -12556,7 +13682,7 @@ mod tests {
             limit: 44 * GIB,
             ceiling,
         };
-        assert_eq!(grown.headroom(), 6 * GIB);
+        assert_eq!(grown.growable_headroom(), 6 * GIB);
         assert_eq!(grown.growable(), 12 * GIB);
         // A limit past the kept ceiling (a page file made larger since)
         // counts as it is.
@@ -12565,7 +13691,7 @@ mod tests {
             limit: 60 * GIB,
             ceiling,
         };
-        assert_eq!(raised.headroom(), 10 * GIB);
+        assert_eq!(raised.growable_headroom(), 10 * GIB);
         assert_eq!(raised.growable(), 0);
     }
 
@@ -14212,6 +15338,52 @@ quad short
     }
 
     #[test]
+    fn archive_preload_workers_capped_under_half_physical_ram() {
+        use super::{archive_preload_worker_cap, resolve_preload_workers_for};
+        let gib = 1u64 << 30;
+        assert_eq!(archive_preload_worker_cap(Some(8 * gib)), 2);
+        assert_eq!(archive_preload_worker_cap(Some(12 * gib)), 4);
+        assert_eq!(archive_preload_worker_cap(Some(16 * gib)), 4);
+        assert_eq!(archive_preload_worker_cap(Some(24 * gib)), 6);
+        assert_eq!(archive_preload_worker_cap(Some(32 * gib)), 12);
+        assert_eq!(archive_preload_worker_cap(Some(64 * gib)), 16);
+        assert_eq!(archive_preload_worker_cap(Some(128 * gib)), 24);
+        assert_eq!(archive_preload_worker_cap(None), 8);
+
+        // With archive_on = false, 32 GiB / 16T keeps stock behavior (16 workers, uncapped).
+        assert_eq!(
+            resolve_preload_workers_for(16, None, Some(32 * gib), false, false),
+            (16, None, 12)
+        );
+        // With archive_on = true, 32 GiB / 16T is capped to 12 (clamped_from = Some(16)).
+        assert_eq!(
+            resolve_preload_workers_for(16, None, Some(32 * gib), false, true),
+            (12, Some(16), 12)
+        );
+        // 24 GiB / 16T is capped to 6 when archive_on = true.
+        assert_eq!(
+            resolve_preload_workers_for(16, None, Some(24 * gib), false, true),
+            (6, Some(16), 6)
+        );
+        // 8 GiB / 12T: default_preload_workers clamps to ram_worker_cap(8 GiB) = 4,
+        // then archive_on = true caps to 2.
+        assert_eq!(
+            resolve_preload_workers_for(12, None, Some(8 * gib), false, true),
+            (2, Some(4), 2)
+        );
+        // Explicit force = true bypasses the RAM cap.
+        assert_eq!(
+            resolve_preload_workers_for(16, Some("16"), Some(32 * gib), true, true),
+            (16, None, 12)
+        );
+        // Explicit env value larger than cap is still clamped unless forced.
+        assert_eq!(
+            resolve_preload_workers_for(16, Some("20"), Some(32 * gib), false, true),
+            (12, Some(20), 12)
+        );
+    }
+
+    #[test]
     fn preload_scheduler_avoids_shared_stage_collisions_and_evicts_pins() {
         use super::{ActivePreloadGroup, PreloadScheduler, PreloadTupleGroup};
 
@@ -15682,6 +16854,319 @@ mod lru_tests {
     }
 
     #[test]
+    fn carry_verify_outcome_drops_failed_stale_and_unrecorded_entries() {
+        use super::super::blobs::BlobMakeOutcome;
+
+        let passed = BlobMakeOutcome {
+            passed: true,
+            blob_missed: false,
+            from_blob: false,
+        };
+        let loaded = BlobMakeOutcome {
+            passed: false,
+            blob_missed: false,
+            from_blob: true,
+        };
+        let missed = BlobMakeOutcome {
+            passed: false,
+            blob_missed: true,
+            from_blob: false,
+        };
+        let cold = BlobMakeOutcome {
+            passed: false,
+            blob_missed: false,
+            from_blob: false,
+        };
+
+        assert_eq!(
+            classify_carry_verify_outcome(false, passed, true),
+            CarryVerifyOutcome::Verified
+        );
+        assert_eq!(
+            classify_carry_verify_outcome(true, loaded, true),
+            CarryVerifyOutcome::Verified
+        );
+        // Must never verify if not present in the active WarmMap (e.g. run_own sampler).
+        assert_eq!(
+            classify_carry_verify_outcome(true, passed, false),
+            CarryVerifyOutcome::Dropped
+        );
+        assert_eq!(
+            classify_carry_verify_outcome(true, loaded, false),
+            CarryVerifyOutcome::Dropped
+        );
+        // Blob-only miss or cold compile must always be dropped.
+        assert_eq!(
+            classify_carry_verify_outcome(false, missed, false),
+            CarryVerifyOutcome::Dropped
+        );
+        assert_eq!(
+            classify_carry_verify_outcome(true, missed, true),
+            CarryVerifyOutcome::Dropped
+        );
+        assert_eq!(
+            classify_carry_verify_outcome(true, cold, true),
+            CarryVerifyOutcome::Dropped
+        );
+        assert_eq!(
+            classify_carry_verify_outcome(false, cold, false),
+            CarryVerifyOutcome::Dropped
+        );
+    }
+
+    #[test]
+    fn carry_verify_pause_predicate_respects_waits_requests_holds_and_memory() {
+        let plenty = Some((32u64 << 30, 8u64 << 30, 8u64 << 30));
+        let exact_min = Some((
+            16u64 << 30,
+            CARRY_VERIFY_MIN_AVAIL_PHYS,
+            CARRY_VERIFY_MIN_AVAIL_COMMIT,
+        ));
+        let low_phys = Some((
+            16u64 << 30,
+            CARRY_VERIFY_MIN_AVAIL_PHYS - 1,
+            8u64 << 30,
+        ));
+        let low_commit = Some((
+            16u64 << 30,
+            8u64 << 30,
+            CARRY_VERIFY_MIN_AVAIL_COMMIT - 1,
+        ));
+
+        assert!(!carry_verify_should_pause(0, false, false, 0, false, plenty));
+        assert!(!carry_verify_should_pause(0, false, false, 0, false, exact_min));
+        assert!(!carry_verify_should_pause(0, false, false, 0, false, None));
+        assert!(carry_verify_should_pause(1, false, false, 0, false, plenty));
+        assert!(carry_verify_should_pause(0, true, false, 0, false, plenty));
+        assert!(carry_verify_should_pause(0, false, true, 0, false, plenty));
+        assert!(carry_verify_should_pause(0, false, false, 1, false, plenty));
+        assert!(carry_verify_should_pause(0, false, false, 0, true, plenty));
+        assert!(carry_verify_should_pause(0, false, false, 0, false, low_phys));
+        assert!(carry_verify_should_pause(0, false, false, 0, false, low_commit));
+    }
+
+    #[test]
+    fn carry_verify_loop_drops_stale_never_uses_before_verified_and_bounds_slices() {
+        // Carried entries: (pending_key, current_blob_matches_disk)
+        let carried = [
+            (1u64, true),
+            (2, false), // stale
+            (3, true),
+            (4, true),
+            (5, false), // stale
+            (6, true),
+            (7, true),
+            (8, false), // stale
+            (9, true),
+            (10, true),
+        ];
+        let mut active_warm_map: HashSet<u64> = HashSet::new();
+        let mut sleeps: Vec<Duration> = Vec::new();
+        let cfg = CarryVerifyConfig {
+            slice_max_items: 3,
+            slice_budget: Duration::from_millis(100),
+            yield_duration: Duration::from_millis(16),
+            pause_sleep: Duration::from_millis(50),
+            max_active_time: Duration::from_secs(15),
+            save_every: 4,
+            local_shader_cap: 64,
+        };
+
+        let stats = run_carry_verify_loop_with_clock(
+            &carried,
+            cfg,
+            None,
+            || Duration::ZERO,
+            || false,
+            || false,
+            || false,
+            |&(pk, blob_valid)| {
+                // No carried entry may be present/trusted before it passes verification.
+                assert!(!active_warm_map.contains(&pk));
+                if blob_valid {
+                    active_warm_map.insert(pk);
+                    CarryVerifyOutcome::Verified
+                } else {
+                    CarryVerifyOutcome::Dropped
+                }
+            },
+            || {},
+            |d| sleeps.push(d),
+        );
+
+        assert_eq!(stats.reason, CarryVerifyStopReason::Complete);
+        assert_eq!(stats.verified, 7);
+        assert_eq!(stats.dropped, 3);
+        assert_eq!(stats.verified + stats.dropped, carried.len() as u64);
+        assert_eq!(stats.slices, 4); // 3 + 3 + 3 + 1
+        assert_eq!(sleeps, vec![Duration::from_millis(16); 3]);
+        assert_eq!(stats.saves, 2); // periodic save at 4 verified + final save for remaining 3
+        // Only verified entries entered WarmMap; all stale entries were dropped.
+        for &(pk, blob_valid) in &carried {
+            assert_eq!(active_warm_map.contains(&pk), blob_valid);
+        }
+    }
+
+    #[test]
+    fn carry_verify_loop_caps_slice_time_and_total_active_budget_dropping_remainder() {
+        let items: Vec<u64> = (0..12).collect();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let active_counter = AtomicU64::new(0);
+        let mut verified_keys = HashSet::new();
+        let mut sleeps = Vec::new();
+        let cfg = CarryVerifyConfig {
+            slice_max_items: 32,
+            slice_budget: Duration::from_millis(4),
+            yield_duration: Duration::from_millis(16),
+            pause_sleep: Duration::from_millis(50),
+            max_active_time: Duration::from_millis(10),
+            save_every: 100,
+            local_shader_cap: 64,
+        };
+
+        let stats = run_carry_verify_loop_with_clock(
+            &items,
+            cfg,
+            Some(&active_counter),
+            || clock.get(),
+            || false,
+            || false,
+            || false,
+            |&k| {
+                // Simulate 2 ms per item: each 4 ms slice fits 2 items; 10 ms budget fits 5 items.
+                clock.set(clock.get() + Duration::from_millis(2));
+                verified_keys.insert(k);
+                CarryVerifyOutcome::Verified
+            },
+            || {},
+            |d| sleeps.push(d),
+        );
+
+        assert_eq!(stats.reason, CarryVerifyStopReason::BudgetCapped);
+        assert_eq!(stats.verified, 5);
+        assert_eq!(stats.dropped, 7);
+        assert_eq!(stats.verified + stats.dropped, items.len() as u64);
+        assert_eq!(stats.slices, 3); // 2 items (4 ms) + 2 items (4 ms) + 1 item (2 ms = 10 ms cap)
+        assert_eq!(stats.active_us, 10_000);
+        assert_eq!(active_counter.load(Ordering::Relaxed), 10_000);
+        assert_eq!(sleeps, vec![Duration::from_millis(16); 2]);
+        assert_eq!(stats.saves, 1);
+        // Unverified tail (5..12) was dropped and never inserted.
+        for k in 0..5 {
+            assert!(verified_keys.contains(&k));
+        }
+        for k in 5..12 {
+            assert!(!verified_keys.contains(&k));
+        }
+    }
+
+    #[test]
+    fn carry_verify_loop_pauses_stops_and_aborts_on_driver_change_cleanly() {
+        let items: Vec<u64> = (0..6).collect();
+        let cfg = CarryVerifyConfig {
+            slice_max_items: 10,
+            slice_budget: Duration::from_millis(100),
+            yield_duration: Duration::ZERO,
+            pause_sleep: Duration::from_millis(50),
+            max_active_time: Duration::from_secs(10),
+            save_every: 100,
+            local_shader_cap: 64,
+        };
+
+        // 1. Pauses for 2 ticks, then completes.
+        let mut pause_ticks = 2u32;
+        let mut sleeps = Vec::new();
+        let stats_pause = run_carry_verify_loop_with_clock(
+            &items,
+            cfg,
+            None,
+            || Duration::ZERO,
+            || false,
+            || false,
+            || {
+                if pause_ticks > 0 {
+                    pause_ticks -= 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |_| CarryVerifyOutcome::Verified,
+            || {},
+            |d| sleeps.push(d),
+        );
+        assert_eq!(stats_pause.reason, CarryVerifyStopReason::Complete);
+        assert_eq!(stats_pause.verified, 6);
+        assert_eq!(stats_pause.dropped, 0);
+        assert_eq!(sleeps, vec![Duration::from_millis(50); 2]);
+
+        // 2. Shutdown stop after 2 items drops the rest and still saves verified ones.
+        let seen = std::cell::Cell::new(0u64);
+        let mut saves = 0u64;
+        let stats_stop = run_carry_verify_loop_with_clock(
+            &items,
+            cfg,
+            None,
+            || Duration::ZERO,
+            || seen.get() >= 2,
+            || false,
+            || false,
+            |_| {
+                seen.set(seen.get() + 1);
+                CarryVerifyOutcome::Verified
+            },
+            || saves += 1,
+            |_| {},
+        );
+        assert_eq!(stats_stop.reason, CarryVerifyStopReason::Stopped);
+        assert_eq!(stats_stop.verified, 2);
+        assert_eq!(stats_stop.dropped, 4);
+        assert_eq!(saves, 1);
+
+        // 3. Driver change after 2 items drops the rest and skips saving warm map.
+        let seen_drv = std::cell::Cell::new(0u64);
+        let mut saves_drv = 0u64;
+        let stats_drv = run_carry_verify_loop_with_clock(
+            &items,
+            cfg,
+            None,
+            || Duration::ZERO,
+            || false,
+            || seen_drv.get() >= 2,
+            || false,
+            |_| {
+                seen_drv.set(seen_drv.get() + 1);
+                CarryVerifyOutcome::Verified
+            },
+            || saves_drv += 1,
+            |_| {},
+        );
+        assert_eq!(stats_drv.reason, CarryVerifyStopReason::DriverChanged);
+        assert_eq!(stats_drv.verified, 2);
+        assert_eq!(stats_drv.dropped, 4);
+        assert_eq!(saves_drv, 0);
+
+        // 4. Stop while paused exits immediately without stalling.
+        let pause_sleeps = std::cell::Cell::new(0u64);
+        let stats_paused_stop = run_carry_verify_loop_with_clock(
+            &items,
+            cfg,
+            None,
+            || Duration::ZERO,
+            || pause_sleeps.get() >= 1,
+            || false,
+            || true,
+            |_| CarryVerifyOutcome::Verified,
+            || {},
+            |_| pause_sleeps.set(pause_sleeps.get() + 1),
+        );
+        assert_eq!(stats_paused_stop.reason, CarryVerifyStopReason::Stopped);
+        assert_eq!(stats_paused_stop.verified, 0);
+        assert_eq!(stats_paused_stop.dropped, 6);
+        assert_eq!(pause_sleeps.get(), 1);
+    }
+
+    #[test]
     fn first_use_manifest_fresh_cache_queue_drains_in_chronological_order() {
         let gfx_unranked = Arc::new(Pending::new(vec![super::super::shader("pixel", b"fu-gfx-unranked")], None));
         let cmp_unseen = Arc::new(Pending::new(vec![super::super::shader("compute", b"fu-cmp-unseen")], None));
@@ -15771,5 +17256,73 @@ mod lru_tests {
         // Once worker 0 finishes, rank 101 pops next.
         let (third, _) = queue.pop(0).unwrap();
         assert!(Arc::ptr_eq(&third, &p1_conflict));
+    }
+
+    #[test]
+    fn warm_workers_scale_budgets_headroom_caps_at_24_and_gates_cold_cache() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(warm_scale_ceiling(32, false, false, false), Some(24));
+        assert_eq!(warm_scale_ceiling(16, false, false, false), Some(16));
+        assert_eq!(warm_scale_ceiling(1, false, false, false), Some(2));
+        // Explicit override, Intel serialized, or AMD capped disables scaling.
+        assert_eq!(warm_scale_ceiling(24, true, false, false), None);
+        assert_eq!(warm_scale_ceiling(24, false, true, false), None);
+        assert_eq!(warm_scale_ceiling(24, false, false, true), None);
+
+        // 12 running workers need 12*1.5 + 3 = 21 GiB reserved before extras.
+        // With 23 GiB free headroom -> 2 GiB spare -> +4 workers => 16 total.
+        assert_eq!(
+            warm_scale_target(12, Some(16), true, false, 0, Some(23 * GIB)),
+            16
+        );
+        // With 22 GiB free headroom -> 1 GiB spare -> +2 workers => 14 total.
+        assert_eq!(
+            warm_scale_target(12, Some(24), true, false, 8, Some(22 * GIB)),
+            14
+        );
+        // > 8 uncached compiles retires scaling immediately.
+        assert_eq!(
+            warm_scale_target(12, Some(24), true, false, 9, Some(40 * GIB)),
+            12
+        );
+        // Not holding, spawn failed, or tight headroom adds nothing.
+        assert_eq!(
+            warm_scale_target(12, Some(24), false, false, 0, Some(40 * GIB)),
+            12
+        );
+        assert_eq!(
+            warm_scale_target(12, Some(24), true, true, 0, Some(40 * GIB)),
+            12
+        );
+        assert_eq!(
+            warm_scale_target(4, Some(16), true, false, 0, Some(8 * GIB)),
+            4
+        );
+        // Never exceeds ceiling (24).
+        assert_eq!(
+            warm_scale_target(16, Some(24), true, false, 0, Some(64 * GIB)),
+            24
+        );
+    }
+
+    #[test]
+    fn warm_scale_rendezvous_fires_once_in_either_order() {
+        let pool = WarmPoolInfo {
+            steady_bg: 8,
+            while_held_bg: 10,
+            urgent_count: 2,
+            explicit_prio: None,
+            ceiling: Some(16),
+            spawn_failed: false,
+        };
+        let mut r1 = WarmScaleRendezvous::new();
+        assert!(r1.set_pool(pool).is_none());
+        assert_eq!(r1.set_manifest(4096), Some((pool, 4096)));
+        assert!(r1.set_manifest(4096).is_none());
+
+        let mut r2 = WarmScaleRendezvous::new();
+        assert!(r2.set_manifest(512).is_none());
+        assert_eq!(r2.set_pool(pool), Some((pool, 512)));
+        assert!(r2.set_pool(pool).is_none());
     }
 }

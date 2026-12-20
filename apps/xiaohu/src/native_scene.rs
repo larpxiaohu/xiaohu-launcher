@@ -170,6 +170,7 @@ pub unsafe fn apply(
             // SAFETY: verified retail build hash and exact stock 2/3 bytes before patching.
             match unsafe { xiaohu_loader::patch(addr, &STOCK_SCALE.to_le_bytes(), &replacement) } {
                 Ok(()) => {
+                    xiaohu_gpu::enable_native_scene_fallback();
                     tracing::info!(
                         width = output.0,
                         height = output.1,

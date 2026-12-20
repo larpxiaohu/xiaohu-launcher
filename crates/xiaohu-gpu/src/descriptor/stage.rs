@@ -734,10 +734,34 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them, including which changed the gaps between taken buffers.
+/// Changes of the host copies buffer views find by address (and placed texture
+/// registry / texture object address lookups): a count, and the last [`LOG`]
+/// of them, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
+
+/// Cache-line-isolated buffer-only sequence counter (`XIAOHU_EPOCH_NARROW`):
+/// incremented only when a host buffer copy mapping changes ([`changed`] or
+/// [`taken_changed`]), never on texture streaming or texture-object events.
+/// Separate 64-byte line prevents cross-core false sharing with [`SEQ`].
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+static BUFFER_SEQ: AlignedAtomicU64 = AlignedAtomicU64(AtomicU64::new(0));
+
+/// Cold telemetry counters for `XIAOHU_EPOCH_NARROW` (updated only under
+/// [`CHANGES`] when `epoch_narrow()` is enabled; zero traffic when off):
+/// - `[0]`: buffer copy changes (`BUFFER_SEQ` bumped)
+/// - `[1]`: texture-registry events skipped from `BUFFER_SEQ` (`texevents::told`)
+/// - `[2]`: texture-object events skipped from `BUFFER_SEQ` (`resource::object_changed`)
+static EPOCH_NARROW_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeKind {
+    Buffer,
+    TextureRegistry,
+    TextureObject,
+}
 
 struct Change {
     seq: u64,
@@ -760,20 +784,53 @@ pub(crate) struct Changes {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    record_change(start, end, false);
+    record_change(start, end, false, ChangeKind::Buffer);
 }
 
 /// As [`changed`], when the write-combined heap took or released a buffer.
 pub(crate) fn taken_changed(start: u64, end: u64) {
-    record_change(start, end, true);
+    record_change(start, end, true, ChangeKind::Buffer);
 }
 
-fn record_change(start: u64, end: u64, taken: bool) {
+/// A texture registry entry at `address` changed (`crate::texevents::told`)
+/// without altering any host buffer copy (`shadow::BUFFERS`, `pieces`, `bufobj`).
+/// Advances [`seq`] and invalidates staged texture views covering `address`,
+/// while leaving [`buffer_seq`] intact under `XIAOHU_EPOCH_NARROW=1`.
+pub(crate) fn placed_texture_changed(address: u64) {
+    record_change(address, address.saturating_add(1), false, ChangeKind::TextureRegistry);
+}
+
+/// A non-buffer texture object at `address` changed (`crate::resource::object_changed`)
+/// without altering any host buffer copy. Advances [`seq`] and invalidates staged
+/// texture views covering `address`, while leaving [`buffer_seq`] intact under
+/// `XIAOHU_EPOCH_NARROW=1`.
+pub(crate) fn object_texture_changed(address: u64) {
+    record_change(address, address.saturating_add(1), false, ChangeKind::TextureObject);
+}
+
+fn record_change(start: u64, end: u64, taken: bool, kind: ChangeKind) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::perf_flags::epoch_narrow() {
+            match kind {
+                ChangeKind::Buffer => {
+                    // Advance BUFFER_SEQ before SEQ (both SeqCst) so any reader
+                    // that observes the new SEQ is guaranteed to observe the
+                    // corresponding buffer invalidation when sampling buffer_seq().
+                    BUFFER_SEQ.0.fetch_add(1, SeqCst);
+                    EPOCH_NARROW_COUNTS[0].fetch_add(1, Relaxed);
+                }
+                ChangeKind::TextureRegistry => {
+                    EPOCH_NARROW_COUNTS[1].fetch_add(1, Relaxed);
+                }
+                ChangeKind::TextureObject => {
+                    EPOCH_NARROW_COUNTS[2].fetch_add(1, Relaxed);
+                }
+            }
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -875,11 +932,26 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// The count of changes told ([`changed`], [`placed_texture_changed`],
+/// [`object_texture_changed`]): shared stamp for staged views and cursors into
+/// [`changes_in`] / [`met_since`].
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// Buffer-only sequence counter for caches of host buffer copies (`shadow::find`,
+/// `shadow::find_span`, VB/IB `InputKey`, indirect range caches, promoted CBVs,
+/// `CopyMemo`, fed-heap byte views). Cannot index [`changes_in`] or [`met_since`].
+///
+/// When `XIAOHU_EPOCH_NARROW` is off (default), returns [`seq()`] identically
+/// to the legacy path.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    if crate::perf_flags::epoch_narrow() {
+        BUFFER_SEQ.0.load(SeqCst)
+    } else {
+        SEQ.load(SeqCst)
+    }
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -3624,16 +3696,25 @@ static BUDGET_SWEEP_STATE: Mutex<BudgetedSweepQueue<SweepUnit>> =
     Mutex::new(BudgetedSweepQueue::new());
 static BUDGET_SWEEP_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static BUDGET_SWEEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BUDGET_SWEEP_PASS_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// Counters for `XIAOHU_SUBMIT_SWEEP_BUDGET` reported in the 5-second status block:
+/// Counters for `XIAOHU_SWEEP_BUDGET` / `XIAOHU_SUBMIT_SWEEP_BUDGET` reported
+/// in the 5-second status block:
 /// `[0]` sweeps cut short, `[1]` items carried, `[2]` largest backlog (all-time),
-/// `[3]` hard-cap finishes/clamps, `[4]` largest backlog in current 5s window.
-static SWEEP_BUDGET_COUNTERS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `[3]` hard-cap finishes/clamps, `[4]` largest backlog in current 5s window,
+/// `[5]` sweep slices run, `[6]` total sweep time (us), `[7]` max slice (us, all-time),
+/// `[8]` max slice (us, current 5s window), `[9]` frame-budget defers to next frame.
+static SWEEP_BUDGET_COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const SBC_CUT_SHORT: usize = 0;
 const SBC_ITEMS_CARRIED: usize = 1;
 const SBC_LARGEST_BACKLOG: usize = 2;
 const SBC_HARD_CAP: usize = 3;
 const SBC_WINDOW_MAX_BACKLOG: usize = 4;
+const SBC_SLICES: usize = 5;
+const SBC_TOTAL_US: usize = 6;
+const SBC_MAX_SLICE_US: usize = 7;
+const SBC_WINDOW_MAX_SLICE_US: usize = 8;
+const SBC_FRAME_DEFERS: usize = 9;
 
 /// Records carry-over / hard-cap counters for budgeted submit sweep slices
 /// (called by both `stage::sweep_budgeted` and `Host::sweep`'s 1 Hz steps).
@@ -3650,11 +3731,35 @@ pub(crate) fn record_sweep_budget_slice(cut_short: bool, remaining: usize, hard_
     }
 }
 
+/// Records slice count and wall time (microseconds) spent in a budgeted
+/// `Host::sweep` slice.
+pub(crate) fn record_sweep_budget_timing(elapsed_us: u64) {
+    SWEEP_BUDGET_COUNTERS[SBC_SLICES].fetch_add(1, Relaxed);
+    SWEEP_BUDGET_COUNTERS[SBC_TOTAL_US].fetch_add(elapsed_us, Relaxed);
+    SWEEP_BUDGET_COUNTERS[SBC_MAX_SLICE_US].fetch_max(elapsed_us, Relaxed);
+    SWEEP_BUDGET_COUNTERS[SBC_WINDOW_MAX_SLICE_US].fetch_max(elapsed_us, Relaxed);
+}
+
+/// Records that a sweep call was deferred to the next frame because the
+/// current frame's `XIAOHU_SWEEP_BUDGET` was already exhausted.
+pub(crate) fn record_sweep_budget_frame_defer() {
+    SWEEP_BUDGET_COUNTERS[SBC_FRAME_DEFERS].fetch_add(1, Relaxed);
+}
+
 /// Whether `stage::sweep_budgeted` still has carried items waiting for the
-/// next submit.
+/// next submit/frame.
 #[inline]
 pub(crate) fn has_sweep_backlog() -> bool {
     BUDGET_SWEEP_ACTIVE.load(Relaxed)
+}
+
+/// Frame age of an active carried `stage::sweep_budgeted` pass (`0` if idle).
+#[inline]
+pub(crate) fn sweep_backlog_age_frames(current_frame: u64) -> u64 {
+    if !BUDGET_SWEEP_ACTIVE.load(Relaxed) {
+        return 0;
+    }
+    current_frame.saturating_sub(BUDGET_SWEEP_PASS_FRAME.load(Relaxed))
 }
 
 /// Sweeps one allocated page of `table`, pushing expired views into `retired`
@@ -3806,6 +3911,7 @@ pub(crate) fn sweep_budgeted(start: std::time::Instant, budget_us: u64) -> bool 
                 }
             },
         );
+        BUDGET_SWEEP_PASS_FRAME.store(state.pass_frame, Relaxed);
         BUDGET_SWEEP_ACTIVE.store(state.is_active(), Relaxed);
         res
     };
@@ -3835,39 +3941,191 @@ fn format_submit_sweep_budget_line(
     )
 }
 
-/// Emits one 5-second status line when `XIAOHU_SUBMIT_SWEEP_BUDGET` is active.
+#[allow(clippy::too_many_arguments)]
+fn format_sweep_budget_line(
+    budget_us: u64,
+    d_slices: u64,
+    d_cut: u64,
+    d_carried: u64,
+    d_defers: u64,
+    window_max_backlog: u64,
+    all_max_backlog: u64,
+    d_hard_cap: u64,
+    d_total_us: u64,
+    window_max_slice_us: u64,
+    all_max_slice_us: u64,
+    total_slices: u64,
+    total_cut: u64,
+    total_carried: u64,
+    total_defers: u64,
+    total_hard_cap: u64,
+    total_us: u64,
+) -> String {
+    format!(
+        "  sweep budget (XIAOHU_SWEEP_BUDGET={budget_us} us): +{d_slices} slices ({:.2} ms, max {:.2} ms / peak {:.2} ms), \
+         +{d_cut} cut short, +{d_carried} items carried, +{d_defers} frame defers, largest backlog {window_max_backlog} (peak {all_max_backlog}), \
+         +{d_hard_cap} hard-cap finishes (total {total_slices} slices / {:.2} ms, {total_cut} cut short, {total_carried} carried, {total_defers} defers, {total_hard_cap} hard-cap)",
+        d_total_us as f64 / 1000.0,
+        window_max_slice_us as f64 / 1000.0,
+        all_max_slice_us as f64 / 1000.0,
+        total_us as f64 / 1000.0,
+    )
+}
+
+/// Emits one 5-second status line when `XIAOHU_SWEEP_BUDGET` or
+/// `XIAOHU_SUBMIT_SWEEP_BUDGET` is active.
 pub(crate) fn submit_sweep_budget_status_line() {
-    let budget_us = crate::perf_flags::submit_sweep_budget_us();
-    if budget_us == 0 {
+    let frame_budget_us = crate::perf_flags::sweep_budget_us();
+    let submit_budget_us = crate::perf_flags::submit_sweep_budget_us();
+    if frame_budget_us == 0 && submit_budget_us == 0 {
         return;
     }
-    static PREV: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    static PREV: Mutex<[u64; 6]> = Mutex::new([0; 6]);
     let total_cut = SWEEP_BUDGET_COUNTERS[SBC_CUT_SHORT].load(Relaxed);
     let total_carried = SWEEP_BUDGET_COUNTERS[SBC_ITEMS_CARRIED].load(Relaxed);
     let all_max = SWEEP_BUDGET_COUNTERS[SBC_LARGEST_BACKLOG].load(Relaxed);
     let total_hard_cap = SWEEP_BUDGET_COUNTERS[SBC_HARD_CAP].load(Relaxed);
     let window_max = SWEEP_BUDGET_COUNTERS[SBC_WINDOW_MAX_BACKLOG].swap(0, Relaxed);
-    let (d_cut, d_carried, d_hard_cap) = {
+    let total_slices = SWEEP_BUDGET_COUNTERS[SBC_SLICES].load(Relaxed);
+    let total_us = SWEEP_BUDGET_COUNTERS[SBC_TOTAL_US].load(Relaxed);
+    let all_max_slice_us = SWEEP_BUDGET_COUNTERS[SBC_MAX_SLICE_US].load(Relaxed);
+    let window_max_slice_us = SWEEP_BUDGET_COUNTERS[SBC_WINDOW_MAX_SLICE_US].swap(0, Relaxed);
+    let total_defers = SWEEP_BUDGET_COUNTERS[SBC_FRAME_DEFERS].load(Relaxed);
+    let (d_cut, d_carried, d_hard_cap, d_slices, d_total_us, d_defers) = {
         let mut p = PREV.lock().unwrap_or_else(|e| e.into_inner());
         let dc = total_cut.saturating_sub(p[0]);
         let di = total_carried.saturating_sub(p[1]);
         let dh = total_hard_cap.saturating_sub(p[2]);
-        *p = [total_cut, total_carried, total_hard_cap];
-        (dc, di, dh)
+        let ds = total_slices.saturating_sub(p[3]);
+        let du = total_us.saturating_sub(p[4]);
+        let dd = total_defers.saturating_sub(p[5]);
+        *p = [total_cut, total_carried, total_hard_cap, total_slices, total_us, total_defers];
+        (dc, di, dh, ds, du, dd)
+    };
+    if frame_budget_us > 0 {
+        tracing::info!(
+            "{}",
+            format_sweep_budget_line(
+                frame_budget_us,
+                d_slices,
+                d_cut,
+                d_carried,
+                d_defers,
+                window_max,
+                all_max,
+                d_hard_cap,
+                d_total_us,
+                window_max_slice_us,
+                all_max_slice_us,
+                total_slices,
+                total_cut,
+                total_carried,
+                total_defers,
+                total_hard_cap,
+                total_us,
+            )
+        );
+    } else {
+        tracing::info!(
+            "{}",
+            format_submit_sweep_budget_line(
+                submit_budget_us,
+                d_cut,
+                d_carried,
+                window_max,
+                all_max,
+                d_hard_cap,
+                total_cut,
+                total_carried,
+                total_hard_cap,
+            )
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_epoch_narrow_line(
+    when: &str,
+    frames: f64,
+    buf_bumps: u64,
+    tex_registry_skipped: u64,
+    tex_object_skipped: u64,
+    total_buf: u64,
+    total_tex_registry: u64,
+    total_tex_object: u64,
+) -> String {
+    let denom = frames.max(1.0);
+    let skipped = tex_registry_skipped.saturating_add(tex_object_skipped);
+    let before = buf_bumps.saturating_add(skipped);
+    let before_per_f = before as f64 / denom;
+    let after_per_f = buf_bumps as f64 / denom;
+    let skipped_per_f = skipped as f64 / denom;
+    let pct = if before > 0 {
+        skipped as f64 * 100.0 / before as f64
+    } else {
+        0.0
+    };
+    let total_skipped = total_tex_registry.saturating_add(total_tex_object);
+    let total_before = total_buf.saturating_add(total_skipped);
+    format!(
+        "epoch narrow (XIAOHU_EPOCH_NARROW) when={when} frames={frames:.0}: \
+         buffer_seq invalidations/frame before={before_per_f:.1} after={after_per_f:.1} \
+         skipped={skipped_per_f:.1} ({pct:.1}% fewer: texevents={:.1}/f texobj={:.1}/f); \
+         totals before={total_before} after={total_buf} skipped={total_skipped} \
+         (texevents={total_tex_registry} texobj={total_tex_object})",
+        tex_registry_skipped as f64 / denom,
+        tex_object_skipped as f64 / denom,
+    )
+}
+
+/// Emits one INFO summary line at run exit proving `XIAOHU_EPOCH_NARROW` ran
+/// and reporting before/after buffer-epoch invalidations per frame. Silent when
+/// the switch is off.
+pub(crate) fn epoch_narrow_summary_line() {
+    if !crate::perf_flags::epoch_narrow() {
+        return;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if LOGGED.swap(true, Relaxed) {
+        return;
+    }
+    let frames = crate::frame::current().max(1) as f64;
+    let buf = EPOCH_NARROW_COUNTS[0].load(Relaxed);
+    let tex_reg = EPOCH_NARROW_COUNTS[1].load(Relaxed);
+    let tex_obj = EPOCH_NARROW_COUNTS[2].load(Relaxed);
+    tracing::info!(
+        "{}",
+        format_epoch_narrow_line("exit", frames, buf, tex_reg, tex_obj, buf, tex_reg, tex_obj)
+    );
+}
+
+#[cfg(test)]
+pub(crate) static EPOCH_NARROW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Per-window breakdown for `XIAOHU_EPOCH_NARROW` during `XIAOHU_CARD_TIMES=1`
+/// benchmark runs (shows parking vs city-drive windows separately). Silent when
+/// `XIAOHU_EPOCH_NARROW` or `XIAOHU_CARD_TIMES` is off.
+pub(crate) fn epoch_narrow_window_line(frames: f64) {
+    if !crate::perf_flags::epoch_narrow() || !crate::cardzones::is_on() {
+        return;
+    }
+    static PREV: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let buf = EPOCH_NARROW_COUNTS[0].load(Relaxed);
+    let tex_reg = EPOCH_NARROW_COUNTS[1].load(Relaxed);
+    let tex_obj = EPOCH_NARROW_COUNTS[2].load(Relaxed);
+    let (d_buf, d_reg, d_obj) = {
+        let mut p = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = (
+            buf.saturating_sub(p[0]),
+            tex_reg.saturating_sub(p[1]),
+            tex_obj.saturating_sub(p[2]),
+        );
+        *p = [buf, tex_reg, tex_obj];
+        d
     };
     tracing::info!(
         "{}",
-        format_submit_sweep_budget_line(
-            budget_us,
-            d_cut,
-            d_carried,
-            window_max,
-            all_max,
-            d_hard_cap,
-            total_cut,
-            total_carried,
-            total_hard_cap,
-        )
+        format_epoch_narrow_line("window", frames, d_buf, d_reg, d_obj, buf, tex_reg, tex_obj)
     );
 }
 
@@ -5325,5 +5583,98 @@ mod tests {
         assert!(line.contains("+140 items carried"));
         assert!(line.contains("largest backlog 64 (peak 96)"));
         assert!(line.contains("+1 hard-cap finishes"));
+    }
+
+    #[test]
+    fn epoch_narrow_isolates_buffer_seq_from_texture_changes() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::perf_flags::set_epoch_narrow_for_test(None);
+            }
+        }
+        let _guard = EPOCH_NARROW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+
+        // 1. Default OFF: buffer_seq() mirrors seq() on both texture and buffer changes.
+        crate::perf_flags::set_epoch_narrow_for_test(Some(false));
+        let off_b0 = buffer_seq();
+        assert_eq!(off_b0, seq());
+        placed_texture_changed(0x10_0000);
+        assert!(buffer_seq() > off_b0);
+        let off_b1 = buffer_seq();
+        object_texture_changed(0x10_1000);
+        assert!(buffer_seq() > off_b1);
+        let off_b2 = buffer_seq();
+        changed(0x10_2000, 0x10_2100);
+        assert!(buffer_seq() > off_b2);
+
+        // 2. ON (XIAOHU_EPOCH_NARROW=1): texture registry and texture object
+        //    changes advance seq() and record into CHANGES/met_since without
+        //    bumping buffer_seq(), while buffer changes advance both.
+        crate::perf_flags::set_epoch_narrow_for_test(Some(true));
+        let s0 = seq();
+        let b0 = buffer_seq();
+        let c_buf0 = EPOCH_NARROW_COUNTS[0].load(Relaxed);
+        let c_reg0 = EPOCH_NARROW_COUNTS[1].load(Relaxed);
+        let c_obj0 = EPOCH_NARROW_COUNTS[2].load(Relaxed);
+
+        let tex_addr = 0x7000_0000_1000u64;
+        placed_texture_changed(tex_addr);
+        let s1 = seq();
+        assert!(s1 > s0, "placed_texture_changed must advance shared seq()");
+        assert_eq!(buffer_seq(), b0, "placed_texture_changed must not bump buffer_seq()");
+        assert!(met_since(s0, (tex_addr, tex_addr + 1)));
+        assert_eq!(EPOCH_NARROW_COUNTS[1].load(Relaxed), c_reg0 + 1);
+
+        let obj_addr = 0x7000_0000_2000u64;
+        object_texture_changed(obj_addr);
+        let s2 = seq();
+        assert!(s2 > s1, "object_texture_changed must advance shared seq()");
+        assert_eq!(buffer_seq(), b0, "object_texture_changed must not bump buffer_seq()");
+        assert!(met_since(s1, (obj_addr, obj_addr + 1)));
+        assert_eq!(EPOCH_NARROW_COUNTS[2].load(Relaxed), c_obj0 + 1);
+
+        // Buffer copy change MUST bump both buffer_seq() and seq().
+        let buf_addr = 0x7000_0000_3000u64;
+        changed(buf_addr, buf_addr + 0x100);
+        let s3 = seq();
+        assert!(s3 > s2);
+        assert_eq!(buffer_seq(), b0 + 1, "changed() must bump buffer_seq()");
+        assert!(met_since(s2, (buf_addr, buf_addr + 0x100)));
+        assert_eq!(EPOCH_NARROW_COUNTS[0].load(Relaxed), c_buf0 + 1);
+
+        // Taken buffer change MUST also bump both buffer_seq() and seq().
+        let taken_addr = 0x7000_0000_4000u64;
+        taken_changed(taken_addr, taken_addr + 0x200);
+        let s4 = seq();
+        assert!(s4 > s3);
+        assert_eq!(buffer_seq(), b0 + 2, "taken_changed() must bump buffer_seq()");
+        let log = changes_in(s3, s4).expect("recent changes in ring");
+        assert!(log.taken.contains(&(taken_addr, taken_addr + 0x200)));
+        assert_eq!(EPOCH_NARROW_COUNTS[0].load(Relaxed), c_buf0 + 2);
+    }
+
+    #[test]
+    fn epoch_narrow_line_formats_before_after_rates() {
+        let line = format_epoch_narrow_line("exit", 200.0, 500, 1200, 300, 500, 1200, 300);
+        assert!(line.contains("XIAOHU_EPOCH_NARROW"));
+        assert!(line.contains("when=exit frames=200"));
+        assert!(line.contains("before=10.0 after=2.5 skipped=7.5 (75.0% fewer: texevents=6.0/f texobj=1.5/f)"));
+        assert!(line.contains("totals before=2000 after=500 skipped=1500 (texevents=1200 texobj=300)"));
+    }
+
+    #[test]
+    fn sweep_budget_status_line_formats_counts_and_ms() {
+        let line = format_sweep_budget_line(
+            500, 14, 3, 140, 5, 64, 96, 1, 2_450, 480, 620, 80, 12, 420, 19, 2, 18_300,
+        );
+        assert!(line.contains("XIAOHU_SWEEP_BUDGET=500 us"));
+        assert!(line.contains("+14 slices (2.45 ms, max 0.48 ms / peak 0.62 ms)"));
+        assert!(line.contains("+3 cut short"));
+        assert!(line.contains("+140 items carried"));
+        assert!(line.contains("+5 frame defers"));
+        assert!(line.contains("largest backlog 64 (peak 96)"));
+        assert!(line.contains("total 80 slices / 18.30 ms"));
     }
 }

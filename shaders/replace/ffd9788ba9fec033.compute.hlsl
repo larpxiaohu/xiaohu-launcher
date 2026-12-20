@@ -804,7 +804,11 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -848,7 +852,11 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -892,7 +900,11 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -936,7 +948,11 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -980,7 +996,11 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -1024,7 +1044,11 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();
@@ -1068,7 +1092,11 @@ bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();

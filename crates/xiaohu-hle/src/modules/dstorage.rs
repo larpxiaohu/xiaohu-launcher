@@ -3785,6 +3785,7 @@ fn execute(
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        let dest_size = request.destination_size as usize;
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
@@ -3798,6 +3799,47 @@ fn execute(
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
         if bounce {
+            // Opt-in (`XIAOHU_STREAM_FAST=1`): held mip buffers
+            // (`Destination::Buffer`) are owned non-write-watched memory, so
+            // plain-file mip reads can read straight into the mip buffer
+            // without a bounce allocation or extra memcpy (unless a coalesced
+            // extent already read this range). Guarded `Destination::Title`
+            // writes always stay on the bounce path.
+            if stream_fast_enabled() && matches!(into, Some(Destination::Buffer(_))) {
+                // SAFETY: a file object we created; `QueuedRequest` holds a reference on it.
+                let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+                let coalesced_slice = (size > 0)
+                    .then_some(coalesced)
+                    .flatten()
+                    .and_then(|group| group.get_slice(state, request.offset, size));
+                if let Some(slice) = coalesced_slice {
+                    return stats::timed(Phase::Write, || {
+                        into_destination(request, into, dest_size, |out| {
+                            out[..size].copy_from_slice(&slice);
+                            if size < dest_size {
+                                out[size..].fill(0);
+                            }
+                            Ok(size)
+                        })
+                    })
+                    .map(|()| Served::Plain)
+                    .map_err(|hr| fail(hr, "copying"));
+                }
+                validate_file_range(state, request.offset, request.source_size)
+                    .map_err(|hr| fail(hr, "reading the plain source"))?;
+                return into_destination(request, into, dest_size, |out| {
+                    if size > 0 {
+                        read_into(request, &mut out[..size])?;
+                    }
+                    if size < dest_size {
+                        out[size..].fill(0);
+                    }
+                    xiaohu_gpu::note_stream_fast_direct_mip_read(size as u64);
+                    Ok(size)
+                })
+                .map(|()| Served::Plain)
+                .map_err(|hr| fail(hr, "reading the plain source"));
+            }
             // Read into our pooled bounce buffer (or shared coalesced extent)
             // BEFORE opening the title destination so title pages are not
             // opened or marked dirty while waiting on disk I/O or on failed reads.
@@ -3915,6 +3957,290 @@ fn inflate_fast_enabled() -> bool {
     })
 }
 
+#[inline]
+fn stream_fast_enabled() -> bool {
+    #[cfg(test)]
+    {
+        queue_tests::FORCE_STREAM_FAST
+            .get()
+            .unwrap_or_else(xiaohu_gpu::stream_fast)
+    }
+    #[cfg(not(test))]
+    {
+        xiaohu_gpu::stream_fast()
+    }
+}
+
+/// Validates that `[offset, offset + source_size)` fits within `state.len()`.
+/// Shared between staged reads (`read_file_bytes`), direct plain-file mip
+/// reads, and unbuffered zlib retries.
+fn validate_file_range(state: &File, offset: u64, source_size: u32) -> Result<(), HRESULT> {
+    if source_size == 0 {
+        return Ok(());
+    }
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
+    if offset
+        .checked_add(u64::from(source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
+}
+
+/// Private sector-aligned buffer for `FILE_FLAG_NO_BUFFERING` direct reads.
+struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn allocate(size: usize, align: usize) -> Result<Self, HRESULT> {
+        if size == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let layout = std::alloc::Layout::from_size_align(size, align).map_err(|_| E_INVALIDARG)?;
+        // SAFETY: `size > 0` checked above, `layout` is valid; zero-initializing
+        // ensures `&[u8]` / `&mut [u8]` slices (including any tail past an
+        // unaligned EOF) never observe uninitialized bytes.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw).ok_or(E_OUTOFMEMORY)?;
+        Ok(Self { ptr, layout })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: exclusive borrow of `self.layout.size()` initialized writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `self.layout` via `std::alloc::alloc_zeroed`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Sector alignment for `FILE_FLAG_NO_BUFFERING` I/O on `file`. Uses a 4 KiB
+/// floor (covers 512B, 4Kn, and page alignment) and queries `FILE_STORAGE_INFO`
+/// for larger physical/logical sector sizes up to 64 KiB.
+fn no_buffering_sector_align(file: &std::fs::File) -> usize {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx,
+    };
+    const MIN_ALIGN: usize = 4096;
+    const MAX_ALIGN: usize = 65536;
+    let mut info = std::mem::MaybeUninit::<FILE_STORAGE_INFO>::zeroed();
+    // SAFETY: `file` is an open handle and `info` has exact `FILE_STORAGE_INFO` size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStorageInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_STORAGE_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        // SAFETY: initialized by `GetFileInformationByHandleEx`.
+        let info = unsafe { info.assume_init() };
+        let logical = info.LogicalBytesPerSector as usize;
+        let atomic = info.PhysicalBytesPerSectorForAtomicity as usize;
+        let sector = logical.max(atomic);
+        if sector.is_power_of_two() && (MIN_ALIGN..=MAX_ALIGN).contains(&sector) {
+            return sector;
+        }
+    }
+    MIN_ALIGN
+}
+
+/// Reads `[offset, offset + len)` directly from disk by reopening `state.file`
+/// with `FILE_FLAG_NO_BUFFERING` (bypassing the Windows file cache). Only called
+/// on zlib failure recovery; keeps incomplete reads private.
+fn read_file_no_buffering(state: &File, offset: u64, len: usize) -> Result<Vec<u8>, HRESULT> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let source_size = u32::try_from(len).map_err(|_| E_INVALIDARG)?;
+    validate_file_range(state, offset, source_size)?;
+
+    // SAFETY: `state.file` is an open handle; `ReOpenFile` returns a fresh
+    // synchronous unbuffered handle owned exclusively by this call.
+    let raw = unsafe {
+        ReOpenFile(
+            state.file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_FLAG_NO_BUFFERING,
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(from_win32(&std::io::Error::last_os_error()));
+    }
+    // SAFETY: newly opened handle owned solely by this scope.
+    let direct_file = unsafe { std::fs::File::from_raw_handle(raw) };
+    let align = no_buffering_sector_align(&direct_file);
+    read_unbuffered_aligned(&direct_file, offset, len, align)
+}
+
+/// Core sector-aligned direct read into a private [`AlignedBuf`], returning
+/// only the requested `[offset, offset + len)` slice on full completion.
+fn read_unbuffered_aligned(
+    direct_file: &std::fs::File,
+    offset: u64,
+    len: usize,
+    align: usize,
+) -> Result<Vec<u8>, HRESULT> {
+    let align_u64 = align as u64;
+    let aligned_offset = offset & !(align_u64 - 1);
+    let head_skip = (offset - aligned_offset) as usize;
+    let needed = head_skip.checked_add(len).ok_or(END_OF_FILE)?;
+    let aligned_len = needed.checked_next_multiple_of(align).ok_or(END_OF_FILE)?;
+
+    const MAX_DIRECT_READ_CHUNK: usize = 64 << 20;
+    let mut aligned = AlignedBuf::allocate(aligned_len, align)?;
+    let buf = aligned.as_mut_slice();
+    let min_chunk = MIN_READ_CHUNK.max(align);
+    let mut done = 0usize;
+    // Cap each `seek_read` below `u32::MAX` at a sector-aligned 64 MiB chunk
+    // so `FileExt::seek_read` never clamps `nNumberOfBytesToRead` to the
+    // unaligned `u32::MAX` under `FILE_FLAG_NO_BUFFERING`.
+    let mut chunk_cap = aligned_len.min(MAX_DIRECT_READ_CHUNK.max(align));
+    let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
+    let mut retry_spent = std::time::Duration::ZERO;
+    let mut in_retry = false;
+
+    while done < needed {
+        let Some(at) = u64::try_from(done)
+            .ok()
+            .and_then(|n| aligned_offset.checked_add(n))
+        else {
+            return Err(END_OF_FILE);
+        };
+        let want = (aligned_len - done).min(chunk_cap);
+        let attempt_start = in_retry.then(std::time::Instant::now);
+        match direct_file.seek_read(&mut buf[done..done + want], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                if n > want {
+                    return Err(E_FAIL);
+                }
+                done += n;
+                in_retry = false;
+                if done >= needed {
+                    break;
+                }
+                // Under `FILE_FLAG_NO_BUFFERING`, a non-sector-aligned byte
+                // count only occurs at EOF; if we still have fewer than
+                // `needed` bytes, the file ended early.
+                if n % align != 0 {
+                    return Err(END_OF_FILE);
+                }
+            }
+            Err(error) => {
+                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(start) = attempt_start {
+                    retry_spent = retry_spent.saturating_add(start.elapsed());
+                }
+                if retry_spent >= RESOURCE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                in_retry = true;
+                if want > min_chunk {
+                    let half = (want / 2) & !(align - 1);
+                    chunk_cap = half.max(min_chunk);
+                    continue;
+                }
+                let Some(delay) = backoffs.next() else {
+                    return Err(from_win32(&error));
+                };
+                let sleep_for = delay.min(RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent));
+                let sleep_start = std::time::Instant::now();
+                std::thread::sleep(sleep_for);
+                retry_spent = retry_spent.saturating_add(sleep_start.elapsed().max(sleep_for));
+            }
+        }
+    }
+
+    Ok(aligned.as_slice()[head_skip..head_skip + len].to_vec())
+}
+
+/// Re-reads a file request's compressed bytes for zlib failure recovery: first
+/// via `FILE_FLAG_NO_BUFFERING` (bypassing the Windows file cache), falling
+/// back to a fresh buffered read if unbuffered direct I/O is unavailable.
+/// Returns `(bytes, used_direct_io)`.
+fn reread_for_zlib_retry(request: &Request) -> Result<(Vec<u8>, bool), HRESULT> {
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on it.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let size = request.source_size as usize;
+    match read_file_no_buffering(state, request.offset, size) {
+        Ok(bytes) => Ok((bytes, true)),
+        Err(direct_err) => {
+            tracing::debug!(
+                offset = request.offset,
+                source_size = request.source_size,
+                hr = format_args!("{:#010x}", direct_err as u32),
+                "dstorage: unbuffered zlib retry unavailable; falling back to buffered reread"
+            );
+            validate_file_range(state, request.offset, request.source_size)?;
+            let mut bytes = vec![0u8; size];
+            if size > 0 {
+                read_file_range(state, request.offset, &mut bytes)?;
+            }
+            Ok((bytes, false))
+        }
+    }
+}
+
+/// Attempts zlib recovery on a failed file-backed inflate when
+/// `XIAOHU_STREAM_FAST=1`. Runs `try_inflate` on freshly re-read bytes (first
+/// via `FILE_FLAG_NO_BUFFERING`, falling back to a fresh buffered read),
+/// leaving full RFC 1950 checksum/size/trailer validation in `try_inflate`.
+fn retry_zlib_file_inflate(
+    request: &Request,
+    file: Option<&store::FileId>,
+    first_err: HRESULT,
+    mut try_inflate: impl FnMut(&[u8]) -> Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    if !stream_fast_enabled() || request.options & MEMORY_SOURCE != 0 || first_err != INVALID_DATA {
+        return Err(first_err);
+    }
+    let Ok((fresh, direct_io)) = reread_for_zlib_retry(request) else {
+        xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
+        return Err(first_err);
+    };
+    match try_inflate(&fresh) {
+        Ok(n) => {
+            xiaohu_gpu::note_stream_fast_zlib_direct_retry(true);
+            tracing::warn!(
+                offset = request.offset,
+                source_size = request.source_size,
+                destination_size = request.destination_size,
+                direct_io,
+                file = ?file.map(|f| file_name(f.path())),
+                "dstorage: recovered failed zlib read via unbuffered/fresh retry"
+            );
+            Ok(n)
+        }
+        Err(err) => {
+            xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
+            Err(err)
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(
@@ -3931,6 +4257,11 @@ fn unpacked_source(
             if inflate_fast_enabled() {
                 let mut packed = ScratchBuf::take_uninit(ScratchSlot::Packed, needed);
                 let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
+                    .or_else(|hr| {
+                        retry_zlib_file_inflate(request, file, hr, |fresh| {
+                            inflate_uninit(fresh, packed.spare_capacity_mut(needed))
+                        })
+                    })
                     .map_err(|hr| fail(request, file, hr, "zlib"))?;
                 // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
                 unsafe { packed.assume_init(n) };
@@ -3939,6 +4270,11 @@ fn unpacked_source(
             }
             let mut packed = ScratchBuf::take(ScratchSlot::Packed, needed);
             let n = inflate(&source, packed.as_mut_slice())
+                .or_else(|hr| {
+                    retry_zlib_file_inflate(request, file, hr, |fresh| {
+                        inflate(fresh, packed.as_mut_slice())
+                    })
+                })
                 .map_err(|hr| fail(request, file, hr, "zlib"))?;
             packed.truncate(n);
             drop(source);
@@ -3947,6 +4283,11 @@ fn unpacked_source(
         if inflate_fast_enabled() {
             let mut packed = buffer_pool::PooledBuf::take_uninit(needed);
             let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
+                .or_else(|hr| {
+                    retry_zlib_file_inflate(request, file, hr, |fresh| {
+                        inflate_uninit(fresh, packed.spare_capacity_mut(needed))
+                    })
+                })
                 .map_err(|hr| fail(request, file, hr, "zlib"))?;
             // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
             unsafe { packed.assume_init(n) };
@@ -3954,7 +4295,9 @@ fn unpacked_source(
             return Ok(SourceBytes::Pooled(packed));
         }
         let mut packed = buffer_pool::PooledBuf::take(needed);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed)
+            .or_else(|hr| retry_zlib_file_inflate(request, file, hr, |fresh| inflate(fresh, &mut packed)))
+            .map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
         drop(source);
         return Ok(SourceBytes::Pooled(packed));
@@ -4012,7 +4355,9 @@ fn unpack(
                 .map(|()| out.len())
                 .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string()))
         }
-        None => inflate(source, out).map_err(|hr| fail(request, file, hr, "zlib")),
+        None => inflate(source, out)
+            .or_else(|hr| retry_zlib_file_inflate(request, file, hr, |fresh| inflate(fresh, out)))
+            .map_err(|hr| fail(request, file, hr, "zlib")),
     }
 }
 
@@ -4215,14 +4560,7 @@ fn read_file_bytes(request: &Request) -> Result<SourceBytes, HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.len().map_err(|error| from_win32(&error))?;
-    if request
-        .offset
-        .checked_add(u64::from(request.source_size))
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(END_OF_FILE);
-    }
+    validate_file_range(state, request.offset, request.source_size)?;
     if tls_scratch_active() {
         let mut bytes = ScratchBuf::take(ScratchSlot::Read, size);
         // Test-only pause after allocation; the probe retains its lifetime guard
@@ -4595,6 +4933,23 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static FORCE_STREAM_FAST: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) struct StreamFastGuard(Option<bool>);
+
+    impl Drop for StreamFastGuard {
+        fn drop(&mut self) {
+            FORCE_STREAM_FAST.set(self.0);
+        }
+    }
+
+    pub(super) fn with_stream_fast(on: bool) -> StreamFastGuard {
+        StreamFastGuard(FORCE_STREAM_FAST.replace(Some(on)))
+    }
 
     #[test]
     fn invalid_source_errors_include_a_repair_hint() {
@@ -7966,6 +8321,145 @@ mod failure_tests {
         assert!(!value.contains('\n'), "{value}");
         assert!(value.contains("\\n"), "{value}");
         assert!(value.contains("\\\""), "{value}");
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn direct_plain_file_mip_read_fills_buffer_zeroes_tail_and_checks_eof() {
+        let _fast = queue_tests::with_stream_fast(true);
+        let payload: Vec<u8> = (0..10_000u32).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        let (file, at) = file_at(&payload, "stream_fast_direct_mip.bin");
+
+        // Allocate a real held mip buffer (Destination::Buffer) larger than source_size
+        // and pre-fill with 0xCC to verify tail zeroing.
+        let dest_len = 8192usize;
+        let read_len = 5000usize;
+        let offset = 1234u64;
+        let buf_ptr = xiaohu_gpu::mips::read_into(0, 0, dest_len as u64);
+        // SAFETY: `buf_ptr` holds `dest_len` writable bytes until landed.
+        unsafe { std::slice::from_raw_parts_mut(buf_ptr, dest_len) }.fill(0xCC);
+        let dest = xiaohu_gpu::mips::destination(buf_ptr as usize, dest_len);
+        assert!(matches!(dest, Destination::Buffer(_)));
+
+        // Out-of-range request fails with END_OF_FILE before touching the buffer.
+        let bad = read_request(
+            file.cast_const(),
+            0,
+            payload.len() as u64 - 10,
+            64,
+            buf_ptr.cast(),
+            dest_len as u32,
+        );
+        assert!(matches!(execute(&bad, Some(&dest), None), Err(hr) if hr == END_OF_FILE));
+        // SAFETY: buffer still held by `dest`.
+        assert!(unsafe { std::slice::from_raw_parts(buf_ptr, dest_len) }.iter().all(|&b| b == 0xCC));
+
+        // Valid direct plain-file mip read populates [0..read_len] and zeroes [read_len..dest_len].
+        let req = read_request(
+            file.cast_const(),
+            0,
+            offset,
+            read_len as u32,
+            buf_ptr.cast(),
+            dest_len as u32,
+        );
+        assert!(matches!(execute(&req, Some(&dest), None), Ok(Served::Plain)));
+        // SAFETY: buffer still held by `dest`.
+        let got = unsafe { std::slice::from_raw_parts(buf_ptr, dest_len) };
+        assert_eq!(&got[..read_len], &payload[offset as usize..offset as usize + read_len]);
+        assert!(got[read_len..].iter().all(|&b| b == 0), "mip tail must be zeroed");
+
+        xiaohu_gpu::mips::landed(dest, true);
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn unbuffered_zlib_retry_reads_unaligned_slices_and_recovers_corrupt_initial_read() {
+        let _fast = queue_tests::with_stream_fast(true);
+
+        // Compress a recognizable payload into RFC 1950 zlib format.
+        let plain: Vec<u8> = (0..6000u32).map(|i| ((i * 17 + (i >> 4)) & 0xFF) as u8).collect();
+        let mut compressed = vec![0u8; plain.len() + 256];
+        let mut deflater = zlib_rs::Deflate::new(6, true, 15);
+        let status = deflater
+            .compress(&plain, &mut compressed, zlib_rs::DeflateFlush::Finish)
+            .expect("zlib compress");
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        compressed.truncate(deflater.total_out() as usize);
+
+        // Place the compressed stream at an unaligned offset crossing a 4 KiB
+        // sector boundary, plus a second copy near an unaligned EOF.
+        let mut image = vec![0xA5u8; 4096 + 1037];
+        let cross_offset = image.len() as u64;
+        image.extend_from_slice(&compressed);
+        image.extend_from_slice(&[0x5Au8; 311]);
+        let eof_offset = image.len() as u64;
+        image.extend_from_slice(&compressed);
+        image.extend_from_slice(&[0x33u8; 19]); // non-sector-aligned EOF
+
+        let (file, at) = file_at(&image, "stream_fast_no_buffering_zlib.bin");
+        // SAFETY: valid test `File`.
+        let state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+
+        // Direct `FILE_FLAG_NO_BUFFERING` reads match exact bytes across sector
+        // boundaries and near unaligned EOF, and reject out-of-range reads.
+        let got_cross = read_file_no_buffering(state, cross_offset, compressed.len())
+            .expect("unbuffered read across sector boundary");
+        assert_eq!(got_cross, compressed);
+        let got_eof = read_file_no_buffering(state, eof_offset, compressed.len())
+            .expect("unbuffered read near unaligned EOF");
+        assert_eq!(got_eof, compressed);
+        assert_eq!(
+            read_file_no_buffering(state, image.len() as u64 - 4, 16),
+            Err(END_OF_FILE)
+        );
+
+        // Simulate a corrupted initial buffered read passed into `unpack` (zlib
+        // single-stage): `retry_zlib_file_inflate` must re-read via
+        // `FILE_FLAG_NO_BUFFERING` and inflate cleanly to `plain`.
+        let mut bad_source = compressed.clone();
+        let mid = bad_source.len() / 2;
+        bad_source[mid] ^= 0xFF;
+        let mut out = vec![0u8; plain.len()];
+        let req = read_request(
+            file.cast_const(),
+            ZLIB,
+            cross_offset,
+            compressed.len() as u32,
+            out.as_mut_ptr().cast(),
+            plain.len() as u32,
+        );
+        let n = unpack(&req, 0, None, None, None, &bad_source, &mut out, None)
+            .expect("zlib retry should recover valid stream from disk");
+        assert_eq!(n, plain.len());
+        assert_eq!(out, plain);
+
+        // With `XIAOHU_STREAM_FAST` off, the same corrupted buffer fails closed.
+        {
+            let _off = queue_tests::with_stream_fast(false);
+            let mut out_off = vec![0u8; plain.len()];
+            assert_eq!(
+                unpack(&req, 0, None, None, None, &bad_source, &mut out_off, None),
+                Err(INVALID_DATA)
+            );
+        }
+
+        // Genuinely corrupt bytes on disk still fail with INVALID_DATA even with retry on.
+        let corrupt_req = read_request(
+            file.cast_const(),
+            ZLIB,
+            0,
+            64,
+            out.as_mut_ptr().cast(),
+            plain.len() as u32,
+        );
+        assert_eq!(
+            unpack(&corrupt_req, 0, None, None, None, &image[..64], &mut out, None),
+            Err(INVALID_DATA)
+        );
+
         release::<File>(file.cast());
         std::fs::remove_file(&at).unwrap();
     }

@@ -1678,7 +1678,11 @@ void comp_main()
                 while (_q1.Proceed())
                 {
                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                 if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                [branch] if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                 {
                     _3783 = asuint(_q1.CommittedRayT());
                     _3785 = 1u;

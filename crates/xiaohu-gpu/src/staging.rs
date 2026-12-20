@@ -633,8 +633,8 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let trim_pressure = crate::cardmem::trim_pressure();
-        let low_reserve = crate::cardmem::low_reserve();
+        let trim_pressure = crate::cardmem::trim_pressure() || crate::vram_stock::should_trim_spares();
+        let low_reserve = crate::cardmem::low_reserve() || crate::vram_stock::should_pause_pregrow();
         let idle_ms = effective_idle_ms(trim_pressure, low_reserve);
         let mut released = Vec::new();
         let mut released_bytes = 0u64;

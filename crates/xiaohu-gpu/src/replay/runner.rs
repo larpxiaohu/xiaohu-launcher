@@ -295,6 +295,9 @@ impl ReplayDevice {
             xiaohu_shader::emit::set_host_max_wave(max_wave);
             xiaohu_shader::emit::set_host_nvidia(is_nvidia);
             xiaohu_shader::emit::set_host_is_amd(is_amd);
+            xiaohu_shader::emit::set_host_is_amd_gfx12(
+                is_amd && crate::amdgen::generation(desc.DeviceId) == Some(crate::amdgen::AmdGen::Rdna4),
+            );
             xiaohu_shader::emit::set_host_intel(is_intel);
             xiaohu_shader::emit::set_view_heap_limit(REPLAY_VIEW_HEAP_SIZE - 1);
             xiaohu_shader::emit::set_view_title_limit(REPLAY_VIEW_HEAP_SIZE - 2);

@@ -5858,7 +5858,7 @@ public:
     bool GetOldestEmptySince(UINT64* pSinceMs);
     // xiaohu: deletes the block that has been empty the longest, never below the minimum block
     // count. False if it deleted none.
-    bool ReleaseOldestEmptyBlock();
+    bool ReleaseOldestEmptyBlock(UINT64 minAgeMs);
 
 private:
     // xiaohu: the index of the empty block that has been empty the longest, SIZE_MAX if none.
@@ -9044,7 +9044,7 @@ bool BlockVector::GetOldestEmptySince(UINT64* pSinceMs)
     return true;
 }
 
-bool BlockVector::ReleaseOldestEmptyBlock()
+bool BlockVector::ReleaseOldestEmptyBlock(UINT64 minAgeMs)
 {
     NormalBlock* released = NULL;
     {
@@ -9055,6 +9055,11 @@ bool BlockVector::ReleaseOldestEmptyBlock()
         }
         const size_t oldest = FindOldestEmptyBlock();
         if (oldest == SIZE_MAX)
+        {
+            return false;
+        }
+        // The block sampled under the read lock may have been reused.
+        if (minAgeMs != 0 && GetTickCount64() - m_Blocks[oldest]->m_EmptySinceMs < minAgeMs)
         {
             return false;
         }
@@ -10410,9 +10415,9 @@ BOOL Pool::GetOldestEmptySince(UINT64* pSinceMs)
     return m_Pimpl->GetBlockVector()->GetOldestEmptySince(pSinceMs);
 }
 
-BOOL Pool::ReleaseOldestEmptyBlock()
+BOOL Pool::ReleaseOldestEmptyBlock(UINT64 minAgeMs)
 {
-    return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock();
+    return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock(minAgeMs);
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

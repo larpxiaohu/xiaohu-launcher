@@ -176,8 +176,32 @@ impl Snapshot {
         self.spill_cap(self.local.used).is_some()
     }
 
-    fn under_pressure(self) -> bool {
+    pub(crate) fn under_pressure(self) -> bool {
         self.local.over_target() || self.spill_pressure()
+    }
+
+    /// Card-memory pressure floor for `XIAOHU_CARDMEM_FAST_LOWER`:
+    /// - `None` when the system reports no usable local budget (`budget == 0`).
+    /// - `Some(MOST_PRESSURE)` when local usage exceeds `budget` so sustained
+    ///   hard budget overruns escalate smoothly to relieve WDDM paging even
+    ///   without pager refusals.
+    /// - `Some(CARD_OVER_MOST)` when local usage is in the `(target, budget]`
+    ///   margin or non-local spill pressure is active (thins far/mid bands
+    ///   only; nearest band 3 stays untouched).
+    /// - `Some(0)` when there is confirmed room under target and no spill
+    ///   pressure (zero thinning and fast recovery even if the title keeps its
+    ///   streaming pool cache >= 90% full).
+    pub(crate) fn pressure_floor(self) -> Option<u32> {
+        if self.local.budget == 0 {
+            return None;
+        }
+        if self.local.over_budget() {
+            Some(MOST_PRESSURE)
+        } else if self.under_pressure() {
+            Some(CARD_OVER_MOST)
+        } else {
+            Some(0)
+        }
     }
 
     // Refusing a copy can send it to the already tight shared segment.
@@ -208,6 +232,13 @@ impl Figures {
     // A zero budget gives no pressure signal. Placement still honors the limit.
     pub(crate) fn over_target(self) -> bool {
         self.budget != 0 && self.used > self.target()
+    }
+
+    /// Whether local VRAM usage strictly exceeds the effective budget (DXGI
+    /// budget capped by `--card-budget` / `XIAOHU_SIMULATE_VRAM_MB`). A zero
+    /// budget gives no pressure signal.
+    pub(crate) fn over_budget(self) -> bool {
+        self.budget != 0 && self.used > self.budget
     }
 
     /// What the layer aims to stay under:
@@ -896,10 +927,17 @@ pub(crate) fn low_reserve() -> bool {
 }
 
 /// Raw lock-free `trim_pressure` state independent of `XIAOHU_VRAM_WATERMARKS`,
-/// for independent opt-in switches such as `XIAOHU_FG_COMPACT`.
+/// for independent opt-in switches such as `XIAOHU_FG_COMPACT` and `XIAOHU_HEAP_GROW_AHEAD`.
 #[inline(always)]
 pub(crate) fn trim_pressure_raw() -> bool {
     TRIM_PRESSURE.load(Relaxed)
+}
+
+/// Raw lock-free `low_reserve` state independent of `XIAOHU_VRAM_WATERMARKS`,
+/// for independent opt-in switches such as `XIAOHU_HEAP_GROW_AHEAD`.
+#[inline(always)]
+pub(crate) fn low_reserve_raw() -> bool {
+    LOW_RESERVE.load(Relaxed)
 }
 
 /// Records `bytes` reclaimed by `consumer` under `XIAOHU_VRAM_WATERMARKS` and
@@ -1164,8 +1202,14 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
     }
     let out = (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     drop(l);
+    if crate::vram_stock::enabled() {
+        let idle = crate::mips::kept_bytes_atomic().saturating_add(crate::texheap::empty_bytes());
+        crate::vram_stock::sample(raw, asked, uma, idle);
+    }
     if crate::texheap::keep_empty_enabled() {
-        crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
+        let cap = spare_bytes(out.0, crate::texheap::empty_bytes())
+            .min(crate::vram_stock::spare_pool_limit());
+        crate::texheap::keep_empty(cap);
     }
     if let Some((prev, next)) = wm_change {
         log_watermark_transition(figs, prev, next);
@@ -1271,8 +1315,14 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
     }
     let out = (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     drop(l);
+    if crate::vram_stock::enabled() {
+        let idle = crate::mips::kept_bytes_atomic().saturating_add(crate::texheap::empty_bytes());
+        crate::vram_stock::sample(raw, asked, uma, idle);
+    }
     if crate::texheap::keep_empty_enabled() {
-        crate::texheap::keep_empty(spare_bytes(out.0, crate::texheap::empty_bytes()));
+        let cap = spare_bytes(out.0, crate::texheap::empty_bytes())
+            .min(crate::vram_stock::spare_pool_limit());
+        crate::texheap::keep_empty(cap);
     }
     if let Some((prev, next)) = wm_change {
         log_watermark_transition(figs, prev, next);
@@ -1296,7 +1346,8 @@ pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
 /// With shared memory tight, the ceiling drops directly to the minimum
 /// at 75% sampled local use (including kept heaps). Below that point the
 /// normal allowance still applies. [`crate::texheap::keep_empty`] records
-/// the ceiling on every adapter and enforces it only on Intel.
+/// the ceiling on every adapter. It always enforces it on Intel and on all
+/// vendors when commit pressure is `Tight` or `Critical`.
 pub(crate) fn spare_bytes(figures: Option<Snapshot>, kept: u64) -> u64 {
     let room = figures.map_or(0, |s| {
         if s.spill_pressure() {
@@ -1394,7 +1445,13 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let level = PRESSURE_LEVEL.load(Relaxed) as u32;
+    let drop = if crate::perf_flags::cardmem_fast_lower() {
+        adaptive_drop_fast(level, band)
+    } else {
+        adaptive_drop(level, band)
+    };
+    texture_drop().max(drop)
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -1420,6 +1477,22 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         3 => 1 + u32::from(far),
         _ => MOST_TEXTURE_DROP,
     }
+}
+
+/// Smoother per-band drop table for `XIAOHU_CARDMEM_FAST_LOWER`: each pressure
+/// step changes every band by at most 1 mip, keeping the nearest band (3)
+/// untouched through level 2 and reserving a 2-mip near-band drop for
+/// emergency level 4. The `stream_band` hook applies saturating subtraction at
+/// band 0.
+pub(crate) fn adaptive_drop_fast(level: u32, band: u32) -> u32 {
+    const TABLE: [[u32; 4]; MOST_PRESSURE as usize + 1] = [
+        [0, 0, 0, 0],
+        [1, 1, 0, 0],
+        [2, 1, 1, 0],
+        [3, 2, 1, 1],
+        [3, 2, 2, 2],
+    ];
+    TABLE[level.min(MOST_PRESSURE) as usize][band.min(3) as usize]
 }
 
 /// The streaming pressure: how far the streamed textures are thinned below
@@ -1463,14 +1536,39 @@ pub(crate) struct Sample {
     pub(crate) card_over: bool,
 }
 
+/// One frame's figures for [`Pressure::step_fast`] (`XIAOHU_CARDMEM_FAST_LOWER`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FastSample {
+    /// Hand-outs refused at the pool's budget or for room since the last step.
+    pub(crate) refused: u64,
+    /// Card-driven pressure floor (`None` without a usable DXGI budget;
+    /// `Some(0)` under target, `Some(CARD_OVER_MOST)` in `(target, budget]` or
+    /// spill pressure, `Some(MOST_PRESSURE)` when over hard budget).
+    pub(crate) card_floor: Option<u32>,
+}
+
 pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
+/// Faster calm recovery window under `XIAOHU_CARDMEM_FAST_LOWER` (~2.5 s at
+/// 60 fps / ~3.3 s at 45 fps, 3x faster than [`LOWER_FRAMES`]).
+const LOWER_FRAMES_FAST: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+
+/// Stepped frame count at which `XIAOHU_CARDMEM_FAST_LOWER` emits its
+/// once-per-run runtime proof INFO log with counters.
+const FAST_LOWER_PROOF_TICKS: u64 = 300;
+static FAST_LOWER_TICKS: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_RAISES: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_LOWERS: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_OVER_TARGET: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_MAX_LEVEL: AtomicU64 = AtomicU64::new(0);
+static FAST_LOWER_PROOF_LOGGED: AtomicBool = AtomicBool::new(false);
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -1522,6 +1620,61 @@ impl Pressure {
         }
         None
     }
+
+    /// Steps pressure under `XIAOHU_CARDMEM_FAST_LOWER`:
+    /// - Uses a unified floor (`MOST_PRESSURE` on refusals or hard budget
+    ///   overrun, `CARD_OVER_MOST` inside the `(target, budget]` margin or
+    ///   spill pressure, `0` when under target with room or without DXGI
+    ///   figures).
+    /// - Lowers one level after `LOWER_FRAMES_FAST << bounces` calm frames
+    ///   (150 base, 3x faster than [`LOWER_FRAMES`]) whenever `level > floor`,
+    ///   so nearest-band textures always recover from levels 3-4 back to
+    ///   `CARD_OVER_MOST` once usage drops below hard budget and refusals stop.
+    /// - Decays `bounces` only after `BOUNCE_FRAMES` of sustained calm at
+    ///   level 0 so `0 <-> 1` oscillations back off cleanly (`150 -> 300 ->
+    ///   600 -> 1200` frames).
+    pub(crate) fn step_fast(&mut self, s: FastSample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        let floor = if s.refused > 0 {
+            MOST_PRESSURE
+        } else {
+            s.card_floor.unwrap_or(0)
+        };
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if self.level == floor {
+            if self.level == 0 && self.bounces > 0 {
+                self.calm += 1;
+                if self.calm >= BOUNCE_FRAMES {
+                    self.calm = 0;
+                    self.bounces -= 1;
+                }
+            } else {
+                self.calm = 0;
+            }
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= LOWER_FRAMES_FAST << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            return Some(self.level);
+        }
+        None
+    }
 }
 
 /// [`Pressure::level`], read at every band.
@@ -1530,6 +1683,29 @@ static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+
+fn pool_milli_for(used: u64, budget: u64) -> u64 {
+    if budget == 0 {
+        0
+    } else {
+        (u128::from(used) * 1000 / u128::from(budget)) as u64
+    }
+}
+
+fn fast_lower_status_line() -> String {
+    if !crate::perf_flags::cardmem_fast_lower() {
+        return String::new();
+    }
+    format!(
+        "; streaming pressure (fast-lower): level {}, max {}, raises {}, lowers {}, over_target {}, over_budget {}",
+        PRESSURE_LEVEL.load(Relaxed),
+        FAST_LOWER_MAX_LEVEL.load(Relaxed),
+        FAST_LOWER_RAISES.load(Relaxed),
+        FAST_LOWER_LOWERS.load(Relaxed),
+        FAST_LOWER_OVER_TARGET.load(Relaxed),
+        FAST_LOWER_OVER_BUDGET.load(Relaxed),
+    )
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -1547,29 +1723,97 @@ pub(crate) fn pressure_tick(frame: u64) {
         let (p, seen) = &mut *g;
         let refused = refused_total.saturating_sub(*seen);
         *seen = refused_total;
-        let card_over = snapshot().is_some_and(Snapshot::under_pressure);
-        if frame % 600 == 0 {
-            tracing::debug!(
-                level = p.level,
-                pool_mb = used >> 20,
-                budget_mb = budget >> 20,
-                refused,
-                card_over,
-                bands = BAND_CALLS.load(Relaxed),
-                "streaming pressure"
-            );
-        }
-        if let Some(level) = p.step(Sample { refused, card_over }) {
-            PRESSURE_LEVEL.store(u64::from(level), Relaxed);
-            tracing::info!(
-                level,
-                pool_mb = used >> 20,
-                budget_mb = budget >> 20,
-                refused,
-                card_over,
-                "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
-                 chooses); the nearest keep their detail longest"
-            );
+        let snap = snapshot();
+        if crate::perf_flags::cardmem_fast_lower() {
+            let card_floor = snap.and_then(Snapshot::pressure_floor);
+            let pool_milli = pool_milli_for(used, budget);
+            let ticks = FAST_LOWER_TICKS.fetch_add(1, Relaxed) + 1;
+            match card_floor {
+                Some(MOST_PRESSURE) => {
+                    FAST_LOWER_OVER_BUDGET.fetch_add(1, Relaxed);
+                }
+                Some(CARD_OVER_MOST) => {
+                    FAST_LOWER_OVER_TARGET.fetch_add(1, Relaxed);
+                }
+                _ => {}
+            }
+            let card_over = card_floor.is_some_and(|floor| floor != 0);
+            let card_over_budget = card_floor == Some(MOST_PRESSURE);
+            if frame % 600 == 0 {
+                tracing::debug!(
+                    level = p.level,
+                    pool_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    pool_milli,
+                    refused,
+                    card_over,
+                    card_over_budget,
+                    bands = BAND_CALLS.load(Relaxed),
+                    "streaming pressure"
+                );
+            }
+            let prev_level = p.level;
+            if let Some(level) = p.step_fast(FastSample { refused, card_floor }) {
+                PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+                if level > prev_level {
+                    FAST_LOWER_RAISES.fetch_add(1, Relaxed);
+                    FAST_LOWER_MAX_LEVEL.fetch_max(u64::from(level), Relaxed);
+                } else if level < prev_level {
+                    FAST_LOWER_LOWERS.fetch_add(1, Relaxed);
+                }
+                tracing::info!(
+                    level,
+                    prev_level,
+                    pool_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    pool_milli,
+                    refused,
+                    card_over,
+                    card_over_budget,
+                    lower_frames = LOWER_FRAMES_FAST,
+                    "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+                     chooses); the nearest keep their detail longest"
+                );
+            }
+            if ticks >= FAST_LOWER_PROOF_TICKS && !FAST_LOWER_PROOF_LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    ticks,
+                    level = p.level,
+                    max_level = FAST_LOWER_MAX_LEVEL.load(Relaxed),
+                    raises = FAST_LOWER_RAISES.load(Relaxed),
+                    lowers = FAST_LOWER_LOWERS.load(Relaxed),
+                    over_target_ticks = FAST_LOWER_OVER_TARGET.load(Relaxed),
+                    over_budget_ticks = FAST_LOWER_OVER_BUDGET.load(Relaxed),
+                    bands = BAND_CALLS.load(Relaxed),
+                    lower_frames = LOWER_FRAMES_FAST,
+                    "card memory: fast-lower pressure active (XIAOHU_CARDMEM_FAST_LOWER)"
+                );
+            }
+        } else {
+            let card_over = snap.is_some_and(Snapshot::under_pressure);
+            if frame % 600 == 0 {
+                tracing::debug!(
+                    level = p.level,
+                    pool_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    refused,
+                    card_over,
+                    bands = BAND_CALLS.load(Relaxed),
+                    "streaming pressure"
+                );
+            }
+            if let Some(level) = p.step(Sample { refused, card_over }) {
+                PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+                tracing::info!(
+                    level,
+                    pool_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    refused,
+                    card_over,
+                    "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+                     chooses); the nearest keep their detail longest"
+                );
+            }
         }
     }
     crate::vram_governor::tick();
@@ -2342,7 +2586,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     };
     let gov = crate::vram_governor::status_line();
     let wm = watermark_status_line();
-    format!("{}{gov}{wm}", format_budget_line(snapshot, &classes, &heaps, c, staging))
+    let fl = fast_lower_status_line();
+    let stock = crate::vram_stock::status_line();
+    format!("{}{gov}{wm}{fl}{stock}", format_budget_line(snapshot, &classes, &heaps, c, staging))
 }
 
 fn format_budget_line(
@@ -3374,5 +3620,252 @@ mod tests {
                 "stale look 0 release must never reduce look 1 reserved units"
             );
         }
+    }
+
+    fn run_fast(p: &mut Pressure, s: FastSample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step_fast(s)).collect()
+    }
+
+    #[test]
+    fn cardmem_fast_lower_switch_defaults_off_and_honors_alias() {
+        use std::process::Command;
+
+        const CHILD: &str = "XIAOHU_TEST_FAST_LOWER_CHILD";
+        const EXPECT: &str = "XIAOHU_TEST_FAST_LOWER_EXPECT";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let current = std::thread::current();
+            let test = current.name().unwrap();
+            let cases: &[(Option<&str>, Option<&str>, bool)] = &[
+                (None, None, false),
+                (Some("0"), None, false),
+                (Some("1"), None, true),
+                (None, Some("1"), true),
+                (Some("0"), Some("1"), false),
+                (Some("1"), Some("0"), true),
+            ];
+            for &(primary, alias, expect) in cases {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", test])
+                    .env(CHILD, "1")
+                    .env(EXPECT, if expect { "1" } else { "0" })
+                    .env_remove("XIAOHU_CARDMEM_FAST_LOWER")
+                    .env_remove("VICTORY_CARDMEM_FAST_LOWER");
+                if let Some(v) = primary {
+                    child.env("XIAOHU_CARDMEM_FAST_LOWER", v);
+                }
+                if let Some(v) = alias {
+                    child.env("VICTORY_CARDMEM_FAST_LOWER", v);
+                }
+                assert!(
+                    child.status().unwrap().success(),
+                    "child failed for primary={primary:?} alias={alias:?} expect={expect}"
+                );
+            }
+            return;
+        }
+
+        let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+        assert!(!crate::perf_flags::cardmem_fast_lower());
+        crate::perf_flags::init_cardmem_fast_lower();
+        assert_eq!(crate::perf_flags::cardmem_fast_lower(), expect);
+        // Second init is a no-op and preserves the latched value.
+        crate::perf_flags::init_cardmem_fast_lower();
+        assert_eq!(crate::perf_flags::cardmem_fast_lower(), expect);
+        // When off, fast_lower_status_line is empty so the default line is unchanged.
+        assert_eq!(fast_lower_status_line().is_empty(), !expect);
+    }
+
+    #[test]
+    fn adaptive_drop_fast_steps_by_at_most_one_mip_and_protects_near_band() {
+        let expected_drops: [[u32; 4]; 5] = [
+            [0, 0, 0, 0],
+            [1, 1, 0, 0],
+            [2, 1, 1, 0],
+            [3, 2, 1, 1],
+            [3, 2, 2, 2],
+        ];
+        let expected_effective: [[u32; 4]; 5] = [
+            [0, 1, 2, 3],
+            [0, 0, 2, 3],
+            [0, 0, 1, 3],
+            [0, 0, 1, 2],
+            [0, 0, 0, 1],
+        ];
+        let bands = [0u32, 1, 2, 3];
+        for level in 0..=MOST_PRESSURE {
+            let drops = bands.map(|b| adaptive_drop_fast(level, b));
+            assert_eq!(drops, expected_drops[level as usize], "level {level}");
+            for b in 0..3 {
+                assert!(drops[b] >= drops[b + 1], "level {level} band {b}");
+            }
+            if level > 0 {
+                for b in 0..=3 {
+                    let prev = adaptive_drop_fast(level - 1, b);
+                    assert!(
+                        (prev..=prev + 1).contains(&drops[b as usize]),
+                        "level {level} band {b} jumped from {prev} to {}",
+                        drops[b as usize]
+                    );
+                }
+            }
+            // Mirror stream_band's saturating subtraction at band 0.
+            assert_eq!(
+                bands.map(|b| b.saturating_sub(drops[b as usize])),
+                expected_effective[level as usize],
+                "effective bands at level {level}"
+            );
+        }
+        // Nearest band 3 stays untouched through level 2.
+        assert_eq!(adaptive_drop_fast(2, 3), 0);
+        assert_eq!(adaptive_drop_fast(3, 3), 1);
+        assert_eq!(adaptive_drop_fast(4, 3), 2);
+    }
+
+    #[test]
+    fn pressure_floor_separates_room_margin_spill_over_budget_and_zero_budget() {
+        let zero = Snapshot::from_video_memory([0, 4 * SPARE_GB, SPARE_GB, SPARE_GB], 0, Some(false));
+        assert_eq!(zero.pressure_floor(), None);
+
+        let budget = 8 * SPARE_GB;
+        let target = local_sample(budget, 0).local.target();
+        assert_eq!(local_sample(budget, target - 1).pressure_floor(), Some(0));
+        assert_eq!(local_sample(budget, target).pressure_floor(), Some(0));
+        assert_eq!(local_sample(budget, target + 1).pressure_floor(), Some(CARD_OVER_MOST));
+        assert_eq!(local_sample(budget, budget).pressure_floor(), Some(CARD_OVER_MOST));
+        assert_eq!(local_sample(budget, budget + 1).pressure_floor(), Some(MOST_PRESSURE));
+
+        // Discrete non-local spill pressure while under local budget asks for CARD_OVER_MOST (2).
+        let spill = Snapshot::from_video_memory(
+            [budget, (budget / 4) * 3, 1000 * SPARE_MB, 950 * SPARE_MB],
+            0,
+            Some(false),
+        );
+        assert_eq!(spill.pressure_floor(), Some(CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn fast_lower_recovers_every_150_calm_frames_and_keeps_room_untouched() {
+        const CALM_FAST: FastSample = FastSample { refused: 0, card_floor: Some(0) };
+        const MARGIN: FastSample = FastSample { refused: 0, card_floor: Some(CARD_OVER_MOST) };
+        const OVER_BUDGET: FastSample = FastSample { refused: 0, card_floor: Some(MOST_PRESSURE) };
+        const NO_BUDGET: FastSample = FastSample { refused: 0, card_floor: None };
+
+        // A card with room stays at level 0 forever.
+        let mut idle = Pressure::default();
+        assert!(run_fast(&mut idle, CALM_FAST, 10_000).is_empty());
+        assert_eq!(idle.level, 0);
+
+        // Sustained over-budget escalates 1 -> 2 -> 3 -> 4 even without pager refusals.
+        let mut p = Pressure::default();
+        assert_eq!(run_fast(&mut p, OVER_BUDGET, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert_eq!(adaptive_drop_fast(p.level, 3), 2);
+
+        // Returning from over-budget into the (target, budget] margin unwinds 4 -> 3 -> 2
+        // so nearest band 3 recovers to full sharpness (drop = 0), then holds at level 2.
+        for (level, near_drop) in [(3, 1), (2, 0)] {
+            assert!(run_fast(&mut p, MARGIN, LOWER_FRAMES_FAST - 1).is_empty());
+            assert_eq!(p.step_fast(MARGIN), Some(level));
+            assert_eq!(adaptive_drop_fast(p.level, 3), near_drop);
+        }
+        assert!(run_fast(&mut p, MARGIN, 10_000).is_empty());
+        assert_eq!(p.level, CARD_OVER_MOST);
+
+        // Once card headroom returns at or below target (Some(0)), recovers 2 -> 1 -> 0
+        // every LOWER_FRAMES_FAST (150) frames.
+        for level in [1, 0] {
+            assert!(run_fast(&mut p, CALM_FAST, LOWER_FRAMES_FAST - 1).is_empty());
+            assert_eq!(p.step_fast(CALM_FAST), Some(level));
+        }
+
+        // Without usable DXGI figures (None) and with no refusals, recovers cleanly to 0
+        // instead of stalling indefinitely.
+        let mut nb = Pressure::default();
+        assert_eq!(run_fast(&mut nb, OVER_BUDGET, RAISE_FRAMES * 2), [1, 2]);
+        assert_eq!(run_fast(&mut nb, NO_BUDGET, LOWER_FRAMES_FAST * 2), [1, 0]);
+        assert_eq!(nb.level, 0);
+
+        // Brief (< RAISE_FRAMES) budget overruns reset hot without escalating past level 2.
+        let mut r = Pressure::default();
+        assert_eq!(run_fast(&mut r, MARGIN, RAISE_FRAMES * 2), [1, 2]);
+        for _ in 0..10 {
+            assert!(run_fast(&mut r, OVER_BUDGET, RAISE_FRAMES - 1).is_empty());
+            assert_eq!(r.step_fast(MARGIN), None);
+        }
+        assert_eq!(r.level, CARD_OVER_MOST);
+
+        // 0 <-> 1 oscillation backs off across all bounce doublings (150 -> 300 -> 600 -> 1200)
+        // and only decays bounces after BOUNCE_FRAMES of sustained calm at level 0.
+        let mut b = Pressure::default();
+        assert_eq!(run_fast(&mut b, MARGIN, RAISE_FRAMES), [1]);
+        assert_eq!(run_fast(&mut b, CALM_FAST, LOWER_FRAMES_FAST), [0]);
+        for expected_bounces in 1..=MOST_BOUNCES {
+            assert_eq!(run_fast(&mut b, MARGIN, RAISE_FRAMES), [1]);
+            assert_eq!(b.bounces, expected_bounces);
+            let wait = LOWER_FRAMES_FAST << expected_bounces;
+            assert!(run_fast(&mut b, CALM_FAST, wait - 1).is_empty());
+            assert_eq!(run_fast(&mut b, CALM_FAST, 1), [0]);
+            // Immediately after lowering 1 -> 0, bounces is retained until calm holds.
+            assert_eq!(b.bounces, expected_bounces);
+        }
+        assert!(run_fast(&mut b, CALM_FAST, BOUNCE_FRAMES - 1).is_empty());
+        assert_eq!(b.bounces, MOST_BOUNCES);
+        assert_eq!(b.step_fast(CALM_FAST), None);
+        assert_eq!(b.bounces, MOST_BOUNCES - 1);
+    }
+
+    #[test]
+    fn simulated_8gb_budget_triggers_fast_lower_curve_while_12gb_stays_at_zero() {
+        // Real 12 GB RTX 4070 DXGI budget (~11,242 MiB) vs XIAOHU_SIMULATE_VRAM_MB=8192
+        // (capped to floor(8192 * 84 / 100) = 6,881 MiB).
+        let real_12gb_budget = 11_242 * MIB;
+        let sim_8gb_budget = crate::dxgi::cap_dxgi_budget_bytes_with(real_12gb_budget, Some(8_192));
+        assert_eq!(sim_8gb_budget, 6_881 * MIB);
+
+        // At 7,000 MiB used (typical 1080p RT drive usage):
+        // - 12 GB card has > 4 GiB room -> floor Some(0), never thins.
+        // - Simulated 8 GB card is over its 6,881 MiB budget -> floor Some(4), escalates to relieve paging.
+        let s12 = Snapshot::from_video_memory([real_12gb_budget, 7_000 * MIB, 0, 0], 0, Some(false));
+        let s8_over = Snapshot::from_video_memory([sim_8gb_budget, 7_000 * MIB, 0, 0], 0, Some(false));
+        assert_eq!(s12.pressure_floor(), Some(0));
+        assert_eq!(s8_over.pressure_floor(), Some(MOST_PRESSURE));
+
+        // On simulated 8 GB, usage in the (target, budget] margin holds at level 2 (near band 3 sharp).
+        let target8 = s8_over.local.target();
+        assert!(target8 < sim_8gb_budget);
+        let s8_margin = Snapshot::from_video_memory([sim_8gb_budget, target8 + 64 * MIB, 0, 0], 0, Some(false));
+        let s8_room = Snapshot::from_video_memory([sim_8gb_budget, target8 - 64 * MIB, 0, 0], 0, Some(false));
+        assert_eq!(s8_margin.pressure_floor(), Some(CARD_OVER_MOST));
+        assert_eq!(s8_room.pressure_floor(), Some(0));
+
+        let mut p12 = Pressure::default();
+        assert!(run_fast(
+            &mut p12,
+            FastSample { refused: 0, card_floor: s12.pressure_floor() },
+            1_000
+        )
+        .is_empty());
+        assert_eq!(p12.level, 0);
+
+        let mut p8 = Pressure::default();
+        assert_eq!(
+            run_fast(
+                &mut p8,
+                FastSample { refused: 0, card_floor: s8_over.pressure_floor() },
+                RAISE_FRAMES * MOST_PRESSURE
+            ),
+            [1, 2, 3, 4]
+        );
+        // Recovers 4 -> 3 -> 2 -> 1 -> 0 in 4 * 150 = 600 frames once usage drops below target.
+        assert_eq!(
+            run_fast(
+                &mut p8,
+                FastSample { refused: 0, card_floor: s8_room.pressure_floor() },
+                LOWER_FRAMES_FAST * MOST_PRESSURE
+            ),
+            [3, 2, 1, 0]
+        );
+        assert_eq!(p8.level, 0);
     }
 }

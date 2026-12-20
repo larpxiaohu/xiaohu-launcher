@@ -1083,7 +1083,11 @@ void comp_main()
                                     _1493 = _1494; _1499 = _1500;
                                 }
                                 _1494 = _1493; _1500 = _1499;
+#ifndef XIAOHU_COMMITTED_GUARD
                                 if (rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                [branch] if (rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                 {
                                     _1510 = 1u;
                                     _1512 = 1u;
@@ -2351,7 +2355,11 @@ void comp_main()
                                             _4825 = _4826; _4827 = _4828; _4829 = _4830; _4831 = _4832; _4837 = _4838; _4839 = _4840; _4875 = _4876;
                                         }
                                         _4826 = _4825; _4828 = _4827; _4830 = _4829; _4832 = _4831; _4838 = _4837; _4840 = _4839; _4876 = _4875;
+#ifndef XIAOHU_COMMITTED_GUARD
                                         if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                        [branch] if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                         {
                                             _4846 = 1u;
                                             _4848 = 1u;
@@ -2762,7 +2770,11 @@ void comp_main()
                                                     _7762 = _7763; _7764 = _7765; _7776 = _7777; _7778 = _7779;
                                                 }
                                                 _7763 = _7762; _7765 = _7764; _7777 = _7776; _7779 = _7778;
+#ifndef XIAOHU_COMMITTED_GUARD
                                                 if (rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                                [branch] if (rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                                 {
                                                     _7785 = 1u;
                                                     _7787 = 1u;
@@ -3841,7 +3853,11 @@ void comp_main()
                                     _11036 = _11037;
                                 }
                                 _11037 = _11036;
+#ifndef XIAOHU_COMMITTED_GUARD
                                 if (rq4.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                [branch] if (rq4.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                 {
                                     _11043 = 1u;
                                     _11035 = asuint(rq4.CommittedRayT());
@@ -4134,7 +4150,11 @@ void comp_main()
                                         _13487 = _13488;
                                     }
                                     _13488 = _13487;
+#ifndef XIAOHU_COMMITTED_GUARD
                                     if (rq5.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                    [branch] if (rq5.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                     {
                                         _13494 = 1u;
                                         _13486 = asuint(rq5.CommittedRayT());

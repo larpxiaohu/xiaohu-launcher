@@ -2839,7 +2839,11 @@ void comp_main()
                                         break;
                                     }
                                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                 {
                                     rq_hit = true;
                                     rq_t = rq.CommittedRayT();
@@ -3077,7 +3081,11 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -3341,7 +3349,11 @@ void comp_main()
                                                     break;
                                                 }
                                             }
+#ifndef XIAOHU_COMMITTED_GUARD
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                            [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                             {
                                                 rq_hit = true;
                                                 rq_t = rq.CommittedRayT();
@@ -7589,7 +7601,11 @@ void comp_main()
                                         break;
                                     }
                                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                 {
                                     rq_hit = true;
                                     rq_t = rq.CommittedRayT();
@@ -7815,7 +7831,11 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                                [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -8066,7 +8086,11 @@ void comp_main()
                                                     break;
                                                 }
                                             }
+#ifndef XIAOHU_COMMITTED_GUARD
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                            [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                             {
                                                 rq_hit = true;
                                                 rq_t = rq.CommittedRayT();

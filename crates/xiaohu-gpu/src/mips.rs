@@ -362,6 +362,137 @@ struct Name {
 /// brought it.
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
+/// Per-slice bitmask tracker for streamed mip completions (`XIAOHU_STREAM_FAST=1`).
+///
+/// Keeps up to four slices inline (zero heap allocation for standard 2D
+/// textures and small arrays) and spills to a heap vector only when a valid
+/// slice index `>= 4` is marked. Invalid slice indices (`>= max_slices`) are
+/// ignored before resizing. Each bit `1u16 << level` tracks one mip level
+/// (`0..=15`).
+struct SliceMasks {
+    max_slices: u32,
+    storage: SliceMaskStorage,
+}
+
+enum SliceMaskStorage {
+    Inline([u16; 4]),
+    Heap(Vec<u16>),
+}
+
+impl SliceMasks {
+    fn new(max_slices: u32) -> Self {
+        Self { max_slices, storage: SliceMaskStorage::Inline([0; 4]) }
+    }
+
+    #[inline]
+    fn mark(&mut self, level: u32, slice: u32) {
+        if slice >= self.max_slices {
+            return;
+        }
+        let Some(bit) = 1u16.checked_shl(level) else {
+            return;
+        };
+        let idx = slice as usize;
+        match &mut self.storage {
+            SliceMaskStorage::Inline(arr) if idx < arr.len() => {
+                arr[idx] |= bit;
+            }
+            SliceMaskStorage::Inline(arr) => {
+                let mut vec = Vec::with_capacity(idx + 1);
+                vec.extend_from_slice(arr);
+                vec.resize(idx + 1, 0);
+                vec[idx] |= bit;
+                self.storage = SliceMaskStorage::Heap(vec);
+            }
+            SliceMaskStorage::Heap(vec) => {
+                if idx >= vec.len() {
+                    vec.resize(idx + 1, 0);
+                }
+                vec[idx] |= bit;
+            }
+        }
+    }
+
+    fn missing(&self, from: u32, to: u32, slices: u32) -> usize {
+        if from >= to || slices == 0 {
+            return 0;
+        }
+        debug_assert!(to <= 16);
+        let width = to - from;
+        let expected: u16 = if width >= 16 {
+            u16::MAX
+        } else {
+            (((1u32 << width) - 1) << from) as u16
+        };
+        let per_slice = expected.count_ones() as usize;
+        let want = slices as usize;
+        let masks: &[u16] = match &self.storage {
+            SliceMaskStorage::Inline(arr) => arr,
+            SliceMaskStorage::Heap(vec) => vec,
+        };
+        let present = want.min(masks.len());
+        let mut missing = 0usize;
+        for &mask in &masks[..present] {
+            missing += (expected & !mask).count_ones() as usize;
+        }
+        missing + (want - present) * per_slice
+    }
+}
+
+/// Tracks which `(level, slice)` pieces of a [`Change`] have been detiled.
+///
+/// With `XIAOHU_STREAM_FAST` off (default), uses `BTreeSet<(u32, u32)>`
+/// identically to the original path. With `XIAOHU_STREAM_FAST=1`, uses
+/// [`SliceMasks`] when the texture has at most 16 mip levels.
+enum DonePieces {
+    Set(BTreeSet<(u32, u32)>),
+    Masks(SliceMasks),
+}
+
+impl DonePieces {
+    fn for_shape(shape: Option<&Arc<Shape>>, use_masks: bool) -> Self {
+        if use_masks
+            && let Some(shape) = shape
+            && shape.layout().desc.mips <= 16
+        {
+            let layout = shape.layout();
+            let slices = if layout.desc.dimension == xiaohu_formats::texture::Dimension::Tex3d {
+                1
+            } else {
+                layout.slices
+            };
+            return Self::Masks(SliceMasks::new(slices));
+        }
+        Self::Set(BTreeSet::new())
+    }
+
+    fn extend(&mut self, pieces: impl IntoIterator<Item = (u32, u32)>) {
+        match self {
+            Self::Set(set) => set.extend(pieces),
+            Self::Masks(masks) => {
+                for (level, slice) in pieces {
+                    masks.mark(level, slice);
+                }
+            }
+        }
+    }
+
+    fn missing(&self, from: u32, to: u32, slices: u32) -> usize {
+        match self {
+            Self::Set(set) => (from..to)
+                .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                .filter(|p| !set.contains(p))
+                .count(),
+            Self::Masks(masks) => masks.missing(from, to, slices),
+        }
+    }
+
+    #[inline]
+    fn uses_masks(&self) -> bool {
+        matches!(self, Self::Masks(_))
+    }
+}
+
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -381,7 +512,7 @@ struct Change {
     /// At least one of its storage reads failed.
     read_failed: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: DonePieces,
     /// With `range.cpu_read`: level 0's slices detiled for this change.
     cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// The name of its texture, if the handle's content has one.
@@ -899,6 +1030,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
+    let done = DonePieces::for_shape(shape.as_ref(), crate::perf_flags::stream_fast());
     r.changes.push_back(Change {
         id,
         first,
@@ -908,7 +1040,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         open: 0,
         issued: false,
         read_failed: false,
-        done: BTreeSet::new(),
+        done,
         cpu_slices: BTreeMap::new(),
         name,
         found,
@@ -1953,10 +2085,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> bool {
         return false;
     }
     let slices = if layout.desc.dimension == xiaohu_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let to_level = c.new.1.min(layout.desc.mips);
+    let missing = c.done.missing(c.new.0, to_level, slices);
+    if c.done.uses_masks() {
+        let expected_pieces = u64::from(to_level.saturating_sub(c.new.0)) * u64::from(slices);
+        crate::perf_flags::note_stream_fast_mask_completion(expected_pieces);
+    }
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -2154,6 +2288,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2175,6 +2310,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
             add(SUPERSEDED, 1);
         }
         let entry = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes };
@@ -2205,6 +2341,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
         true
     }
@@ -2267,6 +2404,13 @@ impl Store {
         );
         self.ceiling = scaled;
         self.high_tier = next_high_tier;
+        if let Some(stock_ceiling) = crate::vram_stock::kept_ceiling_for(
+            self.ceiling,
+            kept_bytes_cap_for(total_physical_ram()),
+            override_env,
+        ) {
+            self.ceiling = stock_ceiling;
+        }
         if let Some(small_cap) = small_target_kept_cap(
             f.target(),
             override_env,
@@ -2369,6 +2513,7 @@ impl Store {
         let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
         if !s.hosted.placement().is_some_and(crate::texheap::Placement::leaving) {
             self.going.push_back((crate::host::started(), frame, s.bytes));
         }
@@ -2890,6 +3035,16 @@ mod kept_drop_tests {
         assert_eq!(drop_reason(320 * MB, 320 * MB, None), None);
         assert_eq!(drop_reason(320 * MB, 200 * MB, Some(Room { free: 50 * MB, asked: 50 * MB })), None);
     }
+}
+
+/// Lock-free mirror of `Store::kept_bytes` for `vram_stock` headroom
+/// accounting without taking `MIPS`.
+static KEPT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free latest `Store::kept_bytes` reading.
+#[inline]
+pub(crate) fn kept_bytes_atomic() -> u64 {
+    KEPT_BYTES_ATOMIC.load(Relaxed)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -4261,6 +4416,7 @@ fn ahead_skips_line(skips: AheadSkips) -> Option<String> {
 /// in every build critical-pressure mip-ahead skips and the premises found
 /// wrong since the start, when one of the counts moved since the line last said them.
 pub(crate) fn line(frames: f64) {
+    crate::perf_flags::maybe_log_stream_fast_summary();
     let ahead_skips = AHEAD_SKIPS.take();
     #[cfg(feature = "diagnostics")]
     {
@@ -4777,5 +4933,75 @@ mod make_ahead_tests {
         // Recovery to Normal does not raise limit until next card look.
         trim_kept_in(&mips, Normal, FRAME);
         assert_eq!(mips.lock().unwrap().as_ref().unwrap().store.limit, 0);
+    }
+
+    #[test]
+    fn slice_masks_track_inline_and_2048_slices_with_gaps_duplicates_and_level_15() {
+        use std::collections::BTreeSet;
+        use super::{DonePieces, SliceMaskStorage, SliceMasks};
+
+        // Inline path (<= 4 slices): stays Inline with zero heap allocation.
+        let mut small = SliceMasks::new(4);
+        assert!(matches!(small.storage, SliceMaskStorage::Inline(_)));
+        assert_eq!(small.missing(0, 16, 4), 64);
+        // Out-of-range slice & level must be ignored before resizing.
+        small.mark(0, 4);
+        small.mark(0, u32::MAX);
+        small.mark(16, 0);
+        assert!(matches!(small.storage, SliceMaskStorage::Inline(_)));
+        assert_eq!(small.missing(0, 16, 4), 64);
+
+        // Duplicate marks and level 15.
+        for slice in 0..4u32 {
+            for level in 0..16u32 {
+                small.mark(level, slice);
+                small.mark(level, slice);
+            }
+        }
+        assert!(matches!(small.storage, SliceMaskStorage::Inline(_)));
+        assert_eq!(small.missing(0, 16, 4), 0);
+        assert_eq!(small.missing(15, 16, 4), 0);
+        assert_eq!(small.missing(5, 5, 4), 0);
+
+        // Large array (2048 slices) with gaps, duplicates, and level 15.
+        let mut large = SliceMasks::new(2048);
+        let mut set = DonePieces::Set(BTreeSet::new());
+        let samples = [
+            (0u32, 0u32),
+            (15, 0),
+            (3, 512),
+            (15, 512),
+            (15, 512), // duplicate
+            (0, 2047),
+            (15, 2047),
+            (7, 1024),
+        ];
+        for &(level, slice) in &samples {
+            large.mark(level, slice);
+            set.extend([(level, slice)]);
+        }
+        // Invalid slice past 2048 ignored without growing.
+        large.mark(0, 2048);
+        large.mark(0, 1_000_000);
+        match &large.storage {
+            SliceMaskStorage::Heap(v) => assert_eq!(v.len(), 2048),
+            SliceMaskStorage::Inline(_) => panic!("expected heap storage for 2048 slices"),
+        }
+        for (from, to) in [(0, 1), (0, 16), (15, 16), (3, 8), (0, 4)] {
+            assert_eq!(
+                large.missing(from, to, 2048),
+                set.missing(from, to, 2048),
+                "mismatch on range {from}..{to}"
+            );
+        }
+
+        // Complete all 2048 slices for levels 14..16 (including level 15).
+        for slice in 0..2048u32 {
+            large.mark(14, slice);
+            large.mark(15, slice);
+        }
+        assert_eq!(large.missing(14, 16, 2048), 0);
+        assert_eq!(large.missing(15, 16, 2048), 0);
+        assert!(large.missing(0, 16, 2048) > 0);
     }
 }

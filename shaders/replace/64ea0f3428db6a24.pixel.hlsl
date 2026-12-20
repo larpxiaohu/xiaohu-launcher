@@ -313,7 +313,16 @@ PSOut main(PSIn inp) {
     uint v_vu_8000003 = max(v_vs_8000002, v16);
     uint v_vm_8000004 = min(v_vu_8000003, 0x7fffffc0u);
     ByteAddressBuffer _r1 = ResourceDescriptorHeap[v39];
-    float4 v_vld_8000001 = float4(asfloat(_r1.Load3(v_vm_8000004)), 0.0f);
+    float4 v_vld_8000001;
+    [branch] if (v16 <= 0xFFFFFFF7u) {
+        uint _x = min(v16, 0xFFFFFFF7u);
+        v_vld_8000001 = float4(asfloat(_r1.Load3(min(max(_x + v54, _x), 0x7fffffc0u))), 0.0f);
+    } else {
+        uint _a0 = v16;
+        uint _a1 = v16 + 4u;
+        uint _a2 = v16 + 8u;
+        v_vld_8000001 = float4(asfloat(_r1.Load(min(max(_a0 + v54, _a0), 0x7fffffc0u))), asfloat(_r1.Load(min(max(_a1 + v54, _a1), 0x7fffffc0u))), asfloat(_r1.Load(min(max(_a2 + v54, _a2), 0x7fffffc0u))), 0.0f);
+    }
     float v60 = v_vld_8000001.x;
     uint v61 = asuint(v60);
     v62 = select(v24, 0x3f800000u, 0xbf800000u);
@@ -863,51 +872,38 @@ PSOut main(PSIn inp) {
                     float v730 = v729.x;
                     uint v731 = asuint(v730);
                     uint v732 = (v731 * 84u);
-                    uint v_vs_8000008 = (v732 + v754);
-                    uint v_vu_8000009 = max(v_vs_8000008, v732);
-                    uint v_vm_8000010 = min(v_vu_8000009, 0x7fffffc0u);
                     ByteAddressBuffer _r15 = ResourceDescriptorHeap[v741];
-                    float4 v_vld_8000007 = asfloat(_r15.Load4(v_vm_8000010));
+                    float4 v_vld_8000007, v_vld_8000013, v_vld_8000020, v_vld_8000027, v_vld_8000034;
+                    [branch] if (v732 <= 0xFFFFFFB3u) {
+                        uint _b732 = min(v732, 0xFFFFFFB3u);
+                        v_vld_8000007 = asfloat(_r15.Load4(min(max((_b732 +  0u) + v754, _b732 +  0u), 0x7fffffc0u)));
+                        v_vld_8000013 = asfloat(_r15.Load4(min(max((_b732 + 16u) + v754, _b732 + 16u), 0x7fffffc0u)));
+                        v_vld_8000020 = asfloat(_r15.Load4(min(max((_b732 + 32u) + v754, _b732 + 32u), 0x7fffffc0u)));
+                        v_vld_8000027 = asfloat(_r15.Load4(min(max((_b732 + 48u) + v754, _b732 + 48u), 0x7fffffc0u)));
+                        v_vld_8000034 = asfloat(_r15.Load4(min(max((_b732 + 64u) + v754, _b732 + 64u), 0x7fffffc0u)));
+                    } else {
+                        v_vld_8000007 = asfloat(uint4(_r15.Load(min(max((v732 +  0u) + v754, v732 +  0u), 0x7fffffc0u)), _r15.Load(min(max((v732 +  4u) + v754, v732 +  4u), 0x7fffffc0u)), _r15.Load(min(max((v732 +  8u) + v754, v732 +  8u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 12u) + v754, v732 + 12u), 0x7fffffc0u))));
+                        v_vld_8000013 = asfloat(uint4(_r15.Load(min(max((v732 + 16u) + v754, v732 + 16u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 20u) + v754, v732 + 20u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 24u) + v754, v732 + 24u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 28u) + v754, v732 + 28u), 0x7fffffc0u))));
+                        v_vld_8000020 = asfloat(uint4(_r15.Load(min(max((v732 + 32u) + v754, v732 + 32u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 36u) + v754, v732 + 36u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 40u) + v754, v732 + 40u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 44u) + v754, v732 + 44u), 0x7fffffc0u))));
+                        v_vld_8000027 = asfloat(uint4(_r15.Load(min(max((v732 + 48u) + v754, v732 + 48u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 52u) + v754, v732 + 52u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 56u) + v754, v732 + 56u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 60u) + v754, v732 + 60u), 0x7fffffc0u))));
+                        v_vld_8000034 = asfloat(uint4(_r15.Load(min(max((v732 + 64u) + v754, v732 + 64u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 68u) + v754, v732 + 68u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 72u) + v754, v732 + 72u), 0x7fffffc0u)), _r15.Load(min(max((v732 + 76u) + v754, v732 + 76u), 0x7fffffc0u))));
+                    }
                     float v760 = v_vld_8000007.y;
                     float v768 = v_vld_8000007.z;
                     float v776 = v_vld_8000007.w;
-                    uint v_va_8000014 = (v732 + 16u);
-                    uint v_vs_8000015 = (v_va_8000014 + v754);
-                    uint v_vu_8000016 = max(v_vs_8000015, v_va_8000014);
-                    uint v_vm_8000017 = min(v_vu_8000016, 0x7fffffc0u);
-                    ByteAddressBuffer _r16 = ResourceDescriptorHeap[v741];
-                    float4 v_vld_8000013 = asfloat(_r16.Load4(v_vm_8000017));
                     float v784 = v_vld_8000013.x;
                     float v791 = v_vld_8000013.y;
                     float v798 = v_vld_8000013.z;
                     float v805 = v_vld_8000013.w;
-                    uint v_va_8000021 = (v732 + 32u);
-                    uint v_vs_8000022 = (v_va_8000021 + v754);
-                    uint v_vu_8000023 = max(v_vs_8000022, v_va_8000021);
-                    uint v_vm_8000024 = min(v_vu_8000023, 0x7fffffc0u);
-                    ByteAddressBuffer _r17 = ResourceDescriptorHeap[v741];
-                    float4 v_vld_8000020 = asfloat(_r17.Load4(v_vm_8000024));
                     float v812 = v_vld_8000020.x;
                     float v819 = v_vld_8000020.y;
                     float v826 = v_vld_8000020.z;
                     float v833 = v_vld_8000020.w;
-                    uint v_va_8000028 = (v732 + 48u);
-                    uint v_vs_8000029 = (v_va_8000028 + v754);
-                    uint v_vu_8000030 = max(v_vs_8000029, v_va_8000028);
-                    uint v_vm_8000031 = min(v_vu_8000030, 0x7fffffc0u);
-                    ByteAddressBuffer _r18 = ResourceDescriptorHeap[v741];
-                    float4 v_vld_8000027 = asfloat(_r18.Load4(v_vm_8000031));
                     float v840 = v_vld_8000027.x;
                     float v847 = v_vld_8000027.y;
                     uint v848 = asuint(v847);
                     float v855 = v_vld_8000027.z;
                     float v862 = v_vld_8000027.w;
-                    uint v_va_8000035 = (v732 + 64u);
-                    uint v_vs_8000036 = (v_va_8000035 + v754);
-                    uint v_vu_8000037 = max(v_vs_8000036, v_va_8000035);
-                    uint v_vm_8000038 = min(v_vu_8000037, 0x7fffffc0u);
-                    ByteAddressBuffer _r19 = ResourceDescriptorHeap[v741];
-                    float4 v_vld_8000034 = asfloat(_r19.Load4(v_vm_8000038));
                     float v869 = v_vld_8000034.x;
                     float v876 = v_vld_8000034.y;
                     float v883 = v_vld_8000034.z;

@@ -835,7 +835,9 @@ pub(crate) struct State {
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
+    viewports_set: bool,
     scissors: Vec<RECT>,
+    scissors_set: bool,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -1696,7 +1698,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -1712,7 +1714,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -1809,7 +1811,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -1824,7 +1826,7 @@ impl Memo {
             }
             return Some(fed);
         }
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -1925,10 +1927,12 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
-        let told = match range {
-            Some(range) => crate::descriptor::stage::met_since(stamp, range),
-            None => now != stamp,
+        let (now, told) = match range {
+            Some(range) => (crate::descriptor::stage::seq(), crate::descriptor::stage::met_since(stamp, range)),
+            None => {
+                let now = crate::descriptor::stage::buffer_seq();
+                (now, now != stamp)
+            }
         };
         drawstat::add(if told { drawstat::CHECK_DIFFERENT_TOLD } else { drawstat::CHECK_DIFFERENT }, 1);
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -4513,6 +4517,263 @@ impl WatchIndex {
     }
 }
 
+/// Leaf capacity for [`ChunkedWatchIndex`] (`XIAOHU_WATCH_INDEX_NO_STALL`).
+/// Splitting at 128 keeps every `by_watch` insert/remove to <= 128 entries
+/// (~50-250 ns) with zero periodic full-index rebuild stalls.
+const CHUNKED_WATCH_LEAF_MAX: usize = 128;
+const CHUNKED_WATCH_LEAF_INIT: usize = 64;
+const CHUNKED_WATCH_LEAF_MERGE: usize = 16;
+const CHUNKED_WATCH_LEAF_MERGE_SUM: usize = 96;
+
+/// Cumulative telemetry for `XIAOHU_WATCH_INDEX_NO_STALL`:
+/// `[0] = queries`, `[1] = taken_queries`, `[2] = wide_queries`, `[3] = query_us`.
+static WATCH_NO_STALL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WATCH_NO_STALL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug)]
+struct ChunkedWatchMeta {
+    min_key: WatchKey,
+    max_end: u64,
+    prefix_max: u64,
+}
+
+/// Incremental sorted leaf-chunked interval index over [`Picks::by_watch`]
+/// (`XIAOHU_WATCH_INDEX_NO_STALL`): supports O(log L + B) insert/remove with
+/// lazy O(L) prefix-max updates (~0.5 us for ~800 leaves) and single-visit
+/// two-pointer queries for both exact ranges and 4 MiB-rounded `taken` ranges,
+/// eliminating synchronous `WatchIndex::build` rebuilds and `by_watch` full scans.
+#[derive(Default)]
+struct ChunkedWatchIndex {
+    meta: Vec<ChunkedWatchMeta>,
+    leaves: Vec<Vec<WatchKey>>,
+    prefix_dirty_from: usize,
+    inserts: u64,
+    removes: u64,
+    splits: u64,
+    merges: u64,
+}
+
+impl ChunkedWatchIndex {
+    fn from_map(by_watch: &crate::host::FastMap<WatchKey, WatchSlots>) -> Self {
+        let mut all: Vec<WatchKey> = by_watch.keys().copied().collect();
+        all.sort_unstable();
+        let leaf_count = all.len().div_ceil(CHUNKED_WATCH_LEAF_INIT);
+        let mut meta = Vec::with_capacity(leaf_count);
+        let mut leaves = Vec::with_capacity(leaf_count);
+        let mut running = 0u64;
+        for chunk in all.chunks(CHUNKED_WATCH_LEAF_INIT) {
+            let max_end = chunk.iter().fold(0u64, |acc, &((_, e), _)| acc.max(e));
+            running = running.max(max_end);
+            meta.push(ChunkedWatchMeta {
+                min_key: chunk[0],
+                max_end,
+                prefix_max: running,
+            });
+            let mut leaf = Vec::with_capacity(CHUNKED_WATCH_LEAF_MAX);
+            leaf.extend_from_slice(chunk);
+            leaves.push(leaf);
+        }
+        let prefix_dirty_from = meta.len();
+        Self {
+            meta,
+            leaves,
+            prefix_dirty_from,
+            inserts: 0,
+            removes: 0,
+            splits: 0,
+            merges: 0,
+        }
+    }
+
+    fn insert(&mut self, key: WatchKey) {
+        if self.leaves.is_empty() {
+            let mut leaf = Vec::with_capacity(CHUNKED_WATCH_LEAF_MAX);
+            leaf.push(key);
+            self.leaves.push(leaf);
+            self.meta.push(ChunkedWatchMeta {
+                min_key: key,
+                max_end: key.0.1,
+                prefix_max: key.0.1,
+            });
+            self.prefix_dirty_from = 1;
+            self.inserts += 1;
+            return;
+        }
+        let pos = self.meta.partition_point(|m| m.min_key <= key);
+        let idx = pos.saturating_sub(1);
+        let leaf = &mut self.leaves[idx];
+        match leaf.binary_search(&key) {
+            Ok(_) => return,
+            Err(at) => {
+                leaf.insert(at, key);
+                if at == 0 {
+                    self.meta[idx].min_key = key;
+                }
+            }
+        }
+        if key.0.1 > self.meta[idx].max_end {
+            self.meta[idx].max_end = key.0.1;
+            self.prefix_dirty_from = self.prefix_dirty_from.min(idx);
+        }
+        self.inserts += 1;
+        if self.leaves[idx].len() > CHUNKED_WATCH_LEAF_MAX {
+            let mid = self.leaves[idx].len() / 2;
+            let right_slice = self.leaves[idx].split_off(mid);
+            let left_max = self.leaves[idx].iter().fold(0u64, |acc, &((_, e), _)| acc.max(e));
+            let right_max = right_slice.iter().fold(0u64, |acc, &((_, e), _)| acc.max(e));
+            self.meta[idx].max_end = left_max;
+            let right_min = right_slice[0];
+            let mut right = Vec::with_capacity(CHUNKED_WATCH_LEAF_MAX);
+            right.extend(right_slice);
+            self.leaves.insert(idx + 1, right);
+            self.meta.insert(
+                idx + 1,
+                ChunkedWatchMeta {
+                    min_key: right_min,
+                    max_end: right_max,
+                    prefix_max: 0,
+                },
+            );
+            self.prefix_dirty_from = self.prefix_dirty_from.min(idx);
+            self.splits += 1;
+        }
+    }
+
+    fn remove(&mut self, key: WatchKey) {
+        if self.leaves.is_empty() {
+            return;
+        }
+        let pos = self.meta.partition_point(|m| m.min_key <= key);
+        if pos == 0 {
+            return;
+        }
+        let idx = pos - 1;
+        let Ok(at) = self.leaves[idx].binary_search(&key) else {
+            return;
+        };
+        self.leaves[idx].remove(at);
+        self.removes += 1;
+        if self.leaves[idx].is_empty() {
+            self.leaves.remove(idx);
+            self.meta.remove(idx);
+            self.prefix_dirty_from = self.prefix_dirty_from.min(idx);
+            self.merges += 1;
+            return;
+        }
+        if at == 0 {
+            self.meta[idx].min_key = self.leaves[idx][0];
+        }
+        if key.0.1 == self.meta[idx].max_end {
+            self.meta[idx].max_end = self.leaves[idx].iter().fold(0u64, |acc, &((_, e), _)| acc.max(e));
+            self.prefix_dirty_from = self.prefix_dirty_from.min(idx);
+        }
+        if self.leaves[idx].len() < CHUNKED_WATCH_LEAF_MERGE
+            && idx + 1 < self.leaves.len()
+            && self.leaves[idx].len() + self.leaves[idx + 1].len() <= CHUNKED_WATCH_LEAF_MERGE_SUM
+        {
+            let right = self.leaves.remove(idx + 1);
+            let right_meta = self.meta.remove(idx + 1);
+            self.leaves[idx].extend(right);
+            self.meta[idx].max_end = self.meta[idx].max_end.max(right_meta.max_end);
+            self.prefix_dirty_from = self.prefix_dirty_from.min(idx);
+            self.merges += 1;
+        }
+    }
+
+    #[inline]
+    fn ensure_prefix_max(&mut self) {
+        if self.prefix_dirty_from >= self.meta.len() {
+            return;
+        }
+        let mut running = if self.prefix_dirty_from == 0 {
+            0
+        } else {
+            self.meta[self.prefix_dirty_from - 1].prefix_max
+        };
+        for m in &mut self.meta[self.prefix_dirty_from..] {
+            running = running.max(m.max_end);
+            m.prefix_max = running;
+        }
+        self.prefix_dirty_from = self.meta.len();
+    }
+
+    fn total_entries(&self) -> usize {
+        self.leaves.iter().map(Vec::len).sum()
+    }
+
+    /// Single-visit two-pointer query over sorted, disjoint `changes`.
+    /// When `window_only` is true, `changes` holds the 4 MiB-rounded `taken`
+    /// windows and only entries with `window == true` are emitted (with an
+    /// exactness check against `raw_taken` for degenerate empty watches).
+    fn extend_meeting(
+        &mut self,
+        changes: &[(u64, u64)],
+        window_only: bool,
+        raw_taken: &[(u64, u64)],
+        by_watch: &crate::host::FastMap<WatchKey, WatchSlots>,
+        slots: &mut Vec<u32>,
+    ) {
+        if changes.is_empty() || self.leaves.is_empty() {
+            return;
+        }
+        self.ensure_prefix_max();
+        let mut visited_leaf = 0usize;
+        let mut visited_entry = 0usize;
+        let mut possible = changes;
+        for &(start, end) in changes {
+            let limit_leaf = self.meta.partition_point(|m| m.min_key.0.0 < end);
+            if limit_leaf == 0 {
+                continue;
+            }
+            let first_leaf = self.meta[..limit_leaf].partition_point(|m| m.prefix_max <= start);
+            let (mut cur_leaf, mut cur_entry) = if first_leaf > visited_leaf {
+                (first_leaf, 0)
+            } else {
+                (visited_leaf, visited_entry)
+            };
+            while cur_leaf < limit_leaf {
+                let leaf = &self.leaves[cur_leaf];
+                let stop = if cur_leaf + 1 == limit_leaf {
+                    leaf.partition_point(|&((from, _), _)| from < end)
+                } else {
+                    leaf.len()
+                };
+                if cur_entry < stop && self.meta[cur_leaf].max_end > start {
+                    for &key @ (watch, window) in &leaf[cur_entry..stop] {
+                        while possible.first().is_some_and(|&(_, c_end)| c_end <= watch.0) {
+                            possible = &possible[1..];
+                        }
+                        if window_only && !window {
+                            continue;
+                        }
+                        if possible.first().is_some_and(|&(c_start, _)| c_start < watch.1) {
+                            if window_only
+                                && watch.0 == watch.1
+                                && !meets(raw_taken, crate::shadow::window_watch(watch))
+                            {
+                                continue;
+                            }
+                            if let Some(at) = by_watch.get(&key) {
+                                at.extend_into(slots);
+                            }
+                        }
+                    }
+                }
+                if cur_leaf + 1 == limit_leaf {
+                    cur_entry = cur_entry.max(stop);
+                    break;
+                }
+                cur_leaf += 1;
+                cur_entry = 0;
+            }
+            if cur_leaf > visited_leaf || (cur_leaf == visited_leaf && cur_entry > visited_entry) {
+                visited_leaf = cur_leaf;
+                visited_entry = cur_entry;
+            }
+        }
+    }
+}
+
 /// Verify counters for `tails` switches:
 /// `[0]` = checks performed, `[1]` = differences found (must be 0).
 static VERIFY_INC_WATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -4706,6 +4967,10 @@ struct Picks<T = crate::shadow::Shadow> {
     /// when a key is inserted into or removed from `by_watch` (or kept across
     /// small deltas when `XIAOHU_HEAP_PASS_INC_WATCH` is active).
     watch_index: Option<WatchIndex>,
+    /// Stall-free incremental leaf-chunked interval index over `by_watch`'s
+    /// keys (`XIAOHU_WATCH_INDEX_NO_STALL`); lazily initialized once and kept
+    /// up to date in O(log L + B) without full rebuilds.
+    chunked_watch_index: Option<ChunkedWatchIndex>,
     /// Keys newly inserted into `by_watch` since `watch_index` was last built
     /// (used when `XIAOHU_HEAP_PASS_INC_WATCH` is on or verify).
     watch_added: Vec<WatchKey>,
@@ -4732,6 +4997,11 @@ struct Picks<T = crate::shadow::Shadow> {
     pass_gen: u64,
     /// Remaining slots queued by the background pre-resolve worker.
     work_queue: Vec<u32>,
+    /// Sorted slots written since the last foreground pass among the current
+    /// worker gather (`XIAOHU_PRERESOLVE_WORLD_GATE`): merged back into
+    /// foreground `written_slots` on leftover drain so `defer_taken` never
+    /// drops a freshly written slot (closes audit I3).
+    work_written: Vec<u32>,
     /// Slots currently popped by the background pre-resolve worker and being
     /// resolved outside `HEAP_PICKS` (at most `PRERESOLVE_CHUNK` slots).
     in_flight: Vec<u32>,
@@ -4744,8 +5014,19 @@ struct Picks<T = crate::shadow::Shadow> {
     /// Set when a foreground pass (`heap_buffers` /
     /// `drain_mid_frame_heap_buffers`) first takes this heap's pending
     /// pre-resolve work: from then on the background worker does nothing
-    /// for the heap ([`Picks::drain_preresolve_pending`] says why).
+    /// for the heap ([`Picks::drain_preresolve_pending`] says why), unless
+    /// safely re-armed during a non-3D loading gap under
+    /// `XIAOHU_PRERESOLVE_WORLD_GATE`.
     foreground_passed: bool,
+    /// Last frame on which a foreground pass ran for this heap (0 before the
+    /// first pass). Used by `XIAOHU_PRERESOLVE_WORLD_GATE` to detect multi-frame
+    /// non-3D loading gaps.
+    last_pass_frame: u64,
+    /// Number of times `XIAOHU_PRERESOLVE_WORLD_GATE` re-armed the worker for
+    /// this heap during a loading gap.
+    rearms: u64,
+    /// Snapshot of `pre_tally` at the most recent re-arm, for per-phase logging.
+    phase_start_tally: PreResolveTally,
     /// What the background worker did for this heap until then.
     pre_tally: PreResolveTally,
 }
@@ -4787,6 +5068,7 @@ impl<T> Picks<T> {
             by_watch: Default::default(),
             retry: Vec::new(),
             watch_index: None,
+            chunked_watch_index: None,
             watch_added: Vec::new(),
             watch_removed: 0,
             spans: Default::default(),
@@ -4795,12 +5077,24 @@ impl<T> Picks<T> {
             published_batch: None,
             pass_gen: 0,
             work_queue: Vec::new(),
+            work_written: Vec::new(),
             in_flight: Vec::new(),
             deferred: Vec::new(),
             deferred_seq: 0,
             foreground_passed: false,
+            last_pass_frame: 0,
+            rearms: 0,
+            phase_start_tally: PreResolveTally::default(),
             pre_tally: PreResolveTally::default(),
         }
+    }
+
+    /// Re-arms the background pre-resolve worker for this heap during a
+    /// verified non-3D loading gap (`XIAOHU_PRERESOLVE_WORLD_GATE`).
+    fn rearm_preresolve(&mut self) {
+        self.foreground_passed = false;
+        self.rearms += 1;
+        self.phase_start_tally = self.pre_tally;
     }
 
     /// Pops up to `max_chunk` slots from `work_queue` into `in_flight` and
@@ -4839,6 +5133,9 @@ impl<T> Picks<T> {
         self.in_flight.clear();
         if !unprocessed.is_empty() {
             self.work_queue.extend_from_slice(unprocessed);
+        }
+        if self.work_queue.is_empty() && self.deferred.is_empty() {
+            self.work_written.clear();
         }
         for (index, now) in resolved {
             self.update(index, now);
@@ -4905,6 +5202,18 @@ impl<T> Picks<T> {
     /// `XIAOHU_HEAP_PASS_CLAIM_EARLY`, reads slots made live ahead of the
     /// pass's refresh with or without the worker.)
     fn drain_preresolve_pending(&mut self, out: &mut Vec<u32>) -> (usize, usize) {
+        self.drain_preresolve_pending_with_written(out, None)
+    }
+
+    /// Variant of [`Picks::drain_preresolve_pending`] that also merges any
+    /// worker-gathered `written_slots` into `written_out` when leftover slots
+    /// are handed back to the foreground pass (`XIAOHU_PRERESOLVE_WORLD_GATE`),
+    /// preserving `was_written` for `defer_taken` (closes audit I3).
+    fn drain_preresolve_pending_with_written(
+        &mut self,
+        out: &mut Vec<u32>,
+        written_out: Option<&mut Vec<u32>>,
+    ) -> (usize, usize) {
         self.pass_gen = self.pass_gen.wrapping_add(1);
         let leftover = self.work_queue.len() + self.in_flight.len();
         let deferred = self.deferred.len();
@@ -4921,6 +5230,16 @@ impl<T> Picks<T> {
         }
         if !self.deferred.is_empty() {
             out.extend(self.deferred.drain(..));
+        }
+        if (leftover > 0 || deferred > 0)
+            && let Some(written) = written_out
+            && !self.work_written.is_empty()
+        {
+            written.extend(self.work_written.drain(..));
+            written.sort_unstable();
+            written.dedup();
+        } else {
+            self.work_written.clear();
         }
         (leftover, deferred)
     }
@@ -5812,15 +6131,25 @@ mod stale_taken_slot_tests {
 /// overlapping passes from different frames, and `completed` lets a delayed
 /// earlier frame skip if a newer frame already finished while it waited.
 struct HeapPass<'a> {
+    claimed: &'a AtomicU64,
     completed: &'a AtomicU64,
+    active: Option<&'a std::sync::atomic::AtomicUsize>,
     stamp: u64,
     _lock: crate::lockzone::Held<'a, ()>,
+}
+
+impl Drop for HeapPass<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.active {
+            active.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 impl<'a> HeapPass<'a> {
     #[cfg(test)]
     fn begin(
-        claimed: &AtomicU64,
+        claimed: &'a AtomicU64,
         completed: &'a AtomicU64,
         lock: &'a Mutex<()>,
         frame: u64,
@@ -5828,20 +6157,40 @@ impl<'a> HeapPass<'a> {
         Self::begin_with_mode(claimed, completed, lock, frame, true)
     }
 
+    #[cfg(test)]
     fn begin_with_mode(
-        claimed: &AtomicU64,
+        claimed: &'a AtomicU64,
         completed: &'a AtomicU64,
+        lock: &'a Mutex<()>,
+        frame: u64,
+        claim_early: bool,
+    ) -> Option<Self> {
+        Self::begin_tracked(claimed, completed, None, None, lock, frame, claim_early)
+    }
+
+    fn begin_tracked(
+        claimed: &'a AtomicU64,
+        completed: &'a AtomicU64,
+        active: Option<&'a std::sync::atomic::AtomicUsize>,
+        sync_pending: Option<&std::sync::atomic::AtomicBool>,
         lock: &'a Mutex<()>,
         frame: u64,
         claim_early: bool,
     ) -> Option<Self> {
         let stamp = frame.saturating_add(1);
         if claim_early {
-            if claimed.load(Ordering::Acquire) >= stamp {
-                return None;
-            }
-            if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
-                return None;
+            let already_claimed = claimed.load(Ordering::SeqCst) >= stamp
+                || claimed.fetch_max(stamp, Ordering::SeqCst) >= stamp;
+            if already_claimed {
+                // Dekker barrier against `try_rearm_retired_heaps`: if the
+                // worker armed `preresolve_sync_pending` before `claimed`
+                // reached `stamp`, fall through to wait on `WHOLE_PASS` until
+                // the transition pass publishes refreshes (`completed >= stamp`).
+                if !sync_pending.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    || completed.load(Ordering::Acquire) >= stamp
+                {
+                    return None;
+                }
             }
         } else if completed.load(Ordering::Acquire) >= stamp {
             return None;
@@ -5850,21 +6199,82 @@ impl<'a> HeapPass<'a> {
         // A strictly newer frame (or same-frame winner when `claim_early` is off)
         // may have finished while we waited for `lock`; skip rather than running
         // an obsolete or duplicate pass.
-        (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
+        if completed.load(Ordering::Relaxed) >= stamp {
+            return None;
+        }
+        if let Some(a) = active {
+            a.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(Self {
+            claimed,
             completed,
+            active,
             stamp,
             _lock: guard,
         })
     }
 
+    #[cfg(test)]
     fn finish(self) {
+        self.finish_and_clear_sync(None);
+    }
+
+    fn finish_and_clear_sync(self, clear_sync: Option<&crate::descriptor::host::HostHeap>) {
         self.completed.fetch_max(self.stamp, Ordering::Release);
+        self.claimed.fetch_max(self.stamp, Ordering::Release);
+        if let Some(host) = clear_sync {
+            host.clear_preresolve_sync_pending();
+        }
     }
 
     /// The pass's stamp: `frame + 1` ([`HeapPass::begin`]).
     fn stamp(&self) -> u64 {
         self.stamp
     }
+}
+
+/// Process-wide foreground `heap_buffers` pass gate atomics.
+static HEAP_PASS_CLAIMED: AtomicU64 = AtomicU64::new(0);
+static HEAP_PASS_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static HEAP_PASS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Most recent frame on which a foreground `heap_buffers` (or mid-frame drain)
+/// pass ran. Read lock-free by `wake_heap_preresolve` under
+/// `XIAOHU_PRERESOLVE_WORLD_GATE`.
+static LAST_HEAP_PASS_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Buffer-view writes observed while idle past `PRERESOLVE_WORLD_GATE_IDLE_FRAMES`.
+static REARM_WRITES_SINCE_PASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRERESOLVE_REARM_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Minimum consecutive frames without any `heap_buffers` pass before
+/// `XIAOHU_PRERESOLVE_WORLD_GATE` may re-arm the background pre-resolve worker
+/// (>5x max swapchain latency; ~10 ms at 1600 fps / ~267 ms at 60 fps).
+const PRERESOLVE_WORLD_GATE_IDLE_FRAMES: u64 = 16;
+/// Minimum pending buffer-view writes during a loading gap before re-arming.
+const PRERESOLVE_WORLD_GATE_MIN_WRITES: usize = 512;
+
+/// Pure decision rule for `XIAOHU_PRERESOLVE_WORLD_GATE` re-arming during a
+/// non-3D loading gap (called under `HEAP_PICKS`).
+#[allow(clippy::too_many_arguments)]
+fn should_rearm_for_loading_gap(
+    world_gate: bool,
+    foreground_passed: bool,
+    last_pass_frame: u64,
+    current_frame: u64,
+    pending_writes: usize,
+    frame_pass_waiting: usize,
+    pass_active: usize,
+    claimed: u64,
+    completed: u64,
+) -> bool {
+    world_gate
+        && foreground_passed
+        && last_pass_frame > 0
+        && current_frame.saturating_sub(last_pass_frame) >= PRERESOLVE_WORLD_GATE_IDLE_FRAMES
+        && pending_writes >= PRERESOLVE_WORLD_GATE_MIN_WRITES
+        && frame_pass_waiting == 0
+        && pass_active == 0
+        && claimed <= completed
+        && completed <= last_pass_frame.saturating_add(1)
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -5918,9 +6328,10 @@ enum PreResolveStep {
     Worked,
     /// Nothing to do now, or the chunk was thrown away.
     Idle,
-    /// The heap's first foreground pass has begun: nothing more for this
-    /// heap, ever. With what the worker did for it until then.
-    Retired(PreResolveTally),
+    /// The heap's foreground pass has begun: nothing more for this heap until
+    /// (optionally) a later loading gap re-arms it (`XIAOHU_PRERESOLVE_WORLD_GATE`).
+    /// Carries `(cumulative_tally, phase_start_tally, rearms)`.
+    Retired(PreResolveTally, PreResolveTally, u64),
 }
 
 #[derive(Default)]
@@ -5946,8 +6357,9 @@ impl PreResolveRegistry {
         }
     }
 
-    /// Takes `host_ptr` out of the worker's rounds for good. Whether this
-    /// call did (the first for the heap).
+    /// Takes `host_ptr` out of the worker's rounds for good (or until
+    /// [`Self::unretire`] under `XIAOHU_PRERESOLVE_WORLD_GATE`). Whether this
+    /// call transitioned `retired` from `false` to `true`.
     fn retire(&mut self, host_ptr: usize) -> bool {
         match self.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
             Some(entry) if !entry.retired => {
@@ -5956,6 +6368,32 @@ impl PreResolveRegistry {
             }
             _ => false,
         }
+    }
+
+    /// Returns a retired non-dying heap to the worker's rounds
+    /// (`XIAOHU_PRERESOLVE_WORLD_GATE`).
+    fn unretire(&mut self, host_ptr: usize) -> bool {
+        match self.heaps.iter_mut().find(|e| e.host_ptr == host_ptr) {
+            Some(entry) if entry.retired && !entry.dying => {
+                entry.retired = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Picks the next retired, non-dying, non-active heap starting at `start`
+    /// and marks it `active = true` so `deregister` waits while the worker
+    /// inspects it outside `PRERESOLVE_REGISTRY`.
+    fn begin_next_retired(&mut self, start: usize) -> Option<(usize, (u64, u64, u32), usize)> {
+        for idx in start..self.heaps.len() {
+            let e = &mut self.heaps[idx];
+            if e.retired && !e.dying && !e.active {
+                e.active = true;
+                return Some((e.host_ptr, e.layout, idx + 1));
+            }
+        }
+        None
     }
 
     /// The heaps the worker still has work for.
@@ -6080,14 +6518,138 @@ pub(crate) fn wake_heap_preresolve() {
         return;
     }
     // Every heap has had its first foreground pass (the steady state of a
-    // run): the worker has nothing to do with this write.
+    // run): the worker has nothing to do with this write, unless
+    // `XIAOHU_PRERESOLVE_WORLD_GATE` is enabled and we are inside a multi-frame
+    // non-3D loading gap with a bulk burst of buffer-view writes.
     if PRERESOLVE_LIVE.load(Ordering::Acquire) == 0 {
+        if !crate::perf_flags::preresolve_world_gate() {
+            return;
+        }
+        let last_pass = LAST_HEAP_PASS_FRAME.load(Ordering::Acquire);
+        if last_pass == 0 {
+            return;
+        }
+        if crate::frame::current().saturating_sub(last_pass) < PRERESOLVE_WORLD_GATE_IDLE_FRAMES {
+            return;
+        }
+        let writes = REARM_WRITES_SINCE_PASS.fetch_add(1, Ordering::Relaxed) + 1;
+        if writes < PRERESOLVE_WORLD_GATE_MIN_WRITES
+            || writes % PRERESOLVE_WORLD_GATE_MIN_WRITES != 0
+        {
+            return;
+        }
+        if !PRERESOLVE_REARM_REQUESTED.load(Ordering::Acquire)
+            && !PRERESOLVE_REARM_REQUESTED.swap(true, Ordering::AcqRel)
+        {
+            let _reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            PRERESOLVE_CV.notify_one();
+        }
         return;
     }
     if !PRERESOLVE_NOTIFIED.load(Ordering::Acquire) && !PRERESOLVE_NOTIFIED.swap(true, Ordering::AcqRel) {
         let _reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         PRERESOLVE_CV.notify_one();
     }
+}
+
+/// Inspects retired non-dying heaps and re-arms any heap inside a verified
+/// non-3D loading gap (`XIAOHU_PRERESOLVE_WORLD_GATE`). Preserves the strict
+/// leaf-lock rule on `PRERESOLVE_REGISTRY` (never acquires `HEAP_PICKS` while
+/// holding `PRERESOLVE_REGISTRY`).
+fn try_rearm_retired_heaps() -> bool {
+    let mut any_rearmed = false;
+    let mut cursor = 0usize;
+    loop {
+        let next = {
+            let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            reg.begin_next_retired(cursor)
+        };
+        let Some((host_ptr, _layout, next_cursor)) = next else {
+            break;
+        };
+        cursor = next_cursor;
+        // SAFETY: `entry.active == true` blocks `deregister_heap_for_preresolve`
+        // until `end_active(host_ptr)` runs below.
+        let host = unsafe { &*(host_ptr as *const crate::descriptor::host::HostHeap) };
+        let current_frame = crate::frame::current();
+        let mut rearmed_info: Option<(u64, u64, u64, usize)> = None;
+        if host.has_buffer_changes() && FRAME_PASS_WAITING.load(Ordering::Acquire) == 0 {
+            let pending = host.buffer_changes_len();
+            if pending >= PRERESOLVE_WORLD_GATE_MIN_WRITES {
+                let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr))
+                    && picks.foreground_passed
+                    && picks.last_pass_frame > 0
+                    && current_frame.saturating_sub(picks.last_pass_frame)
+                        >= PRERESOLVE_WORLD_GATE_IDLE_FRAMES
+                {
+                    // Dekker `SeqCst` barrier paired with `HeapPass::begin_tracked`:
+                    // arm `preresolve_sync_pending` BEFORE loading `HEAP_PASS_CLAIMED`
+                    // so either any sibling recorder observing `claimed >= stamp`
+                    // also observes `preresolve_sync_pending == true` and waits on
+                    // `WHOLE_PASS`, or this load observes `claimed > completed` and
+                    // aborts re-arming without ever reopening the heap.
+                    let was_pending = host.arm_preresolve_sync_pending();
+                    let claimed = HEAP_PASS_CLAIMED.load(Ordering::SeqCst);
+                    let completed = HEAP_PASS_COMPLETED.load(Ordering::SeqCst);
+                    let active = HEAP_PASS_ACTIVE.load(Ordering::SeqCst);
+                    let waiting = FRAME_PASS_WAITING.load(Ordering::SeqCst);
+                    if should_rearm_for_loading_gap(
+                        true,
+                        picks.foreground_passed,
+                        picks.last_pass_frame,
+                        current_frame,
+                        pending,
+                        waiting,
+                        active,
+                        claimed,
+                        completed,
+                    ) {
+                        let last_pass_frame = picks.last_pass_frame;
+                        host.reopen_preresolve();
+                        picks.rearm_preresolve();
+                        rearmed_info = Some((
+                            picks.rearms,
+                            last_pass_frame,
+                            current_frame.saturating_sub(last_pass_frame),
+                            pending,
+                        ));
+                    } else if !was_pending {
+                        host.clear_preresolve_sync_pending();
+                    }
+                }
+            }
+        }
+        let mut reg = PRERESOLVE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let dying = reg.end_active(host_ptr);
+        if dying {
+            PRERESOLVE_CV.notify_all();
+        }
+        let unretired = if rearmed_info.is_some() && !dying {
+            let ok = reg.unretire(host_ptr);
+            PRERESOLVE_LIVE.store(reg.live(), Ordering::Release);
+            ok
+        } else {
+            false
+        };
+        drop(reg);
+        if unretired
+            && let Some((rearms, last_pass_frame, idle_frames, pending_slots)) = rearmed_info
+        {
+            any_rearmed = true;
+            if rearms <= 8 || rearms.is_power_of_two() {
+                tracing::info!(
+                    rearms,
+                    frame = current_frame,
+                    last_pass_frame,
+                    idle_frames,
+                    pending_slots,
+                    "heap_buffers: world-gate re-armed pre-resolve worker during loading gap (XIAOHU_PRERESOLVE_WORLD_GATE)"
+                );
+            }
+        }
+    }
+    any_rearmed
 }
 
 fn preresolve_worker_loop() {
@@ -6116,10 +6678,20 @@ fn preresolve_worker_loop() {
             match reg.begin_next(&mut rr) {
                 Some(t) => t,
                 None => {
+                    if crate::perf_flags::preresolve_world_gate()
+                        && PRERESOLVE_REARM_REQUESTED.swap(false, Ordering::AcqRel)
+                    {
+                        drop(reg);
+                        if try_rearm_retired_heaps() {
+                            idle_streak = 0;
+                            continue;
+                        }
+                        continue;
+                    }
                     PRERESOLVE_NOTIFIED.store(false, Ordering::Release);
                     // No heap left to work for (each has had its first
-                    // foreground pass): only a new heap's registration,
-                    // which notifies under this lock, brings work.
+                    // foreground pass): only a new heap's registration or a
+                    // world-gate loading gap re-arm notifies under this lock.
                     let wait = if reg.live() == 0 { 1000 } else { 8 };
                     let _ = PRERESOLVE_CV.wait_timeout(reg, std::time::Duration::from_millis(wait));
                     idle_streak = 0;
@@ -6138,22 +6710,42 @@ fn preresolve_worker_loop() {
         if reg.end_active(target.0) {
             PRERESOLVE_CV.notify_all();
         }
-        if let PreResolveStep::Retired(tally) = step {
+        if let PreResolveStep::Retired(tally, phase_start, rearms) = step {
             let first = reg.retire(target.0);
             PRERESOLVE_LIVE.store(reg.live(), Ordering::Release);
             drop(reg);
             if first {
-                tracing::info!(
-                    slots = tally.slots,
-                    ms = tally.us / 1000,
-                    deferred = tally.deferred,
-                    chunks = tally.chunks,
-                    discarded = tally.discarded,
-                    handed_leftover = tally.handed_leftover,
-                    handed_deferred = tally.handed_deferred,
-                    "heap_buffers: background pre-resolve worker retired from a view heap at its first foreground pass \
-                     (slots it resolved ahead, its time, slots it left to the foreground)"
-                );
+                if rearms == 0 {
+                    tracing::info!(
+                        slots = tally.slots,
+                        ms = tally.us / 1000,
+                        deferred = tally.deferred,
+                        chunks = tally.chunks,
+                        discarded = tally.discarded,
+                        handed_leftover = tally.handed_leftover,
+                        handed_deferred = tally.handed_deferred,
+                        "heap_buffers: background pre-resolve worker retired from a view heap at its first foreground pass \
+                         (slots it resolved ahead, its time, slots it left to the foreground)"
+                    );
+                } else {
+                    let phase_slots = tally.slots.saturating_sub(phase_start.slots);
+                    let phase_us = tally.us.saturating_sub(phase_start.us);
+                    let phase_deferred = tally.deferred.saturating_sub(phase_start.deferred);
+                    let phase_chunks = tally.chunks.saturating_sub(phase_start.chunks);
+                    tracing::info!(
+                        rearms,
+                        slots = phase_slots,
+                        total_slots = tally.slots,
+                        ms = phase_us / 1000,
+                        total_ms = tally.us / 1000,
+                        deferred = phase_deferred,
+                        chunks = phase_chunks,
+                        discarded = tally.discarded.saturating_sub(phase_start.discarded),
+                        handed_leftover = tally.handed_leftover,
+                        handed_deferred = tally.handed_deferred,
+                        "heap_buffers: world-gate pre-resolve worker retired on 3D resume (XIAOHU_PRERESOLVE_WORLD_GATE)"
+                    );
+                }
             }
             idle_streak = 0;
             continue;
@@ -6213,7 +6805,7 @@ fn preresolve_step(
         // empties its changed set): after the first foreground pass those
         // events are the next pass's alone.
         if picks.foreground_passed {
-            return Retired(picks.pre_tally);
+            return Retired(picks.pre_tally, picks.phase_start_tally, picks.rearms);
         }
         if picks.work_queue.is_empty() {
             let first = picks.passes == 0;
@@ -6299,6 +6891,9 @@ fn preresolve_step(
             if opt_pass && slots.len() > 256 {
                 picks.slots.reserve(slots.len().saturating_sub(picks.slots.len()));
                 picks.by_watch.reserve(slots.len().saturating_sub(picks.by_watch.len()));
+            }
+            if crate::perf_flags::preresolve_world_gate() {
+                picks.work_written = written_slots;
             }
             picks.work_queue = slots;
         }
@@ -6466,6 +7061,10 @@ impl<T> Picks<T> {
             return;
         }
         let changes = JoinedChanges::new(changes);
+        if crate::perf_flags::watch_index_no_stall() {
+            self.name_changed_no_stall(slots, &changes);
+            return;
+        }
         if crate::perf_flags::opt_heap_pass_watch_index()
             && changes.ranges.len() <= 256
             && changes.taken.is_empty()
@@ -6477,6 +7076,57 @@ impl<T> Picks<T> {
                     at.extend_into(slots);
                 }
             }
+        }
+    }
+
+    /// Stall-free `name_changed` path (`XIAOHU_WATCH_INDEX_NO_STALL`): answers
+    /// exact ranges, wide (`> 256`) range sets, and 4 MiB-rounded `taken`
+    /// queries via [`ChunkedWatchIndex`] without full rebuilds or O(|by_watch|)
+    /// hash-map scans.
+    fn name_changed_no_stall(&mut self, slots: &mut Vec<u32>, changes: &JoinedChanges) {
+        if self.by_watch.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let index = self
+            .chunked_watch_index
+            .get_or_insert_with(|| ChunkedWatchIndex::from_map(&self.by_watch));
+        index.extend_meeting(&changes.ranges, false, &[], &self.by_watch, slots);
+        let has_taken = !changes.taken.is_empty();
+        if has_taken {
+            let taken_windows = joined(
+                changes
+                    .taken
+                    .iter()
+                    .map(|&r| crate::shadow::window_watch(r))
+                    .collect(),
+            );
+            index.extend_meeting(&taken_windows, true, &changes.taken, &self.by_watch, slots);
+        }
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let queries = WATCH_NO_STALL_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if has_taken {
+            WATCH_NO_STALL_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if changes.ranges.len() > 256 {
+            WATCH_NO_STALL_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        let query_us = WATCH_NO_STALL_STATS[3].fetch_add(elapsed_us, Ordering::Relaxed) + elapsed_us;
+        if queries == 128 && !WATCH_NO_STALL_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                queries,
+                taken_queries = WATCH_NO_STALL_STATS[1].load(Ordering::Relaxed),
+                wide_queries = WATCH_NO_STALL_STATS[2].load(Ordering::Relaxed),
+                inserts = index.inserts,
+                removes = index.removes,
+                splits = index.splits,
+                merges = index.merges,
+                leaves = index.leaves.len(),
+                entries = index.total_entries(),
+                ms = query_us / 1000,
+                query_us,
+                "heap_buffers: stall-free chunked WatchIndex active (XIAOHU_WATCH_INDEX_NO_STALL)"
+            );
         }
     }
 
@@ -6499,6 +7149,7 @@ impl<T> Picks<T> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn add_watch(
         by_watch: &mut crate::host::FastMap<WatchKey, WatchSlots>,
         watch_index: &mut Option<WatchIndex>,
@@ -6508,9 +7159,35 @@ impl<T> Picks<T> {
         slot: u32,
         incremental: bool,
     ) {
+        Self::add_watch_with_chunked(
+            by_watch,
+            watch_index,
+            &mut None,
+            watch_added,
+            watch_removed,
+            watch,
+            slot,
+            incremental,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_watch_with_chunked(
+        by_watch: &mut crate::host::FastMap<WatchKey, WatchSlots>,
+        watch_index: &mut Option<WatchIndex>,
+        chunked_watch_index: &mut Option<ChunkedWatchIndex>,
+        watch_added: &mut Vec<WatchKey>,
+        watch_removed: &mut usize,
+        watch: WatchKey,
+        slot: u32,
+        incremental: bool,
+    ) {
         match by_watch.entry(watch) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(WatchSlots::One(slot));
+                if let Some(chunked) = chunked_watch_index.as_mut() {
+                    chunked.insert(watch);
+                }
                 if incremental {
                     if watch_index.is_some() {
                         watch_added.push(watch);
@@ -6530,9 +7207,33 @@ impl<T> Picks<T> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn remove_watch(
         by_watch: &mut crate::host::FastMap<WatchKey, WatchSlots>,
         watch_index: &mut Option<WatchIndex>,
+        watch_added: &mut Vec<WatchKey>,
+        watch_removed: &mut usize,
+        watch: WatchKey,
+        slot: u32,
+        incremental: bool,
+    ) {
+        Self::remove_watch_with_chunked(
+            by_watch,
+            watch_index,
+            &mut None,
+            watch_added,
+            watch_removed,
+            watch,
+            slot,
+            incremental,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_watch_with_chunked(
+        by_watch: &mut crate::host::FastMap<WatchKey, WatchSlots>,
+        watch_index: &mut Option<WatchIndex>,
+        chunked_watch_index: &mut Option<ChunkedWatchIndex>,
         watch_added: &mut Vec<WatchKey>,
         watch_removed: &mut usize,
         watch: WatchKey,
@@ -6543,6 +7244,9 @@ impl<T> Picks<T> {
             && o.get_mut().remove(slot)
         {
             o.remove();
+            if let Some(chunked) = chunked_watch_index.as_mut() {
+                chunked.remove(watch);
+            }
             if incremental {
                 if watch_index.is_some() {
                     *watch_removed += 1;
@@ -6710,9 +7414,10 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &was.copy {
             Self::remove_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
         }
-        Self::remove_watch(
+        Self::remove_watch_with_chunked(
             &mut self.by_watch,
             &mut self.watch_index,
+            &mut self.chunked_watch_index,
             &mut self.watch_added,
             &mut self.watch_removed,
             (was.watch, was.window),
@@ -6730,9 +7435,10 @@ impl<T> Picks<T> {
         if let Some((shadow, from, to)) = &picked.copy {
             Self::add_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
         }
-        Self::add_watch(
+        Self::add_watch_with_chunked(
             &mut self.by_watch,
             &mut self.watch_index,
+            &mut self.chunked_watch_index,
             &mut self.watch_added,
             &mut self.watch_removed,
             (picked.watch, picked.window),
@@ -6813,18 +7519,20 @@ impl<T> Picks<T> {
                         }
                         if (was.watch, was.window) != (picked.watch, picked.window) {
                             let inc = !matches!(crate::perf_flags::opt_heap_pass_inc_watch(), crate::perf_flags::OptMode::Off);
-                            Self::remove_watch(
+                            Self::remove_watch_with_chunked(
                                 &mut self.by_watch,
                                 &mut self.watch_index,
+                                &mut self.chunked_watch_index,
                                 &mut self.watch_added,
                                 &mut self.watch_removed,
                                 (was.watch, was.window),
                                 slot,
                                 inc,
                             );
-                            Self::add_watch(
+                            Self::add_watch_with_chunked(
                                 &mut self.by_watch,
                                 &mut self.watch_index,
+                                &mut self.chunked_watch_index,
                                 &mut self.watch_added,
                                 &mut self.watch_removed,
                                 (picked.watch, picked.window),
@@ -6869,9 +7577,10 @@ impl<T> Picks<T> {
                             Self::remove_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
                         }
                         let inc = !matches!(crate::perf_flags::opt_heap_pass_inc_watch(), crate::perf_flags::OptMode::Off);
-                        Self::remove_watch(
+                        Self::remove_watch_with_chunked(
                             &mut self.by_watch,
                             &mut self.watch_index,
+                            &mut self.chunked_watch_index,
                             &mut self.watch_added,
                             &mut self.watch_removed,
                             (was.watch, was.window),
@@ -6888,9 +7597,10 @@ impl<T> Picks<T> {
                     Self::add_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
                 }
                 let inc = !matches!(crate::perf_flags::opt_heap_pass_inc_watch(), crate::perf_flags::OptMode::Off);
-                Self::add_watch(
+                Self::add_watch_with_chunked(
                     &mut self.by_watch,
                     &mut self.watch_index,
+                    &mut self.chunked_watch_index,
                     &mut self.watch_added,
                     &mut self.watch_removed,
                     (picked.watch, picked.window),
@@ -6922,18 +7632,20 @@ impl<T> Picks<T> {
                     }
                 }
                 if (was.watch, was.window) != (picked.watch, picked.window) {
-                    Self::remove_watch(
+                    Self::remove_watch_with_chunked(
                         &mut self.by_watch,
                         &mut self.watch_index,
+                        &mut self.chunked_watch_index,
                         &mut self.watch_added,
                         &mut self.watch_removed,
                         (was.watch, was.window),
                         slot,
                         inc,
                     );
-                    Self::add_watch(
+                    Self::add_watch_with_chunked(
                         &mut self.by_watch,
                         &mut self.watch_index,
+                        &mut self.chunked_watch_index,
                         &mut self.watch_added,
                         &mut self.watch_removed,
                         (picked.watch, picked.window),
@@ -6960,9 +7672,10 @@ impl<T> Picks<T> {
                 if let Some((shadow, from, to)) = &was.copy {
                     Self::remove_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
                 }
-                Self::remove_watch(
+                Self::remove_watch_with_chunked(
                     &mut self.by_watch,
                     &mut self.watch_index,
+                    &mut self.chunked_watch_index,
                     &mut self.watch_added,
                     &mut self.watch_removed,
                     (was.watch, was.window),
@@ -6977,9 +7690,10 @@ impl<T> Picks<T> {
                 if let Some((shadow, from, to)) = &picked.copy {
                     Self::add_span(&mut self.spans, &mut self.views, &mut self.published, &mut self.published_batch, shadow, *from, *to);
                 }
-                Self::add_watch(
+                Self::add_watch_with_chunked(
                     &mut self.by_watch,
                     &mut self.watch_index,
+                    &mut self.chunked_watch_index,
                     &mut self.watch_added,
                     &mut self.watch_removed,
                     (picked.watch, picked.window),
@@ -8558,7 +9272,9 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            viewports_set,
             scissors,
+            scissors_set,
             blend,
             stencil,
             depth_bounds,
@@ -8654,7 +9370,9 @@ impl State {
         if !target_views.is_empty() { return Some("target_views"); }
         if depth_view.is_some() { return Some("depth_view"); }
         if !viewports.is_empty() { return Some("viewports"); }
+        if *viewports_set { return Some("viewports_set"); }
         if !scissors.is_empty() { return Some("scissors"); }
+        if *scissors_set { return Some("scissors_set"); }
         if blend.is_some() { return Some("blend"); }
         if stencil.is_some() { return Some("stencil"); }
         if depth_bounds.is_some() { return Some("depth_bounds"); }
@@ -8812,7 +9530,9 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            viewports_set,
             scissors,
+            scissors_set,
             blend,
             stencil,
             depth_bounds,
@@ -8932,7 +9652,9 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         viewports.reuse();
+        *viewports_set = false;
         scissors.reuse();
+        *scissors_set = false;
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -9769,6 +10491,7 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.viewports_set = true;
         true
     }
 
@@ -9788,6 +10511,7 @@ impl State {
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.scissors_set = true;
         true
     }
 
@@ -9893,6 +10617,15 @@ impl State {
         self.set_again(list);
     }
 
+    // An explicit empty update must clear state left by a foreign or internal pass.
+    fn viewports_to_replay(&self) -> Option<&[D3D12_VIEWPORT]> {
+        self.viewports_set.then_some(self.viewports.as_slice())
+    }
+
+    fn scissors_to_replay(&self) -> Option<&[RECT]> {
+        self.scissors_set.then_some(self.scissors.as_slice())
+    }
+
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -9919,11 +10652,11 @@ impl State {
         if self.topology_set {
             emit_topology(list, self.topology);
         }
-        if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+        if let Some(viewports) = self.viewports_to_replay() {
+            crate::draw::viewports(list, viewports);
         }
-        if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+        if let Some(scissors) = self.scissors_to_replay() {
+            crate::draw::scissors(list, scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -10161,7 +10894,7 @@ impl State {
                 }
                 self.input_vertex = None;
             } else {
-                let vertex_key = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current(), 0u32);
+                let vertex_key = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current(), 0u32);
                 if self.input_vertex != Some(vertex_key) {
                     self.input_copies.retain(|c| c.0);
                     self.input_vertex = Some(vertex_key);
@@ -10205,7 +10938,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -11826,7 +12559,7 @@ impl State {
                                 self.heaps[0],
                                 self.upload_blocks.len(),
                                 list.refresh_key().1,
-                                crate::descriptor::stage::seq(),
+                                crate::descriptor::stage::buffer_seq(),
                                 crate::frame::current(),
                             )
                         {
@@ -11944,7 +12677,7 @@ impl State {
                                 entry.cbv_part = self.part;
                                 entry.cbv_heap_key = self.heaps[0];
                                 entry.cbv_refresh_epoch = list.refresh_key().1;
-                                entry.cbv_stage_seq = crate::descriptor::stage::seq();
+                                entry.cbv_stage_seq = crate::descriptor::stage::buffer_seq();
                                 entry.cbv_frame = crate::frame::current();
                                 entry.cbv_upload_blocks_len = self.upload_blocks.len();
                                 entry.cbv_table_len = table_len;
@@ -12836,10 +13569,17 @@ impl State {
             .or_default();
         let (mut slots, _) = host.buffer_changes();
         let mut drained_extra = false;
+        picks.last_pass_frame = picks.last_pass_frame.max(frame);
+        LAST_HEAP_PASS_FRAME.fetch_max(frame.max(crate::frame::current()), Ordering::Release);
+        REARM_WRITES_SINCE_PASS.store(0, Ordering::Relaxed);
         if preresolve {
             let (leftover, deferred) = picks.drain_preresolve_pending(&mut slots);
             drained_extra = leftover > 0 || deferred > 0;
             // Before any slot is made below (`HostHeap::close_preresolve`).
+            // Do NOT clear `preresolve_sync_pending` here: mid-frame delta
+            // drains only refresh their own delta slots, not picks the worker
+            // already applied before the full `heap_buffers` pass publishes
+            // `heap_pass_made`.
             host.close_preresolve();
         }
         if slots.is_empty() {
@@ -12955,17 +13695,26 @@ impl State {
         // buffer views created or rewritten later in the same frame are
         // mirrored incrementally via `drain_mid_frame_heap_buffers` so they
         // never stay NULL descriptors until `frame + 1`.
-        static CLAIMED: AtomicU64 = AtomicU64::new(0);
-        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
+        let preresolve = crate::perf_flags::heap_pass_preresolve();
+        let world_gate = crate::perf_flags::preresolve_world_gate();
+        // When `XIAOHU_PRERESOLVE_WORLD_GATE` is on and this heap has
+        // pre-resolved slots whose refresh has not been published yet, force
+        // sibling recorders on this transition frame to wait on `WHOLE_PASS`
+        // rather than bypassing via `XIAOHU_HEAP_PASS_CLAIM_EARLY`.
+        let claim_early = crate::perf_flags::opt_heap_pass_claim_early()
+            && !(world_gate && preresolve && host.preresolve_sync_pending());
+        let sync_flag = (world_gate && preresolve).then(|| host.preresolve_sync_flag());
         let pass = if first_on_list {
-            HeapPass::begin_with_mode(
-                &CLAIMED,
-                &COMPLETED,
+            HeapPass::begin_tracked(
+                &HEAP_PASS_CLAIMED,
+                &HEAP_PASS_COMPLETED,
+                Some(&HEAP_PASS_ACTIVE),
+                sync_flag,
                 &WHOLE_PASS,
                 frame,
-                crate::perf_flags::opt_heap_pass_claim_early(),
+                claim_early,
             )
         } else {
             None
@@ -12978,8 +13727,8 @@ impl State {
             // their copies' refresh. Said once. (Also said, wrongly, for a
             // sibling recorder that gets here in the moment between a new
             // heap's first pass being claimed and its closing the heap.)
-            if COMPLETED.load(Ordering::Acquire) != 0
-                && crate::perf_flags::heap_pass_preresolve()
+            if HEAP_PASS_COMPLETED.load(Ordering::Acquire) != 0
+                && preresolve
                 && !host.preresolve_closed()
             {
                 static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -13013,7 +13762,7 @@ impl State {
             // The list relies on the newest pass made (this frame's, or the
             // one it waited for): its refresh goes up before the list runs
             // (`crate::host::heap_pass_order`).
-            list.note_heap_pass(COMPLETED.load(Ordering::Acquire));
+            list.note_heap_pass(HEAP_PASS_COMPLETED.load(Ordering::Acquire));
             return Some(gpu);
         };
         let _hitch = crate::hitch::Kind::HeapPass.enter();
@@ -13029,7 +13778,6 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let preresolve = crate::perf_flags::heap_pass_preresolve();
         let trace_sources = crate::perf_flags::heap_pass_sources();
         let hitch_explain = crate::hitch::enabled();
         let measure_phases = trace_sources || hitch_explain;
@@ -13039,6 +13787,9 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        picks.last_pass_frame = picks.last_pass_frame.max(frame);
+        LAST_HEAP_PASS_FRAME.fetch_max(frame.max(crate::frame::current()), Ordering::Release);
+        REARM_WRITES_SINCE_PASS.store(0, Ordering::Relaxed);
         let locked_us = measure_phases.then(|| started.elapsed().as_micros() as u64);
         #[allow(unused_mut)]
         let (seq, ended, mut slots, written_slots, why, all_why, all, sources, preresolve_leftover, preresolve_deferred) = {
@@ -13057,7 +13808,7 @@ impl State {
                 (crate::descriptor::stage::changes_in(picks.seq, seq), crate::descriptor::ended_in(picks.ended, ended))
             };
             let all = first || changes.is_none() || entries.is_none();
-            let (mut slots, written_slots, sources) = if all {
+            let (mut slots, mut written_slots, sources) = if all {
                 host.full_buffer_candidates()
             } else {
                 let (slots, sources) = host.buffer_changes();
@@ -13097,8 +13848,12 @@ impl State {
                 _ => picks.slots.extend_keys_into(&mut slots),
             }
             let (preresolve_leftover, preresolve_deferred) = if preresolve {
-                let pending = picks.drain_preresolve_pending(&mut slots);
-                // The worker is done with this heap from its first pass on.
+                let pending = picks.drain_preresolve_pending_with_written(
+                    &mut slots,
+                    world_gate.then_some(&mut written_slots),
+                );
+                // The worker is done with this heap from this pass on (until a
+                // later loading gap re-arms it under `XIAOHU_PRERESOLVE_WORLD_GATE`).
                 // Closed before any slot is made below, so a chunk it still
                 // has in flight makes a slot only ahead of this pass's own
                 // look at it (`HostHeap::close_preresolve`).
@@ -13632,7 +14387,7 @@ impl State {
             };
             crate::host::heap_pass_made(list, pass.stamp(), frame, asked);
         }
-        pass.finish();
+        pass.finish_and_clear_sync(world_gate.then_some(host));
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
         let pass_num = HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -18416,7 +19171,7 @@ impl State {
     ) -> Option<u32> {
         let cached_fast = crate::perf_flags::view_entry_cached_raw();
         if (cached_fast || crate::perf_flags::bind_byte_view_cache()) && !cfg!(feature = "diagnostics") {
-            let stamp = (list.id(), self.live.serial(), crate::descriptor::stage::seq());
+            let stamp = (list.id(), self.live.serial(), crate::descriptor::stage::buffer_seq());
             if self.byte_view_stamp != stamp {
                 self.byte_view_slots.clear();
                 self.byte_view_stamp = stamp;
@@ -19127,7 +19882,7 @@ impl State {
                 }
                 self.input_vertex = None;
             } else {
-                let vertex_key = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current(), 0u32);
+                let vertex_key = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current(), 0u32);
                 if self.input_vertex != Some(vertex_key) {
                     self.input_copies.retain(|c| c.0);
                     self.input_vertex = Some(vertex_key);
@@ -19176,7 +19931,7 @@ impl State {
             return false;
         }
         if p.slots != 0 || kind == 1 {
-            let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+            let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
             if self.input_vertex != Some((at.0, at.1, at.2, p.slots))
                 || (kind == 1 && self.input_index != Some((at.0, at.1, at.2, 0)))
                 || self.input_copies.iter().any(|(_, s, _, _)| !s.only_held() || s.has_open_upload_lock())
@@ -19375,7 +20130,7 @@ impl State {
                     }
                     let end = address.checked_add(len.max(1))?;
                     let (opened, seq, frame) = *epochs.get_or_insert_with(|| {
-                        (crate::shadow::opened_epoch(), crate::descriptor::stage::seq(), crate::frame::current())
+                        (crate::shadow::opened_epoch(), crate::descriptor::stage::buffer_seq(), crate::frame::current())
                     });
                     state.indirect_ranges.sync_epoch(opened, seq, frame);
                     if let Some((idx, cached_held)) = state.indirect_ranges.lookup(address, end, list_id) {
@@ -19386,7 +20141,7 @@ impl State {
                     if let Some((shadow, from, until, span_opened)) = crate::shadow::find_span(address, len) {
                         let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
                         let already_held = list.held_lately_hit(ptr);
-                        if span_opened == opened && crate::descriptor::stage::seq() == seq {
+                        if span_opened == opened && crate::descriptor::stage::buffer_seq() == seq {
                             let idx = state.indirect_ranges.insert_avoiding(from, until, shadow, avoid);
                             return Some((SlotShadow::Cached(idx), already_held));
                         }
@@ -20510,6 +21265,13 @@ fn mesh_sanitizer() -> Option<&'static MeshSanitizer> {
         .as_ref()
 }
 
+/// Pre-compiles the indirect `DispatchMesh` 1D tessellation sanitizer compute
+/// pipeline off-frame on `alloc_bg` (`XIAOHU_HELPER_PREWARM`). Does nothing and
+/// returns `false` when `XIAOHU_TESS_MESH_FIX` is off.
+pub(crate) fn prewarm_mesh_sanitizer() -> bool {
+    tess_mesh_fix_enabled() && mesh_sanitizer().is_some()
+}
+
 fn make_mesh_sanitizer() -> windows::core::Result<MeshSanitizer> {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -21119,7 +21881,7 @@ fn find_indirect_shadow_fast_no_arc(
     }
     let end = address.checked_add(len.max(1))?;
     let opened = crate::shadow::opened_epoch();
-    let seq = crate::descriptor::stage::seq();
+    let seq = crate::descriptor::stage::buffer_seq();
     let frame = crate::frame::current();
     if let Some((rc, cached_held)) = INDIRECT_RANGES.with_borrow_mut(|c| {
         c.sync_epoch(opened, seq, frame);
@@ -21132,7 +21894,7 @@ fn find_indirect_shadow_fast_no_arc(
     if let Some((shadow, from, until, span_opened)) = crate::shadow::find_span(address, len) {
         let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
         let already_held = list.held_lately_hit(ptr);
-        if span_opened == opened && crate::descriptor::stage::seq() == seq {
+        if span_opened == opened && crate::descriptor::stage::buffer_seq() == seq {
             let rc = std::rc::Rc::new(shadow);
             INDIRECT_RANGES.with_borrow_mut(|c| {
                 c.sync_epoch(opened, seq, frame);
@@ -21162,7 +21924,7 @@ fn find_indirect_shadow_fast(
     }
     let end = address.checked_add(len.max(1))?;
     let opened = crate::shadow::opened_epoch();
-    let seq = crate::descriptor::stage::seq();
+    let seq = crate::descriptor::stage::buffer_seq();
     let frame = crate::frame::current();
     if let Some((rc, held)) = INDIRECT_RANGES.with_borrow_mut(|c| {
         c.sync_epoch(opened, seq, frame);
@@ -21171,7 +21933,7 @@ fn find_indirect_shadow_fast(
         return Some((std::sync::Arc::clone(&rc), held));
     }
     if let Some((shadow, from, until, span_opened)) = crate::shadow::find_span(address, len) {
-        if span_opened == opened && crate::descriptor::stage::seq() == seq {
+        if span_opened == opened && crate::descriptor::stage::buffer_seq() == seq {
             let rc = std::rc::Rc::new(shadow.clone());
             INDIRECT_RANGES.with_borrow_mut(|c| {
                 c.sync_epoch(opened, seq, frame);
@@ -22480,6 +23242,32 @@ mod fixed_state_tests {
         assert!(state.cache_scissors(&[]));
         assert!(state.cache_scissors(&[]));
         assert!(state.cache_scissors(&[rect]));
+    }
+
+    #[test]
+    fn replay_keeps_explicit_empty_raster_state_until_list_reset() {
+        let mut state = State::default();
+        assert!(state.viewports_to_replay().is_none());
+        assert!(state.scissors_to_replay().is_none());
+
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(matches!(state.viewports_to_replay(), Some([])));
+        assert!(matches!(state.scissors_to_replay(), Some([])));
+
+        state.cache_viewports(&[D3D12_VIEWPORT::default()]);
+        state.cache_scissors(&[RECT::default()]);
+        assert_eq!(state.viewports_to_replay().unwrap().len(), 1);
+        assert_eq!(state.scissors_to_replay().unwrap().len(), 1);
+
+        state.cache_viewports(&[]);
+        state.cache_scissors(&[]);
+        assert!(matches!(state.viewports_to_replay(), Some([])));
+        assert!(matches!(state.scissors_to_replay(), Some([])));
+
+        state.clear();
+        assert!(state.viewports_to_replay().is_none());
+        assert!(state.scissors_to_replay().is_none());
     }
 
     #[test]
@@ -24131,6 +24919,384 @@ mod tests {
         reg.register(a, (0x30, 32, 128));
         assert_eq!(reg.live(), 1);
         assert_eq!(reg.begin_next(&mut rr), Some((a, (0x30, 32, 128))));
+    }
+
+    #[test]
+    fn preresolve_world_gate_decision_rule_and_boundaries() {
+        let last = 26_311u64;
+        let idle = last + PRERESOLVE_WORLD_GATE_IDLE_FRAMES;
+        let stamp = last + 1;
+        // All preconditions satisfied -> re-arm allowed.
+        assert!(should_rearm_for_loading_gap(
+            true,
+            true,
+            last,
+            idle,
+            PRERESOLVE_WORLD_GATE_MIN_WRITES,
+            0,
+            0,
+            stamp,
+            stamp,
+        ));
+        // Switch off -> never re-arms.
+        assert!(!should_rearm_for_loading_gap(
+            false, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, stamp, stamp,
+        ));
+        // Not retired yet -> already active, no re-arm.
+        assert!(!should_rearm_for_loading_gap(
+            true, false, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, stamp, stamp,
+        ));
+        // No prior foreground pass -> never re-arms.
+        assert!(!should_rearm_for_loading_gap(
+            true, true, 0, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, 0, 0,
+        ));
+        // Not enough idle frames -> active 3D rendering, must stay closed.
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle - 1, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, stamp, stamp,
+        ));
+        // Too few pending writes -> skip re-arm for small/stray writes.
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES - 1, 0, 0, stamp, stamp,
+        ));
+        // Foreground pass waiting or active -> must not re-arm.
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 1, 0, stamp, stamp,
+        ));
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 1, stamp, stamp,
+        ));
+        // Claimed ahead of completed (in-flight pass) or newer pass completed -> must not re-arm.
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, stamp + 1, stamp,
+        ));
+        assert!(!should_rearm_for_loading_gap(
+            true, true, last, idle, PRERESOLVE_WORLD_GATE_MIN_WRITES, 0, 0, stamp + 1, stamp + 1,
+        ));
+    }
+
+    #[test]
+    fn preresolve_world_gate_rearm_drain_preserves_written_and_retires_again() {
+        let copy = std::sync::Arc::new(9u64);
+        let picked = |s: u32| {
+            Some(Picked {
+                window: false,
+                copy: Some((copy.clone(), u64::from(s) * 16, u64::from(s) * 16 + 16)),
+                watch: (u64::from(s) * 16, u64::from(s) * 16 + 16),
+                entry: None,
+            })
+        };
+        let mut picks = Picks::<u64>::with_dense(true);
+
+        // Phase 0 (startup -> 3D menu): worker resolves 32 slots, first pass retires it.
+        picks.work_queue = (0..32u32).collect();
+        let (g0, c0) = picks.pop_preresolve_chunk(32).unwrap();
+        assert!(picks.apply_preresolve_chunk(
+            g0,
+            c0.iter().map(|&s| (s, picked(s))).collect(),
+            &[],
+            Vec::new(),
+        ));
+        let mut fg0 = Vec::new();
+        assert_eq!(picks.drain_preresolve_pending(&mut fg0), (0, 0));
+        assert!(picks.foreground_passed);
+        assert_eq!(picks.rearms, 0);
+
+        // Phase 1 (loading gap): world-gate re-arms, worker queues 64 slots
+        // (with 10..64 marked written), resolves 32, leaves 32 in queue when 3D resumes.
+        picks.rearm_preresolve();
+        assert!(!picks.foreground_passed);
+        assert_eq!(picks.rearms, 1);
+        assert_eq!(picks.phase_start_tally.slots, 32);
+
+        picks.work_queue = (100..164u32).collect();
+        picks.work_written = (110..164u32).collect();
+        let (g1, c1) = picks.pop_preresolve_chunk(32).unwrap();
+        assert!(picks.apply_preresolve_chunk(
+            g1,
+            c1.iter().map(|&s| (s, picked(s))).collect(),
+            &[],
+            Vec::new(),
+        ));
+        assert_eq!(picks.pre_tally.slots - picks.phase_start_tally.slots, 32);
+
+        // 3D world resumes: foreground pass drains leftover + merges `work_written` (audit I3).
+        let mut fg1 = vec![200u32];
+        let mut written = vec![200u32];
+        let (leftover, deferred) = picks.drain_preresolve_pending_with_written(&mut fg1, Some(&mut written));
+        assert_eq!((leftover, deferred), (32, 0));
+        assert!(picks.foreground_passed);
+        assert!(picks.work_written.is_empty());
+        assert!(written.binary_search(&110).is_ok(), "worker-gathered written slot preserved");
+        assert!(written.binary_search(&131).is_ok(), "leftover written slot preserved");
+        assert!(written.binary_search(&200).is_ok(), "foreground written slot preserved");
+        // Worker cannot pop any further chunk until another loading gap re-arms it.
+        picks.work_queue = vec![999];
+        assert!(picks.pop_preresolve_chunk(32).is_none());
+    }
+
+    #[test]
+    fn preresolve_world_gate_registry_unretire_respects_dying() {
+        let mut reg = PreResolveRegistry::default();
+        let (a, b) = (0x1000usize, 0x2000usize);
+        reg.register(a, (0x10, 32, 64));
+        reg.register(b, (0x20, 32, 64));
+        assert!(reg.retire(a));
+        assert!(reg.retire(b));
+        assert_eq!(reg.live(), 0);
+
+        let (h1, _, next) = reg.begin_next_retired(0).unwrap();
+        assert_eq!(h1, a);
+        assert!(!reg.end_active(a));
+        assert!(reg.unretire(a));
+        assert_eq!(reg.live(), 1);
+        assert!(!reg.unretire(a), "already live");
+
+        // Mark `b` dying while inspecting: unretire must refuse dying heaps.
+        let (h2, _, next2) = reg.begin_next_retired(next).unwrap();
+        assert_eq!(h2, b);
+        reg.heaps.iter_mut().find(|e| e.host_ptr == b).unwrap().dying = true;
+        assert!(reg.end_active(b));
+        assert!(!reg.unretire(b));
+        assert_eq!(reg.live(), 1);
+        assert!(reg.begin_next_retired(next2).is_none());
+    }
+
+    #[test]
+    fn preresolve_world_gate_sync_pending_blocks_sibling_recorder() {
+        let claimed = std::sync::Arc::new(AtomicU64::new(10));
+        let completed = std::sync::Arc::new(AtomicU64::new(10));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let frame = 29_547u64;
+        let expected_stamp = frame + 1;
+
+        // Winner enters with `claim_early = false` (world-gate transition frame).
+        let pass = HeapPass::begin_tracked(&claimed, &completed, Some(&active), None, &lock, frame, false)
+            .expect("winner must claim the transition pass");
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c2, comp2, act2, l2) = (claimed.clone(), completed.clone(), active.clone(), lock.clone());
+        let sibling = std::thread::spawn(move || {
+            let _ = tx.send(());
+            let got = HeapPass::begin_tracked(&c2, &comp2, Some(&act2), None, &l2, frame, false);
+            assert!(got.is_none(), "sibling must observe completed pass");
+            comp2.load(Ordering::Acquire)
+        });
+        rx.recv().unwrap();
+        // Give the sibling thread a moment to block on `WHOLE_PASS`.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(completed.load(Ordering::Acquire), 10);
+
+        pass.finish();
+        let observed_stamp = sibling.join().unwrap();
+        assert_eq!(observed_stamp, expected_stamp, "sibling must see published transition pass stamp");
+        assert_eq!(claimed.load(Ordering::Acquire), expected_stamp);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn preresolve_world_gate_dekker_blocks_stale_claim_early_sibling() {
+        let claimed = std::sync::Arc::new(AtomicU64::new(10));
+        let completed = std::sync::Arc::new(AtomicU64::new(10));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sync_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let frame = 29_547u64;
+        let expected_stamp = frame + 1;
+
+        // Simulate both T1 and T2 having computed `claim_early = true` BEFORE
+        // `try_rearm_retired_heaps` armed `sync_pending = true`: T1 claims
+        // `claimed = expected_stamp` and holds `WHOLE_PASS`; T2 sees
+        // `claimed >= expected_stamp` AND `sync_pending == true`, so T2 must
+        // still block on `WHOLE_PASS` instead of returning early with stale `completed`.
+        let pass = HeapPass::begin_tracked(
+            &claimed,
+            &completed,
+            Some(&active),
+            Some(&sync_pending),
+            &lock,
+            frame,
+            true,
+        )
+        .expect("winner must claim pass");
+        assert_eq!(claimed.load(Ordering::SeqCst), expected_stamp);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c2, comp2, act2, sp2, l2) = (
+            claimed.clone(),
+            completed.clone(),
+            active.clone(),
+            sync_pending.clone(),
+            lock.clone(),
+        );
+        let sibling = std::thread::spawn(move || {
+            let _ = tx.send(());
+            let got = HeapPass::begin_tracked(&c2, &comp2, Some(&act2), Some(&sp2), &l2, frame, true);
+            assert!(got.is_none());
+            comp2.load(Ordering::Acquire)
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(completed.load(Ordering::Acquire), 10);
+
+        pass.finish();
+        sync_pending.store(false, Ordering::Release);
+        let observed = sibling.join().unwrap();
+        assert_eq!(
+            observed, expected_stamp,
+            "stale claim_early sibling must wait for published transition pass"
+        );
+    }
+
+    #[test]
+    fn chunked_watch_index_matches_brute_force_with_taken_wide_and_edges() {
+        const WIN: u64 = 4 << 20;
+        let mut picks = Picks::<u64>::with_dense(true);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        // Insert 2,000 initial watches across 16 MiB address space plus boundary edge cases.
+        for slot in 0..2000u32 {
+            let base = (next_u64() % (64 * WIN)) & !0xFF;
+            let len = ((next_u64() % 65536) + 1) * 16;
+            let window = (slot % 3) == 0;
+            picks.update(
+                slot,
+                Some(Picked {
+                    window,
+                    copy: None,
+                    watch: (base, base + len),
+                    entry: None,
+                }),
+            );
+        }
+        // Degenerate empty watches (on and off 4 MiB boundaries) + u64::MAX boundary watches.
+        let edge_watches: &[((u64, u64), bool)] = &[
+            ((2 * WIN, 2 * WIN), true),
+            ((2 * WIN + 128, 2 * WIN + 128), true),
+            ((3 * WIN, 3 * WIN), false),
+            ((u64::MAX - (WIN - 1), u64::MAX), true),
+            ((u64::MAX - 2 * WIN + 1, u64::MAX - (WIN - 1)), true),
+            ((0, 128 * WIN), true), // wide low-address interval
+        ];
+        for (i, &(watch, window)) in edge_watches.iter().enumerate() {
+            picks.update(
+                2000 + i as u32,
+                Some(Picked {
+                    window,
+                    copy: None,
+                    watch,
+                    entry: None,
+                }),
+            );
+        }
+
+        let check_query = |picks: &mut Picks<u64>, ranges: Vec<(u64, u64)>, taken: Vec<(u64, u64)>| {
+            let raw = crate::descriptor::stage::Changes { ranges, taken };
+            let joined = JoinedChanges::new(raw);
+            let mut fast = Vec::new();
+            picks.name_changed_no_stall(&mut fast, &joined);
+            fast.sort_unstable();
+            fast.dedup();
+
+            let mut brute = Vec::new();
+            for (&(watch, window), at) in &picks.by_watch {
+                if joined.names(watch, window) {
+                    at.extend_into(&mut brute);
+                }
+            }
+            brute.sort_unstable();
+            brute.dedup();
+            assert_eq!(fast, brute, "ChunkedWatchIndex differed from brute-force JoinedChanges::names");
+        };
+
+        // Trigger initial build + test exact, taken, wide (>256 ranges), and edge queries.
+        check_query(
+            &mut picks,
+            vec![(2 * WIN + 16, 2 * WIN + 64)],
+            vec![(2 * WIN + 16, 2 * WIN + 64)],
+        );
+        check_query(
+            &mut picks,
+            vec![(u64::MAX - 32, u64::MAX)],
+            vec![(u64::MAX - 32, u64::MAX)],
+        );
+        // Wide query with > 256 ranges (previously fell back to full hash-map scan).
+        let wide_ranges: Vec<(u64, u64)> = (0..400u64)
+            .map(|i| {
+                let s = i * 4096 * 17;
+                (s, s + 512)
+            })
+            .collect();
+        check_query(&mut picks, wide_ranges, vec![(5 * WIN + 4096, 5 * WIN + 8192)]);
+
+        // Now run 4,000 incremental mutations (inserts, updates, removes -> forces splits & merges)
+        // exceeding WATCH_INDEX_REBUILD_DELTA without any full rebuild.
+        let initial_leaves = picks.chunked_watch_index.as_ref().unwrap().leaves.len();
+        assert!(initial_leaves > 10);
+        for step in 0..4000u32 {
+            let slot = (next_u64() % 3000) as u32;
+            if step % 3 == 0 {
+                picks.update(slot, None);
+            } else {
+                let base = (next_u64() % (64 * WIN)) & !0xFF;
+                let len = ((next_u64() % 32768) + 1) * 16;
+                let window = (next_u64() & 1) == 0;
+                picks.update(
+                    slot,
+                    Some(Picked {
+                        window,
+                        copy: None,
+                        watch: (base, base + len),
+                        entry: None,
+                    }),
+                );
+            }
+            if step % 500 == 499 {
+                let mut ranges = Vec::new();
+                let mut taken = Vec::new();
+                for _ in 0..8 {
+                    let s = (next_u64() % (64 * WIN)) & !0xFF;
+                    let e = s + ((next_u64() % 4096) + 16);
+                    ranges.push((s, e));
+                    if (next_u64() & 3) == 0 {
+                        taken.push((s, e));
+                    }
+                }
+                check_query(&mut picks, ranges, taken);
+            }
+        }
+        // Concentrated burst into one address subrange + full removal to exercise
+        // both leaf splits (> CHUNKED_WATCH_LEAF_MAX) and leaf merges.
+        let burst_base = 100 * WIN;
+        for i in 0..200u32 {
+            let base = burst_base + u64::from(i) * 256;
+            picks.update(
+                4000 + i,
+                Some(Picked {
+                    window: (i & 1) == 0,
+                    copy: None,
+                    watch: (base, base + 128),
+                    entry: None,
+                }),
+            );
+        }
+        check_query(&mut picks, vec![(burst_base, burst_base + 200 * 256)], vec![(burst_base, burst_base + 4096)]);
+        for i in 0..200u32 {
+            picks.update(4000 + i, None);
+        }
+        check_query(&mut picks, vec![(burst_base, burst_base + 200 * 256)], vec![(burst_base, burst_base + 4096)]);
+
+        let idx = picks.chunked_watch_index.as_ref().unwrap();
+        assert_eq!(idx.total_entries(), picks.by_watch.len());
+        assert!(idx.inserts > 0 && idx.removes > 0);
+        assert!(idx.splits > 0 && idx.merges > 0);
     }
 
     #[test]
@@ -28138,5 +29304,127 @@ mod dense_user_data_tests {
         ] {
             assert_eq!(super::signature_arguments(kind).map(|a| a.Type), [wanted], "kind {kind}");
         }
+    }
+
+    #[test]
+    fn epoch_narrow_preserves_buffer_and_indirect_caches_across_texture_streaming() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::perf_flags::set_epoch_narrow_for_test(None);
+            }
+        }
+        let _guard = crate::descriptor::stage::EPOCH_NARROW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset;
+
+        // Under XIAOHU_EPOCH_NARROW=1:
+        // - Promoted CBV cache (`cbv_stage_seq` = buffer_seq) survives texture events
+        //   and invalidates immediately on buffer changes.
+        // - Promoted SRV cache (`srv_stage_seq` = full seq) STILL invalidates on
+        //   texture events so texture views are never stale.
+        // - StateIndirectCache (`sync_epoch` with buffer_seq) stays warm across
+        //   texture events and resets immediately on buffer changes.
+        crate::perf_flags::set_epoch_narrow_for_test(Some(true));
+
+        let seen = super::Seen {
+            refresh: 7,
+            textures: 3,
+            opened: 5,
+            buffers_emptied: 1,
+            textures_emptied: 2,
+            objects_emptied: 4,
+            ..Default::default()
+        };
+        let counts = super::Counts {
+            moved: 10,
+            buffers: 1,
+            textures: 2,
+            objects: 4,
+        };
+        let bseq0 = crate::descriptor::stage::buffer_seq();
+        let seq0 = crate::descriptor::stage::seq();
+        let cache = super::PromotedStageCache {
+            root_sig: 0xAA,
+            srv_valid: true,
+            srv_list_id: 1,
+            srv_part: 2,
+            srv_live_serial: 3,
+            srv_heap_key: 0xBB,
+            srv_refresh_epoch: 7,
+            srv_stage_seq: seq0,
+            srv_frame: 11,
+            srv_counts: counts,
+            srv_check_shift_epoch: false,
+            srv_shift_epoch: 0,
+            srv_table_len: 0,
+            srv_tables: [Default::default(); 8],
+            srv_count: 1,
+            srv_shifts: 0,
+            srv_binds: [(0, 0); xiaohu_shader::emit::MAX_PROMOTED_SRVS],
+            cbv_valid: true,
+            cbv_check_refresh: false,
+            cbv_list_id: 1,
+            cbv_part: 2,
+            cbv_heap_key: 0xBB,
+            cbv_refresh_epoch: 7,
+            cbv_stage_seq: bseq0,
+            cbv_frame: 11,
+            cbv_upload_blocks_len: 0,
+            cbv_table_len: 0,
+            cbv_tables: [Default::default(); 8],
+            cbv_count: 1,
+            cbv_binds: [(0, 0); xiaohu_shader::emit::MAX_PROMOTED_CBVS],
+        };
+
+        let mut indirect_cache = super::StateIndirectCache::default();
+        indirect_cache.sync_epoch(42, bseq0, 11);
+        indirect_cache.next = 2; // sentinel to detect reset by sync_epoch
+
+        // Texture streaming events must NOT invalidate CBV or indirect caches,
+        // while SRV cache MUST invalidate.
+        crate::descriptor::stage::placed_texture_changed(0x5000_1000);
+        crate::descriptor::stage::object_texture_changed(0x5000_2000);
+
+        assert!(
+            cache.cbv_matches(0xAA, 1, 1, 2, 0xBB, 0, 7, crate::descriptor::stage::buffer_seq(), 11),
+            "promoted CBV cache must survive texture streaming under XIAOHU_EPOCH_NARROW=1"
+        );
+        assert!(
+            !cache.srv_matches(
+                0xAA, 1, 1, 2, 3, 0xBB, 7, crate::descriptor::stage::seq(), 11, &seen, 3, 5, 10, None
+            ),
+            "promoted SRV cache must still invalidate on texture changes"
+        );
+        indirect_cache.sync_epoch(42, crate::descriptor::stage::buffer_seq(), 11);
+        assert_eq!(
+            indirect_cache.next, 2,
+            "StateIndirectCache must not reset on texture streaming under XIAOHU_EPOCH_NARROW=1"
+        );
+
+        // Buffer change MUST invalidate both CBV cache and StateIndirectCache.
+        crate::descriptor::stage::changed(0x5000_3000, 0x5000_3100);
+        assert!(
+            !cache.cbv_matches(0xAA, 1, 1, 2, 0xBB, 0, 7, crate::descriptor::stage::buffer_seq(), 11),
+            "promoted CBV cache must invalidate on buffer change"
+        );
+        indirect_cache.sync_epoch(42, crate::descriptor::stage::buffer_seq(), 11);
+        assert_eq!(
+            indirect_cache.next, 0,
+            "StateIndirectCache must reset immediately on buffer change"
+        );
+
+        // Under XIAOHU_EPOCH_NARROW=0 (default): legacy path invalidates on texture changes too.
+        crate::perf_flags::set_epoch_narrow_for_test(Some(false));
+        let off_seq = crate::descriptor::stage::buffer_seq();
+        indirect_cache.sync_epoch(42, off_seq, 11);
+        indirect_cache.next = 3;
+        crate::descriptor::stage::placed_texture_changed(0x5000_4000);
+        indirect_cache.sync_epoch(42, crate::descriptor::stage::buffer_seq(), 11);
+        assert_eq!(
+            indirect_cache.next, 0,
+            "with XIAOHU_EPOCH_NARROW=0 legacy behavior must invalidate on texture changes"
+        );
     }
 }

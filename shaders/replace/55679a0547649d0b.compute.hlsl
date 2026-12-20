@@ -31,6 +31,52 @@ Texture2D<float4> heap_tex2d_raw_nu(uint i) { Texture2D<float4> r = ResourceDesc
 
 groupshared uint g_lds[131];
 
+static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint2 r;
+    [branch] if (x0 <= 0xFFFFFFFBu) {
+        uint x = min(x0, 0xFFFFFFFBu);
+        r = buf.Load2(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint3 _wrap_load3(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint3 r;
+    [branch] if (x0 <= 0xFFFFFFF7u) {
+        uint x = min(x0, 0xFFFFFFF7u);
+        r = buf.Load3(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint4 _wrap_load4(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint4 r;
+    [branch] if (x0 <= 0xFFFFFFF3u) {
+        uint x = min(x0, 0xFFFFFFF3u);
+        r = buf.Load4(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        uint a3 = x0 + 12u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+        r.w = buf.Load(min(max(a3 + sh, a3), 0x7FFFFFC0u));
+    }
+    return r;
+}
+
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
@@ -958,7 +1004,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v85 = (v59 + v84);
     v87 = max(v85, v59);
     v88 = min(v87, 2147483584u);
-    v89 = asfloat(h_v73.Load2(v88));
+    v89 = asfloat(_wrap_load2(h_v73, v59, v84));
     v90 = v89.x;
     v91 = asuint(v90);
     v98 = v89.y;
@@ -983,7 +1029,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v125 = (v58 + v84);
     v127 = max(v125, v58);
     v128 = min(v127, 2147483584u);
-    v129 = asfloat(h_v73.Load3(v128));
+    v129 = asfloat(_wrap_load3(h_v73, v58, v84));
     v130 = v129.x;
     v131 = asuint(v130);
     v138 = v129.y;
@@ -997,7 +1043,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v153 = (v124 + v84);
     v155 = max(v153, v124);
     v156 = min(v155, 2147483584u);
-    v157 = asfloat(h_v73.Load2(v156));
+    v157 = asfloat(_wrap_load2(h_v73, v124, v84));
     v158 = v157.x;
     v159 = asuint(v158);
     v166 = v157.y;
@@ -1006,7 +1052,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v169 = (v168 + v84);
     v171 = max(v169, v168);
     v172 = min(v171, 2147483584u);
-    v173 = asfloat(h_v73.Load2(v172));
+    v173 = asfloat(_wrap_load2(h_v73, v168, v84));
     v174 = v173.x;
     v175 = asuint(v174);
     v182 = v173.y;
@@ -1016,7 +1062,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v186 = (v184 + v84);
     v188 = max(v186, v184);
     v189 = min(v188, 2147483584u);
-    v190 = asfloat(h_v73.Load4(v189));
+    v190 = asfloat(_wrap_load4(h_v73, v184, v84));
     v191 = v190.x;
     v199 = v190.y;
     v206 = v190.z;
@@ -1026,7 +1072,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v217 = (v216 + v84);
     v219 = max(v217, v216);
     v220 = min(v219, 2147483584u);
-    v221 = asfloat(h_v73.Load4(v220));
+    v221 = asfloat(_wrap_load4(h_v73, v216, v84));
     v222 = v221.x;
     v229 = v221.y;
     v236 = v221.z;
@@ -1036,7 +1082,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v245 = (v244 + v84);
     v247 = max(v245, v244);
     v248 = min(v247, 2147483584u);
-    v249 = asfloat(h_v73.Load2(v248));
+    v249 = asfloat(_wrap_load2(h_v73, v244, v84));
     v250 = v249.x;
     v257 = v249.y;
     v258 = (v131 + 280u);
@@ -1077,7 +1123,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v299 = (v259 + v84);
     v301 = max(v299, v259);
     v302 = min(v301, 2147483584u);
-    v303 = asfloat(h_v73.Load4(v302));
+    v303 = asfloat(_wrap_load4(h_v73, v259, v84));
     v304 = v303.x;
     v305 = asuint(v304);
     v312 = v303.y;
@@ -1086,7 +1132,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v327 = (v131 + v84);
     v329 = max(v327, v131);
     v330 = min(v329, 2147483584u);
-    v331 = asfloat(h_v73.Load2(v330));
+    v331 = asfloat(_wrap_load2(h_v73, v131, v84));
     v332 = v331.x;
     v340 = v331.y;
     v341 = asuint(v340);
@@ -1319,7 +1365,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v550 = (v538 + v84);
     v552 = max(v550, v538);
     v553 = min(v552, 2147483584u);
-    v554 = asfloat(h_v73.Load4(v553));
+    v554 = asfloat(_wrap_load4(h_v73, v538, v84));
     v555 = v554.x;
     v562 = v554.y;
     v569 = v554.z;
@@ -2228,7 +2274,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v1629 = (v1618 + v84);
     v1631 = max(v1629, v1618);
     v1632 = min(v1631, 2147483584u);
-    v1633 = asfloat(h_v73.Load2(v1632));
+    v1633 = asfloat(_wrap_load2(h_v73, v1618, v84));
     v1634 = v1633.x;
     v1635 = asuint(v1634);
     v1642 = v1633.y;
@@ -2253,7 +2299,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v1650 = (v1647 + v84);
         v1652 = max(v1650, v1647);
         v1653 = min(v1652, 2147483584u);
-        v1654 = asfloat(h_v73.Load4(v1653));
+        v1654 = asfloat(_wrap_load4(h_v73, v1647, v84));
         v1655 = v1654.x;
         v1662 = v1654.y;
         v1669 = v1654.z;
@@ -2400,7 +2446,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
             v1805 = (v652 + v84);
             v1807 = max(v1805, v652);
             v1808 = min(v1807, 2147483584u);
-            v1809 = asfloat(h_v73.Load4(v1808));
+            v1809 = asfloat(_wrap_load4(h_v73, v652, v84));
             v1810 = v1809.x;
             v1811 = asuint(v1810);
             v1818 = v1809.y;
@@ -2437,7 +2483,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v1851 = (v653 + v84);
                 v1853 = max(v1851, v653);
                 v1854 = min(v1853, 2147483584u);
-                v1855 = asfloat(h_v73.Load3(v1854));
+                v1855 = asfloat(_wrap_load3(h_v73, v653, v84));
                 v1856 = v1855.x;
                 v1864 = v1855.y;
                 v1872 = v1855.z;
@@ -2849,7 +2895,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v2644 = (v2643 + v84);
                         v2646 = max(v2644, v2643);
                         v2647 = min(v2646, 2147483584u);
-                        v2648 = asfloat(h_v73.Load4(v2647));
+                        v2648 = asfloat(_wrap_load4(h_v73, v2643, v84));
                         v2649 = v2648.x;
                         v2657 = v2648.y;
                         v2665 = v2648.z;
@@ -2960,7 +3006,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                             v2775 = (v2774 + v84);
                             v2777 = max(v2775, v2774);
                             v2778 = min(v2777, 2147483584u);
-                            v2779 = asfloat(h_v73.Load4(v2778));
+                            v2779 = asfloat(_wrap_load4(h_v73, v2774, v84));
                             v2780 = v2779.x;
                             v2787 = v2779.y;
                             v2795 = v2779.z;
@@ -3106,7 +3152,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                             v2369 = (v2368 + v84);
                             v2371 = max(v2369, v2368);
                             v2372 = min(v2371, 2147483584u);
-                            v2373 = asfloat(h_v73.Load4(v2372));
+                            v2373 = asfloat(_wrap_load4(h_v73, v2368, v84));
                             v2374 = v2373.x;
                             v2382 = v2373.y;
                             v2390 = v2373.z;
@@ -3212,7 +3258,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                 v2499 = (v2498 + v84);
                                 v2501 = max(v2499, v2498);
                                 v2502 = min(v2501, 2147483584u);
-                                v2503 = asfloat(h_v73.Load4(v2502));
+                                v2503 = asfloat(_wrap_load4(h_v73, v2498, v84));
                                 v2504 = v2503.x;
                                 v2511 = v2503.y;
                                 v2519 = v2503.z;
@@ -3343,7 +3389,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v2891 = (v2889 + v84);
                 v2893 = max(v2891, v2889);
                 v2894 = min(v2893, 2147483584u);
-                v2895 = asfloat(h_v73.Load4(v2894));
+                v2895 = asfloat(_wrap_load4(h_v73, v2889, v84));
                 v2896 = v2895.x;
                 v2904 = v2895.y;
                 v2912 = v2895.z;
@@ -3420,7 +3466,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v2997 = (v2996 + v84);
                     v2999 = max(v2997, v2996);
                     v3000 = min(v2999, 2147483584u);
-                    v3001 = asfloat(h_v73.Load4(v3000));
+                    v3001 = asfloat(_wrap_load4(h_v73, v2996, v84));
                     v3002 = v3001.x;
                     v3009 = v3001.y;
                     v3016 = v3001.z;
@@ -4180,7 +4226,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
             v3812 = (v139 + v84);
             v3814 = max(v3812, v139);
             v3815 = min(v3814, 2147483584u);
-            v3816 = asfloat(h_v73.Load2(v3815));
+            v3816 = asfloat(_wrap_load2(h_v73, v139, v84));
             v3817 = v3816.x;
             v3825 = v3816.y;
             v3826 = asuint(v3825);
@@ -4230,7 +4276,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v3885 = (v3884 + v84);
                     v3887 = max(v3885, v3884);
                     v3888 = min(v3887, 2147483584u);
-                    v3889 = asfloat(h_v73.Load4(v3888));
+                    v3889 = asfloat(_wrap_load4(h_v73, v3884, v84));
                     v3890 = v3889.x;
                     v3898 = v3889.y;
                     v3906 = v3889.z;
@@ -4331,7 +4377,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v4027 = (v4026 + v84);
                     v4029 = max(v4027, v4026);
                     v4030 = min(v4029, 2147483584u);
-                    v4031 = asfloat(h_v73.Load4(v4030));
+                    v4031 = asfloat(_wrap_load4(h_v73, v4026, v84));
                     v4032 = v4031.x;
                     v4040 = v4031.y;
                     v4048 = v4031.z;
@@ -4462,7 +4508,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v4198 = (v649 + v84);
                 v4200 = max(v4198, v649);
                 v4201 = min(v4200, 2147483584u);
-                v4202 = asfloat(h_v73.Load3(v4201));
+                v4202 = asfloat(_wrap_load3(h_v73, v649, v84));
                 v4203 = v4202.x;
                 v4210 = v4202.y;
                 v4217 = v4202.z;
@@ -4605,13 +4651,13 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v4378 = asuint(v4377);
                     v4379 = (v4377 > v4369);
                     if (v4379) {
-                        v4382 = asfloat(h_v73.Load2(v4221));
+                        v4382 = asfloat(_wrap_load2(h_v73, v646, v84));
                         v4383 = v4382.x;
                         v4386 = v4382.y;
-                        v4388 = asfloat(h_v73.Load2(v4239));
+                        v4388 = asfloat(_wrap_load2(h_v73, v4235, v84));
                         v4389 = v4388.x;
                         v4391 = v4388.y;
-                        v4392 = asfloat(h_v73.Load2(v4256));
+                        v4392 = asfloat(_wrap_load2(h_v73, v4252, v84));
                         v4393 = v4392.x;
                         v4395 = v4392.y;
                         v4396 = select(v103, 0u, v4378);
@@ -4631,7 +4677,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v4420 = (v644 + v84);
                         v4422 = max(v4420, v644);
                         v4423 = min(v4422, 2147483584u);
-                        v4424 = asfloat(h_v73.Load4(v4423));
+                        v4424 = asfloat(_wrap_load4(h_v73, v644, v84));
                         v4425 = v4424.x;
                         v4433 = v4424.y;
                         v4441 = v4424.z;
@@ -4640,7 +4686,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v4451 = (v4450 + v84);
                         v4453 = max(v4451, v4450);
                         v4454 = min(v4453, 2147483584u);
-                        v4455 = asfloat(h_v73.Load4(v4454));
+                        v4455 = asfloat(_wrap_load4(h_v73, v4450, v84));
                         v4456 = v4455.x;
                         v4463 = v4455.y;
                         v4470 = v4455.z;
@@ -4649,7 +4695,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v4479 = (v4478 + v84);
                         v4481 = max(v4479, v4478);
                         v4482 = min(v4481, 2147483584u);
-                        v4483 = asfloat(h_v73.Load4(v4482));
+                        v4483 = asfloat(_wrap_load4(h_v73, v4478, v84));
                         v4484 = v4483.x;
                         v4491 = v4483.y;
                         v4498 = v4483.z;
@@ -4659,7 +4705,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v4508 = (v4507 + v84);
                         v4510 = max(v4508, v4507);
                         v4511 = min(v4510, 2147483584u);
-                        v4512 = asfloat(h_v73.Load4(v4511));
+                        v4512 = asfloat(_wrap_load4(h_v73, v4507, v84));
                         v4513 = v4512.x;
                         v4520 = v4512.y;
                         v4527 = v4512.z;
@@ -5167,7 +5213,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                             v5107 = (v643 + v84);
                             v5109 = max(v5107, v643);
                             v5110 = min(v5109, 2147483584u);
-                            v5111 = asfloat(h_v73.Load2(v5110));
+                            v5111 = asfloat(_wrap_load2(h_v73, v643, v84));
                             v5112 = v5111.x;
                             v5113 = asuint(v5112);
                             v5120 = v5111.y;
@@ -6044,7 +6090,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
             v5799 = (v5797 + v84);
             v5801 = max(v5799, v5797);
             v5802 = min(v5801, 2147483584u);
-            v5803 = asfloat(h_v73.Load4(v5802));
+            v5803 = asfloat(_wrap_load4(h_v73, v5797, v84));
             v5804 = v5803.x;
             v5812 = v5803.y;
             v5819 = v5803.z;
@@ -6053,7 +6099,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
             v5829 = (v5828 + v84);
             v5831 = max(v5829, v5828);
             v5832 = min(v5831, 2147483584u);
-            v5833 = asfloat(h_v73.Load4(v5832));
+            v5833 = asfloat(_wrap_load4(h_v73, v5828, v84));
             v5834 = v5833.x;
             v5841 = v5833.y;
             v5848 = v5833.z;
@@ -6187,7 +6233,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v6008 = (v6007 + v84);
                     v6010 = max(v6008, v6007);
                     v6011 = min(v6010, 2147483584u);
-                    v6012 = asfloat(h_v73.Load2(v6011));
+                    v6012 = asfloat(_wrap_load2(h_v73, v6007, v84));
                     v6013 = v6012.x;
                     v6020 = v6012.y;
                     v6021 = (v6007 + 12u);
@@ -6470,7 +6516,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v6291 = (v6279 + v84);
                 v6293 = max(v6291, v6279);
                 v6294 = min(v6293, 2147483584u);
-                v6295 = asfloat(h_v73.Load2(v6294));
+                v6295 = asfloat(_wrap_load2(h_v73, v6279, v84));
                 v6296 = v6295.x;
                 v6303 = v6295.y;
                 v6304 = (v6296 < v6288);
@@ -6524,7 +6570,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v6347 = (v6346 + v84);
                         v6349 = max(v6347, v6346);
                         v6350 = min(v6349, 2147483584u);
-                        v6351 = asfloat(h_v73.Load4(v6350));
+                        v6351 = asfloat(_wrap_load4(h_v73, v6346, v84));
                         v6352 = v6351.x;
                         v6359 = v6351.y;
                         v6366 = v6351.z;
@@ -6592,7 +6638,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v6423 = (v6422 + v84);
                         v6425 = max(v6423, v6422);
                         v6426 = min(v6425, 2147483584u);
-                        v6427 = asfloat(h_v73.Load4(v6426));
+                        v6427 = asfloat(_wrap_load4(h_v73, v6422, v84));
                         v6428 = v6427.x;
                         v6435 = v6427.y;
                         v6442 = v6427.z;
@@ -6662,7 +6708,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v6500 = (v6499 + v84);
                         v6502 = max(v6500, v6499);
                         v6503 = min(v6502, 2147483584u);
-                        v6504 = asfloat(h_v73.Load4(v6503));
+                        v6504 = asfloat(_wrap_load4(h_v73, v6499, v84));
                         v6505 = v6504.x;
                         v6512 = v6504.y;
                         v6519 = v6504.z;
@@ -6732,7 +6778,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v6577 = (v6576 + v84);
                         v6579 = max(v6577, v6576);
                         v6580 = min(v6579, 2147483584u);
-                        v6581 = asfloat(h_v73.Load4(v6580));
+                        v6581 = asfloat(_wrap_load4(h_v73, v6576, v84));
                         v6582 = v6581.x;
                         v6589 = v6581.y;
                         v6596 = v6581.z;
@@ -6876,7 +6922,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v6734 = (v6733 + v84);
         v6736 = max(v6734, v6733);
         v6737 = min(v6736, 2147483584u);
-        v6738 = asfloat(h_v73.Load4(v6737));
+        v6738 = asfloat(_wrap_load4(h_v73, v6733, v84));
         v6739 = v6738.x;
         v6746 = v6738.y;
         v6747 = asuint(v6746);
@@ -7066,7 +7112,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v6928 = (v6927 + v84);
                         v6930 = max(v6928, v6927);
                         v6931 = min(v6930, 2147483584u);
-                        v6932 = asfloat(h_v73.Load2(v6931));
+                        v6932 = asfloat(_wrap_load2(h_v73, v6927, v84));
                         v6933 = v6932.x;
                         v6934 = asuint(v6933);
                         v6941 = v6932.y;
@@ -7113,7 +7159,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v7001 = (v6998 + v84);
         v7003 = max(v7001, v6998);
         v7004 = min(v7003, 2147483584u);
-        v7005 = asfloat(h_v73.Load3(v7004));
+        v7005 = asfloat(_wrap_load3(h_v73, v6998, v84));
         v7006 = v7005.x;
         v7007 = asuint(v7006);
         v7014 = v7005.y;
@@ -7699,7 +7745,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v8074 = (v8041 + v84);
         v8076 = max(v8074, v8041);
         v8077 = min(v8076, 2147483584u);
-        v8078 = asfloat(h_v73.Load3(v8077));
+        v8078 = asfloat(_wrap_load3(h_v73, v8041, v84));
         v8079 = v8078.x;
         v8080 = asuint(v8079);
         v8087 = v8078.y;
@@ -7715,7 +7761,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v8104 = (v8039 + v84);
         v8106 = max(v8104, v8039);
         v8107 = min(v8106, 2147483584u);
-        v8108 = asfloat(h_v73.Load4(v8107));
+        v8108 = asfloat(_wrap_load4(h_v73, v8039, v84));
         v8109 = v8108.x;
         v8110 = asuint(v8109);
         v8117 = v8108.y;
@@ -7733,7 +7779,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v8142 = (v8037 + v84);
         v8144 = max(v8142, v8037);
         v8145 = min(v8144, 2147483584u);
-        v8146 = asfloat(h_v73.Load4(v8145));
+        v8146 = asfloat(_wrap_load4(h_v73, v8037, v84));
         v8147 = v8146.x;
         v8148 = asuint(v8147);
         v8149 = (v8036 + v84);
@@ -7925,13 +7971,13 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
         v12403 = min(v12402, 2147483584u);
         v12628 = (v12627 + v8316);
         v10009 = max(v10007, v9992);
-        v10024 = asfloat(h_v73.Load3(v10023));
+        v10024 = asfloat(_wrap_load3(h_v73, v10019, v84));
         v10250 = max(v10248, v10247);
         v11199 = max(v11197, v11182);
-        v11214 = asfloat(h_v73.Load3(v11213));
+        v11214 = asfloat(_wrap_load3(h_v73, v11209, v84));
         v11440 = max(v11438, v11437);
         v12389 = max(v12387, v12372);
-        v12404 = asfloat(h_v73.Load3(v12403));
+        v12404 = asfloat(_wrap_load3(h_v73, v12399, v84));
         v12630 = max(v12628, v12627);
         v10013 = min(v10009, 2147483584u);
         v10025 = v10024.x;
@@ -8017,7 +8063,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v8239 = (v8221 + v84);
                 v8241 = max(v8239, v8221);
                 v8242 = min(v8241, 2147483584u);
-                v8329 = asfloat(h_v73.Load3(v8242));
+                v8329 = asfloat(_wrap_load3(h_v73, v8221, v84));
                 v8330 = v8329.x;
                 v8331 = asuint(v8330);
                 v8333 = v8329.y;
@@ -8278,7 +8324,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                     v9151 = (v9150 + v84);
                                     v9153 = max(v9151, v9150);
                                     v9154 = min(v9153, 2147483584u);
-                                    v9155 = asfloat(h_v73.Load3(v9154));
+                                    v9155 = asfloat(_wrap_load3(h_v73, v9150, v84));
                                     v9156 = v9155.x;
                                     v9157 = asuint(v9156);
                                     v9164 = v9155.y;
@@ -8718,7 +8764,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v8559 = (v8558 + v84);
                                             v8561 = max(v8559, v8558);
                                             v8562 = min(v8561, 2147483584u);
-                                            v8563 = asfloat(h_v73.Load3(v8562));
+                                            v8563 = asfloat(_wrap_load3(h_v73, v8558, v84));
                                             v8564 = v8563.x;
                                             v8565 = asuint(v8564);
                                             v8572 = v8563.y;
@@ -9191,7 +9237,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                         v10341 = (v10340 + v84);
                                         v10343 = max(v10341, v10340);
                                         v10344 = min(v10343, 2147483584u);
-                                        v10345 = asfloat(h_v73.Load3(v10344));
+                                        v10345 = asfloat(_wrap_load3(h_v73, v10340, v84));
                                         v10346 = v10345.x;
                                         v10347 = asuint(v10346);
                                         v10354 = v10345.y;
@@ -9441,7 +9487,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                         v9494 = (v9493 + v84);
                                         v9496 = max(v9494, v9493);
                                         v9497 = min(v9496, 2147483584u);
-                                        v9498 = asfloat(h_v73.Load3(v9497));
+                                        v9498 = asfloat(_wrap_load3(h_v73, v9493, v84));
                                         v9499 = v9498.x;
                                         v9500 = asuint(v9499);
                                         v9507 = v9498.y;
@@ -9650,7 +9696,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v9739 = (v9738 + v84);
                                                 v9741 = max(v9739, v9738);
                                                 v9742 = min(v9741, 2147483584u);
-                                                v9743 = asfloat(h_v73.Load3(v9742));
+                                                v9743 = asfloat(_wrap_load3(h_v73, v9738, v84));
                                                 v9744 = v9743.x;
                                                 v9745 = asuint(v9744);
                                                 v9752 = v9743.y;
@@ -10123,7 +10169,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v11531 = (v11530 + v84);
                                             v11533 = max(v11531, v11530);
                                             v11534 = min(v11533, 2147483584u);
-                                            v11535 = asfloat(h_v73.Load3(v11534));
+                                            v11535 = asfloat(_wrap_load3(h_v73, v11530, v84));
                                             v11536 = v11535.x;
                                             v11537 = asuint(v11536);
                                             v11544 = v11535.y;
@@ -10373,7 +10419,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v10684 = (v10683 + v84);
                                             v10686 = max(v10684, v10683);
                                             v10687 = min(v10686, 2147483584u);
-                                            v10688 = asfloat(h_v73.Load3(v10687));
+                                            v10688 = asfloat(_wrap_load3(h_v73, v10683, v84));
                                             v10689 = v10688.x;
                                             v10690 = asuint(v10689);
                                             v10697 = v10688.y;
@@ -10582,7 +10628,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                     v10929 = (v10928 + v84);
                                                     v10931 = max(v10929, v10928);
                                                     v10932 = min(v10931, 2147483584u);
-                                                    v10933 = asfloat(h_v73.Load3(v10932));
+                                                    v10933 = asfloat(_wrap_load3(h_v73, v10928, v84));
                                                     v10934 = v10933.x;
                                                     v10935 = asuint(v10934);
                                                     v10942 = v10933.y;
@@ -11062,7 +11108,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v12722 = (v12721 + v84);
                                                 v12724 = max(v12722, v12721);
                                                 v12725 = min(v12724, 2147483584u);
-                                                v12726 = asfloat(h_v73.Load3(v12725));
+                                                v12726 = asfloat(_wrap_load3(h_v73, v12721, v84));
                                                 v12727 = v12726.x;
                                                 v12728 = asuint(v12727);
                                                 v12735 = v12726.y;
@@ -11308,7 +11354,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v11874 = (v11873 + v84);
                                                 v11876 = max(v11874, v11873);
                                                 v11877 = min(v11876, 2147483584u);
-                                                v11878 = asfloat(h_v73.Load3(v11877));
+                                                v11878 = asfloat(_wrap_load3(h_v73, v11873, v84));
                                                 v11879 = v11878.x;
                                                 v11880 = asuint(v11879);
                                                 v11887 = v11878.y;
@@ -11517,7 +11563,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                         v12119 = (v12118 + v84);
                                                         v12121 = max(v12119, v12118);
                                                         v12122 = min(v12121, 2147483584u);
-                                                        v12123 = asfloat(h_v73.Load3(v12122));
+                                                        v12123 = asfloat(_wrap_load3(h_v73, v12118, v84));
                                                         v12124 = v12123.x;
                                                         v12125 = asuint(v12124);
                                                         v12132 = v12123.y;
@@ -11813,7 +11859,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
             v12998 = (v12997 + v8118);
             v13012 = max(v13010, v12956);
             v13013 = min(v13012, 2147483584u);
-            v13067 = asfloat(h_v73.Load2(v13013));
+            v13067 = asfloat(_wrap_load2(h_v73, v12956, v84));
             v13068 = v13067.x;
             v13069 = asuint(v13068);
             v13071 = v13067.y;
@@ -11860,7 +11906,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v13634 = (v13633 + v84);
                         v13636 = max(v13634, v13633);
                         v13637 = min(v13636, 2147483584u);
-                        v13638 = asfloat(h_v73.Load3(v13637));
+                        v13638 = asfloat(_wrap_load3(h_v73, v13633, v84));
                         v13639 = v13638.x;
                         v13640 = asuint(v13639);
                         v13647 = v13638.y;
@@ -12088,7 +12134,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                 v13956 = (v13955 + v84);
                                 v13958 = max(v13956, v13955);
                                 v13959 = min(v13958, 2147483584u);
-                                v13960 = asfloat(h_v73.Load3(v13959));
+                                v13960 = asfloat(_wrap_load3(h_v73, v13955, v84));
                                 v13961 = v13960.x;
                                 v13962 = asuint(v13961);
                                 v13969 = v13960.y;
@@ -12332,7 +12378,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                 v13106 = (v13105 + v84);
                                 v13108 = max(v13106, v13105);
                                 v13109 = min(v13108, 2147483584u);
-                                v13110 = asfloat(h_v73.Load3(v13109));
+                                v13110 = asfloat(_wrap_load3(h_v73, v13105, v84));
                                 v13111 = v13110.x;
                                 v13112 = asuint(v13111);
                                 v13119 = v13110.y;
@@ -12543,7 +12589,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                         v13352 = (v13351 + v84);
                                         v13354 = max(v13352, v13351);
                                         v13355 = min(v13354, 2147483584u);
-                                        v13356 = asfloat(h_v73.Load3(v13355));
+                                        v13356 = asfloat(_wrap_load3(h_v73, v13351, v84));
                                         v13357 = v13356.x;
                                         v13358 = asuint(v13357);
                                         v13365 = v13356.y;
@@ -13059,7 +13105,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                         v15194 = (v15193 + v84);
                                         v15196 = max(v15194, v15193);
                                         v15197 = min(v15196, 2147483584u);
-                                        v15198 = asfloat(h_v73.Load3(v15197));
+                                        v15198 = asfloat(_wrap_load3(h_v73, v15193, v84));
                                         v15199 = v15198.x;
                                         v15200 = asuint(v15199);
                                         v15207 = v15198.y;
@@ -13316,7 +13362,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                         v14343 = (v14342 + v84);
                                         v14345 = max(v14343, v14342);
                                         v14346 = min(v14345, 2147483584u);
-                                        v14347 = asfloat(h_v73.Load3(v14346));
+                                        v14347 = asfloat(_wrap_load3(h_v73, v14342, v84));
                                         v14348 = v14347.x;
                                         v14349 = asuint(v14348);
                                         v14356 = v14347.y;
@@ -13527,7 +13573,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v14589 = (v14588 + v84);
                                                 v14591 = max(v14589, v14588);
                                                 v14592 = min(v14591, 2147483584u);
-                                                v14593 = asfloat(h_v73.Load3(v14592));
+                                                v14593 = asfloat(_wrap_load3(h_v73, v14588, v84));
                                                 v14594 = v14593.x;
                                                 v14595 = asuint(v14594);
                                                 v14602 = v14593.y;
@@ -14005,7 +14051,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v16392 = (v16391 + v84);
                                             v16394 = max(v16392, v16391);
                                             v16395 = min(v16394, 2147483584u);
-                                            v16396 = asfloat(h_v73.Load3(v16395));
+                                            v16396 = asfloat(_wrap_load3(h_v73, v16391, v84));
                                             v16397 = v16396.x;
                                             v16398 = asuint(v16397);
                                             v16405 = v16396.y;
@@ -14258,7 +14304,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v15541 = (v15540 + v84);
                                             v15543 = max(v15541, v15540);
                                             v15544 = min(v15543, 2147483584u);
-                                            v15545 = asfloat(h_v73.Load3(v15544));
+                                            v15545 = asfloat(_wrap_load3(h_v73, v15540, v84));
                                             v15546 = v15545.x;
                                             v15547 = asuint(v15546);
                                             v15554 = v15545.y;
@@ -14469,7 +14515,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                     v15787 = (v15786 + v84);
                                                     v15789 = max(v15787, v15786);
                                                     v15790 = min(v15789, 2147483584u);
-                                                    v15791 = asfloat(h_v73.Load3(v15790));
+                                                    v15791 = asfloat(_wrap_load3(h_v73, v15786, v84));
                                                     v15792 = v15791.x;
                                                     v15793 = asuint(v15792);
                                                     v15800 = v15791.y;
@@ -14929,7 +14975,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v17587 = (v17586 + v84);
                                                 v17589 = max(v17587, v17586);
                                                 v17590 = min(v17589, 2147483584u);
-                                                v17591 = asfloat(h_v73.Load3(v17590));
+                                                v17591 = asfloat(_wrap_load3(h_v73, v17586, v84));
                                                 v17592 = v17591.x;
                                                 v17593 = asuint(v17592);
                                                 v17600 = v17591.y;
@@ -15169,7 +15215,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                 v16735 = (v16734 + v84);
                                                 v16737 = max(v16735, v16734);
                                                 v16738 = min(v16737, 2147483584u);
-                                                v16739 = asfloat(h_v73.Load3(v16738));
+                                                v16739 = asfloat(_wrap_load3(h_v73, v16734, v84));
                                                 v16740 = v16739.x;
                                                 v16741 = asuint(v16740);
                                                 v16748 = v16739.y;
@@ -15381,7 +15427,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                                         v16981 = (v16980 + v84);
                                                         v16983 = max(v16981, v16980);
                                                         v16984 = min(v16983, 2147483584u);
-                                                        v16985 = asfloat(h_v73.Load3(v16984));
+                                                        v16985 = asfloat(_wrap_load3(h_v73, v16980, v84));
                                                         v16986 = v16985.x;
                                                         v16987 = asuint(v16986);
                                                         v16994 = v16985.y;

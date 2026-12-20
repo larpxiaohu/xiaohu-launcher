@@ -7016,6 +7016,34 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
     true
 }
 
+/// Returns `true` when `header` lies inside an outer loop (i.e. `header` is
+/// reachable in `p`'s CFG from any exit edge leaving `loop_blocks` without
+/// re-entering `loop_blocks`). When true, an SSA `trace_cond` defined in
+/// `header`'s entry block only reflects the *last* outer-loop iteration and
+/// must not be used to gate post-loop attribute loads of earlier hits.
+fn header_in_outer_loop(p: &Program, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    for &b in loop_blocks {
+        for t in p.blocks[b].exit.successors() {
+            if !loop_blocks.contains(&t) && visited.insert(t) {
+                stack.push(t);
+            }
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for t in p.blocks[b].exit.successors() {
+            if t == header {
+                return true;
+            }
+            if !loop_blocks.contains(&t) && visited.insert(t) {
+                stack.push(t);
+            }
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // DXIL `RayQuery` Emission inside `Lower`
 // ---------------------------------------------------------------------------
@@ -7179,6 +7207,20 @@ impl<'a> Lower<'a> {
             Some(ac) => self.s.m.bin(entry_blk, Bin::And, ac, ray_valid),
             None => ray_valid,
         };
+        if crate::emit::amd_rq_lane_guard() && !header_in_outer_loop(p, header_block, &q.loop_blocks) {
+            // Record whether this lane actually ran `TraceRayInline` for `qidx`
+            // in `entry_blk` (which dominates `merge_blk` and every block
+            // dominated by `header_block`) so downstream attribute loads and
+            // `Merged` query joins never read an untraced `RayQuery` handle.
+            // Skipped when `header_block` sits inside an outer loop: there an
+            // entry-block SSA `trace_cond` only reflects the last iteration and
+            // would falsely zero out valid hits preserved from earlier iterations.
+            let q_tag = self.s.m.i32(qidx as u32);
+            let none_tag = self.s.m.i32(u32::MAX);
+            let traced_tag = self.s.m.select(entry_blk, trace_cond, q_tag, none_tag);
+            self.rq_traced.insert(qidx, (header_block, trace_cond));
+            self.rq_traced_tag.insert(qidx, (header_block, traced_tag));
+        }
         let mut live_inits = Vec::with_capacity(q.live_outs.len());
         for &(_, kind, init_phi) in &q.live_outs {
             let iv = match kind {
@@ -8053,13 +8095,55 @@ impl<'a> Lower<'a> {
             _ => {}
         }
 
+        let rq_lane_guard = crate::emit::amd_rq_lane_guard();
         match al.source {
             AttrSource::Single(qidx) => {
                 let rq = *self
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                let active_guard = if rq_lane_guard && !al.candidate {
+                    let traced = self
+                        .rq_traced
+                        .get(&qidx)
+                        .copied()
+                        .filter(|&(hdr_b, _)| self.dominates(hdr_b, b))
+                        .map(|(_, tc)| tc);
+                    match (guard, traced) {
+                        (Some(g), Some(tc)) => Some(self.s.m.bin(self.cur, Bin::And, g, tc)),
+                        (Some(g), None) => Some(g),
+                        (None, Some(tc)) => Some(tc),
+                        (None, None) => None,
+                    }
+                } else {
+                    None
+                };
+                let words = if let Some(ag) = active_guard {
+                    crate::emit::note_amd_rq_lane_guard_attr();
+                    let pre_blk = self.cur;
+                    let active_blk = self.s.m.new_block();
+                    let join_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(pre_blk, Term::CondBr(ag, active_blk, join_blk));
+                    self.cur = active_blk;
+                    let active_words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                    let end_blk = self.cur;
+                    self.s.m.terminate(end_blk, Term::Br(join_blk));
+                    self.cur = join_blk;
+                    let i32t = self.s.t.i32;
+                    let zero = self.s.m.i32(0);
+                    active_words
+                        .into_iter()
+                        .map(|w| {
+                            let p = self.s.m.phi(join_blk, i32t);
+                            self.s.m.set_phi(p, vec![(w, end_blk), (zero, pre_blk)]);
+                            p
+                        })
+                        .collect()
+                } else {
+                    self.emit_rq_attr_words(rq, al.candidate, al.kind)
+                };
                 for (comp, w) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + comp as u8), w, guard);
                 }
@@ -8070,10 +8154,14 @@ impl<'a> Lower<'a> {
                     .get(&midx)
                     .ok_or("RayQuery merge selector PHI not yet created")?;
                 let queries = self.rq.merged_queries[midx].queries.clone();
-                let has_none = self.rq.merged_queries[midx]
-                    .pred_query
-                    .iter()
-                    .any(|x| x.is_none());
+                let has_none = rq_lane_guard
+                    || self.rq.merged_queries[midx]
+                        .pred_query
+                        .iter()
+                        .any(|x| x.is_none());
+                if rq_lane_guard {
+                    crate::emit::note_amd_rq_lane_guard_attr();
+                }
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
                     AttrKind::SynthTriVertex(_) => 3,
@@ -8823,5 +8911,45 @@ mod tests {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn header_in_outer_loop_distinguishes_nested_from_top_level_query() {
+        use crate::ir::{Block, Exit, Program};
+
+        let mk_blk = |exit: Exit| Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        // Top-level query: B0 -> B1 (header, self-loop) -> B2 (exit, End).
+        let top = Program {
+            blocks: vec![
+                mk_blk(Exit::Jump(1)),
+                mk_blk(Exit::Branch { taken: 1, not_taken: 2 }),
+                mk_blk(Exit::End),
+            ],
+            wave64: false,
+            vgprs: 4,
+            inputs: Vec::new(),
+        };
+        let loop_set: HashSet<usize> = [1].into_iter().collect();
+        assert!(!header_in_outer_loop(&top, 1, &loop_set));
+
+        // Nested query: B0 -> B1 (header, self-loop) -> B2 (outer latch -> B1 or B3 End).
+        let nested = Program {
+            blocks: vec![
+                mk_blk(Exit::Jump(1)),
+                mk_blk(Exit::Branch { taken: 1, not_taken: 2 }),
+                mk_blk(Exit::Branch { taken: 1, not_taken: 3 }),
+                mk_blk(Exit::End),
+            ],
+            wave64: false,
+            vgprs: 4,
+            inputs: Vec::new(),
+        };
+        assert!(header_in_outer_loop(&nested, 1, &loop_set));
     }
 }

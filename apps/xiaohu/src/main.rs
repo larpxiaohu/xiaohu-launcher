@@ -50,6 +50,7 @@ mod p1_ops;
 mod pieces;
 mod preload;
 mod process_priority;
+mod record_room;
 mod run;
 mod save_import;
 mod shader;
@@ -217,6 +218,17 @@ enum Command {
         #[arg(long = "out", value_name = "FILE")]
         out: PathBuf,
     },
+    /// Build a compact `archive-pipelines.bin` (`XHARC001`) recipe table from
+    /// one or more session cache folders (`created-pipelines.bin`) for
+    /// archive-backed precompilation (`XIAOHU_ARCHIVE_PRECOMPILE`).
+    ExportArchiveRecipes {
+        /// Cache folder(s) containing `pipelines/created-pipelines.bin` (repeatable; defaults to active cache).
+        #[arg(long = "cache", value_name = "DIR")]
+        caches: Vec<PathBuf>,
+        /// Destination file path (e.g. `shaders/archive-pipelines.bin`).
+        #[arg(long = "out", value_name = "FILE")]
+        out: PathBuf,
+    },
     /// Print the deterministic 64-hex shader cache key (and optional v3 cache probe)
     /// for the launcher's Preload Shaders status badge.
     ShaderKey {
@@ -226,6 +238,22 @@ enum Command {
         /// Also inspect `<cache>\pipelines` for existing v3 cached blobs.
         #[arg(long = "probe-cache")]
         probe_cache: bool,
+    },
+    /// Generate a verified `XSD1` per-program shader output-digest manifest from
+    /// `created-shaders.bin` for `XIAOHU_SHADER_DIGEST_KEEP=1`.
+    ShaderDigestManifest {
+        /// Path to `created-shaders.bin` (defaults to `<cache>\pipelines\created-shaders.bin`).
+        #[arg(long, value_name = "FILE")]
+        shaders: Option<PathBuf>,
+        /// Destination manifest file path (e.g. `shader-digests.bin`).
+        #[arg(long = "out", value_name = "FILE")]
+        out: PathBuf,
+        /// Also include quad-masked pixel shader output digests.
+        #[arg(long)]
+        quad: bool,
+        /// Worker threads (default: logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -1198,6 +1226,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_defer_sampler_padding();
     xiaohu_gpu::init_block_layout_compare();
     xiaohu_gpu::init_mips_wave_barriers();
+    xiaohu_gpu::init_stream_fast();
+    xiaohu_gpu::init_pager_slot_protect();
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
     xiaohu_gpu::init_alias_share_strict();
@@ -1212,10 +1242,15 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_scoped_barriers();
     xiaohu_gpu::init_barrier_drop_covered();
     xiaohu_gpu::init_indirect_coalesce();
+    xiaohu_gpu::init_indirect_clamp_narrow();
+    xiaohu_gpu::init_rt_shadow_product();
     xiaohu_gpu::init_barrier_dirty_stages();
     xiaohu_gpu::init_thin_pool_split();
     xiaohu_gpu::init_table_word_intern();
     xiaohu_gpu::init_vram_governor();
+    xiaohu_gpu::init_cardmem_fast_lower();
+    xiaohu_gpu::init_vram_stock();
+    xiaohu_gpu::init_upload_prep_offthread();
     xiaohu_gpu::init_ram_trim();
     xiaohu_gpu::init_cache_disk_reserve();
     xiaohu_gpu::init_bg_commit();
@@ -1232,6 +1267,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_keep_empty_tex_heaps();
     xiaohu_gpu::init_capture_full();
     xiaohu_gpu::init_capture_async();
+    xiaohu_gpu::init_preresolve_world_gate();
+    xiaohu_gpu::init_watch_index_no_stall();
     xiaohu_gpu::init_direct_bindings_fast();
     xiaohu_gpu::init_hitch_subphase();
     xiaohu_gpu::init_shared_buf_pool();
@@ -1240,8 +1277,11 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_scratch_prewarm();
     xiaohu_gpu::init_cmd_prewarm();
     xiaohu_gpu::init_mesh_warm_early();
+    xiaohu_gpu::init_helper_prewarm();
     xiaohu_gpu::init_hitch_waits();
     xiaohu_gpu::init_submit_sweep_budget();
+    xiaohu_gpu::init_sweep_budget();
+    xiaohu_gpu::init_heap_grow_ahead();
     xiaohu_gpu::init_cmd_alloc_spare();
     xiaohu_gpu::init_tex_obj_ahead();
     xiaohu_gpu::init_rt_post_scoped_barriers();
@@ -1305,6 +1345,7 @@ fn run_cli() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Preload {
+            game_dir,
             jobs,
             again,
             used,
@@ -1312,7 +1353,7 @@ fn run_cli() -> Result<()> {
             cancel_file,
             ..
         } => {
-            if preload::run(jobs, again, used, all, cancel_file)? == preload::PreloadOutcome::Cancelled {
+            if preload::run(game_dir, jobs, again, used, all, cancel_file)? == preload::PreloadOutcome::Cancelled {
                 xiaohu_core::logging::flush_on_termination();
                 std::process::exit(130);
             }
@@ -1328,10 +1369,19 @@ fn run_cli() -> Result<()> {
             includes,
             out,
         } => preload::export_first_use(caches, includes, &out),
+        Command::ExportArchiveRecipes { caches, out } => {
+            preload::export_archive_recipes(caches, &out)
+        }
         Command::ShaderKey {
             settings,
             probe_cache,
         } => preload::shader_key(settings.as_deref(), probe_cache, &settings_report.explicit_env_keys),
+        Command::ShaderDigestManifest {
+            shaders,
+            out,
+            quad,
+            jobs,
+        } => preload::build_shader_manifest(shaders.as_deref(), &out, quad, jobs),
         Command::Run {
             exe,
             unimplemented,
@@ -1977,6 +2027,16 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(export_fu.command, Command::ExportFirstUse { .. }));
+        let export_arc = Cli::try_parse_from([
+            "xiaohu",
+            "export-archive-recipes",
+            "--cache",
+            "c1",
+            "--out",
+            "shaders/archive-pipelines.bin",
+        ])
+        .unwrap();
+        assert!(matches!(export_arc.command, Command::ExportArchiveRecipes { .. }));
     }
 
     #[test]
@@ -2589,6 +2649,7 @@ mod budget_tests {
             &["xiaohu", "shader-info"],
             &["xiaohu", "export-common", "--out", "common.txt"],
             &["xiaohu", "export-first-use", "--out", "first-use.txt"],
+            &["xiaohu", "export-archive-recipes", "--out", "archive-pipelines.bin"],
             &["xiaohu", "config"],
             &["xiaohu", "settings-schema"],
             &["xiaohu", "zip-logs"],

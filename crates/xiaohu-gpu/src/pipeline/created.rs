@@ -68,7 +68,7 @@ const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 const EARLY_MESH_FILE: &str = "early-mesh-pipelines.txt";
 
 /// The stages a record names, by their number in it.
-const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+pub(super) const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
 /// The input layout's subobject type: the one whose data is pointers.
 const INPUT_LAYOUT: u32 = 12;
@@ -1048,6 +1048,20 @@ impl ShaderDiskIndex {
     }
 }
 
+/// Scans a `created-shaders.bin` byte buffer and returns deduplicated
+/// `(full_blake3_hash, container_bytes)` entries sorted by hash.
+pub(crate) fn unique_containers_from_bytes<'a>(bytes: &'a [u8]) -> Vec<(blake3::Hash, &'a [u8])> {
+    let (raw_entries, _) = scan_shader_entries(bytes);
+    let hashed = hash_shader_entries(&raw_entries);
+    let mut out: Vec<(blake3::Hash, &'a [u8])> = hashed
+        .into_iter()
+        .map(|(full, _, container)| (full, container))
+        .collect();
+    out.sort_unstable_by_key(|(h, _)| *h.as_bytes());
+    out.dedup_by_key(|(h, _)| *h.as_bytes());
+    out
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>, u64)>);
@@ -1139,11 +1153,11 @@ pub(crate) struct ShaderList {
 }
 
 impl ShaderList {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self { inline: [("", 0); 4], len: 0, overflow: Vec::new() }
     }
 
-    fn push(&mut self, entry: (&'static str, u64)) {
+    pub(super) fn push(&mut self, entry: (&'static str, u64)) {
         if self.overflow.is_empty() && self.len < self.inline.len() {
             self.inline[self.len] = entry;
             self.len += 1;
@@ -1373,6 +1387,22 @@ pub(crate) struct Listed<'a> {
 }
 
 impl<'a> Listed<'a> {
+    /// Builds a [`Listed`] from already-validated archive recipe parts so archive
+    /// precompile reuses the exact same `GraphicsStates` decoding and key logic.
+    pub(super) fn from_archive_parts(shaders: ShaderList, state: Option<&'a [u8]>) -> Self {
+        Self {
+            shaders,
+            state,
+            body_offset: 0,
+            body_len: 0,
+        }
+    }
+
+    /// Raw subobject bytes of the graphics state, if any.
+    pub(super) fn state_bytes(&self) -> Option<&'a [u8]> {
+        self.state
+    }
+
     pub(crate) fn shaders(&self) -> &[(&'static str, u64)] {
         self.shaders.as_slice()
     }
@@ -1529,6 +1559,21 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Option<u64> {
         self.bytes(8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
     }
+}
+
+/// Validates that `raw` consists strictly of well-formed `(kind, len, data)`
+/// graphics-state subobject records without trailing or truncated bytes.
+pub(super) fn validate_state_bytes(raw: &[u8]) -> bool {
+    let mut at = Reader::new(raw, 0);
+    while !at.is_empty() {
+        let (Some(_kind), Some(len)) = (at.u32(), at.u32()) else {
+            return false;
+        };
+        if at.bytes(len as usize).is_none() {
+            return false;
+        }
+    }
+    true
 }
 
 /// One record's body at `raw[body_start..body_end]`, validated in place without

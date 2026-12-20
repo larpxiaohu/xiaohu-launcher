@@ -1504,7 +1504,7 @@ PSOut main(PSIn inp) {
     v318 = (v179 + v317);
     v320 = max(v318, v179);
     v321 = min(v320, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v303, NULL_SLOT)]; v_coal_19900 = float4(asfloat(_b.Load2(v321)), 0.0f, 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v303, NULL_SLOT)]; [branch] if (v179 <= 0xFFFFFFFBu) { uint _x = min(v179, 0xFFFFFFFBu); v_coal_19900 = float4(asfloat(_b.Load2(min(max(_x + v317, _x), 2147483584u))), 0.0f, 0.0f); } else { uint _a0 = v179; uint _a1 = v179 + 4u; v_coal_19900 = float4(asfloat(_b.Load(min(max(_a0 + v317, _a0), 2147483584u))), asfloat(_b.Load(min(max(_a1 + v317, _a1), 2147483584u))), 0.0f, 0.0f); } }
     v323 = v_coal_19900.x;
     v324 = asuint(v323);
     v325 = (v178 + v317);
@@ -1545,7 +1545,7 @@ PSOut main(PSIn inp) {
     v367 = (v181 + v317);
     v369 = max(v367, v181);
     v370 = min(v369, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v303, NULL_SLOT)]; v_coal_19902 = float4(asfloat(_b.Load2(v370)), 0.0f, 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v303, NULL_SLOT)]; [branch] if (v181 <= 0xFFFFFFFBu) { uint _x = min(v181, 0xFFFFFFFBu); v_coal_19902 = float4(asfloat(_b.Load2(min(max(_x + v317, _x), 2147483584u))), 0.0f, 0.0f); } else { uint _a0 = v181; uint _a1 = v181 + 4u; v_coal_19902 = float4(asfloat(_b.Load(min(max(_a0 + v317, _a0), 2147483584u))), asfloat(_b.Load(min(max(_a1 + v317, _a1), 2147483584u))), 0.0f, 0.0f); } }
     v372 = v_coal_19902.x;
     v373 = asuint(v372);
     v374 = (v111 >> 16u);

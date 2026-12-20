@@ -403,7 +403,11 @@ pub fn pace_fps_cap() {
         "anchor FPS cap to actual wake time",
     );
     let target = reserve_cap_target(Instant::now, interval, exact || skip_missed_cap_wait());
+    let before = crate::perf_flags::reflex_cpu_pause().then(Instant::now);
     let wake = wait_for_cap_target(target);
+    if let Some(before) = before {
+        crate::reflex::note_paced_us(wake.saturating_duration_since(before).as_micros() as u64);
+    }
     if exact && wake > target {
         record_cap_wake(&mut NEXT_CAP.lock().unwrap_or_else(|e| e.into_inner()), target, wake);
     }

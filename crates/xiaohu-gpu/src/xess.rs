@@ -1201,8 +1201,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     || force_reset
                     || (reinitialized && crate::dlss::upscaler_reset_enabled()),
             );
+            list.leave_mesh();
+            crate::barriers::drop_covered::opaque(list);
+            crate::barriers::dirty_stages::mark_all(list);
+            let safe_pre_exp = if title.pre_exposure.is_finite() && title.pre_exposure > 0.0 {
+                title.pre_exposure
+            } else {
+                1.0
+            };
+            let sanitized_color =
+                crate::upscale_sanitize::record(list, state, color, title.render, safe_pre_exp, "XeSS");
+            let color_raw = sanitized_color.as_ref().map_or(color.as_raw(), Interface::as_raw);
             let exec = SdkExecute(XessD3d12ExecuteParams {
-                color_texture: color.as_raw(),
+                color_texture: color_raw,
                 velocity_texture: vectors.as_raw(),
                 depth_texture: depth.map_or(std::ptr::null_mut(), Interface::as_raw),
                 exposure_scale_texture: if generation.init_flags & XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE != 0 {
@@ -1225,9 +1236,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 ..Default::default()
             });
 
-            list.leave_mesh();
-            crate::barriers::drop_covered::opaque(list);
-            crate::barriers::dirty_stages::mark_all(list);
             crate::cardzones::own(list, CARD_UPSCALING);
             let api = generation.api;
             let ctx_raw = generation.ctx;
@@ -1250,6 +1258,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     (api.d3d12_execute)(h, list_raw as *mut c_void, &exec.0)
                 }
             });
+            drop(sanitized_color);
             ctx.history.evaluated(dispatch_id, res == XESS_RESULT_SUCCESS);
 
             static FIRST: AtomicBool = AtomicBool::new(false);

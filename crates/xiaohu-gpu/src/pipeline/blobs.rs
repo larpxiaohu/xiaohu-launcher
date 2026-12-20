@@ -587,6 +587,7 @@ struct WarmMap {
     path: PathBuf,
     fingerprint: [u8; 32],
     shards: [RwLock<HashMap<[u8; 16], [u8; 16]>>; INDEX_SHARDS],
+    loaded_entries: usize,
     dirty: AtomicBool,
     save_lock: Mutex<()>,
 }
@@ -607,6 +608,7 @@ impl WarmMap {
             path,
             fingerprint,
             shards,
+            loaded_entries: loaded,
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
         }
@@ -677,6 +679,7 @@ impl WarmMap {
                 path,
                 fingerprint,
                 shards,
+                loaded_entries: loaded,
                 dirty: AtomicBool::new(dirty),
                 save_lock: Mutex::new(()),
             },
@@ -868,6 +871,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("indirect.rs", include_str!("../indirect.rs")),
     ("nullviews.rs", include_str!("../nullviews.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/archive.rs", include_str!("archive.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
@@ -876,6 +880,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/hitch_detail.rs", include_str!("hitch_detail.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/lock_closure.rs", include_str!("lock_closure.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/permits.rs", include_str!("permits.rs")),
     ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
@@ -889,6 +894,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("rt.rs", include_str!("../rt.rs")),
     ("sampler.rs", include_str!("../sampler.rs")),
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_cache/digest_manifest.rs", include_str!("../shader_cache/digest_manifest.rs")),
     ("shader_cache/reuse.rs", include_str!("../shader_cache/reuse.rs")),
     ("shader_replace.rs", include_str!("../shader_replace.rs")),
     ("signature.rs", include_str!("../signature.rs")),
@@ -897,10 +903,156 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
 const CARGO_LOCK: &[u8] = include_bytes!("../../../../Cargo.lock");
 const RUSTC_VERSION: &str = env!("XIAOHU_RUSTC_VERSION");
 const BUILD_CONFIG: &str = env!("XIAOHU_BUILD_CONFIG");
+const SCOPED_BUILD_CONFIG: &str = env!("XIAOHU_SCOPED_BUILD_CONFIG");
+
+/// Explicit format version tag for [`name_prefix`] / [`finish_name_key`] so
+/// I/O-only edits to `pipeline/blobs.rs` never invalidate the scoped warm
+/// manifest (`XIAOHU_CACHE_KEY_SCOPED=1`). Bump whenever blob key framing changes.
+const BLOB_KEY_FORMAT_TAG: &[u8] = b"xiaohu-blob-key-v1";
+const SCOPED_WARM_SOURCES_DOMAIN: &[u8] = b"xiaohu-warm-sources-scoped-v1";
+
+/// Minimal `xiaohu-gpu` source subset that can change `(pending_key -> blob_key)`
+/// (PSO descriptors, root signature layout, stage translation hookup, replacement
+/// binding rewrites, or `pending_key` framing) for `XIAOHU_CACHE_KEY_SCOPED=1`.
+/// Runtime/scheduling/VRAM/draw/hitch modules are omitted; format and RT root-UAV
+/// tables from `resource.rs` and `rt.rs` are hashed by evaluated value instead.
+const SCOPED_PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    // Which translation a stage takes (`host_shader*`: lifted/unlifted, lean,
+    // console layout, quad mask) and the closure each runs: DXIL selection
+    // that no settings value captures.
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+];
+
+/// Every `PIPELINE_SOURCES` entry left out of [`SCOPED_PIPELINE_SOURCES`], and
+/// why it cannot change a title pipeline's `pending_key -> blob_key` (its
+/// stages' DXIL, its root signature or its state text). A new pipeline source
+/// fails `scoped_pipeline_sources_classify_every_pipeline_source` until it is
+/// put in one list or the other.
+#[cfg(test)]
+const SCOPED_EXCLUDED: &[(&str, &str)] = &[
+    ("bvh.rs", "acceleration-structure builds at run time"),
+    ("byteviews.rs", "views made at bind time"),
+    ("descriptor.rs", "descriptor heaps at run time; the view heap limit is keyed by value (settings_digest)"),
+    ("descriptor/host.rs", "heap regions at run time; `probe_view_limit` is keyed by value (settings_digest)"),
+    ("descriptor/host/stripes.rs", "heap striping at run time"),
+    ("descriptor/stage.rs", "stage tables filled at bind time"),
+    ("draw.rs", "draw recording; quad/rect variants are chosen by keyed state"),
+    ("draw/camera_cb.rs", "constant-buffer reads at run time"),
+    ("draw/camera_override.rs", "constant-buffer writes at run time"),
+    ("formatviews.rs", "views made at bind time"),
+    ("halves.rs", "16-bit twin views made at bind time"),
+    ("hwrt_policy.rs", "its decision is keyed by value (`hw_rt` in settings_digest, replacement digest)"),
+    ("indirect.rs", "indirect execution at run time"),
+    ("nullviews.rs", "null views at run time; the null slot is keyed by value (settings_digest)"),
+    ("pipeline/archive.rs", "archive recipe loader for opt-in precompilation; pending and blob keys come from actual shaders and state"),
+    ("pipeline/blobs.rs", "blob I/O; key framing is pinned by BLOB_KEY_FORMAT_TAG and `blob_key_framing_is_pinned`"),
+    ("pipeline/catalog.rs", "record storage; pending keys are recomputed from the described state"),
+    ("pipeline/drive.rs", "scheduling"),
+    ("pipeline/first_use.rs", "scheduling"),
+    ("pipeline/hitch_detail.rs", "diagnostics"),
+    ("pipeline/lock_closure.rs", "key machinery itself (its output is hashed)"),
+    ("pipeline/make.rs", "scheduling; a change to `key_of_described` changes every pending key (a miss, never a stale hit)"),
+    ("pipeline/permits.rs", "scheduling"),
+    ("pipeline/preload_process.rs", "scheduling"),
+    ("pipeline/pso_first.rs", "scheduling"),
+    ("pipeline/spec.rs", "compute specialization made after the PSO, never recorded in the warm map"),
+    ("primitive.rs", "rectangle/quad index expansion at draw time"),
+    ("resource.rs", "format tables are hashed by value (hash_evaluated_descriptor_tables)"),
+    ("root.rs", "the title's own root signatures, not host pipelines'"),
+    ("rootsize.rs", "root view sizes at bind time"),
+    ("rt.rs", "root-UAV slot tables are hashed by value (hash_evaluated_descriptor_tables)"),
+    ("shader_cache/digest_manifest.rs", "serves only translations whose output digest it verifies"),
+    ("shader_cache/reuse.rs", "promotes translations into the shader cache; their bytes are what the translator makes"),
+    ("signature.rs", "command signatures, not pipelines"),
+];
+
+fn hash_evaluated_descriptor_tables(h: &mut blake3::Hasher) {
+    // Format mappings consumed by `GraphicsState` (`pipeline/host.rs`):
+    // hashes exact semantics without pulling in unrelated `resource.rs` edits.
+    h.update(b"fmt-table-v1");
+    for raw in 0u32..256 {
+        let pc = crate::resource::pc_format(raw);
+        let rt = crate::resource::target_format(pc);
+        let ds = crate::resource::depth_format(pc);
+        h.update(&pc.to_le_bytes());
+        h.update(&rt.to_le_bytes());
+        h.update(&ds.to_le_bytes());
+    }
+    // RT root-UAV slot classification consumed by `tabled()` (`pipeline/host.rs`):
+    // hashes exact semantics without pulling in unrelated `rt.rs` edits.
+    h.update(b"rt-uav-slots-v1");
+    h.update(&[crate::rt::SLOT_INSTANCES, crate::rt::SLOT_POOL]);
+    let mut mask = [0u8; 32];
+    for slot in 0u8..=255 {
+        if crate::rt::is_positions_slot(slot) {
+            mask[(slot / 8) as usize] |= 1u8 << (slot % 8);
+        }
+    }
+    h.update(&mask);
+}
+
+fn compute_scoped_warm_sources_digest(
+    shader_sources: &[&str],
+    scoped_pipeline_sources: &[(&str, &str)],
+    lock_closure_digest: &[u8; 32],
+    rustc_version: &str,
+    scoped_build_config: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(SCOPED_WARM_SOURCES_DOMAIN);
+    h.update(&(BLOB_KEY_FORMAT_TAG.len() as u64).to_le_bytes());
+    h.update(BLOB_KEY_FORMAT_TAG);
+    h.update(&(shader_sources.len() as u64).to_le_bytes());
+    for source in shader_sources {
+        h.update(&(source.len() as u64).to_le_bytes());
+        h.update(source.as_bytes());
+    }
+    h.update(&(scoped_pipeline_sources.len() as u64).to_le_bytes());
+    for &(path, source) in scoped_pipeline_sources {
+        h.update(&(path.len() as u64).to_le_bytes());
+        h.update(path.as_bytes());
+        h.update(&(source.len() as u64).to_le_bytes());
+        h.update(source.as_bytes());
+    }
+    h.update(lock_closure_digest);
+    hash_evaluated_descriptor_tables(&mut h);
+    h.update(&(rustc_version.len() as u64).to_le_bytes());
+    h.update(rustc_version.as_bytes());
+    h.update(&(scoped_build_config.len() as u64).to_le_bytes());
+    h.update(scoped_build_config.as_bytes());
+    *h.finalize().as_bytes()
+}
 
 fn warm_sources_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     DIGEST.get_or_init(|| {
+        if crate::perf_flags::cache_key_scoped() {
+            let lock = super::lock_closure::xiaohu_shader_lock_closure();
+            let digest = compute_scoped_warm_sources_digest(
+                xiaohu_shader::manifest_sources(),
+                SCOPED_PIPELINE_SOURCES,
+                &lock.digest,
+                RUSTC_VERSION,
+                SCOPED_BUILD_CONFIG,
+            );
+            tracing::info!(
+                lock_crates = lock.closure_packages,
+                total_lock_crates = lock.total_packages,
+                scoped_pipeline_sources = SCOPED_PIPELINE_SOURCES.len(),
+                legacy_pipeline_sources = PIPELINE_SOURCES.len(),
+                fallback_raw_lock = lock.fell_back_to_raw,
+                digest_prefix = %format_hex16(&digest[..16].try_into().unwrap_or([0u8; 16])),
+                "pipeline blobs (XIAOHU_CACHE_KEY_SCOPED): scoped warm manifest key active"
+            );
+            return digest;
+        }
         let mut h = blake3::Hasher::new();
         let shader_sources = xiaohu_shader::manifest_sources();
         h.update(&(shader_sources.len() as u64).to_le_bytes());
@@ -947,6 +1099,23 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_STATIC_SAMPLERS_27",
     "XIAOHU_SAMPLER_SEC_BIAS",
     "VICTORY_SAMPLER_SEC_BIAS",
+    "XIAOHU_REPLACE_NVIDIA_ONLY_ANY",
+    "VICTORY_REPLACE_NVIDIA_ONLY_ANY",
+    "XIAOHU_ROOT_CONSTANTS_FIRST",
+    "VICTORY_ROOT_CONSTANTS_FIRST",
+    "XIAOHU_ROOT_DENY_UNUSED",
+    "VICTORY_ROOT_DENY_UNUSED",
+];
+
+/// AMD root-signature layout switches (`pipeline/host.rs`: `constants_first`,
+/// `deny_unused_stages`): they change the root signature, so its blob key,
+/// with no settings value capturing them. Hashed by raw value only when set,
+/// so fingerprints without them stay as they were.
+const ROOT_LAYOUT_ENV_VARS: &[&str] = &[
+    "XIAOHU_ROOT_CONSTANTS_FIRST",
+    "VICTORY_ROOT_CONSTANTS_FIRST",
+    "XIAOHU_ROOT_DENY_UNUSED",
+    "VICTORY_ROOT_DENY_UNUSED",
 ];
 
 /// Whether the environment variable `name` may change [`warm_map_fingerprint`]
@@ -958,6 +1127,10 @@ pub(super) fn affects_warm_manifest(name: &str) -> bool {
 }
 
 pub(super) fn warm_map_fingerprint() -> [u8; 32] {
+    // Initialize the host device first so vendor/capability flags and
+    // evaluated descriptor tables (`depth16_as_32`, `target_format`,
+    // `shader_cache::build_digest`) never latch pre-device defaults.
+    let host = crate::host::host();
     let mut h = blake3::Hasher::new();
     h.update(WARM_MAP_TAG);
     h.update(warm_sources_digest());
@@ -965,7 +1138,6 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     h.update(&crate::shader_cache::settings_digest());
     h.update(&crate::shader_replace::digest());
     h.update(&crate::shader_replace::identity());
-    let host = crate::host::host();
     let stamp = host.map_or([0u8; 32], crate::host::Host::driver_stamp);
     h.update(&stamp);
     super::samplers::mix_fingerprint(&mut h);
@@ -991,6 +1163,16 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     let d3d12 = module_identity("d3d12.dll");
     let d3d12core = module_identity("D3D12Core.dll");
     mix_module_identities(&mut h, &[&d3d12, &d3d12core]);
+    for &name in ROOT_LAYOUT_ENV_VARS {
+        if let Some(value) = std::env::var_os(name) {
+            h.update(b"root-layout-switch");
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            let value = value.as_encoded_bytes();
+            h.update(&(value.len() as u64).to_le_bytes());
+            h.update(value);
+        }
+    }
     *h.finalize().as_bytes()
 }
 
@@ -1011,7 +1193,11 @@ fn warm_map() -> Option<&'static WarmMap> {
                 !driver_changed(),
                 crate::perf_flags::warm_map_carry(),
             );
+            let loaded = wm.loaded_entries;
             let _ = WARM_MAP_CARRY.set(carry);
+            if loaded > 0 && crate::perf_flags::warm_workers_scale() {
+                super::make::on_warm_manifest_loaded(loaded);
+            }
             Some(wm)
         })
         .as_ref()
@@ -2416,6 +2602,16 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
     (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
 }
 
+/// Pipelines that lacked a usable cached blob (absent, damaged, or driver-refused)
+/// and entered cold driver compilation, counted BEFORE the compile starts so
+/// `XIAOHU_WARM_WORKERS_SCALE` can retire extra warm-start workers immediately
+/// when a cache turns out cold.
+static UNCACHED_CREATIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn uncached_creations() -> u64 {
+    UNCACHED_CREATIONS.load(Relaxed)
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -2814,8 +3010,11 @@ fn pipeline_inner_with_ir<T>(
     };
 
     // No cached blob was usable; the host driver will compile this pipeline
-    // from scratch. Notify `pipeline::make` so waiting draws on compile-droppable
-    // world graphics PSOs wake and drop cleanly instead of freezing.
+    // from scratch. Count it before compiling and notify `pipeline::make` so
+    // waiting draws on compile-droppable world graphics PSOs wake and drop
+    // cleanly, and `XIAOHU_WARM_WORKERS_SCALE` retires extra warm workers if
+    // the cache proves cold.
+    UNCACHED_CREATIONS.fetch_add(1, Relaxed);
     super::make::compile_begins();
 
     let created = Instant::now();
@@ -4000,8 +4199,14 @@ pub(super) mod tests {
             "VICTORY_CMD_PREWARM",
             "XIAOHU_MESH_WARM_EARLY",
             "VICTORY_MESH_WARM_EARLY",
+            "XIAOHU_HELPER_PREWARM",
+            "VICTORY_HELPER_PREWARM",
             "XIAOHU_WARM_MAP_CARRY",
             "VICTORY_WARM_MAP_CARRY",
+            "XIAOHU_SHADER_DIGEST_KEEP",
+            "VICTORY_SHADER_DIGEST_KEEP",
+            "XIAOHU_ARCHIVE_PRECOMPILE",
+            "VICTORY_ARCHIVE_PRECOMPILE",
             "XIAOHU_REFLEX_SLEEP",
             "VICTORY_REFLEX_SLEEP",
             "XIAOHU_REFLEX_MIN_QUEUE",
@@ -4271,6 +4476,7 @@ pub(super) mod tests {
     #[test]
     fn warm_map_carry_picks_newest_previous_as_hint_without_trusting_stale_blobs() {
         let dir = unique_temp_dir("warm-map-carry");
+        let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
         let fp_old = *blake3::hash(b"build-old").as_bytes();
         let fp_prev = *blake3::hash(b"build-prev").as_bytes();
         let fp_new = *blake3::hash(b"build-new").as_bytes();
@@ -4426,5 +4632,160 @@ pub(super) mod tests {
         assert_eq!(calls_refuse.into_inner(), [true], "must not retry create(None)");
         assert!(out_refuse.blob_missed);
         assert!(!out_refuse.from_blob);
+    }
+
+    #[test]
+    fn scoped_warm_sources_digest_tracks_translator_descriptor_and_lock_closure_only() {
+        let legacy_paths: HashSet<&str> = PIPELINE_SOURCES.iter().map(|&(p, _)| p).collect();
+        let scoped_paths: HashSet<&str> = SCOPED_PIPELINE_SOURCES.iter().map(|&(p, _)| p).collect();
+        assert!(
+            scoped_paths.is_subset(&legacy_paths),
+            "every scoped source must also exist in PIPELINE_SOURCES"
+        );
+        for required in ["pipeline/samplers.rs", "sampler.rs"] {
+            assert!(
+                scoped_paths.contains(required),
+                "static-sampler root-sig source `{required}` must be in SCOPED_PIPELINE_SOURCES"
+            );
+        }
+        for excluded in [
+            "draw.rs",
+            "rt.rs",
+            "resource.rs",
+            "indirect.rs",
+            "descriptor/stage.rs",
+            "pipeline/make.rs",
+            "pipeline/blobs.rs",
+            "pipeline/first_use.rs",
+            "pipeline/permits.rs",
+            "pipeline/hitch_detail.rs",
+        ] {
+            assert!(
+                !scoped_paths.contains(excluded),
+                "runtime-only module `{excluded}` must not enter SCOPED_PIPELINE_SOURCES"
+            );
+        }
+
+        let lock_a = [0x10u8; 32];
+        let lock_b = [0x20u8; 32];
+        let base_shader = ["fn emit() {}"];
+        let edit_shader = ["fn emit() { /* changed dxil */ }"];
+        let base_pipe = [("pipeline/host.rs", "fn root() {}")];
+        let edit_pipe = [("pipeline/host.rs", "fn root() { /* changed root */ }")];
+
+        let base = compute_scoped_warm_sources_digest(
+            &base_shader,
+            &base_pipe,
+            &lock_a,
+            "rustc 1.98.0",
+            "diagnostics=0;target=x86_64;profile=release;opt-level=3;target-features=",
+        );
+        // Any translator source edit changes the key.
+        assert_ne!(
+            base,
+            compute_scoped_warm_sources_digest(
+                &edit_shader,
+                &base_pipe,
+                &lock_a,
+                "rustc 1.98.0",
+                "diagnostics=0;target=x86_64;profile=release;opt-level=3;target-features=",
+            )
+        );
+        // Any descriptor-affecting pipeline source edit changes the key.
+        assert_ne!(
+            base,
+            compute_scoped_warm_sources_digest(
+                &base_shader,
+                &edit_pipe,
+                &lock_a,
+                "rustc 1.98.0",
+                "diagnostics=0;target=x86_64;profile=release;opt-level=3;target-features=",
+            )
+        );
+        // Any xiaohu-shader Cargo.lock dependency closure change changes the key.
+        assert_ne!(
+            base,
+            compute_scoped_warm_sources_digest(
+                &base_shader,
+                &base_pipe,
+                &lock_b,
+                "rustc 1.98.0",
+                "diagnostics=0;target=x86_64;profile=release;opt-level=3;target-features=",
+            )
+        );
+        // Toolchain / diagnostics build-config change changes the key.
+        assert_ne!(
+            base,
+            compute_scoped_warm_sources_digest(
+                &base_shader,
+                &base_pipe,
+                &lock_a,
+                "rustc 1.99.0",
+                "diagnostics=0;target=x86_64;profile=release;opt-level=3;target-features=",
+            )
+        );
+        assert_ne!(
+            base,
+            compute_scoped_warm_sources_digest(
+                &base_shader,
+                &base_pipe,
+                &lock_a,
+                "rustc 1.98.0",
+                "diagnostics=1;target=x86_64;profile=release;opt-level=3;target-features=",
+            )
+        );
+        // Live scoped build config omits rustflags path hash and unrelated features.
+        assert!(!SCOPED_BUILD_CONFIG.contains("rustflags="));
+        assert!(!SCOPED_BUILD_CONFIG.contains("aftermath"));
+        assert!(SCOPED_BUILD_CONFIG.contains("diagnostics="));
+    }
+
+    /// Drift guard for `XIAOHU_CACHE_KEY_SCOPED`: `PIPELINE_SOURCES` is kept
+    /// complete by `tests/pipeline_sources.rs`; every entry of it must be either
+    /// in the scoped key or excluded with a reason, so a new or split-out source
+    /// never silently drops out of the scoped warm-manifest key.
+    #[test]
+    fn scoped_pipeline_sources_classify_every_pipeline_source() {
+        let scoped: HashSet<&str> = SCOPED_PIPELINE_SOURCES.iter().map(|&(p, _)| p).collect();
+        let excluded: HashSet<&str> = SCOPED_EXCLUDED.iter().map(|&(p, _)| p).collect();
+        assert_eq!(scoped.len(), SCOPED_PIPELINE_SOURCES.len(), "duplicate in SCOPED_PIPELINE_SOURCES");
+        assert_eq!(excluded.len(), SCOPED_EXCLUDED.len(), "duplicate in SCOPED_EXCLUDED");
+        for &(path, why) in SCOPED_EXCLUDED {
+            assert!(!why.trim().is_empty(), "{path}: no reason given");
+            assert!(!scoped.contains(path), "{path}: both scoped and excluded");
+        }
+        let all: HashSet<&str> = PIPELINE_SOURCES.iter().map(|&(p, _)| p).collect();
+        let mut unclassified: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|p| !scoped.contains(p) && !excluded.contains(p))
+            .collect();
+        unclassified.sort_unstable();
+        assert!(
+            unclassified.is_empty(),
+            "pipeline sources neither in SCOPED_PIPELINE_SOURCES nor in SCOPED_EXCLUDED: {unclassified:?}"
+        );
+        let mut stale: Vec<&str> = excluded.iter().copied().filter(|p| !all.contains(p)).collect();
+        stale.sort_unstable();
+        assert!(stale.is_empty(), "SCOPED_EXCLUDED names files not in PIPELINE_SOURCES: {stale:?}");
+        // Scoped entries embed the same bytes as the legacy list.
+        let legacy: HashMap<&str, &str> = PIPELINE_SOURCES.iter().copied().collect();
+        for &(path, text) in SCOPED_PIPELINE_SOURCES {
+            assert_eq!(legacy.get(path).copied(), Some(text), "{path}: scoped and legacy bytes differ");
+        }
+    }
+
+    /// `BLOB_KEY_FORMAT_TAG` stands in for this file's source in the scoped
+    /// key: a change to how blob keys are framed must bump the tag, or warm
+    /// maps of the old framing would still point at old blobs on disk (stale
+    /// warm-skips, then compile hitches at first use).
+    #[test]
+    fn blob_key_framing_is_pinned() {
+        let key = name_key("graphics", b"root", &[b"vs", b"ps"], "state");
+        assert_eq!(
+            (format_hex16(&key).as_str(), BLOB_KEY_FORMAT_TAG),
+            ("9402d2bc73e94e1548e2a550a55f878f", b"xiaohu-blob-key-v1".as_slice()),
+            "blob key framing changed: bump BLOB_KEY_FORMAT_TAG and update this pin"
+        );
     }
 }

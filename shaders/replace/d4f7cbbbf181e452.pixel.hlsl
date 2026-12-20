@@ -1392,10 +1392,19 @@ PsOutput main(PsInput inp)
     bool t252_p_14 = (t252_e_14 >> 31u) != 0u;
     ByteAddressBuffer t252_buf_14 = ResourceDescriptorHeap[t252_p_14 ? HEAP_VIEW_SLOT : min(t252_e_14, NULL_SLOT)];
     uint t252_sh_14 = t252_p_14 ? ((t252_e_14 << 4u) | ((t252_e_14 >> 26u) & 12u)) : view_shifts.Load(min(t252_e_14, 0x001fffffu) << 2u);
-    uint4 rawv_57 = t252_buf_14.Load4(min(shifted_off(v15, t252_sh_14), MAX_BYTE));
-    uint4 rawv_58 = t252_buf_14.Load4(min(shifted_off((v15 + 16u), t252_sh_14), MAX_BYTE));
-    uint4 rawv_59 = t252_buf_14.Load4(min(shifted_off((v15 + 32u), t252_sh_14), MAX_BYTE));
-    uint4 rawv_60 = t252_buf_14.Load4(min(shifted_off((v15 + 48u), t252_sh_14), MAX_BYTE));
+    uint4 rawv_57, rawv_58, rawv_59, rawv_60;
+    [branch] if (v15 <= 0xFFFFFFC3u) {
+        uint _b15 = min(v15, 0xFFFFFFC3u);
+        rawv_57 = t252_buf_14.Load4(min(shifted_off(_b15, t252_sh_14), MAX_BYTE));
+        rawv_58 = t252_buf_14.Load4(min(shifted_off((_b15 + 16u), t252_sh_14), MAX_BYTE));
+        rawv_59 = t252_buf_14.Load4(min(shifted_off((_b15 + 32u), t252_sh_14), MAX_BYTE));
+        rawv_60 = t252_buf_14.Load4(min(shifted_off((_b15 + 48u), t252_sh_14), MAX_BYTE));
+    } else {
+        rawv_57 = uint4(t252_buf_14.Load(min(shifted_off(v15 +  0u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 +  4u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 +  8u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 12u, t252_sh_14), MAX_BYTE)));
+        rawv_58 = uint4(t252_buf_14.Load(min(shifted_off(v15 + 16u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 20u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 24u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 28u, t252_sh_14), MAX_BYTE)));
+        rawv_59 = uint4(t252_buf_14.Load(min(shifted_off(v15 + 32u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 36u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 40u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 44u, t252_sh_14), MAX_BYTE)));
+        rawv_60 = uint4(t252_buf_14.Load(min(shifted_off(v15 + 48u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 52u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 56u, t252_sh_14), MAX_BYTE)), t252_buf_14.Load(min(shifted_off(v15 + 60u, t252_sh_14), MAX_BYTE)));
+    }
     uint raws_61 = t252_buf_14.Load(min(shifted_off((v15 + 64u), t252_sh_14), MAX_BYTE));
     uint v64 = rawv_57.y;
     uint v72 = rawv_59.z;
@@ -8424,13 +8433,25 @@ PsOutput main(PsInput inp)
         {
             uint v12176 = (v12172 * 144u);
             uint3 rawv_124 = t252_buf_13.Load3(min(shifted_off(v12176, t252_sh_13), MAX_BYTE));
-            uint4 rawv_125 = t252_buf_13.Load4(min(shifted_off((v12176 + 24u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_126 = t252_buf_13.Load4(min(shifted_off((v12176 + 40u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_127 = t252_buf_13.Load4(min(shifted_off((v12176 + 56u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_128 = t252_buf_13.Load4(min(shifted_off((v12176 + 72u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_129 = t252_buf_13.Load4(min(shifted_off((v12176 + 88u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_130 = t252_buf_13.Load4(min(shifted_off((v12176 + 104u), t252_sh_13), MAX_BYTE));
-            uint4 rawv_131 = t252_buf_13.Load4(min(shifted_off((v12176 + 120u), t252_sh_13), MAX_BYTE));
+            uint4 rawv_125, rawv_126, rawv_127, rawv_128, rawv_129, rawv_130, rawv_131;
+            [branch] if (v12176 <= 0xFFFFFF7Bu) {
+                uint _b12176 = min(v12176, 0xFFFFFF7Bu);
+                rawv_125 = t252_buf_13.Load4(min(shifted_off((_b12176 + 24u), t252_sh_13), MAX_BYTE));
+                rawv_126 = t252_buf_13.Load4(min(shifted_off((_b12176 + 40u), t252_sh_13), MAX_BYTE));
+                rawv_127 = t252_buf_13.Load4(min(shifted_off((_b12176 + 56u), t252_sh_13), MAX_BYTE));
+                rawv_128 = t252_buf_13.Load4(min(shifted_off((_b12176 + 72u), t252_sh_13), MAX_BYTE));
+                rawv_129 = t252_buf_13.Load4(min(shifted_off((_b12176 + 88u), t252_sh_13), MAX_BYTE));
+                rawv_130 = t252_buf_13.Load4(min(shifted_off((_b12176 + 104u), t252_sh_13), MAX_BYTE));
+                rawv_131 = t252_buf_13.Load4(min(shifted_off((_b12176 + 120u), t252_sh_13), MAX_BYTE));
+            } else {
+                rawv_125 = uint4(t252_buf_13.Load(min(shifted_off((v12176 +  24u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  28u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  32u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  36u), t252_sh_13), MAX_BYTE)));
+                rawv_126 = uint4(t252_buf_13.Load(min(shifted_off((v12176 +  40u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  44u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  48u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  52u), t252_sh_13), MAX_BYTE)));
+                rawv_127 = uint4(t252_buf_13.Load(min(shifted_off((v12176 +  56u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  60u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  64u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  68u), t252_sh_13), MAX_BYTE)));
+                rawv_128 = uint4(t252_buf_13.Load(min(shifted_off((v12176 +  72u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  76u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  80u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  84u), t252_sh_13), MAX_BYTE)));
+                rawv_129 = uint4(t252_buf_13.Load(min(shifted_off((v12176 +  88u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  92u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 +  96u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 100u), t252_sh_13), MAX_BYTE)));
+                rawv_130 = uint4(t252_buf_13.Load(min(shifted_off((v12176 + 104u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 108u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 112u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 116u), t252_sh_13), MAX_BYTE)));
+                rawv_131 = uint4(t252_buf_13.Load(min(shifted_off((v12176 + 120u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 124u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 128u), t252_sh_13), MAX_BYTE)), t252_buf_13.Load(min(shifted_off((v12176 + 132u), t252_sh_13), MAX_BYTE)));
+            }
             uint2 rawv_132 = t252_buf_13.Load2(min(shifted_off((v12176 + 136u), t252_sh_13), MAX_BYTE));
             v12203 = asfloat(rawv_131.z);
             float v12211 = asfloat(rawv_131.w);

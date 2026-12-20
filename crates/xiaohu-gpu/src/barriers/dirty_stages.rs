@@ -476,7 +476,7 @@ const fn expand_sync(sync: u32) -> u32 {
 }
 
 #[inline]
-const fn sync_supported_accesses(sync: u32) -> u32 {
+pub(super) const fn sync_supported_accesses(sync: u32) -> u32 {
     if sync & SYNC_ALL != 0 {
         return u32::MAX & !ACCESS_NO_ACCESS;
     }
@@ -548,7 +548,7 @@ const fn sync_supported_accesses(sync: u32) -> u32 {
 }
 
 #[inline]
-const fn valid_sync_access(sync: u32, access: u32) -> bool {
+pub(super) const fn valid_sync_access(sync: u32, access: u32) -> bool {
     if sync == SYNC_NONE {
         return access == ACCESS_NO_ACCESS;
     }

@@ -16,11 +16,38 @@ mod tests;
 pub(super) use patches::{place, run};
 
 const SWITCH: &str = "XIAOHU_REA_SCHED";
+const MIRROR_HANDOFF_SWITCH: &str = "XIAOHU_MIRROR_WEIGHT_HANDOFF";
+const MIRROR_HANDOFF_ALIAS: &str = "VICTORY_MIRROR_WEIGHT_HANDOFF";
 const LIGHT: usize = 0x015B_4AA0;
 const WATER: usize = 0x0125_8AD0;
 
 fn enabled(value: Option<&OsStr>) -> bool {
     xiaohu_core::switch::word_in(SWITCH, value, &["1", "0", "off", "false", "no"]) == Some("1")
+}
+
+fn parse_mirror_handoff(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    let non_empty = |v: &&OsStr| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let (name, value) = if let Some(v) = primary.filter(non_empty) {
+        (MIRROR_HANDOFF_SWITCH, Some(v))
+    } else if let Some(v) = alias.filter(non_empty) {
+        (MIRROR_HANDOFF_ALIAS, Some(v))
+    } else {
+        return false;
+    };
+    matches!(
+        xiaohu_core::switch::word_in(name, value, &["1", "true", "on", "yes", "0", "false", "off", "no"]),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn mirror_weight_handoff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_mirror_handoff(
+            std::env::var_os(MIRROR_HANDOFF_SWITCH).as_deref(),
+            std::env::var_os(MIRROR_HANDOFF_ALIAS).as_deref(),
+        )
+    })
 }
 
 fn supported(hash: &str, run: usize) -> bool {

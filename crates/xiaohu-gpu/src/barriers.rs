@@ -103,6 +103,7 @@ pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DRAW: u32 = 0x2;
 const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -122,6 +123,7 @@ pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
@@ -149,7 +151,7 @@ const CP_READ_ACCESS: u32 = ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER | ACC
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -160,18 +162,18 @@ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
-const LAYOUT_DIRECT_COMMON: u32 = 18;
-const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
-const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
-const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
-const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
-const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
-const LAYOUT_COMPUTE_COMMON: u32 = 24;
-const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
-const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
-const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
-const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
-const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
+pub(crate) const LAYOUT_DIRECT_COMMON: u32 = 18;
+pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+pub(crate) const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+pub(crate) const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+pub(crate) const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+pub(crate) const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
+pub(crate) const LAYOUT_COMPUTE_COMMON: u32 = 24;
+pub(crate) const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+pub(crate) const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+pub(crate) const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+pub(crate) const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+pub(crate) const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -294,6 +296,31 @@ pub(crate) struct Texture {
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+
+impl Texture {
+    /// Synthetic descriptor for recording a host-initiated texture write and
+    /// final layout in [`HostList::stated`]. Sets `SYNC_NONE` on the before
+    /// side when transitioning from `LAYOUT_UNDEFINED` so submission scope-cut
+    /// tracking (`n.none[0]`) stays accurate.
+    pub(crate) fn stated_written(
+        resource: *mut core::ffi::c_void,
+        from_undefined: bool,
+        layout_before: u32,
+        layout_after: u32,
+    ) -> Self {
+        Self {
+            sync: [if from_undefined { SYNC_NONE } else { SYNC_COMPUTE_SHADING }, SYNC_ALL],
+            access: [
+                if from_undefined { ACCESS_NO_ACCESS } else { ACCESS_UNORDERED_ACCESS },
+                ACCESS_COMMON,
+            ],
+            layout: [layout_before, layout_after],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        }
+    }
+}
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
@@ -989,6 +1016,121 @@ pub(crate) fn report_keep_indirect_reads_once() {
     }
 }
 
+static INDIRECT_CLAMP_NARROW_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_CLAMP_NARROW_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT_CLAMP_NARROW_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Buffer-writing stages allowed on a direct command list before an indirect
+/// argument / clamp compute read (excludes color/depth attachments, resolve,
+/// and ray-tracing acceleration-structure builds/copies).
+const RECORD_SRC_SYNC_DIRECT: u32 =
+    SYNC_ALL_SHADING | SYNC_COPY | SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+
+/// Buffer-writing stages allowed on a compute command list before an indirect
+/// argument / clamp compute read.
+const RECORD_SRC_SYNC_COMPUTE: u32 =
+    SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+
+/// Stages that never write indirect argument buffers (textures / RTAS only).
+const NON_BUFFER_WRITER_SYNC: u32 =
+    SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL | SYNC_RESOLVE | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+
+/// Narrows a title `GROUP_BUFFER` barrier that solely feeds `EXECUTE_INDIRECT`
+/// (and our indirect-argument clamp compute reads after [`Read::widen`]) so
+/// color/depth attachment, resolve, and RTAS stages are not drained/flushed.
+///
+/// Safety invariants:
+/// - Caller guarantees `g` came from a title `GROUP_BUFFER` barrier (`from_buffer`).
+/// - Only applies when `g.sync[1] == SYNC_EXECUTE_INDIRECT` and `g.access[1]`
+///   is strictly `ACCESS_INDIRECT_ARGUMENT` or `ACCESS_COMMON`.
+/// - Never widens a narrower `g.sync[0]` (only replaces `SYNC_ALL` with the
+///   valid buffer-writer set or strips non-buffer-writer stages).
+/// - Validates D3D12 Enhanced Barrier sync/access compatibility and
+///   [`Global::global_takes`] before returning `Some`.
+fn narrow_indirect_record_before(g: Global, direct: bool) -> Option<Global> {
+    if g.sync[1] != SYNC_EXECUTE_INDIRECT {
+        return None;
+    }
+    if g.access[1] != ACCESS_INDIRECT_ARGUMENT && g.access[1] != ACCESS_COMMON {
+        return None;
+    }
+    let src_cap = if direct { RECORD_SRC_SYNC_DIRECT } else { RECORD_SRC_SYNC_COMPUTE };
+    let narrow_sb = if g.sync[0] == SYNC_ALL {
+        src_cap
+    } else if g.sync[0] & NON_BUFFER_WRITER_SYNC != 0 {
+        let stripped = g.sync[0] & !NON_BUFFER_WRITER_SYNC;
+        if stripped == SYNC_NONE {
+            return None;
+        }
+        stripped
+    } else {
+        g.sync[0]
+    };
+    let supported = dirty_stages::sync_supported_accesses(narrow_sb);
+    let (narrow_ab, narrow_aa) = if g.access[0] == ACCESS_COMMON {
+        let base_writes = ACCESS_UNORDERED_ACCESS
+            | ACCESS_COPY_DEST
+            | if direct && (narrow_sb & (SYNC_ALL_SHADING | SYNC_VERTEX_SHADING) != 0) {
+                ACCESS_STREAM_OUTPUT
+            } else {
+                0
+            };
+        let ab = base_writes & supported;
+        if ab == 0 {
+            return None;
+        }
+        (ab, ACCESS_INDIRECT_ARGUMENT)
+    } else if g.access[0] == ACCESS_NO_ACCESS {
+        return None;
+    } else {
+        let ab = g.access[0] & supported;
+        if ab == 0 {
+            return None;
+        }
+        let aa = if g.access[1] == ACCESS_COMMON {
+            ACCESS_INDIRECT_ARGUMENT
+        } else {
+            g.access[1]
+        };
+        (ab, aa)
+    };
+    let candidate = Global {
+        sync: [narrow_sb, SYNC_EXECUTE_INDIRECT],
+        access: [narrow_ab, narrow_aa],
+    };
+    if candidate == g
+        || !candidate.orders_indirect()
+        || !candidate.global_takes()
+        || !dirty_stages::valid_sync_access(narrow_sb, narrow_ab)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Logs once per run (with counts) when `XIAOHU_INDIRECT_CLAMP_NARROW` has
+/// narrowed at least one barrier around indirect-argument clamp records.
+pub(crate) fn report_indirect_clamp_narrow_once() {
+    use std::sync::atomic::Ordering;
+    if !crate::perf_flags::indirect_clamp_narrow()
+        || INDIRECT_CLAMP_NARROW_LOGGED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let before = INDIRECT_CLAMP_NARROW_BEFORE.load(Ordering::Relaxed);
+    let after = INDIRECT_CLAMP_NARROW_AFTER.load(Ordering::Relaxed);
+    if before == 0 && after == 0 {
+        return;
+    }
+    if !INDIRECT_CLAMP_NARROW_LOGGED.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            before_narrowed = before,
+            after_scoped = after,
+            "barriers: narrowed indirect-argument clamp barriers active (XIAOHU_INDIRECT_CLAMP_NARROW=1; said once)"
+        );
+    }
+}
+
 impl Global {
     /// Whether this barrier's target state (`SyncAfter` / `AccessAfter`) feeds
     /// the command processor or copy engine (indirect argument buffers, index
@@ -1262,6 +1404,9 @@ pub(crate) struct Read {
     /// The call is on a direct list, the only kind a target can be cleared
     /// on.
     direct: bool,
+    /// `XIAOHU_INDIRECT_CLAMP_NARROW`: narrow title `GROUP_BUFFER` barriers
+    /// solely feeding `EXECUTE_INDIRECT` (and clamp compute reads).
+    narrow_indirect_clamp: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -1661,7 +1806,7 @@ impl Read {
         }
         let mut sync_before = before.2;
         let mut flags = r.flags;
-        let zeros = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
+        let pool_touched = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
         self.textures.push(Texture {
             sync: [sync_before, after.2],
             access: [before.1, after.1],
@@ -1670,11 +1815,16 @@ impl Read {
             sub: r.sub,
             flags,
         });
-        self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
+        self.says.push((at, pool_touched || written_layout(r.layout[1]), terminal));
     }
 
     /// Shared alias-pool transition handling for both [`Read::texture`] and
     /// [`Read::texture_fast`] (keeps `SwitchMode::Verify` identical).
+    ///
+    /// Returns `true` whenever the alias-pool entry touches host memory or
+    /// compression metadata (either via a zero/poison fill or via a kept
+    /// `LAYOUT_UNDEFINED -> target` `DISCARD` transition whose zero-fill was
+    /// skipped).
     fn handle_pooled_take(
         &mut self,
         copy: &crate::resource::HostTexture,
@@ -1694,7 +1844,10 @@ impl Read {
         if self.direct {
             if matches!(taken, Taken::Cleared | Taken::Copied) && !crate::discard_zero::mode().is_off() {
                 match crate::discard_zero::classify(&desc, r.layout[1], r.sub, !self.verify_shadow) {
-                    crate::discard_zero::Act::Skip => return false,
+                    crate::discard_zero::Act::Skip => {
+                        preserve_skipped_discard_transition(r.layout, sync_before, flags);
+                        return true;
+                    }
                     crate::discard_zero::Act::Poison => self.poisoned.push(self.textures.len()),
                     crate::discard_zero::Act::Zero => {}
                 }
@@ -1713,7 +1866,10 @@ impl Read {
         } else if taken == Taken::Copied {
             if !crate::discard_zero::mode().is_off() {
                 match crate::discard_zero::classify(&desc, r.layout[1], r.sub, !self.verify_shadow) {
-                    crate::discard_zero::Act::Skip => return false,
+                    crate::discard_zero::Act::Skip => {
+                        preserve_skipped_discard_transition(r.layout, sync_before, flags);
+                        return true;
+                    }
                     crate::discard_zero::Act::Poison => self.poisoned.push(self.textures.len()),
                     crate::discard_zero::Act::Zero => {}
                 }
@@ -1761,7 +1917,16 @@ impl Read {
         self.keep_from(g, true);
     }
 
-    fn keep_from(&mut self, g: Global, from_buffer: bool) {
+    fn keep_from(&mut self, mut g: Global, from_buffer: bool) {
+        if self.narrow_indirect_clamp
+            && from_buffer
+            && let Some(narrowed) = narrow_indirect_record_before(g, self.direct)
+        {
+            g = narrowed;
+            if !self.verify_shadow {
+                INDIRECT_CLAMP_NARROW_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let orders = g.orders_indirect();
         self.orders_indirect |= orders;
         if from_buffer && orders && g.from_buffer_write() {
@@ -1820,6 +1985,15 @@ impl Read {
     }
 
     fn keep_fused_from(&mut self, mut g: Global, from_buffer: bool) {
+        if self.narrow_indirect_clamp
+            && from_buffer
+            && let Some(narrowed) = narrow_indirect_record_before(g, self.direct)
+        {
+            g = narrowed;
+            if !self.verify_shadow {
+                INDIRECT_CLAMP_NARROW_BEFORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let orders = g.orders_indirect();
         self.orders_indirect |= orders;
         if from_buffer && orders && g.from_buffer_write() {
@@ -1917,7 +2091,7 @@ impl Read {
         }
         let mut sync_before = before.2;
         let mut flags = r.flags;
-        let zeros = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
+        let pool_touched = self.handle_pooled_take(&copy, r, &mut sync_before, &mut flags);
         self.textures.push(Texture {
             sync: [sync_before, after.2],
             access: [before.1, after.1],
@@ -1926,7 +2100,7 @@ impl Read {
             sub: r.sub,
             flags,
         });
-        self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
+        self.says.push((at, pool_touched || written_layout(r.layout[1]), terminal));
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -2636,12 +2810,17 @@ pub(crate) fn copy_texture_between(
 
 /// Orders a clamp compute pass's writes to its scratch buffer `dst` ahead of
 /// subsequent `ExecuteIndirect` fetches. Emits a resource-scoped
-/// `D3D12_BUFFER_BARRIER` on `dst` alone when `XIAOHU_SCOPED_BARRIERS` is on,
-/// or legacy global [`Wait::ClampAfter`] when off.
+/// `D3D12_BUFFER_BARRIER` on `dst` alone when `XIAOHU_SCOPED_BARRIERS` or
+/// `XIAOHU_INDIRECT_CLAMP_NARROW` is on, or legacy global [`Wait::ClampAfter`]
+/// when both are off.
 pub(crate) fn clamp_after_scoped(list: &HostList, dst: &ID3D12Resource) {
-    if !crate::perf_flags::scoped_barriers() {
+    let narrow_clamp = crate::perf_flags::indirect_clamp_narrow();
+    if !crate::perf_flags::scoped_barriers() && !narrow_clamp {
         wait(list, Wait::ClampAfter);
         return;
+    }
+    if narrow_clamp {
+        INDIRECT_CLAMP_NARROW_AFTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -3317,6 +3496,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.
         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.narrow_indirect_clamp = crate::perf_flags::indirect_clamp_narrow();
         let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
         let keep_cp_reads = crate::perf_flags::barrier_keep_indirect_reads();
         match mode {
@@ -3334,6 +3514,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                 read.host_access();
                 READ_VERIFY.with_borrow_mut(|fast| {
                     fast.direct = read.direct;
+                    fast.narrow_indirect_clamp = read.narrow_indirect_clamp;
                     fast.verify_shadow = true;
                     read_fused_with(count, groups, fast, linear, after_full, keep_cp_reads);
                     verify_reads_equal(read, fast);
@@ -3346,6 +3527,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                     fast.poisoned.clear();
                 });
             }
+        }
+        if crate::perf_flags::rt_shadow_product() && !read.textures.is_empty() {
+            crate::rt_shadow_composite::reconcile_title_barriers(
+                &read.copies,
+                &read.says,
+                &mut read.textures,
+            );
         }
         let scoped = crate::perf_flags::scoped_barriers();
         if read.kept.len() > 1 && (*GLOBAL_BARRIER_SUBSUME || scoped) {
@@ -3568,6 +3756,21 @@ fn pooled_entry_fixup(layout: [u32; 2], promoted_rt: bool, sync_before: &mut u32
     if promoted_rt && (*flags & 1) == 0 {
         *flags |= 1;
     }
+}
+
+/// Enforces the RDNA 2/3 DCC metadata reset invariant when `XIAOHU_DISCARD_ZERO`
+/// skips a pooled texture's zero-fill: the caller MUST still emit the
+/// `LAYOUT_UNDEFINED -> target` texture barrier with `DISCARD` (`flags |= 1`)
+/// and a non-`SYNC_NONE` wait (`SYNC_ALL`) so AMD RDNA 2/3 drivers reset
+/// compression metadata cleanly after any overlapping alias-pool member finishes.
+fn preserve_skipped_discard_transition(layout: [u32; 2], sync_before: &mut u32, flags: &mut u32) {
+    if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
+        return;
+    }
+    if *sync_before == SYNC_NONE {
+        *sync_before = SYNC_ALL;
+    }
+    *flags |= 1;
 }
 
 /// Concrete zero-bit-preserving RTV format for a typeless colour texture
@@ -3928,12 +4131,8 @@ fn zero_textures(list: &HostList, read: &mut Read) {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
             let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-            let color = if !read.poisoned.is_empty() && read.poisoned.contains(&i) {
-                &crate::discard_zero::POISON_COLOR
-            } else {
-                &[0.0; 4]
-            };
-            clear_range(&list.list7, texture, t.sub, color);
+            let poison = !read.poisoned.is_empty() && read.poisoned.contains(&i);
+            clear_range(&list.list7, texture, t.sub, poison);
         }
         // (Behind the title's batch and the clears, whose textures are others.)
         if !read.copied.is_empty() {
@@ -4270,9 +4469,10 @@ fn clear_view(
 }
 
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
-/// `texture`, in RENDER_TARGET, to `color` (zeros normally, or
-/// [`crate::discard_zero::POISON_COLOR`] under `XIAOHU_DISCARD_ZERO=poison*`).
-fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], color: &[f32; 4]) {
+/// `texture`, in RENDER_TARGET, to zeros (or a format-appropriate loud poison
+/// colour from [`crate::discard_zero::poison_color_for`] under
+/// `XIAOHU_DISCARD_ZERO=poison*`).
+fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], poison: bool) {
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -4291,6 +4491,11 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
         } else {
             desc.Format
         };
+        let color = if poison {
+            crate::discard_zero::poison_color_for(view_format.0 as u32)
+        } else {
+            [0.0; 4]
+        };
         for (slot, mip) in mip_range.enumerate() {
             let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
             let mut view = clear_view(&desc, kind, mip, &slice_range);
@@ -4299,7 +4504,7 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             // clear_view_ranges bounds the view to the live texture.
             unsafe {
                 host.device.CreateRenderTargetView(texture, Some(&view), handle);
-                list.ClearRenderTargetView(handle, color, None);
+                list.ClearRenderTargetView(handle, &color, None);
             }
         }
     });
@@ -7378,11 +7583,207 @@ mod scoped_barrier_tests {
     }
 
     #[test]
+    fn skipped_discard_preserves_undefined_to_uav_and_srv_transition_for_rdna2_rdna3() {
+        // Every optimization pass (dirty_stages, drop_covered, merge_texture_runs,
+        // zeroed_batch, compute_texture) must preserve the UNDEFINED -> UAV/SRV
+        // DISCARD layout transition when XIAOHU_DISCARD_ZERO skips the clear, so
+        // AMD RDNA 2/3 DCC metadata resets cleanly.
+        for (after_layout, after_access, after_sync) in [
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING),
+            (LAYOUT_DIRECT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        ] {
+            let mut sync_before = SYNC_NONE;
+            let mut flags = 0u32;
+            preserve_skipped_discard_transition([LAYOUT_UNDEFINED, after_layout], &mut sync_before, &mut flags);
+            assert_eq!(sync_before, SYNC_ALL, "must wait for overlapping alias-pool members");
+            assert_eq!(flags & 1, 1, "must keep D3D12_TEXTURE_BARRIER_FLAG_DISCARD for DCC reset");
+
+            let skipped = Texture {
+                sync: [sync_before, after_sync],
+                access: [ACCESS_NO_ACCESS, after_access],
+                layout: [LAYOUT_UNDEFINED, after_layout],
+                resource: 0x3000 as *mut core::ffi::c_void,
+                sub: WHOLE,
+                flags,
+            };
+
+            // 1. DirtyStages::NONE must NEVER prune or strip LAYOUT_UNDEFINED transitions.
+            let pruned = dirty_stages::DirtyStages::NONE.prune_texture(skipped);
+            assert_eq!(pruned, skipped, "dirty_stages must not alter UNDEFINED -> {after_layout}");
+
+            // 2. drop_covered must classify a list with a skipped texture barrier as has_textures=true
+            //    so plan_execute_group never drops it.
+            let edges = drop_covered::OnList::default();
+            edges.note_barrier(&[], &[skipped]);
+            let snap = edges.snapshot();
+            assert!(snap.has_textures, "drop_covered must keep lists carrying skipped UNDEFINED transitions");
+
+            // 3. zeroed_batch must keep a skipped sibling UNDEFINED transition intact in scratch.first
+            //    when another texture in the same Barrier() call is zeroed.
+            let cleared_sibling = Texture {
+                sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+                layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+                resource: 0x4000 as *mut core::ffi::c_void,
+                sub: WHOLE,
+                flags: 1,
+            };
+            let mut scratch = BatchScratch::new();
+            zeroed_batch(&[skipped, cleared_sibling], &[1], &mut scratch);
+            assert_eq!(scratch.first.len(), 2);
+            assert_eq!(scratch.first[0], skipped, "skipped sibling must survive zeroed_batch untouched");
+            assert_eq!(scratch.first[1].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+
+            // 4. merge_texture_runs must keep the UNDEFINED -> target transition and DISCARD flag.
+            let mut run = vec![
+                Texture { sub: [0, 1, 0, 1, 0, 1], ..skipped },
+                Texture { sub: [1, 1, 0, 1, 0, 1], ..skipped },
+            ];
+            merge_texture_runs(&mut run, |_| Some([2, 1, 1]));
+            assert_eq!(run.len(), 1);
+            assert_eq!(run[0].layout, [LAYOUT_UNDEFINED, after_layout]);
+            assert_eq!(run[0].flags & 1, 1);
+            assert_eq!(run[0].sync[0], SYNC_ALL);
+
+            // 5. compute_texture must preserve LAYOUT_UNDEFINED and DISCARD flag on compute lists.
+            let on_compute = compute_texture(skipped);
+            assert_eq!(on_compute.layout[0], LAYOUT_UNDEFINED);
+            assert_eq!(on_compute.flags & 1, 1);
+            assert_eq!(on_compute.sync[0], SYNC_ALL);
+        }
+    }
+
+    #[test]
     fn window_visibility_orders_its_writes_for_later_consumers() {
         let order = Wait::after_compute("a1f6cdf8874960a9").unwrap().global();
         assert!(order.global_takes() && order.orders_indirect());
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    #[test]
+    fn narrow_indirect_record_before_strips_attachments_and_preserves_invariants() {
+        // Direct list: SYNC_ALL / COMMON -> EXECUTE_INDIRECT / COMMON narrows to buffer writers only.
+        let all_common = Global {
+            sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let d = narrow_indirect_record_before(all_common, true).expect("direct narrows");
+        assert_eq!(d.sync, [RECORD_SRC_SYNC_DIRECT, SYNC_EXECUTE_INDIRECT]);
+        assert_eq!(
+            d.access,
+            [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_STREAM_OUTPUT, ACCESS_INDIRECT_ARGUMENT]
+        );
+        assert!(d.orders_indirect() && d.from_buffer_write() && d.global_takes() && d.targets_cp_read());
+        assert!(dirty_stages::valid_sync_access(d.sync[0], d.access[0]));
+
+        // Compute list: only COMPUTE_SHADING | COPY | CLEAR_UAV (no VERTEX/PIXEL/STREAM_OUTPUT).
+        let c = narrow_indirect_record_before(all_common, false).expect("compute narrows");
+        assert_eq!(c.sync, [RECORD_SRC_SYNC_COMPUTE, SYNC_EXECUTE_INDIRECT]);
+        assert_eq!(c.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT]);
+        assert!(c.orders_indirect() && c.from_buffer_write() && c.global_takes() && c.targets_cp_read());
+        assert!(dirty_stages::valid_sync_access(c.sync[0], c.access[0]));
+
+        // DirtyStages: narrowed barrier leaves COLOR_ATT, DEPTH_ATT, RESOLVE, RT_AS dirty.
+        let mut dirty = dirty_stages::DirtyStages::ALL;
+        let widened = Global {
+            sync: [d.sync[0], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [d.access[0], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        dirty.update_after_global(widened);
+        assert!(dirty.contains(dirty_stages::DirtyStages::COLOR_ATT));
+        assert!(dirty.contains(dirty_stages::DirtyStages::DEPTH_ATT));
+        assert!(dirty.contains(dirty_stages::DirtyStages::RESOLVE));
+        assert!(dirty.contains(dirty_stages::DirtyStages::RT_AS));
+        assert!(!dirty.contains(dirty_stages::DirtyStages::CS_EXEC));
+        assert!(!dirty.contains(dirty_stages::DirtyStages::COPY));
+
+        // Already-narrow compute UAV -> indirect barrier is untouched (never widened).
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        assert!(narrow_indirect_record_before(narrow, true).is_none());
+
+        // Mixed source stages with attachments strip only the attachment/RTAS bits.
+        let mixed_src = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_RENDER_TARGET | ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let stripped = narrow_indirect_record_before(mixed_src, true).expect("strips attachments");
+        assert_eq!(stripped.sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+        assert_eq!(stripped.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
+
+        // Consumer targets other than strictly EXECUTE_INDIRECT are untouched.
+        let also_pixel = Global {
+            sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_PIXEL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(narrow_indirect_record_before(also_pixel, true).is_none());
+        let all_dst = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(narrow_indirect_record_before(all_dst, true).is_none());
+    }
+
+    #[test]
+    fn narrow_indirect_record_read_and_fused_match_and_skip_non_buffer() {
+        let mut rec = BufferRecord {
+            sync: [SYNC_NONE, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_NO_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource: 0x1000,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let group = Group {
+            kind: GROUP_BUFFER,
+            count: 1,
+            records: std::ptr::from_ref(&rec).cast(),
+        };
+
+        // Default OFF: unchanged SYNC_ALL / ACCESS_COMMON.
+        let mut off_old = Read { direct: true, narrow_indirect_clamp: false, ..Default::default() };
+        read(1, std::ptr::from_ref(&group).cast(), &mut off_old, false);
+        off_old.widen();
+        off_old.host_access();
+        let mut off_fast = Read { direct: true, narrow_indirect_clamp: false, verify_shadow: true, ..Default::default() };
+        read_fused(1, std::ptr::from_ref(&group).cast(), &mut off_fast, false, false);
+        assert_eq!(off_old.kept, off_fast.kept);
+        assert_eq!(off_old.kept[0].sync, [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(off_old.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Enabled ON: narrowed identically across both unfused and fused paths.
+        let mut on_old = Read { direct: true, narrow_indirect_clamp: true, ..Default::default() };
+        read(1, std::ptr::from_ref(&group).cast(), &mut on_old, false);
+        on_old.widen();
+        on_old.host_access();
+        let mut on_fast = Read { direct: true, narrow_indirect_clamp: true, verify_shadow: true, ..Default::default() };
+        read_fused(1, std::ptr::from_ref(&group).cast(), &mut on_fast, false, false);
+        assert_eq!(on_old.kept, on_fast.kept);
+        assert_eq!(on_old.orders_indirect, on_fast.orders_indirect);
+        assert_eq!(on_old.orders_indirect_write, on_fast.orders_indirect_write);
+        assert!(on_old.orders_indirect && on_old.orders_indirect_write);
+        assert_eq!(on_old.kept[0].sync, [RECORD_SRC_SYNC_DIRECT, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(
+            on_old.kept[0].access,
+            [
+                ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_STREAM_OUTPUT,
+                ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE,
+            ]
+        );
+
+        // Non-buffer barrier (from_buffer = false, e.g. depth twin) is never narrowed.
+        rec.sync = [SYNC_ALL, SYNC_EXECUTE_INDIRECT];
+        rec.access = [ACCESS_COMMON, ACCESS_COMMON];
+        let mut twin_r = Read { direct: true, narrow_indirect_clamp: true, verify_shadow: true, ..Default::default() };
+        twin_r.keep_from(Global { sync: rec.sync, access: rec.access }, false);
+        twin_r.widen();
+        twin_r.host_access();
+        assert_eq!(twin_r.kept[0].sync, [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(twin_r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
     }
 }

@@ -1603,7 +1603,11 @@ void comp_main()
                                 }
                             }
                             site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                             if (site1_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                            [branch] if (site1_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                             {
                                 site1_contribution = site1_q.CommittedInstanceContributionToHitGroupIndex();
                                 site1_geometry = site1_q.CommittedGeometryIndex();
@@ -1731,7 +1735,11 @@ void comp_main()
                                         }
                                     }
                                     site2_hit = site2_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                                     if (site2_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                    [branch] if (site2_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                     {
                                         site2_contribution = site2_q.CommittedInstanceContributionToHitGroupIndex();
                                         site2_geometry = site2_q.CommittedGeometryIndex();
@@ -2200,7 +2208,11 @@ void comp_main()
                                             }
                                         }
                                         site3_hit = site3_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                                         if (site3_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                        [branch] if (site3_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                         {
                                             site3_contribution = site3_q.CommittedInstanceContributionToHitGroupIndex();
                                             site3_geometry = site3_q.CommittedGeometryIndex();
@@ -2296,7 +2308,11 @@ void comp_main()
                                                     }
                                                 }
                                                 site4_hit = site4_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                                                 if (site4_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                                [branch] if (site4_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                                 {
                                                     site4_contribution = site4_q.CommittedInstanceContributionToHitGroupIndex();
                                                     site4_geometry = site4_q.CommittedGeometryIndex();

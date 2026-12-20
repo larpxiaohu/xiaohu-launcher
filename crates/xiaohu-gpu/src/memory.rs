@@ -604,6 +604,57 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Pure policy deciding whether [`prewarm`] may pre-allocate the 16 MiB
+/// raw-memory directory during loading.
+const fn may_prewarm_directory(
+    switch_on: bool,
+    trim_pressure: bool,
+    low_reserve: bool,
+    may_place: bool,
+    vram_headroom_ok: bool,
+) -> bool {
+    switch_on && !trim_pressure && !low_reserve && may_place && vram_headroom_ok
+}
+
+/// Byte size of the GPU-mapped raw-memory directory (`MEMORY_PAGES * 2 * 4` = 16 MiB).
+const DIRECTORY_BYTES: u64 = (MEMORY_PAGES as u64) * 2 * 4;
+
+/// Pre-allocates and zero-initializes the 16 MiB raw-memory directory and
+/// faults buffer off-frame on `alloc_bg` (`XIAOHU_HELPER_PREWARM`), moving
+/// `CreateCommittedResource(GPU_UPLOAD, 16 MiB)` + `Map` + 16 MiB WC zero-fill
+/// off the first 3D frame without holding `MEMORY` across creation.
+pub(crate) fn prewarm() -> bool {
+    if !may_prewarm_directory(
+        crate::perf_flags::helper_prewarm(),
+        crate::cardmem::trim_pressure(),
+        crate::cardmem::low_reserve(),
+        crate::cardmem::may_place(DIRECTORY_BYTES),
+        crate::alloc_bg::vram_headroom_allows(DIRECTORY_BYTES),
+    ) {
+        return false;
+    }
+    if memory().is_some() {
+        return false;
+    }
+    let Some(built) = Memory::new() else {
+        return false;
+    };
+    // Keep any unused duplicate outside `MEMORY` so D3D12 drops run unlocked.
+    let mut unused: Option<Memory> = None;
+    let installed = {
+        let mut guard = memory();
+        if guard.is_none() {
+            *guard = Some(built);
+            true
+        } else {
+            unused = Some(built);
+            false
+        }
+    };
+    drop(unused);
+    installed
+}
+
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
 /// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
@@ -929,5 +980,16 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn raw_memory_directory_prewarm_policy_checks_switch_and_headroom() {
+        assert_eq!(DIRECTORY_BYTES, 16 << 20);
+        assert!(may_prewarm_directory(true, false, false, true, true));
+        assert!(!may_prewarm_directory(false, false, false, true, true));
+        assert!(!may_prewarm_directory(true, true, false, true, true));
+        assert!(!may_prewarm_directory(true, false, true, true, true));
+        assert!(!may_prewarm_directory(true, false, false, false, true));
+        assert!(!may_prewarm_directory(true, false, false, true, false));
     }
 }

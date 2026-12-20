@@ -5,6 +5,7 @@ rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..8     start that mode directly (8 = 16 GB RAM profile)
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game
+rem   PLAY_FRAMEGEN.cmd prepare  optional: prepare common shaders ahead of time (same as PREPARE-SHADERS.cmd)
 rem   PLAY_FRAMEGEN.cmd report   a short report of the last run (no names or paths), also on the clipboard
 rem   Optional: set GTA6_RENDER_SCALE=medium (0.58, default) or high (0.75) before running.
 setlocal
@@ -28,6 +29,7 @@ if not exist "%PS1%" (
 )
 if /i "%~1"=="report" goto :report
 if /i "%~1"=="preload" goto :preload
+if /i "%~1"=="prepare" goto :prepare
 if /i "%~1"=="check" (
   %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
   pause
@@ -62,6 +64,7 @@ echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools + High pr
 echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen, less texture memory
 echo   8. 16 GB RAM PCs: Series S 1080p, no frame gen, lower memory caps (same as PLAY_16GB.cmd)
 echo   9. Series X 1080p + frame gen: Series X detail at 1920x1080
+echo   P. Prepare shaders now (optional, ahead of time; does not start the game)
 echo   R. Report of the last run, to paste for whoever helps you
 echo   Q. Quit
 echo.
@@ -73,10 +76,11 @@ if "%XIAOHU_AUTO_PROFILE%"=="1" (
   )
 )
 if "%XIAOHU_AUTO_PROFILE%"=="1" (
-  set /p "PICK=Choose 1-9, R or Q [Enter = %DEFAULT_PICK%, saved or recommended]: "
-) else set /p "PICK=Choose 1-9, R or Q [Enter = 3, Recommended]: "
+  set /p "PICK=Choose 1-9, P, R or Q [Enter = %DEFAULT_PICK%, saved or recommended]: "
+) else set /p "PICK=Choose 1-9, P, R or Q [Enter = 3, Recommended]: "
 if "%PICK%"=="" set "PICK=%DEFAULT_PICK%"
 if /i "%PICK%"=="Q" goto :end
+if /i "%PICK%"=="P" goto :prepare
 if /i "%PICK%"=="R" goto :report
 if "%PICK%"=="1" goto :run
 if "%PICK%"=="2" goto :run
@@ -115,6 +119,24 @@ set "PRELOAD_RC=%errorlevel%"
 echo.
 pause
 exit /b %PRELOAD_RC%
+
+:prepare
+if /i "%~2"=="now" (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1" -Yes
+  exit /b %errorlevel%
+)
+if /i "%~2"=="check" (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1" -Check
+  set "PREP_RC=%errorlevel%"
+  echo.
+  pause
+  exit /b %PREP_RC%
+)
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1"
+set "PREP_RC=%errorlevel%"
+echo.
+pause
+exit /b %PREP_RC%
 
 :end
 if exist "%RESTARTED%" (

@@ -219,6 +219,7 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     crate::rt::configure_batch_scratch();
     crate::rt::configure_update_fast();
+    crate::rt::configure_rt_compact();
     crate::rt_flags::init_rt_fast_trace();
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);

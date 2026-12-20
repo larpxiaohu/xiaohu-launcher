@@ -311,7 +311,9 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
-/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+/// The define of a replacement's committed-hit guarded build (`intel/`),
+/// loaded on native Windows Intel and AMD GPUs (and whenever
+/// `XIAOHU_COMMITTED_GUARD=1`).
 const INTEL_DEFINE: &str = "XIAOHU_COMMITTED_GUARD";
 
 fn replacements() {

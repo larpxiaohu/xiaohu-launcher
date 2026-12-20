@@ -467,6 +467,59 @@ pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) 
     }
 }
 
+/// Records an internal host compute pass on a title command list `this` that
+/// may bind its own descriptor heaps, root signature, and compute pipeline
+/// (such as RT local shadow compositing). Flushes deferred indirect runs and
+/// pending RT barriers beforehand, and invalidates cached host bindings via
+/// `after_foreign` when the callback reports it recorded GPU work.
+pub(crate) fn with_foreign_recording(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList) -> bool,
+) -> Option<()> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a command list pointer whose first word is its vtable.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if !is_recording_table(table) {
+        return None;
+    }
+    settle(this);
+    if crate::perf_flags::list_state_unlocked() {
+        // SAFETY: one of our lists, by its table; recording is single-threaded per list.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let host = list.host.as_deref()?;
+        crate::indirect_coalesce::flush(host);
+        crate::barriers::flush(host);
+        host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::drawpairs::interrupt(host);
+        host.leave_mesh();
+        let recorded = f(host);
+        let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.mark_dirty();
+        if recorded {
+            state.after_foreign(host);
+        }
+        Some(())
+    } else {
+        // SAFETY: one of our lists, by its table.
+        let list = unsafe { &*this.cast::<List>() };
+        let host = list.host.as_deref()?;
+        crate::indirect_coalesce::flush(host);
+        crate::barriers::flush(host);
+        host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::drawpairs::interrupt(host);
+        host.leave_mesh();
+        let recorded = f(host);
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.mark_dirty();
+        if recorded {
+            state.after_foreign(host);
+        }
+        Some(())
+    }
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -2786,50 +2839,70 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// # Safety
+/// For a nonzero count and a non-null pointer, the caller provides an
+/// initialized, readable slice of `count` barriers for the call.
+unsafe fn record_barrier_call(
+    list: &crate::host::HostList,
+    count: u32,
+    barriers: *const Barrier,
+) {
+    if count != 0 && barriers.is_null() {
+        return;
+    }
+    list.leave_mesh();
+    crate::barriers::flush(list);
+    // A zero-count call is a flush marker even when the pointer is null.
+    // SAFETY: for nonzero counts, the caller guarantees the slice is readable.
+    let barriers = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(barriers, count as usize) }
+    };
+    let mut host: Vec<Barrier> = barriers
+        .iter()
+        .filter_map(|b| host_barrier(list, b))
+        .collect();
+    // Buffers have host copies, not resources the barrier can name:
+    // a barrier on one waits for every shader write before it.
+    if barriers.iter().any(|b| {
+        b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+    }) {
+        host.push(UAV_BARRIER);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+    }
+    if !host.is_empty() {
+        list.noted_barrier();
+        list.leave_mesh();
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(list);
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+        // SAFETY: the same layout; borrowed resource pointers, never
+        // released through this slice.
+        let host = unsafe {
+            std::slice::from_raw_parts(
+                host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                host.len(),
+            )
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { list.list.ResourceBarrier(host) };
+        crate::barriers::drop_covered::opaque(list);
+        crate::barriers::dirty_stages::mark_all(list);
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = xiaohu_tracy::zone_fine!("list: barrier");
     maybe_cut(this, 1);
     if let Some(list) = host_list(this)
-        && !barriers.is_null()
+        && (count == 0 || !barriers.is_null())
     {
-        list.leave_mesh();
-        crate::barriers::flush(list);
-        // SAFETY: the title passes `count` barriers.
-        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            list.noted_barrier();
-            list.leave_mesh();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-            crate::barriers::drop_covered::opaque(list);
-            crate::barriers::dirty_stages::mark_all(list);
-        }
+        // SAFETY: for nonzero counts, the title passes `count` barriers.
+        unsafe { record_barrier_call(list, count, barriers) };
     }
     0
 }
@@ -9229,5 +9302,26 @@ mod spec_guard_tests {
                 expected.len(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_count_barrier_tests {
+    use super::*;
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+    #[test]
+    fn zero_count_null_barrier_flushes_pending_rt_barriers() {
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        crate::barriers::begin_rt(&list, false, [(1, 5)].into_iter());
+        let start = log.ops.lock().unwrap().len();
+
+        // SAFETY: a zero count does not read the pointer.
+        unsafe { record_barrier_call(&list, 0, std::ptr::null()) };
+
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert!(matches!(ops.get(start), Some(MockListPixOp::Global(_))), "{ops:?}");
     }
 }

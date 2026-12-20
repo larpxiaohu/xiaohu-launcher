@@ -719,6 +719,59 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Pure parser for `XIAOHU_FSR_RESOLVE_ORDER` (alias `VICTORY_FSR_RESOLVE_ORDER`,
+/// default ON for all vendors): resolves all FSR input/output host handles before
+/// recording `title_transition` barriers (so mask alias copies read colour in its
+/// original title layout), skips transitions when required resources are missing,
+/// and restores transitioned resources in reverse order after dispatch/failure.
+fn parse_resolve_order_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    !matches!(
+        raw.map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn resolve_order_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_FSR_RESOLVE_ORDER").ok();
+        let alias = std::env::var("VICTORY_FSR_RESOLVE_ORDER").ok();
+        parse_resolve_order_switch(primary.as_deref(), alias.as_deref())
+    })
+}
+
+static RESOLVE_ORDER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_ORDER_TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_ORDER_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+fn note_resolve_order_once(dispatched: bool, transitions: usize) {
+    if dispatched {
+        RESOLVE_ORDER_DISPATCHES.fetch_add(1, Relaxed);
+        RESOLVE_ORDER_TRANSITIONS.fetch_add(transitions as u64, Relaxed);
+    } else {
+        RESOLVE_ORDER_SKIPS.fetch_add(1, Relaxed);
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            dispatches = RESOLVE_ORDER_DISPATCHES.load(Relaxed),
+            transitions = RESOLVE_ORDER_TRANSITIONS.load(Relaxed),
+            skips = RESOLVE_ORDER_SKIPS.load(Relaxed),
+            "FSR: resolving resource handles before title transitions with reverse-order restore (XIAOHU_FSR_RESOLVE_ORDER)"
+        );
+    }
+}
+
+/// Pure helper returning the restore transition sequence in reverse (LIFO) order.
+#[cfg(test)]
+fn reverse_restore_transitions(moved: &[(usize, u32, u32)]) -> Vec<(usize, u32, u32)> {
+    moved.iter().rev().map(|&(i, from, to)| (i, to, from)).collect()
+}
+
 /// What the card's time in an FSR upscaler dispatch goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: FSR upscaling";
@@ -763,24 +816,37 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let candidates = (0..RESOURCE_COUNT)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .filter(|&(_, from, to)| from != to);
         let stack = stack_slots();
-        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
-        let heap;
-        let moved = if stack {
-            let mut count = 0;
-            for entry in candidates { transitions[count] = entry; count += 1; }
-            &transitions[..count]
-        } else {
-            heap = candidates.collect::<Vec<_>>();
-            heap.as_slice()
+        let resolve_first = resolve_order_enabled();
+        let collect_moved = |buf: &mut [(usize, u32, u32); RESOURCE_COUNT]| -> (usize, Vec<(usize, u32, u32)>) {
+            let candidates = (0..RESOURCE_COUNT)
+                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+                .filter(|&i| title.resources[i].state & needs(i) == 0)
+                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+                .filter(|&(_, from, to)| from != to);
+            if stack {
+                let mut count = 0;
+                for entry in candidates {
+                    buf[count] = entry;
+                    count += 1;
+                }
+                (count, Vec::new())
+            } else {
+                (0, candidates.collect::<Vec<_>>())
+            }
         };
-        for &(i, from, to) in moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
+        let mut heap_transitions = Vec::new();
+        let mut transition_count = 0usize;
+        if !resolve_first {
+            let (c, h) = collect_moved(&mut transitions);
+            transition_count = c;
+            heap_transitions = h;
+            let moved: &[(usize, u32, u32)] =
+                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
+            for &(i, from, to) in moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
         }
         let resource = |i: usize| match i {
             OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -803,6 +869,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         };
         let mut result = None;
         if missing.is_empty() {
+            if resolve_first {
+                let (c, h) = collect_moved(&mut transitions);
+                transition_count = c;
+                heap_transitions = h;
+                let moved: &[(usize, u32, u32)] =
+                    if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
+                for &(i, from, to) in moved {
+                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+                }
+                note_resolve_order_once(true, moved.len());
+            }
+            let moved: &[(usize, u32, u32)] =
+                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
             list.leave_mesh();
             crate::barriers::drop_covered::opaque(list);
             crate::barriers::dirty_stages::mark_all(list);
@@ -826,18 +905,28 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if !d.pre_exposure.is_finite() || d.pre_exposure <= 0.0 {
                 d.pre_exposure = 1.0;
             }
-            crate::cardzones::own(list, CARD_UPSCALING);
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             if let Some(pre_exposure) = pre_exposure_override() {
                 d.pre_exposure = pre_exposure;
             }
+            let sanitized_color = host[0].and_then(|c| {
+                crate::upscale_sanitize::record(list, state, c, title.render, d.pre_exposure, "FSR")
+            });
+            if let Some(clean) = sanitized_color.as_ref() {
+                d.resources[0] = ffx::resource(clean, ffx::STATE_COMPUTE_READ);
+            }
+            crate::cardzones::own(list, CARD_UPSCALING);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
-            // host resources.
+            // host resources (`sanitized_color` stays alive through dispatch).
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            drop(sanitized_color);
         } else {
+            if resolve_first {
+                note_resolve_order_once(false, 0);
+            }
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -848,8 +937,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        let moved: &[(usize, u32, u32)] =
+            if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
+        if resolve_first {
+            for &(i, from, to) in moved.iter().rev() {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        } else {
+            for &(i, from, to) in moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
@@ -1078,5 +1175,25 @@ mod tests {
         assert!(!dispatch_fits_context([1488, 832], [3840, 2160], [1488, 832], [2560, 1440]));
         assert!(!dispatch_fits_context([0, 832], [2560, 1440], [1488, 832], [2560, 1440]));
         assert!(!dispatch_fits_context([1488, 832], [2560, 0], [1488, 832], [2560, 1440]));
+    }
+
+    #[test]
+    fn resolve_order_switch_defaults_on_and_restores_in_reverse_order() {
+        assert!(parse_resolve_order_switch(None, None));
+        assert!(parse_resolve_order_switch(Some(""), None));
+        assert!(parse_resolve_order_switch(Some("1"), None));
+        assert!(parse_resolve_order_switch(Some("on"), None));
+        assert!(parse_resolve_order_switch(None, Some("1")));
+        assert!(!parse_resolve_order_switch(Some("0"), None));
+        assert!(!parse_resolve_order_switch(Some("off"), None));
+        assert!(!parse_resolve_order_switch(Some("false"), Some("1")));
+        assert!(!parse_resolve_order_switch(None, Some("0")));
+
+        let moved = [(0usize, 0x4u32, 0x40u32), (4, 0x8, 0x40), (6, 0x40, 0x8)];
+        assert_eq!(
+            reverse_restore_transitions(&moved),
+            vec![(6, 0x8, 0x40), (4, 0x40, 0x8), (0, 0x40, 0x4)]
+        );
+        assert!(reverse_restore_transitions(&[]).is_empty());
     }
 }

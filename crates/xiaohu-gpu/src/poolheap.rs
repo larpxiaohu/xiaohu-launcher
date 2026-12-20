@@ -2076,6 +2076,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     if laid_out_new_pool && crate::perf_flags::cmd_prewarm() {
         crate::alloc_bg::enqueue_cmd_prewarm_once();
     }
+    if laid_out_new_pool && crate::perf_flags::helper_prewarm() {
+        crate::alloc_bg::enqueue_helper_prewarm_once();
+    }
     result
 }
 

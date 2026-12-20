@@ -1563,8 +1563,8 @@ fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: T
             with_state(this, |list, s| s.set_pipeline_on(list, pipeline));
         }
         BARRIER => {
-            // w: count, given, barriers. (Given with none: an empty slice,
-            // as null: nothing recorded either way.)
+            // w: count, given, barriers. A zero-count call is preserved as a
+            // flush marker even when the pointer is null.
             super::barrier(this, lo(0), if b(1) { ptr_at::<Barrier>(w, 2, w[0] as usize) } else { std::ptr::null() });
         }
         BARRIER_GROUPS => {

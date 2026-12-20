@@ -1781,16 +1781,18 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod archive;
 mod blobs;
 pub(crate) mod pso_first;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
-mod created;
+pub(crate) mod created;
 mod drive;
 mod first_use;
 pub(crate) mod hitch_detail;
 pub(crate) mod host;
 mod known;
+pub(crate) mod lock_closure;
 mod make;
 mod permits;
 pub(crate) use blobs::PIPELINE_SOURCES;
@@ -1934,6 +1936,8 @@ pub fn save_pipeline_cache() {
     crate::mips::tex_ahead_summary_line(true);
     crate::alloc_bg::tex_obj_ahead_status_line(true);
     crate::texevents::refill_dedup_summary_line(true);
+    crate::descriptor::stage::epoch_narrow_summary_line();
+    make::stop_carry_verify();
     blobs::end();
     blobs::save_created();
 }
@@ -1942,6 +1946,11 @@ pub fn intel_preload_enabled() -> bool {
     make::intel_preload_processes().is_some()
 }
 
+pub use archive::{ArchiveExportStats, export_archive_recipes, set_game_dir};
+/// Whether `XIAOHU_ARCHIVE_PRECOMPILE` (alias `VICTORY_ARCHIVE_PRECOMPILE`) is enabled.
+pub fn archive_precompile() -> bool {
+    crate::perf_flags::archive_precompile()
+}
 pub use blobs::{CacheProbe, count_blobs_in_cache, probe_cache};
 pub use first_use::{FirstUseExportStats, export_first_use_manifest};
 pub use make::{

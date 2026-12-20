@@ -72,6 +72,7 @@ pub fn run(
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    xiaohu_gpu::pipeline::set_game_dir(title_dir.to_path_buf());
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -144,7 +145,9 @@ pub fn run(
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // physical memory: one run's memory map). Keep just the allocator
+    // instructions for comparison after the other hooks.
+    let record_room = crate::record_room::plan(&prepared);
     drop(prepared);
     drop(original);
     xiaohu_hle::runtime::set_main_image(image.base());
@@ -396,6 +399,7 @@ pub fn run(
         if uses_native_ultrawide(res) {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
+            xiaohu_gpu::enable_native_scene_fallback();
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
             crate::outln!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
@@ -490,6 +494,7 @@ pub fn run(
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     let _sun_shadow_status =
         crate::hooks::sun_shadow_rate(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::rt_shadow_product(&hash, image.base(), image.info().size_of_image as usize);
     #[cfg(windows)]
     let _mod_image = crate::mod_api::attach(&hash, image.base(), image.info().size_of_image as usize, _tick_ready);
     // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
@@ -510,6 +515,10 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    if let Some(plan) = record_room {
+        // SAFETY: this is the image loaded from the plan's input, before title execution.
+        unsafe { plan.install(&image) };
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Opt-in NVIDIA Reflex Frame Warp startup switch (default off; XIAOHU_FRAME_WARP / VICTORY_FRAME_WARP).
     let _ = xiaohu_gpu::framewarp::init();

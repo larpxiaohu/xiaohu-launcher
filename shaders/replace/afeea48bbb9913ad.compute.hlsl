@@ -772,7 +772,11 @@ void comp_main()
                                         rq2.Abort();
                                     }
                                 }
+#ifndef XIAOHU_COMMITTED_GUARD
                                 if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                [branch] if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                 {
                                     rq2_hit = true;
                                     rq2_contribution = rq2.CommittedInstanceContributionToHitGroupIndex();

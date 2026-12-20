@@ -47,6 +47,52 @@ TextureCubeArray<float4> heap_texcubearr_title(uint i) { TextureCubeArray<float4
 Buffer<float4> heap_buf_f(uint i) { Buffer<float4> r = ResourceDescriptorHeap[min(i, NULL_SLOT)]; return r; }
 Buffer<float4> heap_buf_f_title(uint i) { Buffer<float4> r = ResourceDescriptorHeap[min(i, TITLE_LIMIT)]; return r; }
 
+static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint2 r;
+    [branch] if (x0 <= 0xFFFFFFFBu) {
+        uint x = min(x0, 0xFFFFFFFBu);
+        r = buf.Load2(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint3 _wrap_load3(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint3 r;
+    [branch] if (x0 <= 0xFFFFFFF7u) {
+        uint x = min(x0, 0xFFFFFFF7u);
+        r = buf.Load3(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint4 _wrap_load4(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint4 r;
+    [branch] if (x0 <= 0xFFFFFFF3u) {
+        uint x = min(x0, 0xFFFFFFF3u);
+        r = buf.Load4(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        uint a3 = x0 + 12u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+        r.w = buf.Load(min(max(a3 + sh, a3), 0x7FFFFFC0u));
+    }
+    return r;
+}
+
 [WaveSize(32)]
 [numthreads(32, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
@@ -6232,7 +6278,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v4621 = v4594 + v4620;
                 v4623 = max(v4621, v4594);
                 v4624 = min(v4623, 2147483584u);
-                v4625 = asfloat(heap_bab(v4606).Load3(v4624));
+                v4625 = asfloat(_wrap_load3(heap_bab(v4606), v4594, v4620));
                 v4626 = v4625.x;
                 v4627 = asuint(v4626);
                 v4634 = v4625.y;
@@ -6288,7 +6334,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v4695 = v4596 + v4620;
                 v4697 = max(v4695, v4596);
                 v4698 = min(v4697, 2147483584u);
-                v4699 = asfloat(heap_bab(v4606).Load3(v4698));
+                v4699 = asfloat(_wrap_load3(heap_bab(v4606), v4596, v4620));
                 v4700 = v4699.x;
                 v4701 = asuint(v4700);
                 v4708 = v4699.y;
@@ -6311,7 +6357,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v4731 = v4718 + v4620;
                 v4733 = max(v4731, v4718);
                 v4734 = min(v4733, 2147483584u);
-                v4735 = asfloat(heap_bab(v4606).Load2(v4734));
+                v4735 = asfloat(_wrap_load2(heap_bab(v4606), v4718, v4620));
                 v4736 = v4735.x;
                 v4737 = asuint(v4736);
                 v4744 = v4735.y;
@@ -6324,7 +6370,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                 v4752 = v4722 + v4620;
                 v4754 = max(v4752, v4722);
                 v4755 = min(v4754, 2147483584u);
-                v4756 = asfloat(heap_bab(v4606).Load3(v4755));
+                v4756 = asfloat(_wrap_load3(heap_bab(v4606), v4722, v4620));
                 v4757 = v4756.x;
                 v4764 = v4756.y;
                 v4771 = v4756.z;
@@ -9202,7 +9248,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v8733 = v8732 + v7055;
                         v8735 = max(v8733, v8732);
                         v8736 = min(v8735, 2147483584u);
-                        v8737 = asfloat(heap_bab(v7043).Load2(v8736));
+                        v8737 = asfloat(_wrap_load2(heap_bab(v7043), v8732, v7055));
                         v8738 = v8737.x;
                         v8739 = asuint(v8738);
                         v8740 = log2(v8706);
@@ -9443,7 +9489,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                         v9081 = v9080 + v7055;
                         v9083 = max(v9081, v9080);
                         v9084 = min(v9083, 2147483584u);
-                        v9085 = asfloat(heap_bab(v7043).Load3(v9084));
+                        v9085 = asfloat(_wrap_load3(heap_bab(v7043), v9080, v7055));
                         v9086 = v9085.x;
                         v9087 = asuint(v9086);
                         v9094 = v9085.y;
@@ -11473,7 +11519,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v11761 = v11738 + v11238;
                     v11763 = max(v11761, v11738);
                     v11766 = min(v11763, 2147483584u);
-                    v11767 = asfloat(heap_bab(v11226).Load2(v11766));
+                    v11767 = asfloat(_wrap_load2(heap_bab(v11226), v11738, v11238));
                     v11768 = v11767.x;
                     v11769 = asuint(v11768);
                     v11776 = v11767.y;
@@ -11574,7 +11620,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v11910 = v11887 + v11238;
                     v11912 = max(v11910, v11887);
                     v11915 = min(v11912, 2147483584u);
-                    v11916 = asfloat(heap_bab(v11226).Load2(v11915));
+                    v11916 = asfloat(_wrap_load2(heap_bab(v11226), v11887, v11238));
                     v11917 = v11916.x;
                     v11918 = asuint(v11917);
                     v11925 = v11916.y;
@@ -11728,7 +11774,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v12055 = v12032 + v11238;
                     v12057 = max(v12055, v12032);
                     v12060 = min(v12057, 2147483584u);
-                    v12061 = asfloat(heap_bab(v11226).Load2(v12060));
+                    v12061 = asfloat(_wrap_load2(heap_bab(v11226), v12032, v11238));
                     v12062 = v12061.x;
                     v12063 = asuint(v12062);
                     v12064 = v12028 * 100u;
@@ -12583,7 +12629,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v13214 = v13191 + v11238;
                     v13216 = max(v13214, v13191);
                     v13219 = min(v13216, 2147483584u);
-                    v13220 = asfloat(heap_bab(v11226).Load2(v13219));
+                    v13220 = asfloat(_wrap_load2(heap_bab(v11226), v13191, v11238));
                     v13221 = v13220.x;
                     v13222 = asuint(v13221);
                     v13229 = v13220.y;
@@ -13396,7 +13442,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                     v14224 = v7475 + v7055;
                     v14226 = max(v14224, v7475);
                     v14227 = min(v14226, 2147483584u);
-                    v14228 = asfloat(heap_bab(v7043).Load2(v14227));
+                    v14228 = asfloat(_wrap_load2(heap_bab(v7043), v7475, v7055));
                     v14229 = v14228.x;
                     v14230 = asuint(v14229);
                     v14237 = v14228.y;
@@ -16190,7 +16236,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                             v17136 = v17134 + v16429;
                             v17138 = max(v17136, v17134);
                             v17139 = min(v17138, 2147483584u);
-                            v17140 = asfloat(heap_bab(v16415).Load4(v17139));
+                            v17140 = asfloat(_wrap_load4(heap_bab(v16415), v17134, v16429));
                             v17141 = v17140.x;
                             v17148 = v17140.y;
                             v17155 = v17140.z;
@@ -20761,7 +20807,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                 v24554 = v24552 + v16429;
                                 v24556 = max(v24554, v24552);
                                 v24557 = min(v24556, 2147483584u);
-                                v24558 = asfloat(heap_bab(v16415).Load4(v24557));
+                                v24558 = asfloat(_wrap_load4(heap_bab(v16415), v24552, v16429));
                                 v24559 = v24558.x;
                                 v24566 = v24558.y;
                                 v24573 = v24558.z;
@@ -22984,7 +23030,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                             v28629 = v28627 + v16429;
                             v28631 = max(v28629, v28627);
                             v28632 = min(v28631, 2147483584u);
-                            v28633 = asfloat(heap_bab(v16415).Load4(v28632));
+                            v28633 = asfloat(_wrap_load4(heap_bab(v16415), v28627, v16429));
                             v28634 = v28633.x;
                             v28641 = v28633.y;
                             v28648 = v28633.z;
@@ -29700,7 +29746,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                             v38998 = v38997 + v38547;
                                             v39000 = max(v38998, v38997);
                                             v39001 = min(v39000, 2147483584u);
-                                            v39002 = asfloat(heap_bab(v38535).Load2(v39001));
+                                            v39002 = asfloat(_wrap_load2(heap_bab(v38535), v38997, v38547));
                                             v39003 = v39002.x;
                                             v39011 = v39002.y;
                                             v39019 = select(min(abs(v38993), abs(v38983)) < asfloat(0x00800000u), 0.0f, v38993 * v38983);
@@ -33429,7 +33475,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
                                 v45459 = v45457 + v16429;
                                 v45461 = max(v45459, v45457);
                                 v45462 = min(v45461, 2147483584u);
-                                v45463 = asfloat(heap_bab(v16415).Load4(v45462));
+                                v45463 = asfloat(_wrap_load4(heap_bab(v16415), v45457, v16429));
                                 v45464 = v45463.x;
                                 v45471 = v45463.y;
                                 v45478 = v45463.z;

@@ -82,6 +82,52 @@ struct PsOutput
     float4 rt5 : SV_Target5;
 };
 
+static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint2 r;
+    [branch] if (x0 <= 0xFFFFFFFBu) {
+        uint x = min(x0, 0xFFFFFFFBu);
+        r = buf.Load2(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint3 _wrap_load3(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint3 r;
+    [branch] if (x0 <= 0xFFFFFFF7u) {
+        uint x = min(x0, 0xFFFFFFF7u);
+        r = buf.Load3(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint4 _wrap_load4(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint4 r;
+    [branch] if (x0 <= 0xFFFFFFF3u) {
+        uint x = min(x0, 0xFFFFFFF3u);
+        r = buf.Load4(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        uint a3 = x0 + 12u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+        r.w = buf.Load(min(max(a3 + sh, a3), 0x7FFFFFC0u));
+    }
+    return r;
+}
+
 PsOutput main(PsInput inp)
 {
     uint v1170 = 0u;
@@ -178,14 +224,14 @@ PsOutput main(PsInput inp)
     bool v104 = (v103 < v102);
     uint v105 = shifted_off(v14, v102);
     uint v106 = min(v105, 0x7fffffc0u);
-    uint4 coal_v107 = v91.Load4(min(shifted_off((v13 + 48u), v102), MAX_BYTE));
+    uint4 coal_v107 = _wrap_load4(v91, (v13 + 48u), v102);
     uint v109 = asuint(asfloat(coal_v107.x));
     uint v110 = (v13 + 76u);
     uint v111 = (v13 + v102);
     bool v112 = (v111 < v102);
     uint v113 = shifted_off(v13, v102);
     uint v114 = min(v113, 0x7fffffc0u);
-    uint4 coal_v115 = v91.Load4(min(shifted_off(v13, v102), MAX_BYTE));
+    uint4 coal_v115 = _wrap_load4(v91, v13, v102);
     uint v117 = asuint(asfloat(coal_v115.x));
     uint v118 = (v13 + 84u);
     uint v119 = v9.z;
@@ -220,13 +266,13 @@ PsOutput main(PsInput inp)
     bool v155 = (v154 < v102);
     uint v156 = shifted_off(v16, v102);
     uint v157 = min(v156, 0x7fffffc0u);
-    uint2 coal_v158 = v91.Load2(min(shifted_off((v13 + 16u), v102), MAX_BYTE));
+    uint2 coal_v158 = _wrap_load2(v91, (v13 + 16u), v102);
     uint v160 = asuint(asfloat(coal_v158.x));
     uint v161 = (v17 + v102);
     bool v162 = (v161 < v102);
     uint v163 = shifted_off(v17, v102);
     uint v164 = min(v163, 0x7fffffc0u);
-    uint3 coal_v165 = v91.Load3(min(shifted_off((v13 + 32u), v102), MAX_BYTE));
+    uint3 coal_v165 = _wrap_load3(v91, (v13 + 32u), v102);
     uint v167 = asuint(asfloat(coal_v165.x));
     uint v168 = (v18 + v102);
     bool v169 = (v168 < v102);
@@ -242,7 +288,7 @@ PsOutput main(PsInput inp)
     bool v183 = (v182 < v102);
     uint v184 = shifted_off(v20, v102);
     uint v185 = min(v184, 0x7fffffc0u);
-    uint3 coal_v186 = v91.Load3(min(shifted_off((v13 + 68u), v102), MAX_BYTE));
+    uint3 coal_v186 = _wrap_load3(v91, (v13 + 68u), v102);
     uint v188 = asuint(asfloat(coal_v186.x));
     uint v189 = (v21 + v102);
     bool v190 = (v189 < v102);
@@ -2766,7 +2812,7 @@ PsOutput main(PsInput inp)
             bool v2814 = (v2813 < ht252_sh5);
             uint v2815 = shifted_off(v2812, ht252_sh5);
             uint v2816 = min(v2815, 0x7fffffc0u);
-            uint3 coal_v2817 = ht252_buf5.Load3(min(shifted_off((v2621 + 24u), ht252_sh5), MAX_BYTE));
+            uint3 coal_v2817 = _wrap_load3(ht252_buf5, (v2621 + 24u), ht252_sh5);
             uint v2819 = asuint(asfloat(coal_v2817.x));
             uint v2820 = (v2621 + 28u);
             uint v2821 = (v2820 + ht252_sh5);
@@ -2785,7 +2831,7 @@ PsOutput main(PsInput inp)
             bool v2838 = (v2837 < ht252_sh5);
             uint v2839 = shifted_off(v2836, ht252_sh5);
             uint v2840 = min(v2839, 0x7fffffc0u);
-            uint4 coal_v2841 = ht252_buf5.Load4(min(shifted_off((v2621 + 52u), ht252_sh5), MAX_BYTE));
+            uint4 coal_v2841 = _wrap_load4(ht252_buf5, (v2621 + 52u), ht252_sh5);
             uint v2843 = asuint(asfloat(coal_v2841.x));
             uint v2844 = (v2621 + 64u);
             uint v2845 = (v2844 + ht252_sh5);
@@ -2798,7 +2844,7 @@ PsOutput main(PsInput inp)
             bool v2854 = (v2853 < ht252_sh5);
             uint v2855 = shifted_off(v2852, ht252_sh5);
             uint v2856 = min(v2855, 0x7fffffc0u);
-            uint4 coal_v2857 = ht252_buf5.Load4(min(shifted_off((v2621 + 68u), ht252_sh5), MAX_BYTE));
+            uint4 coal_v2857 = _wrap_load4(ht252_buf5, (v2621 + 68u), ht252_sh5);
             uint v2859 = asuint(asfloat(coal_v2857.x));
             uint v2860 = (v2621 + 80u);
             uint v2861 = (v2860 + ht252_sh5);
@@ -2811,7 +2857,7 @@ PsOutput main(PsInput inp)
             bool v2870 = (v2869 < ht252_sh5);
             uint v2871 = shifted_off(v2868, ht252_sh5);
             uint v2872 = min(v2871, 0x7fffffc0u);
-            uint2 coal_v2873 = ht252_buf5.Load2(min(shifted_off((v2621 + 84u), ht252_sh5), MAX_BYTE));
+            uint2 coal_v2873 = _wrap_load2(ht252_buf5, (v2621 + 84u), ht252_sh5);
             uint v2875 = asuint(asfloat(coal_v2873.x));
             uint v2876 = (v2621 + 88u);
             uint v2877 = (v2876 + ht252_sh5);
@@ -3614,7 +3660,7 @@ PsOutput main(PsInput inp)
             bool v3610 = (v3609 < ht252_sh5);
             uint v3611 = shifted_off(v3608, ht252_sh5);
             uint v3612 = min(v3611, 0x7fffffc0u);
-            uint3 coal_v3613 = ht252_buf5.Load3(min(shifted_off((v2621 + 8u), ht252_sh5), MAX_BYTE));
+            uint3 coal_v3613 = _wrap_load3(ht252_buf5, (v2621 + 8u), ht252_sh5);
             uint v3615 = asuint(asfloat(coal_v3613.x));
             uint v3616 = (1u & v3602);
             uint v3617 = (v2621 + 12u);
@@ -5974,7 +6020,7 @@ PsOutput main(PsInput inp)
         bool v5646 = (v5645 < ht252_sh7);
         uint v5647 = shifted_off(v5644, ht252_sh7);
         uint v5648 = min(v5647, 0x7fffffc0u);
-        uint3 coal_v5649 = ht252_buf7.Load3(min(shifted_off((v5612 + 36u), ht252_sh7), MAX_BYTE));
+        uint3 coal_v5649 = _wrap_load3(ht252_buf7, (v5612 + 36u), ht252_sh7);
         uint v5651 = asuint(asfloat(coal_v5649.x));
         uint v5652 = (v5612 + 44u);
         uint v5653 = (v5652 + ht252_sh7);
@@ -6315,7 +6361,7 @@ PsOutput main(PsInput inp)
         bool v5981 = (v5980 < ht252_sh7);
         uint v5982 = shifted_off(v5957, ht252_sh7);
         uint v5985 = min(v5982, 0x7fffffc0u);
-        uint3 coal_v5986 = ht252_buf7.Load3(min(shifted_off((v5956 + 16u), ht252_sh7), MAX_BYTE));
+        uint3 coal_v5986 = _wrap_load3(ht252_buf7, (v5956 + 16u), ht252_sh7);
         uint v5988 = asuint(asfloat(coal_v5986.y));
         uint v5989 = (v5956 + 24u);
         uint v5990 = (v5989 + ht252_sh7);
@@ -6476,7 +6522,7 @@ PsOutput main(PsInput inp)
         bool v6153 = (v6152 < ht252_sh7);
         uint v6154 = shifted_off(v6129, ht252_sh7);
         uint v6157 = min(v6154, 0x7fffffc0u);
-        uint2 coal_v6158 = ht252_buf7.Load2(min(shifted_off((v6128 + 20u), ht252_sh7), MAX_BYTE));
+        uint2 coal_v6158 = _wrap_load2(ht252_buf7, (v6128 + 20u), ht252_sh7);
         uint v6160 = asuint(asfloat(coal_v6158.x));
         uint v6161 = (v6128 + 24u);
         uint v6162 = (v6161 + ht252_sh7);
@@ -6777,7 +6823,7 @@ PsOutput main(PsInput inp)
         bool v6439 = (v6438 < ht252_sh7);
         uint v6440 = shifted_off(v6415, ht252_sh7);
         uint v6443 = min(v6440, 0x7fffffc0u);
-        uint2 coal_v6444 = ht252_buf7.Load2(min(shifted_off((v6414 + 16u), ht252_sh7), MAX_BYTE));
+        uint2 coal_v6444 = _wrap_load2(ht252_buf7, (v6414 + 16u), ht252_sh7);
         uint v6446 = asuint(asfloat(coal_v6444.y));
         uint v6447 = (v6414 + 16u);
         uint v6448 = (v6447 + ht252_sh7);
@@ -8586,7 +8632,7 @@ PsOutput main(PsInput inp)
         bool v8116 = (v8115 < ht252_sh5);
         uint v8117 = shifted_off(v2621, ht252_sh5);
         uint v8118 = min(v8117, 0x7fffffc0u);
-        uint2 coal_v8119 = ht252_buf5.Load2(min(shifted_off(v2621, ht252_sh5), MAX_BYTE));
+        uint2 coal_v8119 = _wrap_load2(ht252_buf5, v2621, ht252_sh5);
         uint v8121 = asuint(asfloat(coal_v8119.x));
         uint v8122 = (v2621 + 4u);
         uint v8123 = (v8122 + ht252_sh5);

@@ -11,10 +11,12 @@
 //   - t253 space1: per-slot raw buffer view shifts (SLOT_SHIFTS)
 //   - t3   space1: root geometry vertex buffer (geom_vb)
 //   - SM 6.6 ResourceDescriptorHeap (indirect meshlet TypedBuffer<float4> + raw/CBV views)
-//   - Exact 17-element / 15-vector vertex output signature matching pixel 2af15279
-//     (unused constant-0 TEXCOORD22 omitted so DXC cannot repack it into reg 6.w),
-//     0 primitive outputs, NumThreads=(128,1,1), MaxVertexCount=128, MaxPrimitiveCount=128,
-//     triangle topology.
+//   - Vertex output signature matching all paired world/vehicle G-buffer pixel shaders
+//     (2af15279e972b948 replacement/translated, 11f05e25425baf60, and sibling variants):
+//     exact component masks (xyz on TEXCOORD3/4/13/7/8) with five dummy .w pad scalars
+//     (TEXCOORD23..27) so DXC keeps TEXCOORD22 at reg 13.w without widening masks to xyzw;
+//     15 output vectors, 0 primitive outputs, NumThreads=(128,1,1), MaxVertexCount=128,
+//     MaxPrimitiveCount=128, triangle topology.
 //
 // Key optimizations vs generic translation:
 //   - Dynamic SetMeshOutputCounts(numVerts, numPrims) early (eliminates fixed (128,128)
@@ -355,10 +357,13 @@ float atan2_div_pi(float y, float x)
     return ang;
 }
 
-// ---- Vertex Output Signature (exact 18 elements, 15 vectors, regs 0..14) ----
-// Matches pixel shaders 2af15279e972b948 and 11f05e25425baf60 register-for-register:
-// tc3/tc4/tc13/tc7/tc8 occupy .xyzw (w=0) so DXC packs TEXCOORD22 into reg 13.w,
-// matching the original translation's exact register/component layout.
+// ---- Vertex Output Signature (23 elements, 15 vectors, regs 0..14) ----
+// Matches pixel shaders 2af15279e972b948 (replacement & translated), 11f05e25425baf60,
+// and all sibling world G-buffer pixel shaders register-for-register and mask-for-mask.
+// D3D12 requires exact hardware register component mask equality between MS and PS
+// (id=662 rejects MS xyzw vs PS xyz). Declaring five unused scalar pad semantics
+// (TEXCOORD23..27) in the free .w lanes of regs 6, 7, 8, 11, 12 keeps TEXCOORD3/4/13/7/8
+// at exact xyz masks while preventing DXC from backfilling TEXCOORD22 out of reg 13.w.
 
 struct VertexOut
 {
@@ -370,13 +375,18 @@ struct VertexOut
     float4 tc0                : TEXCOORD0;   // reg 4.xyzw
     float2 tc1                : TEXCOORD1;   // reg 5.xy
     float2 tc2                : TEXCOORD2;   // reg 5.zw
-    float4 tc3                : TEXCOORD3;   // reg 6.xyzw (xyz used; w=0 keeps TEXCOORD22 at 13.w under DXC)
-    float4 tc4                : TEXCOORD4;   // reg 7.xyzw (xyz used)
-    float4 tc13               : TEXCOORD13;  // reg 8.xyzw (xyz used)
+    float3 tc3                : TEXCOORD3;   // reg 6.xyz (exact xyz mask)
+    float  pad6               : TEXCOORD23;  // reg 6.w (unused pad; pins TEXCOORD22 to 13.w)
+    float3 tc4                : TEXCOORD4;   // reg 7.xyz (exact xyz mask)
+    float  pad7               : TEXCOORD24;  // reg 7.w (unused pad)
+    float3 tc13               : TEXCOORD13;  // reg 8.xyz (exact xyz mask)
+    float  pad8               : TEXCOORD25;  // reg 8.w (unused pad)
     float4 tc5                : TEXCOORD5;   // reg 9.xyzw
     float4 tc6                : TEXCOORD6;   // reg 10.xyzw
-    float4 tc7                : TEXCOORD7;   // reg 11.xyzw (xyz used)
-    float4 tc8                : TEXCOORD8;   // reg 12.xyzw (xyz used)
+    float3 tc7                : TEXCOORD7;   // reg 11.xyz (exact xyz mask)
+    float  pad11              : TEXCOORD26;  // reg 11.w (unused pad)
+    float3 tc8                : TEXCOORD8;   // reg 12.xyz (exact xyz mask)
+    float  pad12              : TEXCOORD27;  // reg 12.w (unused pad)
     float3 tc10               : TEXCOORD10;  // reg 13.xyz
     float  tc22               : TEXCOORD22;  // reg 13.w (constant 0.0f)
     float4 tc19               : TEXCOORD19;  // reg 14.xyzw
@@ -874,13 +884,18 @@ void main(
     o.tc0  = float4(tUv0, tUv1);
     o.tc1  = tUv2;
     o.tc2  = uv3;
-    o.tc3  = float4(round_f16_3(worldPos), 0.0f);
-    o.tc4  = float4(worldN, 0.0f);
-    o.tc13 = float4(round_f16_3(localN), 0.0f);
-    o.tc5  = float4(worldT, bitanSign);
-    o.tc6  = float4(worldB, round_f16(anisoAng));
-    o.tc7  = float4(secWorldT, 0.0f);
-    o.tc8  = float4(secWorldB, 0.0f);
+    o.tc3   = round_f16_3(worldPos);
+    o.pad6  = 0.0f;
+    o.tc4   = worldN;
+    o.pad7  = 0.0f;
+    o.tc13  = round_f16_3(localN);
+    o.pad8  = 0.0f;
+    o.tc5   = float4(worldT, bitanSign);
+    o.tc6   = float4(worldB, round_f16(anisoAng));
+    o.tc7   = secWorldT;
+    o.pad11 = 0.0f;
+    o.tc8   = secWorldB;
+    o.pad12 = 0.0f;
     o.tc10 = localPos;
     o.tc22 = 0.0f;
     o.tc19 = tc19;

@@ -666,7 +666,7 @@ pub fn log_startup(
 
     let render = if !up_val.eq_ignore_ascii_case("off") {
         if let Some((w, h)) = xiaohu_hle::settings::requested_resolution() {
-            let (rw, rh) = xiaohu_gpu::dlss::render_size(w as i32, h as i32);
+            let (rw, rh) = xiaohu_gpu::dlss::preview_render_size(w as i32, h as i32);
             format!("{rw}x{rh} (scale {scale:.2})")
         } else {
             format!("scale {scale:.2}")

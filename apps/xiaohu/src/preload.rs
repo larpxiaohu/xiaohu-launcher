@@ -203,6 +203,40 @@ fn driver_cache_root() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolves the directory whose volume holds the graphics driver's shader
+/// cache (`XIAOHU_NV_DXCACHE_DIR` / `VICTORY_NV_DXCACHE_DIR` when configured,
+/// otherwise `LOCALAPPDATA` where NVIDIA `DXCache`, AMD `DxCache`, and
+/// `D3DSCache` live by default).
+fn driver_cache_root_for(
+    cache_dir: &Path,
+    nv_dxcache_override: Option<&str>,
+    local_app_data: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(raw) = nv_dxcache_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("auto") {
+            return Some(cache_dir.join("nv-dxcache"));
+        }
+        return Some(PathBuf::from(raw));
+    }
+    local_app_data
+}
+
+fn active_driver_cache_root(cache_dir: &Path) -> Option<PathBuf> {
+    let override_val = env_os_non_blank("XIAOHU_NV_DXCACHE_DIR", "VICTORY_NV_DXCACHE_DIR")
+        .and_then(|v| v.into_string().ok());
+    driver_cache_root_for(cache_dir, override_val.as_deref(), driver_cache_root())
+}
+
+fn drive_label(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        let letter = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
+        return format!("{letter}:");
+    }
+    path.display().to_string()
+}
+
 /// Evaluates whether the cache drive and graphics driver cache drive have enough
 /// free space for `preload --all` or `preload --used`.
 pub fn assess_disk_space(
@@ -352,14 +386,17 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     let omit_pkg_version = parse_warm_map_carry(
         get("XIAOHU_WARM_MAP_CARRY").as_deref(),
         get("VICTORY_WARM_MAP_CARRY").as_deref(),
+    ) || parse_warm_map_carry(
+        get("XIAOHU_CACHE_KEY_SCOPED").as_deref(),
+        get("VICTORY_CACHE_KEY_SCOPED").as_deref(),
     );
 
     let mut hasher = blake3::Hasher::new();
     // Package version does not enter `shaders/` translation keys or
     // content-keyed `blobs-*.pak` PSO keys; omitting it under
-    // `XIAOHU_WARM_MAP_CARRY=1` avoids spurious launcher "Changed" preload
-    // prompts after non-shader updates while keeping default-off v2 keys
-    // byte-for-byte identical.
+    // `XIAOHU_WARM_MAP_CARRY=1` or `XIAOHU_CACHE_KEY_SCOPED=1` avoids spurious
+    // launcher "Changed" preload prompts after non-shader updates while keeping
+    // default-off v2 keys byte-for-byte identical.
     if omit_pkg_version {
         hasher.update(b"xiaohu-v3-shader-key-v3-noversion\n");
     } else {
@@ -528,6 +565,43 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         hasher.update(b"shader_fp_clean=1\n");
     }
 
+    let shader_plain_branch = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::shader_plain_branch(),
+        KeyInputs::Requested(_) => {
+            let raw = get("XIAOHU_SHADER_PLAIN_BRANCH")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| get("VICTORY_SHADER_PLAIN_BRANCH"));
+            let is_amd = xiaohu_gpu::dxgi::selected_adapter()
+                .is_some_and(|a| a.vendor_id == 0x1002);
+            xiaohu_shader::emit::parse_shader_plain_branch_for(
+                raw.as_deref(),
+                is_amd,
+                xiaohu_gpu::on_wine(),
+            )
+        }
+    };
+    if shader_plain_branch {
+        hasher.update(b"shader_plain_branch=1\n");
+    }
+
+    let committed_guard = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::committed_guard_enabled(),
+        KeyInputs::Requested(_) => {
+            let raw = get("XIAOHU_COMMITTED_GUARD")
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| get("VICTORY_COMMITTED_GUARD"));
+            let vendor = xiaohu_gpu::dxgi::selected_adapter().map(|a| a.vendor_id);
+            let is_amd = vendor == Some(0x1002);
+            let is_intel = vendor == Some(0x8086);
+            xiaohu_shader::emit::parse_committed_guard_for(
+                raw.as_deref(),
+                is_intel,
+                is_amd,
+                xiaohu_gpu::on_wine(),
+            )
+        }
+    };
+
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",
         "VICTORY_LEAVE_OUT",
@@ -558,6 +632,8 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         "VICTORY_SHADER_KNOWN_BITS",
         "XIAOHU_SHADER_FP_CLEAN",
         "VICTORY_SHADER_FP_CLEAN",
+        "XIAOHU_SHADER_PLAIN_BRANCH",
+        "VICTORY_SHADER_PLAIN_BRANCH",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -576,8 +652,10 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     // so any replacement shader update invalidates `shader-key` and
     // `preloaded-keys.txt` on the very first launch.
     let _ = xiaohu_hle::modules::d3d12x::shader_replace::open();
-    let replace_digest =
-        xiaohu_hle::modules::d3d12x::shader_replace::digest_for_hw_rt(hw_rt_val == "1");
+    let replace_digest = xiaohu_hle::modules::d3d12x::shader_replace::digest_for_hw_rt_with_guard(
+        hw_rt_val == "1",
+        committed_guard,
+    );
     hasher.update(b"shader_replace=");
     hasher.update(&replace_digest);
     hasher.update(b"\n");
@@ -727,8 +805,11 @@ fn preload_used_from_env(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
 }
 
 /// Runs `xiaohu preload`: compiles any missing cached D3D12 pipeline blobs from
-/// `created-pipelines.bin` + `created-shaders.bin` using stock `HostPipeline`.
+/// `created-pipelines.bin` + `created-shaders.bin` (or directly from the title's
+/// `shaders.rpf` when `XIAOHU_ARCHIVE_PRECOMPILE` is enabled) using stock
+/// `HostPipeline`.
 pub fn run(
+    game_dir: Option<PathBuf>,
     jobs: Option<usize>,
     again: bool,
     used: bool,
@@ -755,6 +836,7 @@ pub fn run(
         cache_dir.join("pipelines")
     };
     let listed_file = pipelines_dir.join("created-pipelines.bin");
+    let archive_on = xiaohu_gpu::pipeline::archive_precompile();
 
     let used_only = if all {
         false
@@ -766,8 +848,44 @@ pub fn run(
         preload_used_from_env(xiaohu.as_deref(), victory.as_deref())
     };
 
+    let drv_root = active_driver_cache_root(&cache_dir);
     let cache_free = free_disk_mb(&pipelines_dir);
-    let drv_free = driver_cache_root().and_then(|p| free_disk_mb(&p));
+    let drv_free = drv_root.as_deref().and_then(free_disk_mb);
+    if archive_on {
+        let drv_label = drv_root
+            .as_deref()
+            .map(drive_label)
+            .unwrap_or_else(|| "Windows".to_owned());
+        let cache_label = drive_label(&pipelines_dir);
+        let drv_free_gb = drv_free.map(|m| m as f64 / 1024.0);
+        let cache_free_gb = cache_free.map(|m| m as f64 / 1024.0);
+        tracing::info!(
+            driver_cache_drive = %drv_label,
+            driver_cache_free_mb = drv_free.unwrap_or(0),
+            app_cache_drive = %cache_label,
+            app_cache_free_mb = cache_free.unwrap_or(0),
+            used_only,
+            "preload (XIAOHU_ARCHIVE_PRECOMPILE): optional offline shader preparation starting"
+        );
+        if drv_label.eq_ignore_ascii_case(&cache_label) {
+            if let Some(gb) = drv_free_gb {
+                println!(
+                    "[preload] disk space on {drv_label} (driver + app shader cache): {gb:.1} GB free (needs about 2.5-4.0 GB; Ctrl+C cancels safely and keeps progress)."
+                );
+            }
+        } else {
+            if let Some(gb) = drv_free_gb {
+                println!(
+                    "[preload] driver shader cache drive {drv_label}: {gb:.1} GB free (needs about 1.5-2.5 GB)."
+                );
+            }
+            if let Some(gb) = cache_free_gb {
+                println!(
+                    "[preload] Xiaohu shader cache drive {cache_label}: {gb:.1} GB free (needs about 1.0-1.5 GB; Ctrl+C cancels safely and keeps progress)."
+                );
+            }
+        }
+    }
     match assess_disk_space(cache_free, drv_free, used_only) {
         DiskSpaceAdvice::Ok => {}
         DiskSpaceAdvice::Warn(msg) => {
@@ -813,11 +931,20 @@ pub fn run(
         xiaohu_hle::modules::d3d12x::run_preload_child(shaders_dir)?;
         return Ok(PreloadOutcome::Completed);
     }
+    if archive_on {
+        if let Some(dir) = game_dir {
+            xiaohu_gpu::pipeline::set_game_dir(dir);
+        } else if let Ok(cfg) = xiaohu_core::Config::load()
+            && let Some(dir) = cfg.game_dir
+        {
+            xiaohu_gpu::pipeline::set_game_dir(dir);
+        }
+    }
     xiaohu_gpu::shader_cache::reuse_preload_entries(&shaders_dir);
     xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines_dir.clone());
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
-    if !listed_file.is_file() {
+    if !listed_file.is_file() && !archive_on {
         println!(
             "No pipeline list found yet ({}).",
             listed_file.display()
@@ -962,6 +1089,30 @@ pub fn export_first_use(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path
     Ok(())
 }
 
+/// Runs `xiaohu export-archive-recipes`: builds a compact, deduplicated
+/// `archive-pipelines.bin` (`XHARC001`) recipe table from one or more session
+/// cache folders (`created-pipelines.bin`), containing only BLAKE3 shader
+/// container hashes and standard D3D12 graphics state subobjects.
+pub fn export_archive_recipes(caches: Vec<PathBuf>, out: &Path) -> Result<()> {
+    let dirs = if caches.is_empty() {
+        vec![resolve_cache_dir()?]
+    } else {
+        caches
+    };
+    let stats = xiaohu_gpu::pipeline::export_archive_recipes(&dirs, out)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "Exported {}: {} recipes, {} states, {} shader hashes ({} raw -> {} compressed bytes).",
+        out.display(),
+        stats.recipes,
+        stats.states,
+        stats.shaders,
+        stats.raw_bytes,
+        stats.compressed_bytes
+    );
+    Ok(())
+}
+
 /// Runs `xiaohu shader-key`: prints the deterministic 64-hex BLAKE3 fingerprint
 /// of the shader translator sources, version, and normalized shader switches.
 /// With `--probe-cache`, also reports v3 cache state, driver stamp, and disk headroom.
@@ -1001,7 +1152,7 @@ pub fn shader_key(
             common_est
         };
         let cache_free = free_disk_mb(&pipelines_dir).unwrap_or(0);
-        let drv_free = driver_cache_root()
+        let drv_free = active_driver_cache_root(&cache_dir)
             .and_then(|p| free_disk_mb(&p))
             .unwrap_or(0);
 
@@ -1018,6 +1169,53 @@ pub fn shader_key(
         println!("driver_cache_free_mb={drv_free}");
     }
 
+    Ok(())
+}
+
+/// Runs `xiaohu shader-digest-manifest`: builds a verified `XSD1` per-program
+/// output-digest manifest from `created-shaders.bin` for use with
+/// `XIAOHU_SHADER_DIGEST_KEEP=1`.
+pub fn build_shader_manifest(
+    shaders_bin: Option<&Path>,
+    out_path: &Path,
+    include_quad: bool,
+    jobs: Option<usize>,
+) -> Result<()> {
+    // Match `victory run` and `victory preload`: resolve hardware RT policy
+    // (including RTX 50 defaults) and open `shader-replace/` before
+    // `probe_view_limit()` so `hw_rt()` and 1M-vs-2M `view_heap_limit()` agree.
+    let _ = xiaohu_hle::hwrt_policy::init(None);
+    xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    let source = match shaders_bin {
+        Some(p) => p.to_path_buf(),
+        None => resolve_cache_dir()?
+            .join("pipelines")
+            .join("created-shaders.bin"),
+    };
+    let workers = jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+    });
+    let started = std::time::Instant::now();
+    let stats = xiaohu_gpu::shader_cache::build_manifest_from_shaders_file(
+        &source,
+        out_path,
+        include_quad,
+        workers,
+    )
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "shader-digest-manifest: source={} out={} containers={} base_ok={} base_err={} quad_ok={} quad_err={} bytes={} elapsed_s={:.2}",
+        source.display(),
+        out_path.display(),
+        stats.total_containers,
+        stats.base_ok,
+        stats.base_err,
+        stats.quad_ok,
+        stats.quad_err,
+        stats.output_bytes,
+        started.elapsed().as_secs_f64(),
+    );
     Ok(())
 }
 
@@ -1086,6 +1284,10 @@ mod tests {
             ("XIAOHU_KEPT_CAP_MB", "0"),
             ("VICTORY_KEPT_CAP_MB", "512"),
             ("VICTORY_KEPT_CAP_MB", "0"),
+            ("XIAOHU_ARCHIVE_PRECOMPILE", "1"),
+            ("XIAOHU_ARCHIVE_PRECOMPILE", "0"),
+            ("VICTORY_ARCHIVE_PRECOMPILE", "1"),
+            ("VICTORY_ARCHIVE_PRECOMPILE", "0"),
         ] {
             assert_eq!(key(&format!("{k}={v}")), base, "{k}={v} must not change readiness key");
         }
@@ -1388,8 +1590,13 @@ mod tests {
         let v339 = key_for("XIAOHU_WARM_MAP_CARRY=1", "3.3.9");
         let v340 = key_for("XIAOHU_WARM_MAP_CARRY=1", "3.4.0");
         let v341_alias = key_for("VICTORY_WARM_MAP_CARRY=yes", "3.4.1");
+        let scoped_339 = key_for("XIAOHU_CACHE_KEY_SCOPED=1", "3.3.9");
+        let scoped_340 = key_for("VICTORY_CACHE_KEY_SCOPED=on", "3.4.0");
         assert_eq!(v339, v340);
         assert_eq!(v339, v341_alias);
+        assert_eq!(v339, scoped_339);
+        assert_eq!(v339, scoped_340);
+        assert_eq!(key_for("", "3.3.9"), key_for("XIAOHU_CACHE_KEY_SCOPED=0", "3.3.9"));
         // Domain-separated from v2 versioned key.
         assert_ne!(v339, key_for("", "3.3.9"));
         // Real shader translation switches still invalidate the key.
@@ -1397,5 +1604,33 @@ mod tests {
         assert_ne!(v340, hoist_on);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn driver_cache_root_honors_nv_dxcache_override_and_drive_label() {
+        let cache = PathBuf::from(r"E:\cache");
+        let local = Some(PathBuf::from(r"C:\Users\player\AppData\Local"));
+        assert_eq!(
+            driver_cache_root_for(&cache, None, local.clone()),
+            local
+        );
+        assert_eq!(
+            driver_cache_root_for(&cache, Some("  "), local.clone()),
+            local
+        );
+        assert_eq!(
+            driver_cache_root_for(&cache, Some("auto"), local.clone()),
+            Some(cache.join("nv-dxcache"))
+        );
+        assert_eq!(
+            driver_cache_root_for(&cache, Some(" AUTO "), local.clone()),
+            Some(cache.join("nv-dxcache"))
+        );
+        assert_eq!(
+            driver_cache_root_for(&cache, Some(r"D:\NvCache"), local),
+            Some(PathBuf::from(r"D:\NvCache"))
+        );
+        assert_eq!(drive_label(Path::new(r"c:\Users\player\AppData\Local")), "C:");
+        assert_eq!(drive_label(Path::new(r"\\?\e:\vt\cache\pipelines")), "E:");
     }
 }

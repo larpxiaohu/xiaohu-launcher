@@ -23,6 +23,9 @@ pub(crate) fn prepare(mvfg_offered: bool) {
     if let Err(reason) = crate::sharpen::prewarm(&host.device) {
         tracing::warn!(%reason, "sharpening startup preparation failed");
     }
+    if let Err(reason) = crate::upscale_sanitize::prewarm(&host.device) {
+        tracing::warn!(%reason, "upscaler sanitize startup preparation failed");
+    }
     tracing::info!(ms = started.elapsed().as_millis() as u64, "upscaler startup preparation finished");
 }
 

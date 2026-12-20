@@ -45,6 +45,35 @@ struct PSOut {
     float4 out_5 : SV_Target5;
 };
 
+static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint2 r;
+    [branch] if (x0 <= 0xFFFFFFFBu) {
+        uint x = min(x0, 0xFFFFFFFBu);
+        r = buf.Load2(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint3 _wrap_load3(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint3 r;
+    [branch] if (x0 <= 0xFFFFFFF7u) {
+        uint x = min(x0, 0xFFFFFFF7u);
+        r = buf.Load3(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+    }
+    return r;
+}
+
 PSOut main(PSIn inp) {
     PSOut ps_out = (PSOut)0;
     float v1 = 0.0f;
@@ -2112,7 +2141,7 @@ PSOut main(PSIn inp) {
     uint v_vu_8000018 = max(v_vs_8000017, v_va_8000016);
     uint v_vm_8000019 = min(v_vu_8000018, 0x7fffffc0u);
     ByteAddressBuffer _r3 = ResourceDescriptorHeap[v92];
-    float4 v_vld_8000015 = float4(asfloat(_r3.Load2(v_vm_8000019)), 0.0f, 0.0f);
+    float4 v_vld_8000015 = float4(asfloat(_wrap_load2(_r3, v_va_8000016, v105)), 0.0f, 0.0f);
     float v111 = v_vld_8000015.x;
     uint v112 = asuint(v111);
     uint v114 = (v13 + v105);
@@ -2157,7 +2186,7 @@ PSOut main(PSIn inp) {
     uint v_vu_8000004 = max(v_vs_8000003, v_va_8000002);
     uint v_vm_8000005 = min(v_vu_8000004, 0x7fffffc0u);
     ByteAddressBuffer _r8 = ResourceDescriptorHeap[v92];
-    float4 v_vld_8000001 = float4(asfloat(_r8.Load3(v_vm_8000005)), 0.0f);
+    float4 v_vld_8000001 = float4(asfloat(_wrap_load3(_r8, v_va_8000002, v105)), 0.0f);
     float v156 = v_vld_8000001.x;
     v157 = asuint(v156);
     float v163 = v_vld_8000001.y;
@@ -2167,7 +2196,7 @@ PSOut main(PSIn inp) {
     uint v_vu_8000011 = max(v_vs_8000010, v_va_8000009);
     uint v_vm_8000012 = min(v_vu_8000011, 0x7fffffc0u);
     ByteAddressBuffer _r9 = ResourceDescriptorHeap[v92];
-    float4 v_vld_8000008 = float4(asfloat(_r9.Load3(v_vm_8000012)), 0.0f);
+    float4 v_vld_8000008 = float4(asfloat(_wrap_load3(_r9, v_va_8000009, v105)), 0.0f);
     float v170 = v_vld_8000008.x;
     v171 = asuint(v170);
     float v177 = v_vld_8000008.z;
@@ -2179,7 +2208,7 @@ PSOut main(PSIn inp) {
     uint v_vu_8000025 = max(v_vs_8000024, v_va_8000023);
     uint v_vm_8000026 = min(v_vu_8000025, 0x7fffffc0u);
     ByteAddressBuffer _r10 = ResourceDescriptorHeap[v92];
-    float4 v_vld_8000022 = float4(asfloat(_r10.Load3(v_vm_8000026)), 0.0f);
+    float4 v_vld_8000022 = float4(asfloat(_wrap_load3(_r10, v_va_8000023, v105)), 0.0f);
     float v191 = v_vld_8000022.x;
     uint v192 = asuint(v191);
     float v198 = v_vld_8000001.z;
@@ -4317,7 +4346,7 @@ PSOut main(PSIn inp) {
             uint v_vu_8000127 = max(v_vs_8000126, v_va_8000125);
             uint v_vm_8000128 = min(v_vu_8000127, 0x7fffffc0u);
             ByteAddressBuffer _r75 = ResourceDescriptorHeap[v2689];
-            float4 v_vld_8000124 = float4(asfloat(_r75.Load3(v_vm_8000128)), 0.0f);
+            float4 v_vld_8000124 = float4(asfloat(_wrap_load3(_r75, v_va_8000125, v2685)), 0.0f);
             float v2859 = v_vld_8000124.x;
             uint v2860 = asuint(v2859);
             float v2867 = v_vld_8000124.y;
@@ -4337,7 +4366,7 @@ PSOut main(PSIn inp) {
             uint v_vu_8000134 = max(v_vs_8000133, v_va_8000132);
             uint v_vm_8000135 = min(v_vu_8000134, 0x7fffffc0u);
             ByteAddressBuffer _r77 = ResourceDescriptorHeap[v2689];
-            float4 v_vld_8000131 = float4(asfloat(_r77.Load2(v_vm_8000135)), 0.0f, 0.0f);
+            float4 v_vld_8000131 = float4(asfloat(_wrap_load2(_r77, v_va_8000132, v2685)), 0.0f, 0.0f);
             float v2891 = v_vld_8000131.x;
             uint v2892 = asuint(v2891);
             float v2899 = v_vld_8000131.y;
@@ -4347,7 +4376,7 @@ PSOut main(PSIn inp) {
             uint v_vu_8000141 = max(v_vs_8000140, v_va_8000139);
             uint v_vm_8000142 = min(v_vu_8000141, 0x7fffffc0u);
             ByteAddressBuffer _r78 = ResourceDescriptorHeap[v2689];
-            float4 v_vld_8000138 = float4(asfloat(_r78.Load3(v_vm_8000142)), 0.0f);
+            float4 v_vld_8000138 = float4(asfloat(_wrap_load3(_r78, v_va_8000139, v2685)), 0.0f);
             float v2907 = v_vld_8000138.x;
             uint v2908 = asuint(v2907);
             float v2915 = v_vld_8000138.y;
@@ -4867,7 +4896,7 @@ PSOut main(PSIn inp) {
             uint v_vu_8000148 = max(v_vs_8000147, v_va_8000146);
             uint v_vm_8000149 = min(v_vu_8000148, 0x7fffffc0u);
             ByteAddressBuffer _r89 = ResourceDescriptorHeap[v2689];
-            float4 v_vld_8000145 = float4(asfloat(_r89.Load3(v_vm_8000149)), 0.0f);
+            float4 v_vld_8000145 = float4(asfloat(_wrap_load3(_r89, v_va_8000146, v2685)), 0.0f);
             float v3650 = v_vld_8000145.x;
             uint v3651 = asuint(v3650);
             float v3658 = v_vld_8000145.y;
@@ -7217,7 +7246,7 @@ PSOut main(PSIn inp) {
         uint v_vu_8000195 = max(v_vs_8000194, v_va_8000193);
         uint v_vm_8000196 = min(v_vu_8000195, 0x7fffffc0u);
         ByteAddressBuffer _r153 = ResourceDescriptorHeap[v6324];
-        float4 v_vld_8000192 = float4(asfloat(_r153.Load3(v_vm_8000196)), 0.0f);
+        float4 v_vld_8000192 = float4(asfloat(_wrap_load3(_r153, v_va_8000193, v6320)), 0.0f);
         float v6329 = v_vld_8000192.y;
         uint v6330 = asuint(v6329);
         float v6337 = v_vld_8000192.z;
@@ -7375,7 +7404,7 @@ PSOut main(PSIn inp) {
         uint v_vu_8000202 = max(v_vs_8000201, v_va_8000200);
         uint v_vm_8000203 = min(v_vu_8000202, 0x7fffffc0u);
         ByteAddressBuffer _r159 = ResourceDescriptorHeap[v6500];
-        float4 v_vld_8000199 = float4(asfloat(_r159.Load2(v_vm_8000203)), 0.0f, 0.0f);
+        float4 v_vld_8000199 = float4(asfloat(_wrap_load2(_r159, v_va_8000200, v6496)), 0.0f, 0.0f);
         float v6505 = v_vld_8000199.x;
         uint v6506 = asuint(v6505);
         float v6513 = v_vld_8000199.y;
@@ -7614,7 +7643,7 @@ PSOut main(PSIn inp) {
         uint v_vu_8000216 = max(v_vs_8000215, v_va_8000214);
         uint v_vm_8000217 = min(v_vu_8000216, 0x7fffffc0u);
         ByteAddressBuffer _r165 = ResourceDescriptorHeap[v6789];
-        float4 v_vld_8000213 = float4(asfloat(_r165.Load2(v_vm_8000217)), 0.0f, 0.0f);
+        float4 v_vld_8000213 = float4(asfloat(_wrap_load2(_r165, v_va_8000214, v6785)), 0.0f, 0.0f);
         float v6794 = v_vld_8000213.y;
         uint v6795 = asuint(v6794);
         float v6802 = v_vld_8000213.x;
@@ -9207,7 +9236,7 @@ PSOut main(PSIn inp) {
         uint v_vu_8000236 = max(v_vs_8000235, v2662);
         uint v_vm_8000237 = min(v_vu_8000236, 0x7fffffc0u);
         ByteAddressBuffer _r208 = ResourceDescriptorHeap[v2689];
-        float4 v_vld_8000234 = float4(asfloat(_r208.Load2(v_vm_8000237)), 0.0f, 0.0f);
+        float4 v_vld_8000234 = float4(asfloat(_wrap_load2(_r208, v2662, v2685)), 0.0f, 0.0f);
         float v8467 = v_vld_8000234.x;
         uint v8468 = asuint(v8467);
         float v8475 = v_vld_8000234.y;

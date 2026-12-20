@@ -581,7 +581,11 @@ void comp_main()
                                     {
                                     }
                                     site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef XIAOHU_COMMITTED_GUARD
                                     if (site1_hit)
+#else /* XIAOHU_COMMITTED_GUARD */
+                                    [branch] if (site1_hit)
+#endif /* XIAOHU_COMMITTED_GUARD */
                                     {
                                         site1_t = site1_q.CommittedRayT();
                                         site1_front = site1_q.CommittedTriangleFrontFace();

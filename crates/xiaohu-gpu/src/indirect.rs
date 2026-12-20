@@ -353,6 +353,13 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
     clamp().map(|c| &c.pso)
 }
 
+/// Pre-compiles the indirect-argument clamp compute pipeline off-frame on
+/// `alloc_bg` (`XIAOHU_HELPER_PREWARM`) so recording threads do not stall on
+/// `D3DCompile` + `CreateComputePipelineState` during the first 3D frame.
+pub(crate) fn prewarm_clamp() -> bool {
+    clamp().is_some()
+}
+
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_from(device, &split_mode().source())
@@ -650,6 +657,101 @@ const OVER: &[(&str, Grid)] = &[
     ("e4a9f58e3acfcf7b", Grid::Tile8),       // ProjDecalResolve_Scalarized
 ];
 
+/// Additional indirect compute shaders whose group X count can exceed D3D12's
+/// 65,535-group limit (sorted by hash), gated by `XIAOHU_INDIRECT_OVER_EXTRA`
+/// (alias `VICTORY_INDIRECT_OVER_EXTRA`, default ON on non-NVIDIA adapters, OFF on NVIDIA).
+const OVER_EXTRA: &[(&str, Grid)] = &[
+    ("0f303afc7d91c03a", Grid::Content), // TrailMapBlitBlurCombineFade_indirect (65,536 groups)
+    ("1a90e86251be0059", Grid::Content), // IndirectApplyDiffusionInScattering
+    ("731a39171b568298", Grid::Content), // IndirectApplyDiffusionInScattering_HeatHaze
+];
+
+fn parse_default_on_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    !matches!(
+        raw.map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn parse_bool_override_pair(primary: Option<&str>, alias: Option<&str>) -> Option<bool> {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn parse_non_nvidia_default_switch(primary: Option<&str>, alias: Option<&str>, is_nvidia: bool) -> bool {
+    parse_bool_override_pair(primary, alias).unwrap_or(!is_nvidia)
+}
+
+fn over_extra_enabled() -> bool {
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_INDIRECT_OVER_EXTRA").ok();
+        let alias = std::env::var("VICTORY_INDIRECT_OVER_EXTRA").ok();
+        parse_bool_override_pair(primary.as_deref(), alias.as_deref())
+    });
+    ovr.unwrap_or_else(|| crate::host::host_vendor() != crate::hwrt_policy::NVIDIA_VENDOR_ID)
+}
+
+fn clamp_flush_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_INDIRECT_CLAMP_FLUSH").ok();
+        let alias = std::env::var("VICTORY_INDIRECT_CLAMP_FLUSH").ok();
+        parse_default_on_switch(primary.as_deref(), alias.as_deref())
+    })
+}
+
+static OVER_EXTRA_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLAMP_FLUSH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn over_grid(hash: &str, include_extra: bool) -> Option<Grid> {
+    if let Ok(i) = OVER.binary_search_by_key(&hash, |&(h, _)| h) {
+        return Some(OVER[i].1);
+    }
+    if include_extra
+        && let Ok(i) = OVER_EXTRA.binary_search_by_key(&hash, |&(h, _)| h)
+    {
+        return Some(OVER_EXTRA[i].1);
+    }
+    None
+}
+
+fn note_over_extra_hit(hash: &str) {
+    let hits = OVER_EXTRA_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            first_hash = hash,
+            hits,
+            count = OVER_EXTRA.len(),
+            "indirect: splitting oversized trail/scattering compute dispatches within D3D12 65535-group limit (XIAOHU_INDIRECT_OVER_EXTRA)"
+        );
+    }
+}
+
+fn note_clamp_flush_once() {
+    let calls = CLAMP_FLUSH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            calls,
+            "indirect: flushing pending barriers before indirect clamp dispatch (XIAOHU_INDIRECT_CLAMP_FLUSH)"
+        );
+    }
+}
+
 /// The clamp's capacity and the prefix executed without a count buffer.
 #[derive(Clone, Copy)]
 pub(crate) struct SplitPlan {
@@ -693,7 +795,12 @@ pub(crate) fn report_separate_count_once() {
 /// so the GPU decides the tail.
 pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
     let no_aliased_count = crate::perf_flags::indirect_separate_count();
-    let (plan, avoided) = split_mode().plan_with_avoided(hash, output, no_aliased_count)?;
+    let include_extra = over_extra_enabled();
+    let (plan, avoided) =
+        split_mode().plan_with_flags(hash, output, no_aliased_count, include_extra)?;
+    if include_extra && OVER_EXTRA.binary_search_by_key(&hash, |&(h, _)| h).is_ok() {
+        note_over_extra_hit(hash);
+    }
     if avoided > 0 {
         SEPARATE_COUNT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SEPARATE_COUNT_TAILS_UNCONDITIONAL
@@ -703,13 +810,14 @@ pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
 }
 
 impl SplitMode {
-    fn plan_with_avoided(
+    fn plan_with_flags(
         self,
         hash: &str,
         (width, height): (u32, u32),
         no_aliased_count: bool,
+        include_extra: bool,
     ) -> Option<(SplitPlan, u32)> {
-        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+        let grid = over_grid(hash, include_extra)?;
         let capacity = self.capacity();
         let mut plan = SplitPlan { mode: self, unconditional: capacity };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
@@ -717,7 +825,7 @@ impl SplitMode {
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
             return Some((plan, 0));
         }
-        let groups = match OVER[i].1 {
+        let groups = match grid {
             Grid::Content => return Some((plan, 0)),
             Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
             Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
@@ -735,8 +843,18 @@ impl SplitMode {
     }
 
     #[cfg(test)]
+    fn plan_with_avoided(
+        self,
+        hash: &str,
+        output: (u32, u32),
+        no_aliased_count: bool,
+    ) -> Option<(SplitPlan, u32)> {
+        self.plan_with_flags(hash, output, no_aliased_count, true)
+    }
+
+    #[cfg(test)]
     fn plan(self, hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
-        self.plan_with_avoided(hash, output, false).map(|(plan, _)| plan)
+        self.plan_with_flags(hash, output, false, true).map(|(plan, _)| plan)
     }
 }
 
@@ -870,9 +988,10 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Why a program outside [`OVER`] is executed as made (`None` if in [`OVER`]).
+/// Why a program outside [`OVER`] (and [`OVER_EXTRA`] when enabled) is executed
+/// as made (`None` if split).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok() {
+    if over_grid(hash, over_extra_enabled()).is_some() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -948,6 +1067,14 @@ fn clamp_into_at(
     how: u32,
 ) -> bool {
     list.leave_mesh();
+    // Flush any pending barriers (e.g. deferred RT post-barriers) and coalesced
+    // indirect work before the clamp compute shader reads GPU-written arg/count
+    // buffers directly via `&list.list`.
+    if clamp_flush_enabled() {
+        crate::indirect_coalesce::flush(list);
+        crate::barriers::flush(list);
+        note_clamp_flush_once();
+    }
     // (Before the clamp's one dispatch: nothing is recorded if it is not.)
     list.note_own("layer: indirect record clamp (compute)");
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
@@ -1824,6 +1951,47 @@ void main(uint3 group : SV_GroupID) {
             assert_eq!(FIRST.load(Relaxed), -1, "first D3D12 warning or error ID");
             eprintln!("D3D12 Debug Layer: 0 warnings/errors");
         }
+    }
+
+    #[test]
+    fn over_extra_and_clamp_flush_switches_and_hashes() {
+        assert!(OVER_EXTRA.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for &(hash, _) in OVER_EXTRA {
+            assert!(
+                OVER.binary_search_by_key(&hash, |&(h, _)| h).is_err(),
+                "{hash} must not duplicate OVER"
+            );
+            assert!(
+                BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(),
+                "{hash} must not be in BOUNDED"
+            );
+            for mode in [SplitMode::Two, SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+                let (plan, avoided) = mode.plan_with_flags(hash, (1920, 1080), false, true).unwrap();
+                assert_eq!(avoided, 0);
+                assert_eq!(plan.unconditional, mode.capacity());
+                assert!(split_records(0, plan).all(|r| r.count_at.is_none()));
+                assert!(
+                    mode.plan_with_flags(hash, (1920, 1080), false, false).is_none(),
+                    "{hash} must not split when XIAOHU_INDIRECT_OVER_EXTRA=0"
+                );
+            }
+        }
+        assert!(parse_default_on_switch(None, None));
+        assert!(parse_default_on_switch(Some(""), None));
+        assert!(parse_default_on_switch(Some("1"), None));
+        assert!(parse_default_on_switch(Some("on"), None));
+        assert!(!parse_default_on_switch(Some("0"), None));
+        assert!(!parse_default_on_switch(Some("off"), Some("1")));
+        assert!(!parse_default_on_switch(None, Some("false")));
+        assert!(!parse_non_nvidia_default_switch(None, None, true));
+        assert!(parse_non_nvidia_default_switch(None, None, false));
+        assert!(!parse_non_nvidia_default_switch(Some(""), None, true));
+        assert!(parse_non_nvidia_default_switch(Some(""), None, false));
+        assert!(parse_non_nvidia_default_switch(Some("1"), None, true));
+        assert!(parse_non_nvidia_default_switch(None, Some("on"), true));
+        assert!(!parse_non_nvidia_default_switch(Some("0"), None, false));
+        assert!(!parse_non_nvidia_default_switch(Some("off"), Some("1"), false));
+        assert!(!parse_non_nvidia_default_switch(None, Some("false"), false));
     }
 
     #[test]

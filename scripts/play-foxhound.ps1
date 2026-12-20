@@ -55,6 +55,9 @@ param(
     # Run `victory preload` with this start's full settings and exit without starting the game (used by the
     # launcher's "Preload Shaders" button and `PLAY_FRAMEGEN.cmd preload`).
     [switch]$PreloadOnly,
+    # Opt-in offline archive precompile (`PREPARE-SHADERS.cmd` / `PLAY_FRAMEGEN.cmd prepare`): runs `victory preload --used`
+    # with XIAOHU_ARCHIVE_PRECOMPILE=1 and XIAOHU_FIRST_USE_MANIFEST=1 without starting the game. Off by default.
+    [switch]$ArchivePrepare,
     # The picture fixes, on by default since v1.9 ($settings below): VICTORY_BVH_MISS=1 and VICTORY_NAN_SCRUB=1.
     # -PictureFixes (the default now; still taken). -NoPictureFixes leaves the fixes unset, as before v1.9 (and wins
     # over -PictureFixes); the fixes are keys of the shader cache, so switching either way translates shaders again as
@@ -1570,8 +1573,16 @@ if ($settings['VICTORY_HDR'] -eq '1' -and -not $settings['XIAOHU_HDR'] -and -not
 if ($settings['VICTORY_TRAINER'] -eq '1' -and -not $settings['XIAOHU_TRAINER'] -and -not $env:XIAOHU_TRAINER) {
     $settings['XIAOHU_TRAINER'] = '1'
 }
-if (($ram16On -or $ram16AutoOn -or $logicalThreads -le 12) -and -not $settings['XIAOHU_PRELOAD_THREADS'] -and -not $env:XIAOHU_PRELOAD_THREADS) {
+if (-not $ArchivePrepare -and ($ram16On -or $ram16AutoOn -or $logicalThreads -le 12) -and -not $settings['XIAOHU_PRELOAD_THREADS'] -and -not $env:XIAOHU_PRELOAD_THREADS) {
     $settings['XIAOHU_PRELOAD_THREADS'] = if ($settings['VICTORY_PIPELINE_WORKERS']) { $settings['VICTORY_PIPELINE_WORKERS'] } else { '4' }
+}
+if ($ArchivePrepare) {
+    # Optional ahead-of-time shader preparation: compile the ~8.6k common + first-use set from shaders.rpf
+    # without starting the game; never alter victory-settings.txt or default launches.
+    $settings['XIAOHU_ARCHIVE_PRECOMPILE'] = '1'
+    $settings['XIAOHU_FIRST_USE_MANIFEST'] = '1'
+    $settings['VICTORY_PRELOAD_USED'] = '1'
+    $settings['XIAOHU_PRELOAD_USED'] = '1'
 }
 if (($ram16On -or $ram16AutoOn) -and -not $settings['XIAOHU_DSTORAGE_STAGING_MB'] -and -not $env:XIAOHU_DSTORAGE_STAGING_MB) {
     $settings['XIAOHU_DSTORAGE_STAGING_MB'] = '32'
@@ -1757,7 +1768,11 @@ try {
     $sbVer = if ($checks -and (Get-Command Get-XiaohuBadgeText -ErrorAction SilentlyContinue)) { Get-XiaohuBadgeText $repo } else { $xiaohuBrand }
     if ($PreloadOnly) {
         # Preload missing cached D3D12 pipelines via Xiaohu `preload` and exit cleanly without starting the game.
-        Write-Host "Preloading cached D3D12 pipelines for $xiaohuBrand. This may take a few minutes if new pipelines need compiling."
+        if ($ArchivePrepare) {
+            Write-Host "Preparing common shaders ahead of time for $xiaohuBrand (optional; does not start the game). Press Ctrl+C anytime to cancel safely and keep progress."
+        } else {
+            Write-Host "Preloading cached D3D12 pipelines for $xiaohuBrand. This may take a few minutes if new pipelines need compiling."
+        }
         $began = Get-Date
         $sbScope = if ($settings.VICTORY_PRELOAD_USED -eq '0') { 'all' } else { 'common' }
         $sbLog = if ($checks -and (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue)) {
@@ -1771,8 +1786,8 @@ try {
             if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
         }
         $hasCreatedList = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
-        if ($preloadCode -eq 0 -and $hasCreatedList) { Save-PreloadedShaderStamp $victory $menuFile $libDir }
-        $how = if ($preloadCode -eq 0) { 'done' } else { "ended with code $preloadCode" }
+        if ($preloadCode -eq 0 -and ($hasCreatedList -or $ArchivePrepare)) { Save-PreloadedShaderStamp $victory $menuFile $libDir }
+        $how = if ($preloadCode -eq 0) { 'done' } elseif ($preloadCode -eq 130) { 'canceled (partial cache kept)' } else { "ended with code $preloadCode" }
         $said = 'Preload {0} after {1:N1} min.' -f $how, ((Get-Date) - $began).TotalMinutes
         Write-RunLog "# $said"; Write-Host $said
         Close-RunLog

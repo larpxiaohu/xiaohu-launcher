@@ -601,6 +601,7 @@ enum Job<D, T, B, P = u32> {
     DlssPrecreate(P),
     ScratchPrewarm,
     CmdPrewarm,
+    HelperPrewarm,
     Texture(T),
     BufObj(B),
     TexObj(TexObjJob),
@@ -620,6 +621,7 @@ struct Queue<D, T, B, P = u32> {
     dlss_precreates: VecDeque<P>,
     scratch_prewarm_queued: bool,
     cmd_prewarm_queued: bool,
+    helper_prewarm_queued: bool,
     textures: VecDeque<T>,
     bufobjs: VecDeque<B>,
     tex_objs: VecDeque<TexObjJob>,
@@ -644,6 +646,7 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             dlss_precreates: VecDeque::new(),
             scratch_prewarm_queued: false,
             cmd_prewarm_queued: false,
+            helper_prewarm_queued: false,
             textures: VecDeque::new(),
             bufobjs: VecDeque::new(),
             tex_objs: VecDeque::new(),
@@ -664,6 +667,7 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             && self.dlss_precreates.is_empty()
             && !self.scratch_prewarm_queued
             && !self.cmd_prewarm_queued
+            && !self.helper_prewarm_queued
             && self.textures.is_empty()
             && self.bufobjs.is_empty()
             && self.tex_objs.is_empty()
@@ -749,6 +753,14 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             return false;
         }
         self.cmd_prewarm_queued = true;
+        true
+    }
+
+    fn push_helper_prewarm(&mut self) -> bool {
+        if self.helper_prewarm_queued {
+            return false;
+        }
+        self.helper_prewarm_queued = true;
         true
     }
 
@@ -882,6 +894,10 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             self.cmd_prewarm_queued = false;
             return Some(Job::CmdPrewarm);
         }
+        if self.helper_prewarm_queued {
+            self.helper_prewarm_queued = false;
+            return Some(Job::HelperPrewarm);
+        }
         for offset in 0..3u8 {
             let slot = (self.lane2_cursor + offset) % 3;
             match slot {
@@ -946,12 +962,14 @@ fn ensure_workers() -> bool {
                 vram_reserve_mb = VRAM_PREALLOC_RESERVE >> 20,
                 ram_reserve_mb = RAM_PREALLOC_RESERVE >> 20,
                 alloc_off_frame = crate::perf_flags::alloc_off_frame(),
+                heap_grow_ahead = crate::perf_flags::heap_grow_ahead_watermark_pct(),
                 buf_commit_pool = crate::perf_flags::buf_commit_pool(),
                 shared_buf_pool = crate::perf_flags::shared_buf_pool(),
                 cardmap_buf_pool = crate::perf_flags::cardmap_buf_pool(),
                 dlss_precreate = crate::perf_flags::dlss_precreate(),
                 scratch_prewarm = crate::perf_flags::scratch_prewarm(),
                 cmd_prewarm = crate::perf_flags::cmd_prewarm(),
+                helper_prewarm = crate::perf_flags::helper_prewarm(),
                 cmd_alloc_spare = crate::perf_flags::cmd_alloc_spare(),
                 tex_obj_ahead = crate::perf_flags::tex_obj_ahead().as_str(),
                 "alloc_bg: background allocation workers started"
@@ -1025,6 +1043,9 @@ fn worker_loop() {
             }
             Some(Job::CmdPrewarm) => {
                 crate::allocators::prewarm_cmd_objects_from_bg();
+            }
+            Some(Job::HelperPrewarm) => {
+                crate::host::prewarm_helpers_from_bg();
             }
             Some(Job::Texture(weak)) => {
                 if let Some(hosted) = weak.upgrade()
@@ -1380,6 +1401,30 @@ pub(crate) fn enqueue_cmd_prewarm_once() -> bool {
     let queued = {
         let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
         q.push_cmd_prewarm()
+    };
+    if queued {
+        QUEUE.1.notify_one();
+    }
+    queued
+}
+
+static HELPER_PREWARM_ENQUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enqueues a one-shot background pre-compilation of lazy layer helper shaders
+/// and pre-allocation of the 16 MiB raw-memory directory
+/// (`XIAOHU_HELPER_PREWARM=1`), triggered once when the first alias pool is
+/// laid out during loading.
+pub(crate) fn enqueue_helper_prewarm_once() -> bool {
+    if !crate::perf_flags::helper_prewarm()
+        || HELPER_PREWARM_ENQUEUED.swap(true, Relaxed)
+        || !ensure_workers()
+    {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_helper_prewarm()
     };
     if queued {
         QUEUE.1.notify_one();
@@ -1749,6 +1794,22 @@ mod tests {
         assert_eq!(q.pop(), Some(Job::TexPregrow(0)));
         assert_eq!(q.pop(), Some(Job::ScratchPrewarm));
         assert_eq!(q.pop(), Some(Job::CmdPrewarm));
+        assert_eq!(q.pop(), Some(Job::Texture(100)));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn queue_prioritizes_helper_prewarm_after_cmd_and_before_lane2() {
+        let mut q: Queue<u32, u32, u32, u32> = Queue::new();
+        assert!(q.push_texture(100, 8));
+        assert!(q.push_helper_prewarm());
+        assert!(!q.push_helper_prewarm(), "helper prewarm deduplicates");
+        assert!(q.push_cmd_prewarm());
+        assert!(q.push_scratch_prewarm());
+
+        assert_eq!(q.pop(), Some(Job::ScratchPrewarm));
+        assert_eq!(q.pop(), Some(Job::CmdPrewarm));
+        assert_eq!(q.pop(), Some(Job::HelperPrewarm));
         assert_eq!(q.pop(), Some(Job::Texture(100)));
         assert!(q.is_empty());
     }

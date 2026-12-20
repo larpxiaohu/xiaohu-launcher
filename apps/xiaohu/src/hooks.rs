@@ -1200,7 +1200,7 @@ fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Reco
 ///
 /// # Safety
 /// `base..base + image_size` must be readable mapped image memory.
-unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+pub(crate) unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
     let mut mismatches = Vec::new();
     for &(rva, want, label) in checks {
         if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {
@@ -2363,6 +2363,8 @@ extern "system" fn ingame_ticking<const MOD_EVENTS: bool>(state: usize) -> usize
 
 /// `frame_post_frame_token` as it was.
 static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
+/// Whether the opt-in `XIAOHU_RT_SHADOW_PRODUCT=1` hooks were installed.
+static RT_SHADOW_PRODUCT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
@@ -2378,6 +2380,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     xiaohu_hle::reflex::frame_posted(token);
     xiaohu_hle::xell::frame_posted(token);
     xiaohu_hle::dlss::render_frame_begins();
+    if RT_SHADOW_PRODUCT_INSTALLED.load(Ordering::Relaxed) {
+        xiaohu_game::rt_local_shadows::on_render_frame_begin();
+    }
     original(token)
 }
 
@@ -4689,6 +4694,110 @@ mod sun_shadow_overlap_tests {
                 assert!(apart, "sun_shadow site {:#x} overlaps {name} at {rva:#x}", s.rva);
             }
         }
+    }
+
+    #[test]
+    fn rt_local_shadow_product_sites_do_not_overlap_output_or_ui_pool_patches() {
+        let output_patches = [
+            ("settings_copy", SETTINGS_COPY as usize, SETTINGS_COPY_LEN),
+            ("settings_cave", SETTINGS_CAVE as usize, SETTINGS_CAVE_LEN),
+            ("sdr_mode", 0x0615_C100, 16),
+            ("temporal_scale", 0x028F_1E7E, 4),
+            ("ui_pool_series_s", 0x0247_AD45, 5),
+            ("ui_pool_series_x", 0x0247_AD4A, 5),
+        ];
+        for &(span_name, s_rva, s_len) in &xiaohu_game::rt_local_shadows::PATCH_SPANS {
+            for (name, rva, len) in output_patches {
+                let apart = s_rva + s_len <= rva || rva + len <= s_rva;
+                assert!(apart, "{span_name} ({s_rva:#x}) overlaps {name} at {rva:#x}");
+            }
+        }
+    }
+}
+
+/// Bridges `xiaohu-game`'s RT local shadow epilogue hook to `xiaohu-gpu`'s
+/// D3D12 product-mode composite recorder.
+#[cfg(windows)]
+fn record_rt_shadow_product_cb(
+    req: &xiaohu_game::rt_local_shadows::CompositeRequest,
+) -> xiaohu_game::rt_local_shadows::CompositeOutcome {
+    let args = xiaohu_gpu::rt_shadow_composite::PassArgs {
+        list: req.list,
+        packed_atlas: req.packed_atlas,
+        target_atlas: req.target_atlas,
+        secondary: req.secondary.map(|s| xiaohu_gpu::rt_shadow_composite::SecondaryArgs {
+            primary_map: s.primary_map,
+            secondary_map: s.secondary_map,
+            secondary_atlas: s.secondary_atlas,
+        }),
+    };
+    match xiaohu_gpu::rt_shadow_composite::record_product(&args) {
+        xiaohu_gpu::rt_shadow_composite::PassOutcome::Skipped => {
+            xiaohu_game::rt_local_shadows::CompositeOutcome::Skipped
+        }
+        xiaohu_gpu::rt_shadow_composite::PassOutcome::Unpacked => {
+            xiaohu_game::rt_local_shadows::CompositeOutcome::Unpacked
+        }
+        xiaohu_gpu::rt_shadow_composite::PassOutcome::Composited => {
+            xiaohu_game::rt_local_shadows::CompositeOutcome::Composited
+        }
+    }
+}
+
+/// Installs the verified local-light RT shadow unpack + product-mode composite
+/// hooks when `XIAOHU_RT_SHADOW_PRODUCT=1` is enabled (default OFF).
+/// Zero title bytes are touched when off.
+pub fn rt_shadow_product(blake3_hex: &str, base: usize, size: usize) {
+    if !xiaohu_gpu::rt_shadow_product() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+            tracing::warn!(
+                "hook: XIAOHU_RT_SHADOW_PRODUCT=1 skipped (frame_post_frame_token hook absent; cannot reset per-frame flags safely)"
+            );
+            return;
+        }
+        // SAFETY: `base..base + size` is the mapped title PE image and no title thread has started.
+        match unsafe {
+            xiaohu_game::rt_local_shadows::install(
+                blake3_hex,
+                base,
+                size,
+                record_rt_shadow_product_cb,
+            )
+        } {
+            xiaohu_game::rt_local_shadows::InstallOutcome::Installed => {
+                RT_SHADOW_PRODUCT_INSTALLED.store(true, Ordering::Release);
+                tracing::info!(
+                    "hook: local-light RT shadow product-mode composite hooks installed (XIAOHU_RT_SHADOW_PRODUCT=1)"
+                );
+            }
+            xiaohu_game::rt_local_shadows::InstallOutcome::UnsupportedBuild => {
+                tracing::warn!(
+                    "hook: XIAOHU_RT_SHADOW_PRODUCT=1 skipped (build not supported)"
+                );
+            }
+            xiaohu_game::rt_local_shadows::InstallOutcome::Mismatch { site, rva } => {
+                tracing::warn!(
+                    site,
+                    rva = format_args!("{rva:#x}"),
+                    "hook: XIAOHU_RT_SHADOW_PRODUCT=1 skipped (signature mismatch; image untouched)"
+                );
+            }
+            xiaohu_game::rt_local_shadows::InstallOutcome::Failed { site, error } => {
+                tracing::warn!(
+                    site,
+                    error = %error,
+                    "hook: XIAOHU_RT_SHADOW_PRODUCT=1 failed and rolled back"
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (blake3_hex, base, size);
     }
 }
 

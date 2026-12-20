@@ -2,6 +2,7 @@
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // The tests pick their Direct3D 12 runtime before Windows loads it
@@ -35,6 +36,10 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=XIAOHU_RUSTC_VERSION={rustc_ver}");
     println!("cargo:rustc-env=XIAOHU_BUILD_CONFIG={}", build_config());
+    println!(
+        "cargo:rustc-env=XIAOHU_SCOPED_BUILD_CONFIG={}",
+        scoped_build_config()
+    );
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -88,6 +93,30 @@ fn build_config() -> String {
         var("OPT_LEVEL"),
         target_features.join(","),
         fnv1a_128(var("CARGO_ENCODED_RUSTFLAGS").as_bytes()),
+    )
+}
+
+/// Translator-scoped build configuration for `XIAOHU_CACHE_KEY_SCOPED=1`:
+/// keeps only codegen/translator-affecting inputs (`diagnostics` feature,
+/// target, profile, opt-level, target-features) and omits unrelated crate
+/// features (such as `aftermath`) and `CARGO_ENCODED_RUSTFLAGS` (which vary
+/// across build paths via `--remap-path-prefix`).
+fn scoped_build_config() -> String {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let diagnostics = u8::from(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
+    let mut target_features: Vec<String> = var("CARGO_CFG_TARGET_FEATURE")
+        .split(',')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
+    target_features.sort();
+    format!(
+        "diagnostics={};target={};profile={};opt-level={};target-features={}",
+        diagnostics,
+        var("TARGET"),
+        var("PROFILE"),
+        var("OPT_LEVEL"),
+        target_features.join(","),
     )
 }
 

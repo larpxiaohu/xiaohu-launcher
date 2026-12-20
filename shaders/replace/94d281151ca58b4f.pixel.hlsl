@@ -44,6 +44,52 @@ struct PSOut {
   float4 rt5 : SV_Target5;
 };
 
+static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint2 r;
+    [branch] if (x0 <= 0xFFFFFFFBu) {
+        uint x = min(x0, 0xFFFFFFFBu);
+        r = buf.Load2(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint3 _wrap_load3(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint3 r;
+    [branch] if (x0 <= 0xFFFFFFF7u) {
+        uint x = min(x0, 0xFFFFFFF7u);
+        r = buf.Load3(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+    }
+    return r;
+}
+static uint4 _wrap_load4(ByteAddressBuffer buf, uint x0, uint sh) {
+    uint4 r;
+    [branch] if (x0 <= 0xFFFFFFF3u) {
+        uint x = min(x0, 0xFFFFFFF3u);
+        r = buf.Load4(min(max(x + sh, x), 0x7FFFFFC0u));
+    } else {
+        uint a0 = x0;
+        uint a1 = x0 + 4u;
+        uint a2 = x0 + 8u;
+        uint a3 = x0 + 12u;
+        r.x = buf.Load(min(max(a0 + sh, a0), 0x7FFFFFC0u));
+        r.y = buf.Load(min(max(a1 + sh, a1), 0x7FFFFFC0u));
+        r.z = buf.Load(min(max(a2 + sh, a2), 0x7FFFFFC0u));
+        r.w = buf.Load(min(max(a3 + sh, a3), 0x7FFFFFC0u));
+    }
+    return r;
+}
+
 PSOut main(PSIn inp) {
   PSOut outv = (PSOut)0;
   float v1=0.0f, v2=0.0f, v3=0.0f, v15=0.0f, v16=0.0f, v17=0.0f, v18=0.0f, v19=0.0f, v21=0.0f, v23=0.0f;
@@ -1154,7 +1200,7 @@ PSOut main(PSIn inp) {
     v313 = (v312 + v222);
     v315 = max(v313, v312);
     v316 = min(v315, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14211 = float4(asfloat(_b.Load3(v316)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14211 = float4(asfloat(_wrap_load3(_b, v312, v222)), 0.0f); }
     v318 = v_coal_14211.x;
     v319 = asuint(v318);
     v326 = v_coal_14211.y;
@@ -1165,7 +1211,7 @@ PSOut main(PSIn inp) {
     v337 = (v336 + v222);
     v339 = max(v337, v336);
     v340 = min(v339, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14213 = float4(asfloat(_b.Load3(v340)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14213 = float4(asfloat(_wrap_load3(_b, v336, v222)), 0.0f); }
     v342 = v_coal_14213.x;
     v343 = asuint(v342);
     v350 = v_coal_14213.y;
@@ -1176,7 +1222,7 @@ PSOut main(PSIn inp) {
     v361 = (v360 + v222);
     v363 = max(v361, v360);
     v364 = min(v363, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14215 = float4(asfloat(_b.Load3(v364)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14215 = float4(asfloat(_wrap_load3(_b, v360, v222)), 0.0f); }
     v366 = v_coal_14215.x;
     v367 = asuint(v366);
     v374 = v_coal_14215.y;
@@ -1187,7 +1233,7 @@ PSOut main(PSIn inp) {
     v385 = (v384 + v222);
     v387 = max(v385, v384);
     v388 = min(v387, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14217 = float4(asfloat(_b.Load3(v388)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14217 = float4(asfloat(_wrap_load3(_b, v384, v222)), 0.0f); }
     v390 = v_coal_14217.x;
     v391 = asuint(v390);
     v398 = v_coal_14217.y;
@@ -1198,7 +1244,7 @@ PSOut main(PSIn inp) {
     v409 = (v408 + v222);
     v411 = max(v409, v408);
     v412 = min(v411, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14219 = float4(asfloat(_b.Load3(v412)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14219 = float4(asfloat(_wrap_load3(_b, v408, v222)), 0.0f); }
     v414 = v_coal_14219.x;
     v415 = asuint(v414);
     v422 = v_coal_14219.y;
@@ -1209,7 +1255,7 @@ PSOut main(PSIn inp) {
     v433 = (v432 + v222);
     v435 = max(v433, v432);
     v436 = min(v435, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14221 = float4(asfloat(_b.Load3(v436)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14221 = float4(asfloat(_wrap_load3(_b, v432, v222)), 0.0f); }
     v438 = v_coal_14221.x;
     v439 = asuint(v438);
     v446 = v_coal_14221.y;
@@ -1220,7 +1266,7 @@ PSOut main(PSIn inp) {
     v457 = (v456 + v222);
     v459 = max(v457, v456);
     v460 = min(v459, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14223 = float4(asfloat(_b.Load3(v460)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14223 = float4(asfloat(_wrap_load3(_b, v456, v222)), 0.0f); }
     v462 = v_coal_14223.x;
     v463 = asuint(v462);
     v470 = v_coal_14223.y;
@@ -1231,7 +1277,7 @@ PSOut main(PSIn inp) {
     v481 = (v480 + v222);
     v483 = max(v481, v480);
     v484 = min(v483, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14225 = float4(asfloat(_b.Load3(v484)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14225 = float4(asfloat(_wrap_load3(_b, v480, v222)), 0.0f); }
     v486 = v_coal_14225.x;
     v487 = asuint(v486);
     v494 = v_coal_14225.y;
@@ -1281,7 +1327,7 @@ PSOut main(PSIn inp) {
     v546 = (v541 + v222);
     v548 = max(v546, v541);
     v549 = min(v548, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14227 = float4(asfloat(_b.Load3(v549)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14227 = float4(asfloat(_wrap_load3(_b, v541, v222)), 0.0f); }
     v551 = v_coal_14227.x;
     v552 = asuint(v551);
     v559 = v_coal_14227.y;
@@ -1293,7 +1339,7 @@ PSOut main(PSIn inp) {
     v571 = (v569 + v222);
     v573 = max(v571, v569);
     v574 = min(v573, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14229 = float4(asfloat(_b.Load3(v574)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14229 = float4(asfloat(_wrap_load3(_b, v569, v222)), 0.0f); }
     v576 = v_coal_14229.x;
     v577 = asuint(v576);
     v584 = v_coal_14229.y;
@@ -1307,7 +1353,7 @@ PSOut main(PSIn inp) {
     v598 = (v596 + v222);
     v600 = max(v598, v596);
     v601 = min(v600, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14231 = float4(asfloat(_b.Load3(v601)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14231 = float4(asfloat(_wrap_load3(_b, v596, v222)), 0.0f); }
     v603 = v_coal_14231.x;
     v604 = asuint(v603);
     v611 = v_coal_14231.y;
@@ -1321,7 +1367,7 @@ PSOut main(PSIn inp) {
     v625 = (v623 + v222);
     v627 = max(v625, v623);
     v628 = min(v627, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14233 = float4(asfloat(_b.Load3(v628)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14233 = float4(asfloat(_wrap_load3(_b, v623, v222)), 0.0f); }
     v630 = v_coal_14233.x;
     v631 = asuint(v630);
     v638 = v_coal_14233.y;
@@ -1335,7 +1381,7 @@ PSOut main(PSIn inp) {
     v652 = (v650 + v222);
     v654 = max(v652, v650);
     v655 = min(v654, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14235 = float4(asfloat(_b.Load3(v655)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14235 = float4(asfloat(_wrap_load3(_b, v650, v222)), 0.0f); }
     v657 = v_coal_14235.x;
     v658 = asuint(v657);
     v665 = v_coal_14235.y;
@@ -1349,7 +1395,7 @@ PSOut main(PSIn inp) {
     v679 = (v677 + v222);
     v681 = max(v679, v677);
     v682 = min(v681, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14237 = float4(asfloat(_b.Load3(v682)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14237 = float4(asfloat(_wrap_load3(_b, v677, v222)), 0.0f); }
     v684 = v_coal_14237.x;
     v685 = asuint(v684);
     v692 = v_coal_14237.y;
@@ -1363,7 +1409,7 @@ PSOut main(PSIn inp) {
     v706 = (v704 + v222);
     v708 = max(v706, v704);
     v709 = min(v708, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14239 = float4(asfloat(_b.Load3(v709)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14239 = float4(asfloat(_wrap_load3(_b, v704, v222)), 0.0f); }
     v711 = v_coal_14239.x;
     v712 = asuint(v711);
     v719 = v_coal_14239.y;
@@ -1380,7 +1426,7 @@ PSOut main(PSIn inp) {
     v736 = (v729 + v222);
     v738 = max(v736, v729);
     v739 = min(v738, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14241 = float4(asfloat(_b.Load3(v739)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14241 = float4(asfloat(_wrap_load3(_b, v729, v222)), 0.0f); }
     v741 = v_coal_14241.x;
     v742 = asuint(v741);
     v749 = v_coal_14241.y;
@@ -1390,7 +1436,7 @@ PSOut main(PSIn inp) {
     v759 = (v730 + v222);
     v761 = max(v759, v730);
     v762 = min(v761, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14243 = float4(asfloat(_b.Load3(v762)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14243 = float4(asfloat(_wrap_load3(_b, v730, v222)), 0.0f); }
     v764 = v_coal_14243.x;
     v765 = asuint(v764);
     v772 = v_coal_14243.y;
@@ -1402,7 +1448,7 @@ PSOut main(PSIn inp) {
     v784 = (v782 + v222);
     v786 = max(v784, v782);
     v787 = min(v786, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14245 = float4(asfloat(_b.Load3(v787)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14245 = float4(asfloat(_wrap_load3(_b, v782, v222)), 0.0f); }
     v789 = v_coal_14245.x;
     v790 = asuint(v789);
     v797 = v_coal_14245.y;
@@ -1416,7 +1462,7 @@ PSOut main(PSIn inp) {
     v811 = (v809 + v222);
     v813 = max(v811, v809);
     v814 = min(v813, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14247 = float4(asfloat(_b.Load3(v814)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14247 = float4(asfloat(_wrap_load3(_b, v809, v222)), 0.0f); }
     v816 = v_coal_14247.x;
     v817 = asuint(v816);
     v824 = v_coal_14247.y;
@@ -1430,7 +1476,7 @@ PSOut main(PSIn inp) {
     v838 = (v836 + v222);
     v840 = max(v838, v836);
     v841 = min(v840, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14249 = float4(asfloat(_b.Load3(v841)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14249 = float4(asfloat(_wrap_load3(_b, v836, v222)), 0.0f); }
     v843 = v_coal_14249.x;
     v844 = asuint(v843);
     v851 = v_coal_14249.y;
@@ -1444,7 +1490,7 @@ PSOut main(PSIn inp) {
     v865 = (v863 + v222);
     v867 = max(v865, v863);
     v868 = min(v867, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14251 = float4(asfloat(_b.Load3(v868)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14251 = float4(asfloat(_wrap_load3(_b, v863, v222)), 0.0f); }
     v870 = v_coal_14251.x;
     v871 = asuint(v870);
     v878 = v_coal_14251.y;
@@ -1461,7 +1507,7 @@ PSOut main(PSIn inp) {
     v895 = (v890 + v222);
     v897 = max(v895, v890);
     v898 = min(v897, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14253 = float4(asfloat(_b.Load3(v898)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14253 = float4(asfloat(_wrap_load3(_b, v890, v222)), 0.0f); }
     v900 = v_coal_14253.x;
     v901 = asuint(v900);
     v908 = v_coal_14253.y;
@@ -1477,7 +1523,7 @@ PSOut main(PSIn inp) {
     v924 = (v921 + v222);
     v926 = max(v924, v921);
     v927 = min(v926, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14255 = float4(asfloat(_b.Load3(v927)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14255 = float4(asfloat(_wrap_load3(_b, v921, v222)), 0.0f); }
     v929 = v_coal_14255.x;
     v930 = asuint(v929);
     v937 = v_coal_14255.y;
@@ -1492,7 +1538,7 @@ PSOut main(PSIn inp) {
     v952 = (v947 + v222);
     v954 = max(v952, v947);
     v955 = min(v954, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14257 = float4(asfloat(_b.Load3(v955)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14257 = float4(asfloat(_wrap_load3(_b, v947, v222)), 0.0f); }
     v957 = v_coal_14257.x;
     v958 = asuint(v957);
     v965 = v_coal_14257.y;
@@ -1502,7 +1548,7 @@ PSOut main(PSIn inp) {
     v975 = (v948 + v222);
     v977 = max(v975, v948);
     v978 = min(v977, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14259 = float4(asfloat(_b.Load3(v978)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14259 = float4(asfloat(_wrap_load3(_b, v948, v222)), 0.0f); }
     v980 = v_coal_14259.x;
     v981 = asuint(v980);
     v988 = v_coal_14259.y;
@@ -1514,7 +1560,7 @@ PSOut main(PSIn inp) {
     v1000 = (v998 + v222);
     v1002 = max(v1000, v998);
     v1003 = min(v1002, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14261 = float4(asfloat(_b.Load3(v1003)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14261 = float4(asfloat(_wrap_load3(_b, v998, v222)), 0.0f); }
     v1005 = v_coal_14261.x;
     v1006 = asuint(v1005);
     v1013 = v_coal_14261.y;
@@ -1528,7 +1574,7 @@ PSOut main(PSIn inp) {
     v1027 = (v1023 + v222);
     v1029 = max(v1027, v1023);
     v1030 = min(v1029, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14263 = float4(asfloat(_b.Load3(v1030)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14263 = float4(asfloat(_wrap_load3(_b, v1023, v222)), 0.0f); }
     v1032 = v_coal_14263.x;
     v1033 = asuint(v1032);
     v1040 = v_coal_14263.y;
@@ -1542,7 +1588,7 @@ PSOut main(PSIn inp) {
     v1054 = (v1050 + v222);
     v1056 = max(v1054, v1050);
     v1057 = min(v1056, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14265 = float4(asfloat(_b.Load3(v1057)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14265 = float4(asfloat(_wrap_load3(_b, v1050, v222)), 0.0f); }
     v1059 = v_coal_14265.x;
     v1060 = asuint(v1059);
     v1067 = v_coal_14265.y;
@@ -1556,7 +1602,7 @@ PSOut main(PSIn inp) {
     v1081 = (v1077 + v222);
     v1083 = max(v1081, v1077);
     v1084 = min(v1083, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14267 = float4(asfloat(_b.Load3(v1084)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14267 = float4(asfloat(_wrap_load3(_b, v1077, v222)), 0.0f); }
     v1086 = v_coal_14267.x;
     v1087 = asuint(v1086);
     v1094 = v_coal_14267.y;
@@ -1570,7 +1616,7 @@ PSOut main(PSIn inp) {
     v1108 = (v1104 + v222);
     v1110 = max(v1108, v1104);
     v1111 = min(v1110, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14269 = float4(asfloat(_b.Load3(v1111)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14269 = float4(asfloat(_wrap_load3(_b, v1104, v222)), 0.0f); }
     v1113 = v_coal_14269.x;
     v1114 = asuint(v1113);
     v1121 = v_coal_14269.y;
@@ -1588,7 +1634,7 @@ PSOut main(PSIn inp) {
     v1139 = (v1134 + v222);
     v1141 = max(v1139, v1134);
     v1142 = min(v1141, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14271 = float4(asfloat(_b.Load3(v1142)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14271 = float4(asfloat(_wrap_load3(_b, v1134, v222)), 0.0f); }
     v1144 = v_coal_14271.x;
     v1145 = asuint(v1144);
     v1152 = v_coal_14271.y;
@@ -1608,7 +1654,7 @@ PSOut main(PSIn inp) {
     v1172 = (v1167 + v222);
     v1174 = max(v1172, v1167);
     v1175 = min(v1174, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14273 = float4(asfloat(_b.Load3(v1175)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14273 = float4(asfloat(_wrap_load3(_b, v1167, v222)), 0.0f); }
     v1177 = v_coal_14273.x;
     v1178 = asuint(v1177);
     v1185 = v_coal_14273.y;
@@ -1620,7 +1666,7 @@ PSOut main(PSIn inp) {
     v1197 = (v1195 + v222);
     v1199 = max(v1197, v1195);
     v1200 = min(v1199, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14275 = float4(asfloat(_b.Load3(v1200)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14275 = float4(asfloat(_wrap_load3(_b, v1195, v222)), 0.0f); }
     v1202 = v_coal_14275.x;
     v1203 = asuint(v1202);
     v1210 = v_coal_14275.y;
@@ -1633,7 +1679,7 @@ PSOut main(PSIn inp) {
     v1223 = (v1220 + v222);
     v1225 = max(v1223, v1220);
     v1226 = min(v1225, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14277 = float4(asfloat(_b.Load3(v1226)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14277 = float4(asfloat(_wrap_load3(_b, v1220, v222)), 0.0f); }
     v1228 = v_coal_14277.x;
     v1229 = asuint(v1228);
     v1236 = v_coal_14277.y;
@@ -1647,7 +1693,7 @@ PSOut main(PSIn inp) {
     v1250 = (v1247 + v222);
     v1252 = max(v1250, v1247);
     v1253 = min(v1252, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14279 = float4(asfloat(_b.Load3(v1253)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14279 = float4(asfloat(_wrap_load3(_b, v1247, v222)), 0.0f); }
     v1255 = v_coal_14279.x;
     v1256 = asuint(v1255);
     v1263 = v_coal_14279.y;
@@ -1661,7 +1707,7 @@ PSOut main(PSIn inp) {
     v1277 = (v1274 + v222);
     v1279 = max(v1277, v1274);
     v1280 = min(v1279, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14281 = float4(asfloat(_b.Load3(v1280)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14281 = float4(asfloat(_wrap_load3(_b, v1274, v222)), 0.0f); }
     v1282 = v_coal_14281.x;
     v1283 = asuint(v1282);
     v1290 = v_coal_14281.y;
@@ -1675,7 +1721,7 @@ PSOut main(PSIn inp) {
     v1304 = (v1301 + v222);
     v1306 = max(v1304, v1301);
     v1307 = min(v1306, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14283 = float4(asfloat(_b.Load3(v1307)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14283 = float4(asfloat(_wrap_load3(_b, v1301, v222)), 0.0f); }
     v1309 = v_coal_14283.x;
     v1310 = asuint(v1309);
     v1317 = v_coal_14283.y;
@@ -1693,7 +1739,7 @@ PSOut main(PSIn inp) {
     v1335 = (v1331 + v222);
     v1337 = max(v1335, v1331);
     v1338 = min(v1337, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14285 = float4(asfloat(_b.Load3(v1338)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14285 = float4(asfloat(_wrap_load3(_b, v1331, v222)), 0.0f); }
     v1340 = v_coal_14285.x;
     v1341 = asuint(v1340);
     v1348 = v_coal_14285.y;
@@ -1710,7 +1756,7 @@ PSOut main(PSIn inp) {
     v1365 = (v1363 + v222);
     v1367 = max(v1365, v1363);
     v1368 = min(v1367, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14287 = float4(asfloat(_b.Load3(v1368)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14287 = float4(asfloat(_wrap_load3(_b, v1363, v222)), 0.0f); }
     v1370 = v_coal_14287.x;
     v1371 = asuint(v1370);
     v1378 = v_coal_14287.y;
@@ -1728,7 +1774,7 @@ PSOut main(PSIn inp) {
     v1396 = (v1389 + v222);
     v1398 = max(v1396, v1389);
     v1399 = min(v1398, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14289 = float4(asfloat(_b.Load3(v1399)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14289 = float4(asfloat(_wrap_load3(_b, v1389, v222)), 0.0f); }
     v1401 = v_coal_14289.x;
     v1402 = asuint(v1401);
     v1409 = v_coal_14289.y;
@@ -1738,7 +1784,7 @@ PSOut main(PSIn inp) {
     v1419 = (v1390 + v222);
     v1421 = max(v1419, v1390);
     v1422 = min(v1421, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14291 = float4(asfloat(_b.Load3(v1422)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14291 = float4(asfloat(_wrap_load3(_b, v1390, v222)), 0.0f); }
     v1424 = v_coal_14291.x;
     v1425 = asuint(v1424);
     v1432 = v_coal_14291.y;
@@ -1750,7 +1796,7 @@ PSOut main(PSIn inp) {
     v1444 = (v1442 + v222);
     v1446 = max(v1444, v1442);
     v1447 = min(v1446, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14293 = float4(asfloat(_b.Load3(v1447)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14293 = float4(asfloat(_wrap_load3(_b, v1442, v222)), 0.0f); }
     v1449 = v_coal_14293.x;
     v1450 = asuint(v1449);
     v1457 = v_coal_14293.y;
@@ -1764,7 +1810,7 @@ PSOut main(PSIn inp) {
     v1471 = (v1467 + v222);
     v1473 = max(v1471, v1467);
     v1474 = min(v1473, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14295 = float4(asfloat(_b.Load3(v1474)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14295 = float4(asfloat(_wrap_load3(_b, v1467, v222)), 0.0f); }
     v1476 = v_coal_14295.x;
     v1477 = asuint(v1476);
     v1484 = v_coal_14295.y;
@@ -1778,7 +1824,7 @@ PSOut main(PSIn inp) {
     v1498 = (v1494 + v222);
     v1500 = max(v1498, v1494);
     v1501 = min(v1500, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14297 = float4(asfloat(_b.Load3(v1501)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14297 = float4(asfloat(_wrap_load3(_b, v1494, v222)), 0.0f); }
     v1503 = v_coal_14297.x;
     v1504 = asuint(v1503);
     v1511 = v_coal_14297.y;
@@ -1792,7 +1838,7 @@ PSOut main(PSIn inp) {
     v1525 = (v1521 + v222);
     v1527 = max(v1525, v1521);
     v1528 = min(v1527, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14299 = float4(asfloat(_b.Load3(v1528)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14299 = float4(asfloat(_wrap_load3(_b, v1521, v222)), 0.0f); }
     v1530 = v_coal_14299.x;
     v1531 = asuint(v1530);
     v1538 = v_coal_14299.y;
@@ -1806,7 +1852,7 @@ PSOut main(PSIn inp) {
     v1552 = (v1548 + v222);
     v1554 = max(v1552, v1548);
     v1555 = min(v1554, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14301 = float4(asfloat(_b.Load3(v1555)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14301 = float4(asfloat(_wrap_load3(_b, v1548, v222)), 0.0f); }
     v1557 = v_coal_14301.x;
     v1558 = asuint(v1557);
     v1565 = v_coal_14301.y;
@@ -1821,7 +1867,7 @@ PSOut main(PSIn inp) {
     v1580 = (v1575 + v222);
     v1582 = max(v1580, v1575);
     v1583 = min(v1582, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14303 = float4(asfloat(_b.Load3(v1583)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14303 = float4(asfloat(_wrap_load3(_b, v1575, v222)), 0.0f); }
     v1585 = v_coal_14303.x;
     v1586 = asuint(v1585);
     v1593 = v_coal_14303.y;
@@ -1838,7 +1884,7 @@ PSOut main(PSIn inp) {
     v1610 = (v1605 + v222);
     v1612 = max(v1610, v1605);
     v1613 = min(v1612, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14305 = float4(asfloat(_b.Load3(v1613)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14305 = float4(asfloat(_wrap_load3(_b, v1605, v222)), 0.0f); }
     v1615 = v_coal_14305.x;
     v1616 = asuint(v1615);
     v1623 = v_coal_14305.y;
@@ -1850,7 +1896,7 @@ PSOut main(PSIn inp) {
     v1635 = (v1633 + v222);
     v1637 = max(v1635, v1633);
     v1638 = min(v1637, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14307 = float4(asfloat(_b.Load3(v1638)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14307 = float4(asfloat(_wrap_load3(_b, v1633, v222)), 0.0f); }
     v1640 = v_coal_14307.x;
     v1641 = asuint(v1640);
     v1648 = v_coal_14307.y;
@@ -1863,7 +1909,7 @@ PSOut main(PSIn inp) {
     v1661 = (v1658 + v222);
     v1663 = max(v1661, v1658);
     v1664 = min(v1663, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14309 = float4(asfloat(_b.Load3(v1664)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14309 = float4(asfloat(_wrap_load3(_b, v1658, v222)), 0.0f); }
     v1666 = v_coal_14309.x;
     v1667 = asuint(v1666);
     v1674 = v_coal_14309.y;
@@ -1877,7 +1923,7 @@ PSOut main(PSIn inp) {
     v1688 = (v1685 + v222);
     v1690 = max(v1688, v1685);
     v1691 = min(v1690, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14311 = float4(asfloat(_b.Load3(v1691)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14311 = float4(asfloat(_wrap_load3(_b, v1685, v222)), 0.0f); }
     v1693 = v_coal_14311.x;
     v1694 = asuint(v1693);
     v1701 = v_coal_14311.y;
@@ -1891,7 +1937,7 @@ PSOut main(PSIn inp) {
     v1715 = (v1712 + v222);
     v1717 = max(v1715, v1712);
     v1718 = min(v1717, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14313 = float4(asfloat(_b.Load3(v1718)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14313 = float4(asfloat(_wrap_load3(_b, v1712, v222)), 0.0f); }
     v1720 = v_coal_14313.x;
     v1721 = asuint(v1720);
     v1728 = v_coal_14313.y;
@@ -1905,7 +1951,7 @@ PSOut main(PSIn inp) {
     v1742 = (v1739 + v222);
     v1744 = max(v1742, v1739);
     v1745 = min(v1744, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14315 = float4(asfloat(_b.Load3(v1745)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14315 = float4(asfloat(_wrap_load3(_b, v1739, v222)), 0.0f); }
     v1747 = v_coal_14315.x;
     v1748 = asuint(v1747);
     v1755 = v_coal_14315.y;
@@ -1923,7 +1969,7 @@ PSOut main(PSIn inp) {
     v1773 = (v1769 + v222);
     v1775 = max(v1773, v1769);
     v1776 = min(v1775, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14317 = float4(asfloat(_b.Load3(v1776)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14317 = float4(asfloat(_wrap_load3(_b, v1769, v222)), 0.0f); }
     v1778 = v_coal_14317.x;
     v1779 = asuint(v1778);
     v1786 = v_coal_14317.y;
@@ -1940,7 +1986,7 @@ PSOut main(PSIn inp) {
     v1803 = (v1801 + v222);
     v1805 = max(v1803, v1801);
     v1806 = min(v1805, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14319 = float4(asfloat(_b.Load3(v1806)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14319 = float4(asfloat(_wrap_load3(_b, v1801, v222)), 0.0f); }
     v1808 = v_coal_14319.x;
     v1809 = asuint(v1808);
     v1816 = v_coal_14319.y;
@@ -1955,7 +2001,7 @@ PSOut main(PSIn inp) {
     v1831 = (v1827 + v222);
     v1833 = max(v1831, v1827);
     v1834 = min(v1833, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14321 = float4(asfloat(_b.Load3(v1834)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14321 = float4(asfloat(_wrap_load3(_b, v1827, v222)), 0.0f); }
     v1836 = v_coal_14321.x;
     v1837 = asuint(v1836);
     v1844 = v_coal_14321.y;
@@ -1965,7 +2011,7 @@ PSOut main(PSIn inp) {
     v1854 = (v1828 + v222);
     v1856 = max(v1854, v1828);
     v1857 = min(v1856, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14323 = float4(asfloat(_b.Load3(v1857)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14323 = float4(asfloat(_wrap_load3(_b, v1828, v222)), 0.0f); }
     v1859 = v_coal_14323.x;
     v1860 = asuint(v1859);
     v1867 = v_coal_14323.y;
@@ -1977,7 +2023,7 @@ PSOut main(PSIn inp) {
     v1879 = (v1877 + v222);
     v1881 = max(v1879, v1877);
     v1882 = min(v1881, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14325 = float4(asfloat(_b.Load3(v1882)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14325 = float4(asfloat(_wrap_load3(_b, v1877, v222)), 0.0f); }
     v1884 = v_coal_14325.x;
     v1885 = asuint(v1884);
     v1892 = v_coal_14325.y;
@@ -1991,7 +2037,7 @@ PSOut main(PSIn inp) {
     v1906 = (v1902 + v222);
     v1908 = max(v1906, v1902);
     v1909 = min(v1908, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14327 = float4(asfloat(_b.Load3(v1909)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14327 = float4(asfloat(_wrap_load3(_b, v1902, v222)), 0.0f); }
     v1911 = v_coal_14327.x;
     v1912 = asuint(v1911);
     v1919 = v_coal_14327.y;
@@ -2005,7 +2051,7 @@ PSOut main(PSIn inp) {
     v1933 = (v1929 + v222);
     v1935 = max(v1933, v1929);
     v1936 = min(v1935, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14329 = float4(asfloat(_b.Load3(v1936)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14329 = float4(asfloat(_wrap_load3(_b, v1929, v222)), 0.0f); }
     v1938 = v_coal_14329.x;
     v1939 = asuint(v1938);
     v1946 = v_coal_14329.y;
@@ -2019,7 +2065,7 @@ PSOut main(PSIn inp) {
     v1960 = (v1956 + v222);
     v1962 = max(v1960, v1956);
     v1963 = min(v1962, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14331 = float4(asfloat(_b.Load3(v1963)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14331 = float4(asfloat(_wrap_load3(_b, v1956, v222)), 0.0f); }
     v1965 = v_coal_14331.x;
     v1966 = asuint(v1965);
     v1973 = v_coal_14331.y;
@@ -2036,7 +2082,7 @@ PSOut main(PSIn inp) {
     v1990 = (v1983 + v222);
     v1992 = max(v1990, v1983);
     v1993 = min(v1992, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14333 = float4(asfloat(_b.Load3(v1993)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14333 = float4(asfloat(_wrap_load3(_b, v1983, v222)), 0.0f); }
     v1995 = v_coal_14333.x;
     v1996 = asuint(v1995);
     v2003 = v_coal_14333.y;
@@ -2054,7 +2100,7 @@ PSOut main(PSIn inp) {
     v2021 = (v2015 + v222);
     v2023 = max(v2021, v2015);
     v2024 = min(v2023, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14335 = float4(asfloat(_b.Load3(v2024)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14335 = float4(asfloat(_wrap_load3(_b, v2015, v222)), 0.0f); }
     v2026 = v_coal_14335.x;
     v2027 = asuint(v2026);
     v2034 = v_coal_14335.y;
@@ -2068,7 +2114,7 @@ PSOut main(PSIn inp) {
     v2048 = (v2044 + v222);
     v2050 = max(v2048, v2044);
     v2051 = min(v2050, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14337 = float4(asfloat(_b.Load3(v2051)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14337 = float4(asfloat(_wrap_load3(_b, v2044, v222)), 0.0f); }
     v2053 = v_coal_14337.x;
     v2054 = asuint(v2053);
     v2061 = v_coal_14337.y;
@@ -2149,7 +2195,7 @@ PSOut main(PSIn inp) {
   v2128 = (v2114 + v222);
   v2130 = max(v2128, v2114);
   v2131 = min(v2130, 2147483584u);
-  { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14339 = float4(asfloat(_b.Load3(v2131)), 0.0f); }
+  { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14339 = float4(asfloat(_wrap_load3(_b, v2114, v222)), 0.0f); }
   v2133 = v_coal_14339.x;
   v2134 = asuint(v2133);
   v2141 = v_coal_14339.y;
@@ -2378,7 +2424,7 @@ PSOut main(PSIn inp) {
     v2625 = (v2467 + v222);
     v2627 = max(v2625, v2467);
     v2628 = min(v2627, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14341 = asfloat(_b.Load4(v2628)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14341 = asfloat(_wrap_load4(_b, v2467, v222)); }
     v2630 = v_coal_14341.x;
     v2631 = asuint(v2630);
     v2638 = v_coal_14341.y;
@@ -2391,7 +2437,7 @@ PSOut main(PSIn inp) {
     v2657 = (v2656 + v222);
     v2659 = max(v2657, v2656);
     v2660 = min(v2659, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14343 = asfloat(_b.Load4(v2660)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14343 = asfloat(_wrap_load4(_b, v2656, v222)); }
     v2662 = v_coal_14343.x;
     v2663 = asuint(v2662);
     v2670 = v_coal_14343.y;
@@ -2404,7 +2450,7 @@ PSOut main(PSIn inp) {
     v2689 = (v2688 + v222);
     v2691 = max(v2689, v2688);
     v2692 = min(v2691, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14345 = asfloat(_b.Load4(v2692)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14345 = asfloat(_wrap_load4(_b, v2688, v222)); }
     v2694 = v_coal_14345.x;
     v2695 = asuint(v2694);
     v2702 = v_coal_14345.y;
@@ -2417,7 +2463,7 @@ PSOut main(PSIn inp) {
     v2721 = (v2720 + v222);
     v2723 = max(v2721, v2720);
     v2724 = min(v2723, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14347 = asfloat(_b.Load4(v2724)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14347 = asfloat(_wrap_load4(_b, v2720, v222)); }
     v2726 = v_coal_14347.x;
     v2727 = asuint(v2726);
     v2734 = v_coal_14347.y;
@@ -2429,7 +2475,7 @@ PSOut main(PSIn inp) {
     v2752 = (v2468 + v222);
     v2754 = max(v2752, v2468);
     v2755 = min(v2754, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14349 = asfloat(_b.Load4(v2755)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14349 = asfloat(_wrap_load4(_b, v2468, v222)); }
     v2757 = v_coal_14349.x;
     v2758 = asuint(v2757);
     v2765 = v_coal_14349.y;
@@ -2442,7 +2488,7 @@ PSOut main(PSIn inp) {
     v2784 = (v2783 + v222);
     v2786 = max(v2784, v2783);
     v2787 = min(v2786, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14351 = asfloat(_b.Load4(v2787)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14351 = asfloat(_wrap_load4(_b, v2783, v222)); }
     v2789 = v_coal_14351.x;
     v2790 = asuint(v2789);
     v2797 = v_coal_14351.y;
@@ -2455,7 +2501,7 @@ PSOut main(PSIn inp) {
     v2816 = (v2815 + v222);
     v2818 = max(v2816, v2815);
     v2819 = min(v2818, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14353 = asfloat(_b.Load4(v2819)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14353 = asfloat(_wrap_load4(_b, v2815, v222)); }
     v2821 = v_coal_14353.x;
     v2822 = asuint(v2821);
     v2829 = v_coal_14353.y;
@@ -2468,7 +2514,7 @@ PSOut main(PSIn inp) {
     v2848 = (v2847 + v222);
     v2850 = max(v2848, v2847);
     v2851 = min(v2850, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14355 = asfloat(_b.Load4(v2851)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14355 = asfloat(_wrap_load4(_b, v2847, v222)); }
     v2853 = v_coal_14355.x;
     v2854 = asuint(v2853);
     v2861 = v_coal_14355.y;
@@ -5260,7 +5306,7 @@ PSOut main(PSIn inp) {
   v6215 = (v6179 + v222);
   v6217 = max(v6215, v6179);
   v6218 = min(v6217, 2147483584u);
-  { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14357 = asfloat(_b.Load4(v6218)); }
+  { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14357 = asfloat(_wrap_load4(_b, v6179, v222)); }
   v6220 = v_coal_14357.x;
   v6227 = v_coal_14357.y;
   v6234 = v_coal_14357.z;
@@ -5391,7 +5437,7 @@ PSOut main(PSIn inp) {
     v6463 = (v6437 + v6462);
     v6465 = max(v6463, v6437);
     v6466 = min(v6465, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v6448, NULL_SLOT)]; v_coal_14359 = float4(asfloat(_b.Load3(v6466)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v6448, NULL_SLOT)]; v_coal_14359 = float4(asfloat(_wrap_load3(_b, v6437, v6462)), 0.0f); }
     v6468 = v_coal_14359.x;
     v6469 = asuint(v6468);
     v6476 = v_coal_14359.y;
@@ -5578,7 +5624,7 @@ PSOut main(PSIn inp) {
     v6667 = (v6641 + v6666);
     v6669 = max(v6667, v6641);
     v6670 = min(v6669, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v6652, NULL_SLOT)]; v_coal_14361 = float4(asfloat(_b.Load3(v6670)), 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v6652, NULL_SLOT)]; v_coal_14361 = float4(asfloat(_wrap_load3(_b, v6641, v6666)), 0.0f); }
     v6672 = v_coal_14361.x;
     v6673 = asuint(v6672);
     v6680 = v_coal_14361.y;
@@ -5981,7 +6027,7 @@ PSOut main(PSIn inp) {
       v7159 = (v7158 + v222);
       v7161 = max(v7159, v7158);
       v7162 = min(v7161, 2147483584u);
-      { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14363 = float4(asfloat(_b.Load3(v7162)), 0.0f); }
+      { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14363 = float4(asfloat(_wrap_load3(_b, v7158, v222)), 0.0f); }
       v7164 = v_coal_14363.x;
       v7165 = asuint(v7164);
       v7172 = v_coal_14363.y;
@@ -6099,7 +6145,7 @@ PSOut main(PSIn inp) {
         v7279 = (v7261 + v222);
         v7281 = max(v7279, v7261);
         v7282 = min(v7281, 2147483584u);
-        { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14365 = float4(asfloat(_b.Load3(v7282)), 0.0f); }
+        { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14365 = float4(asfloat(_wrap_load3(_b, v7261, v222)), 0.0f); }
         v7284 = v_coal_14365.x;
         v7285 = asuint(v7284);
         v7292 = v_coal_14365.y;
@@ -6208,7 +6254,7 @@ PSOut main(PSIn inp) {
         v7412 = (v7269 + v222);
         v7414 = max(v7412, v7269);
         v7415 = min(v7414, 2147483584u);
-        { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14367 = float4(asfloat(_b.Load3(v7415)), 0.0f); }
+        { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14367 = float4(asfloat(_wrap_load3(_b, v7269, v222)), 0.0f); }
         v7417 = v_coal_14367.x;
         v7418 = asuint(v7417);
         v7425 = v_coal_14367.y;
@@ -6379,7 +6425,7 @@ PSOut main(PSIn inp) {
     v7632 = (v7625 + v222);
     v7634 = max(v7632, v7625);
     v7635 = min(v7634, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14369 = float4(asfloat(_b.Load2(v7635)), 0.0f, 0.0f); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v208, NULL_SLOT)]; v_coal_14369 = float4(asfloat(_wrap_load2(_b, v7625, v222)), 0.0f, 0.0f); }
     v7637 = v_coal_14369.x;
     v7638 = asuint(v7637);
     v7645 = v_coal_14369.y;
@@ -6943,7 +6989,7 @@ PSOut main(PSIn inp) {
     v8465 = (v8464 + v8441);
     v8467 = max(v8465, v8464);
     v8468 = min(v8467, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14371 = asfloat(_b.Load4(v8468)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14371 = asfloat(_wrap_load4(_b, v8464, v8441)); }
     v8470 = v_coal_14371.x;
     v8471 = asuint(v8470);
     v8478 = v_coal_14371.y;
@@ -6956,7 +7002,7 @@ PSOut main(PSIn inp) {
     v8497 = (v8496 + v8441);
     v8499 = max(v8497, v8496);
     v8500 = min(v8499, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14373 = asfloat(_b.Load4(v8500)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14373 = asfloat(_wrap_load4(_b, v8496, v8441)); }
     v8502 = v_coal_14373.x;
     v8503 = asuint(v8502);
     v8510 = v_coal_14373.y;
@@ -6968,7 +7014,7 @@ PSOut main(PSIn inp) {
     v8528 = (v8417 + v8441);
     v8530 = max(v8528, v8417);
     v8531 = min(v8530, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14375 = asfloat(_b.Load4(v8531)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v8427, NULL_SLOT)]; v_coal_14375 = asfloat(_wrap_load4(_b, v8417, v8441)); }
     v8533 = v_coal_14375.x;
     v8534 = asuint(v8533);
     v8541 = v_coal_14375.y;
@@ -7921,7 +7967,7 @@ PSOut main(PSIn inp) {
     v9464 = (v9463 + v9440);
     v9466 = max(v9464, v9463);
     v9467 = min(v9466, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14377 = asfloat(_b.Load4(v9467)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14377 = asfloat(_wrap_load4(_b, v9463, v9440)); }
     v9469 = v_coal_14377.x;
     v9470 = asuint(v9469);
     v9477 = v_coal_14377.y;
@@ -7934,7 +7980,7 @@ PSOut main(PSIn inp) {
     v9496 = (v9495 + v9440);
     v9498 = max(v9496, v9495);
     v9499 = min(v9498, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14379 = asfloat(_b.Load4(v9499)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14379 = asfloat(_wrap_load4(_b, v9495, v9440)); }
     v9501 = v_coal_14379.x;
     v9502 = asuint(v9501);
     v9509 = v_coal_14379.y;
@@ -7946,7 +7992,7 @@ PSOut main(PSIn inp) {
     v9527 = (v9416 + v9440);
     v9529 = max(v9527, v9416);
     v9530 = min(v9529, 2147483584u);
-    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14381 = asfloat(_b.Load4(v9530)); }
+    { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v9426, NULL_SLOT)]; v_coal_14381 = asfloat(_wrap_load4(_b, v9416, v9440)); }
     v9532 = v_coal_14381.x;
     v9533 = asuint(v9532);
     v9540 = v_coal_14381.y;

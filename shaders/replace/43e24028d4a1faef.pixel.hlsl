@@ -158,8 +158,19 @@ PSOut main(PSIn inp) {
     // 1. Load material texture IDs (coalesced Load2 + Load3 from table0+2752)
     uint sh_mat;
     ByteAddressBuffer buf_mat = open_raw(table_entry(t0_base, 2752u), sh_mat);
-    uint2 tex_id01 = buf_mat.Load2(min(shift_add(mat_off +  0u, sh_mat), 0x7fffffc0u)); // +0, +4
-    uint3 tex_id35 = buf_mat.Load3(min(shift_add(mat_off + 12u, sh_mat), 0x7fffffc0u)); // +12, +16, +20
+    uint2 tex_id01;
+    uint3 tex_id35;
+    [branch] if (mat_off <= 0xFFFFFFEBu) {
+        uint mo = min(mat_off, 0xFFFFFFEBu);
+        tex_id01 = buf_mat.Load2(min(shift_add(mo +  0u, sh_mat), 0x7fffffc0u)); // +0, +4
+        tex_id35 = buf_mat.Load3(min(shift_add(mo + 12u, sh_mat), 0x7fffffc0u)); // +12, +16, +20
+    } else {
+        tex_id01.x = buf_mat.Load(min(shift_add(mat_off +  0u, sh_mat), 0x7fffffc0u));
+        tex_id01.y = buf_mat.Load(min(shift_add(mat_off +  4u, sh_mat), 0x7fffffc0u));
+        tex_id35.x = buf_mat.Load(min(shift_add(mat_off + 12u, sh_mat), 0x7fffffc0u));
+        tex_id35.y = buf_mat.Load(min(shift_add(mat_off + 16u, sh_mat), 0x7fffffc0u));
+        tex_id35.z = buf_mat.Load(min(shift_add(mat_off + 20u, sh_mat), 0x7fffffc0u));
+    }
 
     // 2. Load view/ray matrix & jitter (13 scalar loads -> 3 Load4 + 1 Load from table1+96)
     uint sh_t1_96;

@@ -453,7 +453,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
-        if crate::perf_flags::submit_sweep_budget_us() > 0 {
+        if crate::perf_flags::effective_sweep_budget_us() > 0 {
             crate::host::drop_later(released);
         }
     }

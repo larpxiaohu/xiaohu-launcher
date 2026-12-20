@@ -1360,13 +1360,190 @@ fn slot_definitely_absent(handle: u64) -> bool {
         || SLOT_FILTER_BUCKETS[slot_filter_bucket(handle)].load(std::sync::atomic::Ordering::Acquire) == 0
 }
 
+/// Hardened 32,768-bucket atomic membership filter (`XIAOHU_TEXEVENTS_FILTER`,
+/// default OFF) backed by invariant-preserving [`CountedSlotMap`] maps and
+/// pre-lock RAII [`SlotClaim`] guards so concurrent teardowns from overlapping
+/// descriptor heaps never observe a transient zero bucket during insertion,
+/// replacement, or `by_handle -> lingering` transfer.
+mod slot_filter {
+    use std::collections::hash_map::Entry;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    const BUCKET_BITS: u32 = 15;
+    const BUCKET_COUNT: usize = 1 << BUCKET_BITS;
+
+    #[inline]
+    const fn bucket_of(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BUCKET_BITS)) as usize
+    }
+
+    #[inline]
+    const fn sat_inc(count: u16) -> u16 {
+        count.saturating_add(1)
+    }
+
+    /// Pin saturated (`u16::MAX`) or unexpectedly zero buckets at `u16::MAX`
+    /// so a bucket never underflows or falsely reports empty.
+    #[inline]
+    const fn sat_dec(count: u16) -> u16 {
+        match count {
+            0 | u16::MAX => u16::MAX,
+            n => n - 1,
+        }
+    }
+
+    pub(super) struct BucketFilter([AtomicU16; BUCKET_COUNT]);
+
+    impl BucketFilter {
+        pub(super) const fn new() -> Self {
+            Self([const { AtomicU16::new(0) }; BUCKET_COUNT])
+        }
+
+        #[inline]
+        pub(super) fn may_contain(&self, handle: u64) -> bool {
+            self.0[bucket_of(handle)].load(Ordering::Acquire) != 0
+        }
+
+        #[inline]
+        pub(super) fn claim(&self, handle: u64) -> SlotClaim<'_> {
+            self.update(handle, sat_inc);
+            SlotClaim { filter: self, handle }
+        }
+
+        #[inline]
+        fn update(&self, handle: u64, next: fn(u16) -> u16) {
+            let _ = self.0[bucket_of(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
+        }
+
+        #[cfg(test)]
+        pub(super) fn bucket_count(&self, handle: u64) -> u16 {
+            self.0[bucket_of(handle)].load(Ordering::Acquire)
+        }
+    }
+
+    /// Pre-lock RAII guard keeping `handle`'s bucket non-zero from before
+    /// `REGISTRY` is locked until after the lock is released.
+    pub(super) struct SlotClaim<'a> {
+        filter: &'a BucketFilter,
+        handle: u64,
+    }
+
+    impl Drop for SlotClaim<'_> {
+        fn drop(&mut self) {
+            self.filter.update(self.handle, sat_dec);
+        }
+    }
+
+    /// Map keyed by title descriptor slot handle that automatically maintains
+    /// an optional [`BucketFilter`] without transient zero gaps.
+    pub(super) struct CountedSlotMap<V> {
+        map: crate::host::FastMap<u64, V>,
+        filter: Option<&'static BucketFilter>,
+    }
+
+    impl<V> Default for CountedSlotMap<V> {
+        fn default() -> Self {
+            Self { map: Default::default(), filter: None }
+        }
+    }
+
+    impl<V> std::ops::Deref for CountedSlotMap<V> {
+        type Target = crate::host::FastMap<u64, V>;
+        fn deref(&self) -> &Self::Target {
+            &self.map
+        }
+    }
+
+    impl<V> CountedSlotMap<V> {
+        pub(super) fn with_filter(filter: &'static BucketFilter) -> Self {
+            Self { map: Default::default(), filter: Some(filter) }
+        }
+
+        pub(super) fn insert(&mut self, handle: u64, value: V) -> Option<V> {
+            // Increment before inserting so concurrent probes never see 0.
+            if let Some(filter) = self.filter {
+                filter.update(handle, sat_inc);
+            }
+            let old = self.map.insert(handle, value);
+            if old.is_some()
+                && let Some(filter) = self.filter
+            {
+                filter.update(handle, sat_dec);
+            }
+            old
+        }
+
+        pub(super) fn remove(&mut self, handle: &u64) -> Option<V> {
+            let old = self.map.remove(handle);
+            if old.is_some()
+                && let Some(filter) = self.filter
+            {
+                filter.update(*handle, sat_dec);
+            }
+            old
+        }
+
+        /// Moves `handle` into `dst` without letting the shared filter bucket
+        /// drop to zero in between.
+        pub(super) fn transfer_to<W>(
+            &mut self,
+            handle: u64,
+            dst: &mut CountedSlotMap<W>,
+            convert: impl FnOnce(V) -> W,
+        ) -> bool {
+            let Some(value) = self.map.remove(&handle) else {
+                return false;
+            };
+            match dst.map.entry(handle) {
+                Entry::Vacant(slot) => {
+                    slot.insert(convert(value));
+                }
+                Entry::Occupied(mut slot) => {
+                    slot.insert(convert(value));
+                    if let Some(filter) = self.filter {
+                        filter.update(handle, sat_dec);
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+static HARDENED_FILTER: slot_filter::BucketFilter = slot_filter::BucketFilter::new();
+static HARDENED_FILTER_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HARDENED_FILTER_LOCKED: AtomicU64 = AtomicU64::new(0);
+static HARDENED_FILTER_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Once-per-run INFO line proving `XIAOHU_TEXEVENTS_FILTER=1` ran with counts.
+pub(crate) fn filter_summary_line() {
+    if !crate::perf_flags::texevents_filter() {
+        return;
+    }
+    let skipped = HARDENED_FILTER_SKIPPED.load(Relaxed);
+    let locked = HARDENED_FILTER_LOCKED.load(Relaxed);
+    if skipped == 0 && locked == 0 {
+        return;
+    }
+    if !HARDENED_FILTER_LOGGED.swap(true, Relaxed) {
+        let total = skipped + locked;
+        let skip_pct = (skipped as f64 * 100.0) / total.max(1) as f64;
+        tracing::info!(
+            skipped,
+            locked,
+            skip_pct = format_args!("{skip_pct:.1}%"),
+            "texevents (XIAOHU_TEXEVENTS_FILTER): hardened 32,768-bucket atomic slot filter active"
+        );
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: crate::host::FastMap<u64, Shown>,
+    by_handle: slot_filter::CountedSlotMap<Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
@@ -1377,12 +1554,12 @@ struct Registry {
     /// title slots whose mirrors found no texture for those handles.
     mip_creations: BTreeMap<u64, BTreeSet<u64>>,
     /// The reverse index, by title slot, for forgetting an overwritten view.
-    creation_slots: crate::host::FastMap<u64, u64>,
+    creation_slots: slot_filter::CountedSlotMap<u64>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: slot_filter::CountedSlotMap<(Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -1397,7 +1574,17 @@ struct Registry {
 
 impl Registry {
     fn new_global() -> Self {
-        Self { track_global: true, ..Self::default() }
+        if crate::perf_flags::texevents_filter() {
+            Self {
+                by_handle: slot_filter::CountedSlotMap::with_filter(&HARDENED_FILTER),
+                creation_slots: slot_filter::CountedSlotMap::with_filter(&HARDENED_FILTER),
+                lingering: slot_filter::CountedSlotMap::with_filter(&HARDENED_FILTER),
+                track_global: false,
+                ..Self::default()
+            }
+        } else {
+            Self { track_global: true, ..Self::default() }
+        }
     }
 
     #[inline]
@@ -3158,7 +3345,7 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::placed_texture_changed(address);
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -3597,7 +3784,13 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    if crate::perf_flags::texevents_not_shown_fast() && slot_definitely_absent(handle) {
+    if crate::perf_flags::texevents_filter() {
+        if !HARDENED_FILTER.may_contain(handle) {
+            HARDENED_FILTER_SKIPPED.fetch_add(1, Relaxed);
+            return;
+        }
+        HARDENED_FILTER_LOCKED.fetch_add(1, Relaxed);
+    } else if crate::perf_flags::texevents_not_shown_fast() && slot_definitely_absent(handle) {
         return;
     }
     with_registry(|r| r.forget_shown(handle));
@@ -3605,7 +3798,14 @@ pub(crate) fn unshown(handle: u64) {
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    if crate::perf_flags::texevents_not_shown_fast() && slot_definitely_absent(handle) {
+    if crate::perf_flags::texevents_filter() {
+        if !HARDENED_FILTER.may_contain(handle) {
+            HARDENED_FILTER_SKIPPED.fetch_add(1, Relaxed);
+            not_held(handle);
+            return;
+        }
+        HARDENED_FILTER_LOCKED.fetch_add(1, Relaxed);
+    } else if crate::perf_flags::texevents_not_shown_fast() && slot_definitely_absent(handle) {
         not_held(handle);
         return;
     }
@@ -3974,6 +4174,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, by: By) -> Hold {
     {
         crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
     }
+    // Pre-lock RAII slot claim (`XIAOHU_TEXEVENTS_FILTER=1`) keeps `handle`'s
+    // bucket non-zero before locking `REGISTRY` until after `show`/`wait_for_mip`
+    // finishes so concurrent teardowns on overlapping descriptor heaps cannot
+    // observe a transient zero bucket.
+    let _slot_claim = crate::perf_flags::texevents_filter().then(|| HARDENED_FILTER.claim(handle));
     let judged = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -4918,7 +5123,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
+                if crate::perf_flags::texevents_filter() {
+                    let _ = r.by_handle.transfer_to(handle, &mut r.lingering, |shown| (shown, hosted.clone()));
+                } else if let Some(shown) = r.by_handle.remove(&handle) {
                     r.filter_dec(handle);
                     if r.lingering.insert(handle, (shown, hosted.clone())).is_none() {
                         r.filter_inc(handle);
@@ -6105,6 +6312,40 @@ fn take_written(written: &BTreeMap<u64, u64>, mirrors: &mut Vec<u64>, addresses:
         .collect()
 }
 
+/// Early off-thread kick for `XIAOHU_UPLOAD_PREP_OFFTHREAD`: called at the
+/// start of `Host::submit` so any `Bytes::Waiting` texture events begin
+/// reading and detiling on `xiaohu-upload-prep-*` workers while the submit
+/// thread runs `ask_once`, `run_deferred`, `preludes`, and `mips_send`.
+pub(crate) fn kick_unread_offthread() {
+    if !crate::upload_prep::enabled() {
+        return;
+    }
+    let waiting: Vec<Arc<Late>> = match QUEUE.try_lock() {
+        Ok(g) => match g.as_ref() {
+            Some(q) if !q.uploads.is_empty() => q
+                .uploads
+                .iter()
+                .filter(|p| matches!(*p.late.state(), Bytes::Waiting))
+                .map(|p| p.late.clone())
+                .collect(),
+            _ => return,
+        },
+        Err(_) => return,
+    };
+    if waiting.is_empty() {
+        return;
+    }
+    let jobs: Vec<crate::upload_prep::Job> = waiting
+        .into_iter()
+        .map(|late| {
+            Box::new(move || {
+                let _ = read_late(&late, true);
+            }) as crate::upload_prep::Job
+        })
+        .collect();
+    crate::upload_prep::kick(crate::upload_prep::Kind::TexEarlyKick, jobs);
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -6136,9 +6377,23 @@ pub(crate) fn take() -> Option<Drained> {
         let unread = with_queue(|q| q.unread(number));
         if !unread.is_empty() {
             let _drain = xiaohu_tracy::zone!("texture events: take drain", "{}", unread.len());
-            for late in &unread {
-                if read_late(late, true) {
-                    late.left_by.store(number, Release);
+            if crate::upload_prep::enabled() {
+                let jobs: Vec<crate::upload_prep::Job> = unread
+                    .into_iter()
+                    .map(|late| {
+                        Box::new(move || {
+                            if read_late(&late, true) {
+                                late.left_by.store(number, Release);
+                            }
+                        }) as crate::upload_prep::Job
+                    })
+                    .collect();
+                crate::upload_prep::run_blocking(crate::upload_prep::Kind::TexDrain, jobs);
+            } else {
+                for late in &unread {
+                    if read_late(late, true) {
+                        late.left_by.store(number, Release);
+                    }
                 }
             }
         }
@@ -8909,5 +9164,52 @@ mod make_ahead_tests {
         let found = looked.recv_timeout(BOUND);
         drop(held);
         assert_eq!(found, Ok(0));
+    }
+
+    #[test]
+    fn hardened_slot_filter_tracks_inserts_claims_transfers_and_saturation() {
+        static TEST_FILTER: super::slot_filter::BucketFilter = super::slot_filter::BucketFilter::new();
+        let mut shown = super::slot_filter::CountedSlotMap::<u32>::with_filter(&TEST_FILTER);
+        let mut lingering = super::slot_filter::CountedSlotMap::<u64>::with_filter(&TEST_FILTER);
+
+        let h1 = 0x1000_0040u64;
+        let h2 = 0x1000_0080u64;
+        assert!(!TEST_FILTER.may_contain(h1));
+        assert!(!TEST_FILTER.may_contain(h2));
+
+        // Pre-lock RAII claim keeps bucket non-zero before insertion.
+        {
+            let _claim = TEST_FILTER.claim(h1);
+            assert!(TEST_FILTER.may_contain(h1));
+            assert_eq!(TEST_FILTER.bucket_count(h1), 1);
+            assert!(shown.insert(h1, 10).is_none());
+            assert_eq!(TEST_FILTER.bucket_count(h1), 2);
+            // Replacing existing entry preserves count.
+            assert_eq!(shown.insert(h1, 20), Some(10));
+            assert_eq!(TEST_FILTER.bucket_count(h1), 2);
+        }
+        assert_eq!(TEST_FILTER.bucket_count(h1), 1);
+        assert!(TEST_FILTER.may_contain(h1));
+
+        // Zero-gap transfer from shown -> lingering preserves bucket count.
+        assert!(shown.transfer_to(h1, &mut lingering, |v| u64::from(v) + 1));
+        assert!(!shown.contains_key(&h1));
+        assert_eq!(lingering.get(&h1), Some(&21));
+        assert_eq!(TEST_FILTER.bucket_count(h1), 1);
+
+        // Removing lingering drops bucket back to 0.
+        assert_eq!(lingering.remove(&h1), Some(21));
+        assert_eq!(TEST_FILTER.bucket_count(h1), 0);
+        assert!(!TEST_FILTER.may_contain(h1));
+
+        // Transferring into an already-occupied destination decrements once so two
+        // entries becoming one stay exact.
+        assert!(shown.insert(h2, 7).is_none());
+        assert!(lingering.insert(h2, 99).is_none());
+        assert_eq!(TEST_FILTER.bucket_count(h2), 2);
+        assert!(shown.transfer_to(h2, &mut lingering, |v| u64::from(v)));
+        assert_eq!(TEST_FILTER.bucket_count(h2), 1);
+        assert_eq!(lingering.remove(&h2), Some(7));
+        assert_eq!(TEST_FILTER.bucket_count(h2), 0);
     }
 }

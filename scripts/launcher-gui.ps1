@@ -3718,6 +3718,35 @@ function Invoke-SelfTestHeadless {
         $dwOk  = Get-PrebuildDiskWarning 50000 25000 $false
         & $check (($dwLow -like 'Low disk space*') -and ($dwOk -eq '')) 'disk space check warns plainly when short and stays silent when sufficient'
 
+        # 9b2. Optional ahead-of-time shader preparation: half-RAM worker cap, time estimate, driver cache drive info, and CRLF ASCII scripts.
+        & $check ((Get-ArchivePrepareWorkers 16 8192) -eq 2 -and (Get-ArchivePrepareWorkers 16 16384) -eq 4 -and (Get-ArchivePrepareWorkers 16 24576) -eq 6 -and (Get-ArchivePrepareWorkers 16 32768) -eq 12 -and (Get-ArchivePrepareWorkers 32 65536) -eq 16 -and (Get-ArchivePrepareWorkers 64 131072) -eq 24) 'Get-ArchivePrepareWorkers mirrors make.rs half-RAM worker cap across 8-128 GB'
+        $apCold = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 0
+        $apHalf = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 4300
+        $apDone = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 8600
+        & $check ($apCold.Workers -eq 12 -and $apCold.Minutes -ge 7 -and $apHalf.Seconds -lt $apCold.Seconds -and $apDone.Remaining -eq 0) 'Get-ArchivePrepareEstimate scales by half-RAM workers and remaining pipelines'
+        $diSame = Get-DriverShaderCacheDriveInfo -CacheDir 'C:\Users\p\AppData\Local\victory\cache' -LocalAppData 'C:\Users\p\AppData\Local' -DriverFreeMBOverride 20480 -CacheFreeMBOverride 20480
+        $diSep  = Get-DriverShaderCacheDriveInfo -CacheDir 'E:\cache' -LocalAppData 'C:\Users\p\AppData\Local' -DriverFreeMBOverride 20480 -CacheFreeMBOverride 20480
+        $diAuto = Get-DriverShaderCacheDriveInfo -CacheDir 'E:\cache' -SettingsMap @{ XIAOHU_NV_DXCACHE_DIR = 'auto' } -LocalAppData 'C:\Users\p\AppData\Local' -DriverFreeMBOverride 20480 -CacheFreeMBOverride 20480
+        $diLow  = Get-DriverShaderCacheDriveInfo -CacheDir 'E:\cache' -LocalAppData 'C:\Users\p\AppData\Local' -DriverFreeMBOverride 1024 -CacheFreeMBOverride 20480
+        $diWarn = Get-DriverShaderCacheDriveInfo -CacheDir 'E:\cache' -LocalAppData 'C:\Users\p\AppData\Local' -DriverFreeMBOverride 2048 -CacheFreeMBOverride 20480
+        & $check ($diSame.SameDrive -and $diSame.DriverDrive -eq 'C:' -and -not $diSame.TooLow -and -not $diSame.Warning) 'Get-DriverShaderCacheDriveInfo handles same-drive layout cleanly'
+        & $check ((-not $diSep.SameDrive) -and $diSep.DriverDrive -eq 'C:' -and $diSep.CacheDrive -eq 'E:' -and $diAuto.DriverDrive -eq 'E:' -and $diAuto.SameDrive) 'Get-DriverShaderCacheDriveInfo separates C:/E: drives and honors XIAOHU_NV_DXCACHE_DIR=auto'
+        & $check (($diLow.TooLow -like 'Not enough free disk space*C:*') -and ($diWarn.Warning -like 'Low disk space*C:*')) 'Get-DriverShaderCacheDriveInfo warns and blocks plainly when driver cache drive is low'
+        $prepFilesOk = $true
+        foreach ($pf in @((Join-Path $repo 'PREPARE-SHADERS.cmd'), (Join-Path $scripts 'prepare-shaders.ps1'))) {
+            if (-not (Test-Path -LiteralPath $pf -PathType Leaf)) { $prepFilesOk = $false; break }
+            $rawB = [IO.File]::ReadAllBytes($pf)
+            if (($rawB | Where-Object { $_ -gt 127 }).Count -gt 0) { $prepFilesOk = $false; break }
+            for ($bi = 0; $bi -lt $rawB.Length; $bi++) {
+                if ($rawB[$bi] -eq 10 -and ($bi -eq 0 -or $rawB[$bi - 1] -ne 13)) { $prepFilesOk = $false; break }
+            }
+        }
+        $pfgBytes = [IO.File]::ReadAllBytes((Join-Path $repo 'PLAY_FRAMEGEN.cmd'))
+        if (($pfgBytes | Where-Object { $_ -gt 127 }).Count -gt 0) { $prepFilesOk = $false }
+        $prepAstErrs = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'prepare-shaders.ps1'), [ref]$null, [ref]$prepAstErrs)
+        & $check ($prepFilesOk -and $prepAstErrs.Count -eq 0) 'PREPARE-SHADERS.cmd and scripts\prepare-shaders.ps1 are CRLF ASCII only, PLAY_FRAMEGEN.cmd is ASCII only, and prepare-shaders.ps1 parses cleanly'
+
         # The launcher's own helper runs of the program are not "the game is already running".
         $gclGame = Test-GameCommandLine '"E:\x\target\release\victory.exe" run --execute "E:\g\game.exe" --console series-s'
         $gclKey = Test-GameCommandLine '"E:\x\victory.exe" shader-key'
@@ -5676,15 +5705,18 @@ $Xaml = @'
            <Border Grid.Row="4" Margin="28,4,28,18" CornerRadius="16" Background="#121722" BorderBrush="#4A3716" BorderThickness="1" Padding="22,15">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
              <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                  <TextBlock x:Name="PlaySummary" Text="Mode 3" FontSize="16.5" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
                  <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
                </StackPanel>
-               <Button x:Name="PlayReportQuickBtn" Grid.Column="1" Content="Report" Padding="14,9" Margin="0,0,12,0" VerticalAlignment="Center"
+               <Button x:Name="PlayPrepareBtn" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="Prepare shaders" Padding="12,9" Margin="0,0,8,0" VerticalAlignment="Center"
+                       AutomationProperties.Name="Prepare shaders now (optional)"
+                       ToolTip="Optional: prepare common shaders ahead of time without starting the game so your first session does not stutter. Skip anytime and click PLAY."/>
+               <Button x:Name="PlayReportQuickBtn" Grid.Column="2" Content="Report" Padding="14,9" Margin="0,0,12,0" VerticalAlignment="Center"
                        AutomationProperties.Name="Report"
                        ToolTip="Open the Report page to generate a diagnostic report"/>
-               <Button x:Name="PlayBtn" Grid.Column="2" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
+               <Button x:Name="PlayBtn" Grid.Column="3" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
                  <StackPanel Orientation="Horizontal">
                    <Path Data="M0,0 L15,9 L0,18 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center" Margin="0,0,13,0"/>
                    <TextBlock Text="PLAY" FontSize="23" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -5736,9 +5768,9 @@ $Xaml = @'
                         <TextBlock x:Name="ShaderTitle" Text="Checking shader cache..." FontSize="14.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,6,0,0"/>
                         <TextBlock x:Name="ShaderDetail" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" Visibility="Collapsed"/>
                       </StackPanel>
-                      <Button x:Name="PreloadBtn" Grid.Column="1" Content="Preload Shaders" Padding="14,8" VerticalAlignment="Center"
-                              AutomationProperties.Name="Preload Shaders"
-                              ToolTip="Preload and compile shaders for your current build and victory-settings.txt (PLAY_FRAMEGEN.cmd preload)"/>
+                      <Button x:Name="PreloadBtn" Grid.Column="1" Content="Prepare shaders now" Padding="14,8" VerticalAlignment="Center"
+                              AutomationProperties.Name="Prepare shaders now"
+                              ToolTip="Optional: prepare common shaders ahead of time from your game files without starting the game (same as PREPARE-SHADERS.cmd)"/>
                     </Grid>
                   </Border>
                   <Border x:Name="RecBox" Style="{StaticResource AccentCard}" Margin="0,0,0,14">
@@ -5885,9 +5917,9 @@ $Xaml = @'
                   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <Ellipse x:Name="SetShaderDot" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Center" Margin="2,0,10,0"/>
                   <TextBlock x:Name="SetShaderText" Grid.Column="1" Text="Checking shader cache status..." TextWrapping="Wrap" FontSize="13" VerticalAlignment="Center" Foreground="#B9C0CE"/>
-                  <Button x:Name="SetPreloadBtn" Grid.Column="2" Content="Preload Shaders" Padding="12,6" Margin="12,0,0,0" VerticalAlignment="Center"
-                          AutomationProperties.Name="Preload Shaders"
-                          ToolTip="Preload shaders for the current victory-settings.txt"/>
+                  <Button x:Name="SetPreloadBtn" Grid.Column="2" Content="Prepare shaders now" Padding="12,6" Margin="12,0,0,0" VerticalAlignment="Center"
+                          AutomationProperties.Name="Prepare shaders now"
+                          ToolTip="Optional: prepare common shaders ahead of time for your current victory-settings.txt without starting the game"/>
                 </Grid>
               </Border>
               <Border x:Name="PrebuildPrefBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
@@ -6167,6 +6199,33 @@ $Xaml = @'
                   <TextBlock Text="Runs at below-normal priority leaving CPU cores free." Style="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
                   <Button x:Name="PbCancelBtn" Grid.Column="1" Content="Cancel" Padding="18,9" Margin="0,0,10,0"/>
                   <Button x:Name="PbContinueBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Continue" Padding="22,9"/>
+                </Grid>
+              </StackPanel>
+
+              <!-- Optional Standalone Prepare Shaders Confirmation Panel (does not start the game) -->
+              <StackPanel x:Name="PrebuildPreparePanel" Visibility="Collapsed">
+                <TextBlock Text="OPTIONAL: PREPARE SHADERS AHEAD OF TIME" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
+                <TextBlock Text="Prepare shaders now?" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock x:Name="PrepIntro" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,14" TextWrapping="Wrap"
+                           Text="Builds ~8,600 common shaders from your own game files (shaders.rpf) so your first session does not stutter. Does not start the game -- skip this anytime and just click PLAY."/>
+                <Border Background="#0E121A" BorderBrush="#222938" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
+                  <StackPanel>
+                    <TextBlock Text="ESTIMATED TIME" Style="{StaticResource Caps}"/>
+                    <TextBlock x:Name="PrepEstTime" Text="Estimating..." FontSize="14.5" FontWeight="SemiBold" Foreground="#3FCF8E" Margin="0,3,0,10" TextWrapping="Wrap"/>
+                    <TextBlock Text="DISK SPACE NEEDED (DRIVER + APP SHADER CACHE)" Style="{StaticResource Caps}"/>
+                    <TextBlock x:Name="PrepDiskSpace" Text="Checking drives..." FontSize="13.5" FontWeight="SemiBold" Foreground="#F8FAFC" Margin="0,3,0,10" TextWrapping="Wrap"/>
+                    <TextBlock Text="MEMORY &amp; CPU LIMIT" Style="{StaticResource Caps}"/>
+                    <TextBlock x:Name="PrepRamCap" Text="Capped to stay under ~half of physical RAM, below-normal priority." Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Border>
+                <Border x:Name="PrepDiskWarnBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,12">
+                  <TextBlock x:Name="PrepDiskWarnText" TextWrapping="Wrap" FontSize="12.5" Foreground="#F1DDB8"/>
+                </Border>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="Cancel anytime: shaders already built stay saved on disk for next time." Style="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
+                  <Button x:Name="PrepSkipBtn" Grid.Column="1" Content="Skip" Padding="18,9" Margin="0,0,10,0"/>
+                  <Button x:Name="PrepStartBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Prepare shaders now" Padding="20,9"/>
                 </Grid>
               </StackPanel>
 
@@ -6701,6 +6760,7 @@ function Update-Layout([double]$Width = 0) {
     if ($ui.ScaleGrid) { $ui.ScaleGrid.Columns = 2 }
     $script:CompactPlayBar = $Width -lt 740
     $ui.PlayNote.Visibility = if ($script:CompactPlayBar) { 'Collapsed' } else { 'Visible' }
+    if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.Visibility = if ($Width -lt 760) { 'Collapsed' } else { 'Visible' } }
     if ($ui.PlayReportQuickBtn) { $ui.PlayReportQuickBtn.Visibility = if ($Width -lt 600) { 'Collapsed' } else { 'Visible' } }
     if (Get-Command Update-ModeVisuals -ErrorAction SilentlyContinue) { Update-ModeVisuals }
 
@@ -8149,6 +8209,7 @@ $PreloadTimer.Interval = [TimeSpan]::FromSeconds(2)
 function Set-LaunchButtonsEnabled([bool]$Enabled) {
     $ui.PlayBtn.IsEnabled = $Enabled
     $ui.DriverPlayAnywayBtn.IsEnabled = $Enabled
+    if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.IsEnabled = $Enabled }
     $ui.PreloadBtn.IsEnabled = $Enabled
     $ui.SetPreloadBtn.IsEnabled = $Enabled
 }
@@ -8223,6 +8284,7 @@ function Sync-PrebuildPrefCombo {
 $script:PbProc = $null
 $script:PbCancelFile = ''
 $script:PbPendingChoice = 'common'
+$script:PbStandalone = $false
 $script:PbLines = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
 $script:PbCancelSent = $false
 $script:PbStartedAt = $null
@@ -8238,7 +8300,199 @@ $PbTimer.Interval = [TimeSpan]::FromMilliseconds(250)
 function Hide-PrebuildOverlay {
     $ui.PrebuildOverlay.Visibility = 'Collapsed'
     $ui.PrebuildChoicePanel.Visibility = 'Visible'
+    if ($ui.PrebuildPreparePanel) { $ui.PrebuildPreparePanel.Visibility = 'Collapsed' }
     $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
+}
+
+function Show-PrepareShadersDialog {
+    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Shader preparation is already running.'; return }
+    if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader preparation is already running.'; return }
+    if (@(Get-GameProcesses -IncludeBuilds).Count) { Set-Status 'The game or a shader build is already running. Close it first.'; return }
+
+    $st = $script:ShaderStatus
+    $threads = [Environment]::ProcessorCount
+    $ramMB = if ($script:Readings -and $script:Readings.RamMB) { [int64]$script:Readings.RamMB } else { [int64]0 }
+    if ($ramMB -le 0) {
+        try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 2 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { }
+    }
+    $ramGB = if ($ramMB -gt 0) { [Math]::Round($ramMB / 1024.0, 0) } else { 0 }
+    $alreadyCached = 0
+    $drvChanged = [bool]($st -and $st.DriverChanged)
+    if (-not $drvChanged -and $st) {
+        if ($null -ne $st.WarmCount -and [int]$st.WarmCount -gt 0) { $alreadyCached = [int]$st.WarmCount }
+        elseif ($null -ne $st.V3Blobs -and [int]$st.V3Blobs -gt 0) { $alreadyCached = [int]$st.V3Blobs }
+    }
+
+    $est = if (Get-Command Get-ArchivePrepareEstimate -ErrorAction SilentlyContinue) {
+        Get-ArchivePrepareEstimate -LogicalThreads $threads -RamMB $ramMB -AlreadyCached $alreadyCached
+    } else {
+        @{ Workers = [Math]::Min(12, [Math]::Max(1, $threads)); Target = 8600; Cached = $alreadyCached; Remaining = [Math]::Max(0, 8600 - $alreadyCached); Text = 'about 8-10 minutes' }
+    }
+    $cacheDir = if ($st -and $st.CacheDir) { [string]$st.CacheDir } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
+    $sMap = @{}
+    $sp = Get-SettingsPath
+    if ($sp -and (Test-Path -LiteralPath $sp -PathType Leaf) -and (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue)) {
+        $rm = Read-VictorySettingsMap $sp
+        if ($rm) { foreach ($k in $rm.Keys) { $sMap[[string]$k] = [string]$rm[$k] } }
+    }
+    $disk = if (Get-Command Get-DriverShaderCacheDriveInfo -ErrorAction SilentlyContinue) {
+        Get-DriverShaderCacheDriveInfo -CacheDir $cacheDir -SettingsMap $sMap
+    } else {
+        @{ Summary = 'C: (needs about 2.5-4.0 GB for driver + Xiaohu shader caches)'; Warning = ''; TooLow = '' }
+    }
+
+    $cachedNote = if ($drvChanged) { 'GPU driver changed -- rebuilding' } elseif ($alreadyCached -gt 0) { "$($alreadyCached.ToString('N0')) already cached; resuming" } else { 'cold cache' }
+    $ui.PrepEstTime.Text = "$($est.Text) (~$($est.Target.ToString('N0')) common shaders; $cachedNote)"
+    $ui.PrepDiskSpace.Text = [string]$disk.Summary
+    $ui.PrepRamCap.Text = if ($ramGB -gt 0) {
+        "Uses $($est.Workers) worker threads (capped to stay under ~half of $ramGB GB RAM, below-normal priority)."
+    } else {
+        "Uses $($est.Workers) worker threads (capped by physical RAM, below-normal priority)."
+    }
+
+    $warnText = if ($disk.TooLow) { [string]$disk.TooLow } elseif ($disk.Warning) { [string]$disk.Warning } else { '' }
+    if ($warnText) {
+        $ui.PrepDiskWarnText.Text = $warnText
+        $ui.PrepDiskWarnBox.Visibility = 'Visible'
+    } else {
+        $ui.PrepDiskWarnText.Text = ''
+        $ui.PrepDiskWarnBox.Visibility = 'Collapsed'
+    }
+    $ui.PrepStartBtn.IsEnabled = (-not [bool]$disk.TooLow)
+
+    $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
+    $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
+    $ui.PrebuildPreparePanel.Visibility = 'Visible'
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+}
+
+function Start-PrepareShadersOverlay {
+    $exe = Resolve-VictoryBinary
+    $gameDir = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
+    if (-not $gameDir) {
+        $gdFile = Join-Path $repo 'game_dir.txt'
+        if (Test-Path -LiteralPath $gdFile -PathType Leaf) {
+            $first = Get-Content -LiteralPath $gdFile -Encoding UTF8 -TotalCount 1 -ErrorAction SilentlyContinue
+            if ($first) { $gameDir = "$first".Trim().Trim('"') }
+        }
+    }
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf) -or -not $gameDir -or -not (Test-Path -LiteralPath (Join-Path $gameDir 'shaders.rpf') -PathType Leaf)) {
+        Hide-PrebuildOverlay
+        $prepCmd = Join-Path $repo 'PREPARE-SHADERS.cmd'
+        if (Test-Path -LiteralPath $prepCmd -PathType Leaf) {
+            try {
+                $script:PreloadCmd = Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$prepCmd`"`"" -WorkingDirectory $repo -PassThru
+                Set-LaunchButtonsEnabled $false
+                Set-GameState 'warn' 'Preparing shaders (see the console window)'
+                Set-Status 'Opened PREPARE-SHADERS.cmd in a console window (optional; does not start the game).'
+                $PreloadTimer.Start()
+            } catch { Set-Status "Could not start PREPARE-SHADERS.cmd: $($_.Exception.Message)" }
+        } else {
+            Set-Status 'Could not locate victory.exe or game folder (shaders.rpf). Set your game folder in This PC first.'
+        }
+        return
+    }
+
+    $st = $script:ShaderStatus
+    $script:PbStandalone = $true
+    $script:PbPendingChoice = 'common'
+    $script:PbCancelSent = $false
+    $script:PbTier1Ready = $false
+    $script:PbLaunchOnCancel = $false
+    $script:PbStartedAt = Get-Date
+    $script:PbLastTotal = 0
+    $script:PbLastDone = 0
+    $script:PbLastRate = 0.0
+    $script:PbLastEtaSec = -1
+    $script:PbLastError = ''
+    $dummy = ''
+    while ($script:PbLines.TryDequeue([ref]$dummy)) { }
+
+    $tmpDir = if ($st -and $st.CacheDir) { Join-Path $st.CacheDir 'pipelines' } else { [IO.Path]::GetTempPath() }
+    try { New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null } catch { }
+    $script:PbCancelFile = Join-Path $tmpDir ('preload-cancel-' + $PID + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.flag')
+    Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue
+
+    $argStr = "preload `"$gameDir`" --used --cancel-file `"$($script:PbCancelFile)`""
+    $pbDir = $repo
+    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+    if ($pbStable -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+        $viaLink = Get-StableExe $exe $repo
+        if ($viaLink -and ($viaLink -ine $exe)) { $exe = $viaLink; $pbDir = Get-StableRepo $repo }
+    }
+    $psi = New-Object Diagnostics.ProcessStartInfo($exe, $argStr)
+    $psi.WorkingDirectory = $pbDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $settingsPath = Get-SettingsPath
+    if ($settingsPath) { $psi.EnvironmentVariables['VICTORY_MENU_FILE'] = $settingsPath }
+    if ($st -and $st.CacheDir) {
+        $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = [string]$st.CacheDir
+        $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = [string]$st.CacheDir
+    }
+    $psi.EnvironmentVariables['XIAOHU_GAME_DIR'] = $gameDir
+    $psi.EnvironmentVariables['VICTORY_GAME_DIR'] = $gameDir
+    $psi.EnvironmentVariables['XIAOHU_ARCHIVE_PRECOMPILE'] = '1'
+    $psi.EnvironmentVariables['XIAOHU_FIRST_USE_MANIFEST'] = '1'
+    $psi.EnvironmentVariables['XIAOHU_PRELOAD_USED'] = '1'
+    $psi.EnvironmentVariables['VICTORY_PRELOAD_USED'] = '1'
+    if ($script:Mode -eq '16') {
+        $psi.EnvironmentVariables['XIAOHU_HW_RT_DEFAULT'] = '0'
+    }
+    $srDir = Join-Path $repo 'target\shader-replace'
+    if ((Test-Path -LiteralPath $srDir -PathType Container) -and (Get-ChildItem -LiteralPath $srDir -Filter '*.dxil' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir
+    }
+
+    try {
+        $proc = New-Object Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $script:PbProc = $proc
+        $script:PbReads = Start-ProcessLineReads $proc
+    } catch {
+        $script:PbStandalone = $false
+        Hide-PrebuildOverlay
+        Set-Status "Could not start shader preparation: $($_.Exception.Message)"
+        return
+    }
+
+    $script:PbLogger = $null
+    try {
+        if (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue) {
+            $pbLogsDir = if (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { Join-Path $env:LOCALAPPDATA 'victory\logs' }
+            $pbVer = if (Get-Command Get-XiaohuBadgeText -ErrorAction SilentlyContinue) { Get-XiaohuBadgeText $repo } else { $script:XiaohuBrand }
+            $pbResumed = [bool]($st -and (-not $st.DriverChanged) -and [int]$st.WarmCount -gt 0)
+            $pbResumedFrom = if ($pbResumed) { [int]$st.WarmCount } else { 0 }
+            $pbResumedTotal = if ($st -and [int]$st.ListedTotal -gt 0) { [int]$st.ListedTotal } else { 8600 }
+            $script:PbLogger = New-ShaderBuildLogger -LogsDir $pbLogsDir -Scope 'common' -Threads ([Environment]::ProcessorCount) -Version $pbVer -Resumed $pbResumed -ResumedFrom $pbResumedFrom -ResumedTotal $pbResumedTotal -StartedAt $script:PbStartedAt
+        }
+    } catch { $script:PbLogger = $null }
+
+    $ui.PbProgTitle.Text = 'Preparing shaders (optional)...'
+    $ui.PbProgSub.Text = 'Running at below-normal priority (capped under ~half of RAM). Does not start the game when done.'
+    $ui.PbProgBar.Value = 0
+    $script:PbTranslateSeen = $false
+    $ui.PbProgCount.Text = 'Starting...'
+    $ui.PbProgRate.Text = '--'
+    $ui.PbProgEta.Text = 'Estimating...'
+    $ui.PbProgDetail.Text = 'Scanning shaders.rpf and preparing common shader list...'
+    $ui.PbProgWarnBox.Visibility = 'Collapsed'
+    $ui.PbProgWarnText.Text = ''
+    $ui.PbProgPlayBtn.Visibility = 'Collapsed'
+    $ui.PbProgPlayBtn.IsEnabled = $false
+    $ui.PbProgCancelBtn.Content = 'Cancel (keep progress)'
+    $ui.PbProgCancelBtn.IsEnabled = $true
+    $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
+    $ui.PrebuildPreparePanel.Visibility = 'Collapsed'
+    $ui.PrebuildProgressPanel.Visibility = 'Visible'
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+    Set-LaunchButtonsEnabled $false
+    Set-GameState 'warn' 'Preparing shaders...'
+    Set-Status 'Preparing common shaders ahead of time (optional; does not start the game)...'
+    $PbTimer.Start()
 }
 
 function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
@@ -8520,6 +8774,7 @@ function Start-PrebuildOverlay([string]$Choice) {
     }
 
     $wantAll = ($Choice -eq 'all')
+    $script:PbStandalone = $false
     $script:PbPendingChoice = $Choice
     $script:PbCancelSent = $false
     $script:PbTier1Ready = $false
@@ -8717,8 +8972,10 @@ $PbTimer.Add_Tick({
             if ($script:PbCancelFile) { Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue; $script:PbCancelFile = '' }
 
             if ($script:PbCancelSent -or $rc -eq 130) {
+                $wasStandalone = [bool]$script:PbStandalone
+                $script:PbStandalone = $false
                 Hide-PrebuildOverlay
-                if ($script:PbLaunchOnCancel) {
+                if (-not $wasStandalone -and $script:PbLaunchOnCancel) {
                     $script:PbLaunchOnCancel = $false
                     Set-Status 'Menu and common shaders ready. Starting the game...'
                     Start-GameNow -PrebuildHandled -PrebuildMode 'common'
@@ -8731,14 +8988,24 @@ $PbTimer.Add_Tick({
                 return
             }
             if ($rc -eq 0) {
+                $wasStandalone = [bool]$script:PbStandalone
+                $script:PbStandalone = $false
                 $ui.PbProgBar.Value = 100
                 Hide-PrebuildOverlay
+                if ($wasStandalone) {
+                    Set-LaunchButtonsEnabled $true
+                    Set-GameState 'none' 'Game not running'
+                    Start-ShaderStatusRefresh
+                    Set-Status 'Shaders prepared and saved. Click PLAY whenever you are ready.'
+                    return
+                }
                 # No status refresh here: it starts a short helper run of the program, and the game goes first.
                 Set-Status 'Shaders ready. Starting the game...'
                 Start-GameNow -PrebuildHandled -PrebuildMode $script:PbPendingChoice
                 return
             }
             # Non-zero error (e.g. disk space too low): keep progress visible briefly or return cleanly with status error.
+            $script:PbStandalone = $false
             Hide-PrebuildOverlay
             Set-LaunchButtonsEnabled $true
             Set-GameState 'none' 'Game not running'
@@ -8886,6 +9153,7 @@ $ui.GlanceRamBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System'
 $ui.GlanceFpsBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report' })
 $ui.PlayPcBadgeBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System' })
 $ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
+$ui.PlayPrepareBtn.Add_Click({ Show-PrepareShadersDialog })
 $ui.PlayReportQuickBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report'; Start-Report })
 $ui.SysRefreshBtn.Add_Click({ Start-Readings })
 $ui.LinkLogs.Add_Click({ Open-Logs }); $ui.TileLogs.Add_Click({ Open-Logs })
@@ -8972,8 +9240,10 @@ $ui.DriverSuppressChk.Add_Click({
             Set-Status "Could not save launcher.ini: $($_.Exception.Message)"
         }
     })
-$ui.PreloadBtn.Add_Click({ Start-Preload })
-$ui.SetPreloadBtn.Add_Click({ Start-Preload })
+$ui.PreloadBtn.Add_Click({ Show-PrepareShadersDialog })
+$ui.SetPreloadBtn.Add_Click({ Show-PrepareShadersDialog })
+$ui.PrepSkipBtn.Add_Click({ Hide-PrebuildOverlay; Set-Status 'Skipped optional shader preparation. Click PLAY anytime.' })
+$ui.PrepStartBtn.Add_Click({ Start-PrepareShadersOverlay })
 $ui.PrebuildPrefCombo.Add_SelectionChanged({
         if ($script:PrebuildPrefSyncing -or $script:ReadOnlyMode) { return }
         $sel = $ui.PrebuildPrefCombo.SelectedItem
@@ -9337,6 +9607,9 @@ $window.Add_PreviewKeyDown({
                 if ($e.Key -eq $K::Escape) { Hide-PrebuildOverlay; $e.Handled = $true; return }
                 if ($e.Key -eq $K::Enter) { $ui.PbContinueBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); $e.Handled = $true; return }
             }
+            if ($ui.PrebuildPreparePanel -and $ui.PrebuildPreparePanel.Visibility -eq 'Visible') {
+                if ($e.Key -eq $K::Escape) { Hide-PrebuildOverlay; $e.Handled = $true; return }
+            }
             return
         }
         $ctrl = ([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control) -ne 0
@@ -9396,7 +9669,8 @@ function Invoke-SelfTest {
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+        'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
         'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',

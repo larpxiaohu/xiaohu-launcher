@@ -137,7 +137,15 @@ PSOut main(PSIn inp) {
     // 1. Load material texture IDs (3 contiguous dwords at table0+2752, offset mat_off + 0/4/8)
     uint sh_mat;
     ByteAddressBuffer buf_mat = open_raw(table_entry(t0_base, 2752u), sh_mat);
-    uint3 tex_ids = buf_mat.Load3(min(shift_add(mat_off, sh_mat), 0x7fffffc0u));
+    uint3 tex_ids;
+    [branch] if (mat_off <= 0xFFFFFFF7u) {
+        uint mo = min(mat_off, 0xFFFFFFF7u);
+        tex_ids = buf_mat.Load3(min(shift_add(mo, sh_mat), 0x7fffffc0u));
+    } else {
+        tex_ids.x = buf_mat.Load(min(shift_add(mat_off + 0u, sh_mat), 0x7fffffc0u));
+        tex_ids.y = buf_mat.Load(min(shift_add(mat_off + 4u, sh_mat), 0x7fffffc0u));
+        tex_ids.z = buf_mat.Load(min(shift_add(mat_off + 8u, sh_mat), 0x7fffffc0u));
+    }
 
     // 2. Sample albedo + alpha texture (Texture 0, sampler 82)
     uint tex0_slot = min(tex_ids.x & 0x07ffffffu, TITLE_LIMIT);
@@ -251,11 +259,21 @@ PSOut main(PSIn inp) {
                 uint b_base = box_id * 84u;
 
                 // Coalesce 20 contiguous scalar loads (+0..+76) into 5 Load4 vector loads
-                uint4 r0 = buf_box.Load4(min(shift_add(b_base +  0u, sh_box), 0x7fffffc0u));
-                uint4 r1 = buf_box.Load4(min(shift_add(b_base + 16u, sh_box), 0x7fffffc0u));
-                uint4 r2 = buf_box.Load4(min(shift_add(b_base + 32u, sh_box), 0x7fffffc0u));
-                uint4 r3 = buf_box.Load4(min(shift_add(b_base + 48u, sh_box), 0x7fffffc0u));
-                uint4 r4 = buf_box.Load4(min(shift_add(b_base + 64u, sh_box), 0x7fffffc0u));
+                uint4 r0, r1, r2, r3, r4;
+                [branch] if (b_base <= 0xFFFFFFB3u) {
+                    uint bb = min(b_base, 0xFFFFFFB3u);
+                    r0 = buf_box.Load4(min(shift_add(bb +  0u, sh_box), 0x7fffffc0u));
+                    r1 = buf_box.Load4(min(shift_add(bb + 16u, sh_box), 0x7fffffc0u));
+                    r2 = buf_box.Load4(min(shift_add(bb + 32u, sh_box), 0x7fffffc0u));
+                    r3 = buf_box.Load4(min(shift_add(bb + 48u, sh_box), 0x7fffffc0u));
+                    r4 = buf_box.Load4(min(shift_add(bb + 64u, sh_box), 0x7fffffc0u));
+                } else {
+                    r0 = uint4(buf_box.Load(min(shift_add(b_base +  0u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base +  4u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base +  8u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 12u, sh_box), 0x7fffffc0u)));
+                    r1 = uint4(buf_box.Load(min(shift_add(b_base + 16u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 20u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 24u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 28u, sh_box), 0x7fffffc0u)));
+                    r2 = uint4(buf_box.Load(min(shift_add(b_base + 32u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 36u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 40u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 44u, sh_box), 0x7fffffc0u)));
+                    r3 = uint4(buf_box.Load(min(shift_add(b_base + 48u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 52u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 56u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 60u, sh_box), 0x7fffffc0u)));
+                    r4 = uint4(buf_box.Load(min(shift_add(b_base + 64u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 68u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 72u, sh_box), 0x7fffffc0u)), buf_box.Load(min(shift_add(b_base + 76u, sh_box), 0x7fffffc0u)));
+                }
 
                 uint vox_off = r0.x;
                 float3 m_c0 = asfloat(r0.yzw);

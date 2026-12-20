@@ -322,8 +322,8 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 }
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
-/// getters behind a branch: where the translator's own ray queries have them so
-/// (`xiaohu_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// getters behind a `[branch]` guard: where the translator's own ray queries have them so
+/// (`xiaohu_shader::emit::intel_forms`: native Windows Intel and AMD hardware cards, or as
 /// `XIAOHU_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
 fn committed_guard() -> bool {
     xiaohu_shader::emit::intel_forms() & xiaohu_shader::emit::INTEL_COMMITTED_GUARD != 0
@@ -331,7 +331,7 @@ fn committed_guard() -> bool {
 
 /// The build of replacement `file` for this host: its `intel/` build where `guard`
 /// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
-/// the file itself on every other host and for every other program.
+/// the file itself on NVIDIA and every other host or program.
 fn host_build(file: &File, guard: bool) -> &File {
     match file.intel.as_deref() {
         Some(intel) if guard => intel,
@@ -780,7 +780,7 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
 /// at its first ExecuteIndirect). Off NVIDIA the translation is used instead,
 /// as before 3.3.6; `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` loads them on any card
 /// (for testing).
-const NVIDIA_ONLY: [&str; 30] = [
+const NVIDIA_ONLY: [&str; 43] = [
     "915ed81ea580a276",
     "5a51983c7d66607b",
     "8bbcbda6008eaa37",
@@ -811,6 +811,19 @@ const NVIDIA_ONLY: [&str; 30] = [
     "fd08d25a8c755b78",
     "18bbb989c875c8fb",
     "da22b2adfd4f76d3",
+    "adc5c689b0552cc2",
+    "89a622617919c92a",
+    "903776ba469c8bac",
+    "fe660f2d6d57de76",
+    "ff2afa5e9a460ff0",
+    "9b330a4c15bc3e97",
+    "398971d1222d8f95",
+    "b3d05023ed08e15e",
+    "573d1857e903fab5",
+    "a9a0b814cd938ec0",
+    "4cde906781d9b043",
+    "b37565055f2f7d3b",
+    "6695d7f5e3f6d351",
 ];
 
 /// Whether `hash` is an NVIDIA-only replacement to leave out on a card of
@@ -2320,12 +2333,29 @@ fn hash_files_with_resolver<'a>(
     *h.finalize().as_bytes()
 }
 
-fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
+fn hash_files_with_guard(
+    map: &HashMap<(ReplacementHash, &'static str), File>,
+    hw_rt: bool,
+    guard: bool,
+) -> [u8; 32] {
     hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
-        let base = host_build(base, committed_guard());
+        let base = host_build(base, guard);
         let variant = select_heap_variant(base)?;
         resolve_file(hash, stage, variant, false)
     })
+}
+
+fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
+    hash_files_with_guard(map, hw_rt, committed_guard())
+}
+
+/// Deterministic 32-byte digest of all active replacement shaders for a given
+/// `hw_rt` mode and explicit committed-hit guard choice (used by offline
+/// `shader-key` before `Host::create()` has populated live vendor flags).
+pub fn digest_for_hw_rt_with_guard(hw_rt: bool, guard: bool) -> [u8; 32] {
+    let _ = open();
+    crate::descriptor::host::probe_view_limit();
+    hash_files_with_guard(files(), hw_rt, guard)
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders for a given
@@ -2333,9 +2363,7 @@ fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool)
 /// Ensures [`open`] has run so callers querying a settings-file `hw_rt` value
 /// (e.g. `shader-key --settings`) never hash an uninitialized empty table.
 pub fn digest_for_hw_rt(hw_rt: bool) -> [u8; 32] {
-    let _ = open();
-    crate::descriptor::host::probe_view_limit();
-    hash_files(files(), hw_rt)
+    digest_for_hw_rt_with_guard(hw_rt, committed_guard())
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders (paths,
@@ -2736,7 +2764,7 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 117, "expected all 117 compiled replacement shaders");
+        assert_eq!(loaded.len(), 130, "expected all 130 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
         assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 6);
         for ((hash, stage), f) in &loaded {
@@ -3300,6 +3328,93 @@ mod env_tests {
             }
         }
         assert!(checked >= 300, "expected >= 300 RayQuery declarations, saw {checked}");
+    }
+
+    #[test]
+    fn all_replacement_committed_getters_are_branch_guarded_under_committed_guard() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut checked_files = 0usize;
+        let mut checked_getters = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read shaders/replace").flatten() {
+            let path = entry.path();
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("hlsl" | "hlsli")
+            ) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read replacement source");
+            // Evaluate preprocessor branches with XIAOHU_COMMITTED_GUARD defined.
+            let mut active: Vec<&str> = Vec::new();
+            let mut stack: Vec<(bool, bool)> = Vec::new();
+            let mut cur = true;
+            for line in src.lines() {
+                let t = line.trim();
+                if t.starts_with("#ifndef XIAOHU_COMMITTED_GUARD") {
+                    stack.push((cur, false));
+                    cur = false;
+                    continue;
+                }
+                if t.starts_with("#ifdef XIAOHU_COMMITTED_GUARD") {
+                    stack.push((cur, true));
+                    continue;
+                }
+                if t.starts_with("#else") && !stack.is_empty() {
+                    let (parent, was_ifdef) = stack.pop().unwrap();
+                    let now_ifdef = !was_ifdef;
+                    stack.push((parent, now_ifdef));
+                    cur = parent && now_ifdef;
+                    continue;
+                }
+                if t.starts_with("#endif") && !stack.is_empty() {
+                    cur = stack.pop().unwrap().0;
+                    continue;
+                }
+                if cur {
+                    active.push(line);
+                }
+            }
+            let mut file_getters = 0usize;
+            for (i, line) in active.iter().enumerate() {
+                let t = line.trim();
+                if t.starts_with("//") {
+                    continue;
+                }
+                let is_getter = [
+                    ".CommittedTriangle",
+                    ".CommittedInstance",
+                    ".CommittedGeometry",
+                    ".CommittedPrimitive",
+                    ".CommittedObject",
+                ]
+                .iter()
+                .any(|pat| t.contains(pat));
+                if is_getter {
+                    file_getters += 1;
+                    let start = i.saturating_sub(16);
+                    let has_branch = active[start..=i]
+                        .iter()
+                        .any(|prev| !prev.trim().starts_with("//") && prev.contains("[branch]"));
+                    assert!(
+                        has_branch,
+                        "{}:{} committed getter lacks [branch] under XIAOHU_COMMITTED_GUARD: {t}",
+                        path.display(),
+                        i + 1
+                    );
+                }
+            }
+            if file_getters > 0 {
+                assert!(
+                    src.contains("XIAOHU_COMMITTED_GUARD"),
+                    "{} has {file_getters} Committed* getters but lacks XIAOHU_COMMITTED_GUARD",
+                    path.display()
+                );
+                checked_files += 1;
+                checked_getters += file_getters;
+            }
+        }
+        assert!(checked_files >= 50, "expected >= 50 guarded replacement files, saw {checked_files}");
+        assert!(checked_getters >= 1000, "expected >= 1000 guarded getters, saw {checked_getters}");
     }
 
     #[test]

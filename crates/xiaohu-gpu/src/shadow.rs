@@ -342,10 +342,133 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Maximum retained backing bytes per thread-local scratch list (`XIAOHU_SHADOW_TLS`).
+const SHADOW_TLS_KEEP_BYTES: usize = 256 << 10;
+
+static SHADOW_TLS_REUSES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_TLS_TRIMMED: AtomicU64 = AtomicU64::new(0);
+static SHADOW_TLS_PAGE_REUSES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_TLS_LOGGED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
     static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Re-entry-safe, capacity-bounded TLS scratch slots (`XIAOHU_SHADOW_TLS=1`).
+    static WATCH_TLS: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static BUSY_TLS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static GAPS_TLS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static STALE_PAGES_TLS: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    static GROUP_TLS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    static STALE_MARKS_TLS: std::cell::Cell<Vec<Option<bool>>> = const { std::cell::Cell::new(Vec::new()) };
+    static TITLE_PAGE_TLS: std::cell::Cell<Option<Box<[u8; PAGE]>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Re-entry-safe, unwind-safe, bounded thread-local `Vec<T>` scratch guard
+/// (`XIAOHU_SHADOW_TLS`). Taking moves the buffer out of TLS so nested calls
+/// allocate an independent `Vec` instead of panicking on a `RefCell` borrow.
+struct TlsScratch<T: 'static> {
+    buf: Vec<T>,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>,
+}
+
+impl<T: 'static> TlsScratch<T> {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>) -> Self {
+        let buf = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        if buf.capacity() > 0 {
+            SHADOW_TLS_REUSES.fetch_add(1, Ordering::Relaxed);
+        }
+        debug_assert!(buf.is_empty());
+        Self { buf, home }
+    }
+}
+
+impl<T: 'static> std::ops::Deref for TlsScratch<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl<T: 'static> std::ops::DerefMut for TlsScratch<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl<T: 'static> Drop for TlsScratch<T> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity().saturating_mul(std::mem::size_of::<T>()) > SHADOW_TLS_KEEP_BYTES {
+            SHADOW_TLS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+            buf = Vec::new();
+        }
+        let _ = self.home.try_with(|home| {
+            if buf.capacity() > 0 {
+                home.set(buf);
+            }
+        });
+    }
+}
+
+/// Re-entry-safe reusable 64 KiB page buffer for `Shadow::merge_under_writes`
+/// (`XIAOHU_SHADOW_TLS`). Avoids a 64 KiB heap alloc/zero/free on every merge.
+struct TitlePageScratch {
+    buf: Option<Box<[u8; PAGE]>>,
+}
+
+impl TitlePageScratch {
+    fn take() -> Self {
+        let existing = TITLE_PAGE_TLS.try_with(std::cell::Cell::take).ok().flatten();
+        let buf = match existing {
+            Some(b) => {
+                SHADOW_TLS_PAGE_REUSES.fetch_add(1, Ordering::Relaxed);
+                b
+            }
+            None => {
+                // SAFETY: `[u8; PAGE]` is plain integer data; allocate directly
+                // on the heap without placing a 64 KiB array on the stack.
+                unsafe { Box::<[u8; PAGE]>::new_zeroed().assume_init() }
+            }
+        };
+        Self { buf: Some(buf) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().expect("TitlePageScratch live until Drop")
+    }
+}
+
+impl Drop for TitlePageScratch {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = TITLE_PAGE_TLS.try_with(|home| {
+                let prev = home.replace(Some(buf));
+                drop(prev);
+            });
+        }
+    }
+}
+
+/// Once-per-run INFO summary proving `XIAOHU_SHADOW_TLS=1` ran with counts.
+pub(crate) fn tls_summary_line() {
+    if !crate::perf_flags::shadow_tls() {
+        return;
+    }
+    let vec_reuses = SHADOW_TLS_REUSES.load(Ordering::Relaxed);
+    let page_reuses = SHADOW_TLS_PAGE_REUSES.load(Ordering::Relaxed);
+    if vec_reuses == 0 && page_reuses == 0 {
+        return;
+    }
+    if !SHADOW_TLS_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            vec_reuses,
+            page_reuses,
+            trimmed_over_256k = SHADOW_TLS_TRIMMED.load(Ordering::Relaxed),
+            "shadow (XIAOHU_SHADOW_TLS): re-entry-safe bounded TLS scratch and FastMap/FastSet active"
+        );
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -400,6 +523,12 @@ fn card_most_override() -> Option<u64> {
         );
         Some(bytes)
     })
+}
+
+/// Whether card-side buffer copies are enabled for this run (not suppressed by
+/// a compute-type host queue or `XIAOHU_CARD_COPIES_MB=0`).
+pub(crate) fn card_copies_enabled() -> bool {
+    !crate::queues::compute_typed() && card_most_override() != Some(0)
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -1547,6 +1676,26 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
+/// Off-submit-thread variant of [`take_snapshots`] for
+/// `XIAOHU_UPLOAD_PREP_OFFTHREAD`: dispatches snapshot copy jobs to
+/// `xiaohu-upload-prep-*` workers and returns a [`crate::upload_prep::PrepHandle`]
+/// so copying overlaps with `texture_send`, `small_and_heap_send`, and
+/// `card_before` before joining ahead of `ExecuteCommandLists`.
+pub(crate) fn take_snapshots_offthread() -> Option<crate::upload_prep::PrepHandle> {
+    let _zone = xiaohu_tracy::zone!("snapshots of ranges shaders may write (off-thread)");
+    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if snaps.is_empty() {
+        return None;
+    }
+    RACE[6].fetch_add(snaps.len() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
+    crate::upload_prep::spawn_batch(
+        crate::upload_prep::Kind::ShadowSnapshot,
+        copy_jobs(snaps),
+    )
+}
+
 /// Diagnostics, since the last frame-rate line: refreshes around declared
 /// ranges ([`Shadow::update`]) and the gaps they refreshed.
 #[cfg(feature = "diagnostics")]
@@ -2248,6 +2397,108 @@ fn eviction_cap_for(avail_phys: Option<u64>) -> usize {
     }
 }
 
+/// Maximum loose-shadow map entries inspected per budgeted sweep slice
+/// (`XIAOHU_SWEEP_BUDGET`) before carrying the rest to the next frame.
+const SHADOW_SWEEP_SLICE_ITEMS: usize = 256;
+
+static IDLE_SWEEP_CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static IDLE_SWEEP_BACKLOG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a budgeted `shadow::let_go_idle` scan has remaining entries carried
+/// to the next frame.
+#[inline]
+pub(crate) fn has_idle_sweep_backlog() -> bool {
+    IDLE_SWEEP_BACKLOG.load(Ordering::Relaxed)
+}
+
+/// Budgeted, resumable variant of [`let_go_idle`] for `XIAOHU_SWEEP_BUDGET`.
+/// Inspects at most [`SHADOW_SWEEP_SLICE_ITEMS`] entries per slice (or until
+/// `budget_us` elapses from `start`, unless `force_finish` is set) and carries
+/// the remaining `LOOSE` range to the next frame via an ordered key cursor.
+/// Uses the exact same eviction predicate as [`let_go_idle`], so nothing is
+/// ever freed earlier than today — only later.
+/// Returns `true` if more entries remain for a later slice.
+pub(crate) fn let_go_idle_budgeted(
+    start: std::time::Instant,
+    budget_us: u64,
+    force_finish: bool,
+) -> bool {
+    let _zone = xiaohu_tracy::zone!("shadow: let_go_idle_budgeted");
+    let mut cursor = IDLE_SWEEP_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let max_items = if force_finish { usize::MAX } else { SHADOW_SWEEP_SLICE_ITEMS };
+    let more = let_go_idle_budgeted_from(
+        &LOOSE,
+        &CARDED,
+        &mut cursor,
+        max_items,
+        || !force_finish && start.elapsed().as_micros() as u64 >= budget_us,
+        idle_window_test,
+        retire_idle,
+    );
+    IDLE_SWEEP_BACKLOG.store(more, Ordering::Relaxed);
+    more
+}
+
+fn let_go_idle_budgeted_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    cursor: &mut Option<(u64, u64)>,
+    max_items: usize,
+    mut budget_expired: impl FnMut() -> bool,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) -> bool {
+    // Skip memory queries on an empty map and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        *cursor = None;
+        return false;
+    }
+    let idle = prepare();
+    let (gone, next_cursor) = {
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_remove = Vec::new();
+        let mut scanned = 0usize;
+        let mut last_key = None;
+        let mut stopped_early = false;
+        let bounds = match *cursor {
+            Some(c) => (std::ops::Bound::Excluded(c), std::ops::Bound::Unbounded),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        for (&k, s) in map.range(bounds) {
+            if scanned > 0
+                && (scanned >= max_items || (scanned & 31 == 0 && budget_expired()))
+            {
+                stopped_early = true;
+                break;
+            }
+            if Arc::strong_count(s) == 1 && idle(s) {
+                to_remove.push(k);
+            }
+            last_key = Some(k);
+            scanned += 1;
+        }
+        let mut gone = Vec::with_capacity(to_remove.len());
+        for k in to_remove {
+            if let Some(s) = map.remove(&k) {
+                gone.push(s);
+            }
+        }
+        let next = if stopped_early { last_key } else { None };
+        (gone, next)
+    };
+    *cursor = next_cursor;
+    if !gone.is_empty() {
+        retire(gone);
+    }
+    if next_cursor.is_none()
+        && let Ok(mut carded) = carded.try_lock()
+    {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
+    next_cursor.is_some()
+}
+
 pub(crate) fn let_go_idle() {
     let _zone = xiaohu_tracy::zone!("shadow: let_go_idle");
     let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
@@ -2355,6 +2606,26 @@ fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: i
 /// slot shows (a slot keeps the buffer it views) and their bytes. The last
 /// two are what [`let_go_idle`] leaves however long nothing asked for them.
 fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
+    if crate::perf_flags::shadow_tls() {
+        let mut seen = crate::host::FastSet::default();
+        let mut out = [0u64; 6];
+        for (copy, bytes, holders, references) in windows {
+            if !seen.insert(copy) {
+                continue;
+            }
+            out[0] += 1;
+            out[1] += bytes;
+            if holders > 1 {
+                out[2] += 1;
+                out[3] += bytes;
+            }
+            if references > 1 {
+                out[4] += 1;
+                out[5] += bytes;
+            }
+        }
+        return out;
+    }
     let mut seen = std::collections::HashSet::new();
     let mut out = [0u64; 6];
     for (copy, bytes, holders, references) in windows {
@@ -3574,6 +3845,9 @@ impl Shadow {
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
         // flight writes them over whatever is put in now, and the step
         // that reads them is itself done on the card behind it.
+        if crate::perf_flags::shadow_tls() {
+            return self.merge_under_writes_tls(start, end, from, to, runs_left);
+        }
         let busy: Vec<(usize, usize)> = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending
@@ -3685,6 +3959,112 @@ impl Shadow {
         false
     }
 
+    /// Re-entry-safe TLS-scratch variant of [`Shadow::merge_under_writes`]
+    /// (`XIAOHU_SHADOW_TLS=1`): reuses TLS `busy`, `written`, `stale`, and a
+    /// 64 KiB page buffer so merges perform zero per-call heap allocations.
+    fn merge_under_writes_tls(
+        &self,
+        start: usize,
+        end: usize,
+        from: usize,
+        to: usize,
+        runs_left: &mut usize,
+    ) -> bool {
+        let mut busy = TlsScratch::take(&BUSY_TLS);
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            busy.extend(
+                pending
+                    .iter()
+                    .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
+                    .map(|&(a, e)| (a.max(from), e.min(to))),
+            );
+        }
+        if busy.is_empty() {
+            return false;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let base = start / PAGE;
+        let mut title_page = TitlePageScratch::take();
+        let mut written = TlsScratch::take(&WATCH_TLS);
+        let mut stale = TlsScratch::take(&STALE_PAGES_TLS);
+        for &(a, e) in busy.iter() {
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
+                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
+                return true;
+            };
+            stale.clear();
+            {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                stale.extend(
+                    written
+                        .iter()
+                        .filter(|&&(page, write)| {
+                            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+                        })
+                        .map(|&(page, _)| page),
+                );
+            }
+            for &page in stale.iter() {
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo >= hi {
+                    continue;
+                }
+                let n = hi - lo;
+                let title = &mut title_page.as_mut_slice()[..n];
+                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                if !crate::host::read_into(lo as *const u8, title) {
+                    continue;
+                }
+                MERGED[0].fetch_add(1, Ordering::Relaxed);
+                let at = lo - start;
+                if self.card.is_some() {
+                    // SAFETY: inside the mapping of the copy's CPU side,
+                    // which only the submitting thread writes.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                    let runs = changed_runs(title, held);
+                    if runs.len() > *runs_left {
+                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    *runs_left -= runs.len();
+                    for (r, m) in runs {
+                        held[r..r + m].copy_from_slice(&title[r..r + m]);
+                        self.card_changed(at + r, at + r + m);
+                        MERGED[1].fetch_add(1, Ordering::Relaxed);
+                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    let Some(snapshot) = before.as_mut() else {
+                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    };
+                    // SAFETY: the snapshot's allocation holds the copy's bytes
+                    // at the copy's offsets (`writing`), in a declared range.
+                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                    for (r, m) in changed_runs(title, held) {
+                        // SAFETY: inside the copy's mapping.
+                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                        held[r..r + m].copy_from_slice(&title[r..r + m]);
+                        MERGED[1].fetch_add(1, Ordering::Relaxed);
+                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    }
+                }
+                drop(before);
+                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(at) = copied.get_mut(page - base) {
+                        *at = now;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
@@ -3698,6 +4078,57 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
+        }
+        if crate::perf_flags::shadow_tls() {
+            let mut busy = TlsScratch::take(&BUSY_TLS);
+            {
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.is_empty() {
+                    busy.extend(
+                        pending
+                            .iter()
+                            .copied()
+                            .filter(|&(a, e)| a < to && e > from),
+                    );
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if !busy.is_empty() && crate::askwhy::on() {
+                let left: usize = outside(from, to, busy.to_vec()).iter().map(|r| r.1 - r.0).sum();
+                crate::askwhy::busy(to - from - left);
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::regions::meets_wc_heap(from, to - from) {
+                crate::wcheap::refresh(&self.held, &outside(from, to, busy.to_vec()));
+            }
+            if crate::finals::touches(from, to) {
+                if let Some(bytes) = self.update_final(&outside(from, to, busy.to_vec())) {
+                    return bytes;
+                }
+            }
+            if !busy.is_empty() {
+                busy.sort_unstable();
+                let mut gaps = TlsScratch::take(&GAPS_TLS);
+                let mut at = from;
+                for &(a, e) in busy.iter() {
+                    if a > at {
+                        gaps.push((at, a));
+                    }
+                    at = at.max(e);
+                }
+                if at < to {
+                    gaps.push((at, to));
+                }
+                drop(busy);
+                #[cfg(feature = "diagnostics")]
+                {
+                    GAPS[0].fetch_add(1, Ordering::Relaxed);
+                    GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+                }
+                return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
+            }
+            drop(busy);
+            return self.update_free(from, to);
         }
         let mut busy: Vec<(usize, usize)> = self
             .pending
@@ -3801,6 +4232,7 @@ impl Shadow {
     /// page is noted copied if its gap holds all of it that is in the copy:
     /// the bytes of it outside the pieces are final and in the copy.
     fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
+        let use_tls = crate::perf_flags::shadow_tls();
         let mut bytes = 0;
         let mut i = 0;
         while i < pieces.len() {
@@ -3808,6 +4240,42 @@ impl Shadow {
             let mut k = i + 1;
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
+            }
+            if use_tls {
+                let mut group = TlsScratch::take(&GROUP_TLS);
+                group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
+                i = k;
+                let (first, last) = (group[0].0, group[group.len() - 1].1);
+                if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+                    #[cfg(feature = "diagnostics")]
+                    let asking = std::time::Instant::now();
+                    let mut written = TlsScratch::take(&WATCH_TLS);
+                    if let Some(now) = crate::watch::writes_into(first, last, &mut written) {
+                        self.watched.store(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::watch::observe(first, last);
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(first, us);
+                            crate::askwhy::asked(first, last, us);
+                        }
+                        let copied = self.copy_stale_pieces(&group, span, now, &written);
+                        drop(written);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            let asked: usize = group.iter().map(|r| r.1 - r.0).sum();
+                            add(C::Checked, asked as u64);
+                            add(C::Unchanged, asked.saturating_sub(copied) as u64);
+                        }
+                        bytes += copied;
+                        continue;
+                    }
+                    drop(written);
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+                bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
+                continue;
             }
             let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
@@ -3860,6 +4328,48 @@ impl Shadow {
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
+        if crate::perf_flags::shadow_tls() {
+            let mut stale = TlsScratch::take(&STALE_MARKS_TLS);
+            stale.reserve(last + 1 - first);
+            for page in first..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                if *at == 0 || write > *at {
+                    stale.push(Some(*at == 0));
+                    if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
+                        *at = now;
+                    }
+                } else {
+                    stale.push(None);
+                }
+            }
+            let mut bytes = 0;
+            for &(a, b) in pieces {
+                let mut run: Option<usize> = None;
+                let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
+                for page in lo..=hi + 1 {
+                    let is_stale = page <= hi && stale[page - first].is_some();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(Some(never)) = (page <= hi).then(|| stale[page - first]) {
+                        let (x, y) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(b));
+                        crate::regions::why(x, y, if never { crate::regions::Why::First } else { crate::regions::Why::Written });
+                        crate::askwhy::said(y - x);
+                    }
+                    if is_stale {
+                        run.get_or_insert(page);
+                    } else if let Some(r) = run.take() {
+                        bytes += self.copy((r * PAGE).max(a), (page * PAGE).min(b));
+                    }
+                }
+            }
+            return bytes;
+        }
         // Per page of the pieces: stale, and why.
         let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
         for page in first..=last {
@@ -3908,19 +4418,36 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            let copied_opt = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(from, to, &mut written)?;
-                self.watched.store(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::watch::observe(from, to);
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
+            let copied_opt = if crate::perf_flags::shadow_tls() {
+                let mut written = TlsScratch::take(&WATCH_TLS);
+                if let Some(now) = crate::watch::writes_into(from, to, &mut written) {
+                    self.watched.store(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::watch::observe(from, to);
+                        let us = asking.elapsed().as_micros() as u64;
+                        crate::regions::asked(from, us);
+                        crate::askwhy::asked(from, to, us);
+                    }
+                    Some(self.copy_stale(from, to, now, &written))
+                } else {
+                    None
                 }
-                Some(self.copy_stale(from, to, now, &written))
-            });
+            } else {
+                WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_into(from, to, &mut written)?;
+                    self.watched.store(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::watch::observe(from, to);
+                        let us = asking.elapsed().as_micros() as u64;
+                        crate::regions::asked(from, us);
+                        crate::askwhy::asked(from, to, us);
+                    }
+                    Some(self.copy_stale(from, to, now, &written))
+                })
+            };
             if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5249,19 +5776,78 @@ const PREPARED_BUDGET_BYTES: u64 = 64 << 20;
 /// (matches `heaps::MOST`, so every prepared buffer comes from pooled card heaps).
 const PREPARED_MAX_OBJECT_BYTES: u64 = 32 << 20;
 
+enum PreparedMap<V> {
+    Std(std::collections::HashMap<usize, V>),
+    Fast(crate::host::FastMap<usize, V>),
+}
+
+impl<V> PreparedMap<V> {
+    fn new(fast: bool) -> Self {
+        if fast {
+            Self::Fast(Default::default())
+        } else {
+            Self::Std(std::collections::HashMap::new())
+        }
+    }
+
+    fn contains_key(&self, key: &usize) -> bool {
+        match self {
+            Self::Std(m) => m.contains_key(key),
+            Self::Fast(m) => m.contains_key(key),
+        }
+    }
+
+    fn insert(&mut self, key: usize, value: V) -> Option<V> {
+        match self {
+            Self::Std(m) => m.insert(key, value),
+            Self::Fast(m) => m.insert(key, value),
+        }
+    }
+
+    fn get(&self, key: &usize) -> Option<&V> {
+        match self {
+            Self::Std(m) => m.get(key),
+            Self::Fast(m) => m.get(key),
+        }
+    }
+
+    fn remove(&mut self, key: &usize) -> Option<V> {
+        match self {
+            Self::Std(m) => m.remove(key),
+            Self::Fast(m) => m.remove(key),
+        }
+    }
+
+    fn keys_where(&self, mut pred: impl FnMut(&V) -> bool) -> Vec<usize> {
+        match self {
+            Self::Std(m) => m.iter().filter_map(|(&k, v)| pred(v).then_some(k)).collect(),
+            Self::Fast(m) => m.iter().filter_map(|(&k, v)| pred(v).then_some(k)).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_fast(&self) -> bool {
+        matches!(self, Self::Fast(_))
+    }
+}
+
 /// Bounded side table holding background-allocated `Shadow::uploaded_copy`
 /// buffers until their first use in `lookup()`. Keeping them out of
 /// `Entry::shadow` guarantees exact first-use `FirstSend::Upload` semantics
 /// (title memory is still read at first bind/use, not at registration).
 struct PreparedStore<O, S> {
-    entries: std::collections::HashMap<usize, (std::sync::Weak<O>, S, u64)>,
+    entries: PreparedMap<(std::sync::Weak<O>, S, u64)>,
     bytes: u64,
     cap: u64,
 }
 
 impl<O, S> PreparedStore<O, S> {
     fn new(cap: u64) -> Self {
-        Self { entries: std::collections::HashMap::new(), bytes: 0, cap }
+        Self::new_with_mode(cap, crate::perf_flags::shadow_tls())
+    }
+
+    fn new_with_mode(cap: u64, fast: bool) -> Self {
+        Self { entries: PreparedMap::new(fast), bytes: 0, cap }
     }
 
     fn can_accept(&self, key: usize, bytes: u64) -> bool {
@@ -5309,14 +5895,9 @@ impl<O, S> PreparedStore<O, S> {
     /// Evicts entries whose owner has dropped or no longer passes `keep`,
     /// returning them so the caller can drop them unlocked.
     fn sweep_dead(&mut self, mut keep: impl FnMut(&Arc<O>) -> bool) -> Vec<S> {
-        let dead: Vec<usize> = self
-            .entries
-            .iter()
-            .filter_map(|(&k, (weak, _, _))| {
-                let alive = weak.upgrade().is_some_and(|o| keep(&o));
-                (!alive).then_some(k)
-            })
-            .collect();
+        let dead = self.entries.keys_where(|(weak, _, _)| {
+            !weak.upgrade().is_some_and(|o| keep(&o))
+        });
         let mut dropped = Vec::with_capacity(dead.len());
         for k in dead {
             if let Some((_, value, bytes)) = self.entries.remove(&k) {
@@ -5813,7 +6394,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
-        if crate::perf_flags::submit_sweep_budget_us() > 0 {
+        if crate::perf_flags::effective_sweep_budget_us() > 0 {
             crate::host::drop_later(released);
         }
     }
@@ -9536,5 +10117,117 @@ mod carded_tests {
         .unwrap();
         assert!(ok);
         assert!(!super::is_preresolve_worker());
+    }
+
+    #[test]
+    fn tls_scratch_is_reentrant_clears_on_drop_and_trims_above_256k() {
+        thread_local! {
+            static TEST_SLOT: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        // First take grows and returns capacity to TLS.
+        let cap_after_first;
+        {
+            let mut s = super::TlsScratch::take(&TEST_SLOT);
+            s.push((1, 2));
+            s.push((3, 4));
+            cap_after_first = s.capacity();
+        }
+        // Second take reuses allocation and starts empty; nested take does not panic.
+        {
+            let mut outer = super::TlsScratch::take(&TEST_SLOT);
+            assert!(outer.is_empty());
+            assert_eq!(outer.capacity(), cap_after_first);
+            outer.push((9, 10));
+            let mut inner = super::TlsScratch::take(&TEST_SLOT);
+            assert!(inner.is_empty());
+            inner.push((11, 12));
+        }
+        // Oversized allocation (> 256 KiB) is dropped instead of pinned in TLS.
+        {
+            let mut big = super::TlsScratch::take(&TEST_SLOT);
+            big.reserve(super::SHADOW_TLS_KEEP_BYTES / std::mem::size_of::<(usize, u64)>() + 64);
+        }
+        let next = super::TlsScratch::take(&TEST_SLOT);
+        assert_eq!(next.capacity(), 0);
+    }
+
+    #[test]
+    fn title_page_scratch_reuses_64k_buffer_and_allows_reentry() {
+        let ptr1 = {
+            let mut p = super::TitlePageScratch::take();
+            assert_eq!(p.as_mut_slice().len(), super::PAGE);
+            p.as_mut_slice()[0] = 0x5A;
+            p.as_mut_slice().as_ptr() as usize
+        };
+        let mut outer = super::TitlePageScratch::take();
+        assert_eq!(outer.as_mut_slice().as_ptr() as usize, ptr1);
+        let mut inner = super::TitlePageScratch::take();
+        assert_ne!(inner.as_mut_slice().as_ptr() as usize, ptr1);
+        assert_eq!(inner.as_mut_slice().len(), super::PAGE);
+    }
+
+    #[test]
+    fn prepared_store_fast_map_mode_round_trips() {
+        let mut store = super::PreparedStore::<u32, u64>::new_with_mode(1024, true);
+        assert!(store.entries.is_fast());
+        let owner = Arc::new(42u32);
+        let key = Arc::as_ptr(&owner) as usize;
+        assert!(store.insert(key, Arc::downgrade(&owner), 99, 128).is_ok());
+        assert_eq!(store.take(key, &owner), (Some(99), None));
+        assert_eq!(store.bytes, 0);
+    }
+
+    #[test]
+    fn let_go_idle_budgeted_carries_across_slices_and_never_frees_early() {
+        #[derive(Default)]
+        struct Entry {
+            id: u64,
+            idle: bool,
+        }
+        let mut map = BTreeMap::new();
+        let mut pinned = Vec::new();
+        for i in 0u64..10 {
+            let entry = Arc::new(Entry { id: i, idle: i % 2 == 0 });
+            if i == 4 {
+                // Extra strong reference: must NEVER be freed even though idle=true.
+                pinned.push(entry.clone());
+            }
+            map.insert((i * 64, 64), entry);
+        }
+        let dead = Arc::new(Entry { id: 99, idle: true });
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&pinned[0])]);
+        drop(dead);
+        let loose = Mutex::new(map);
+        let mut cursor = None;
+        let mut slices = 0usize;
+        let mut retired_ids = Vec::new();
+
+        loop {
+            slices += 1;
+            let more = super::let_go_idle_budgeted_from(
+                &loose,
+                &carded,
+                &mut cursor,
+                3,
+                || false,
+                || |e: &Entry| e.idle,
+                |gone| retired_ids.extend(gone.into_iter().map(|e| e.id)),
+            );
+            if !more {
+                break;
+            }
+            assert!(slices < 10, "budgeted sweep must terminate");
+        }
+
+        // 10 entries at max_items=3 takes 4 slices (3 + 3 + 3 + 1).
+        assert_eq!(slices, 4);
+        assert!(cursor.is_none());
+        // Only idle entries with strong_count == 1 (0, 2, 6, 8) were retired;
+        // non-idle (1, 3, 5, 7, 9) and pinned (4) remain untouched.
+        assert_eq!(retired_ids, vec![0, 2, 6, 8]);
+        let remaining: Vec<u64> = loose.lock().unwrap().values().map(|e| e.id).collect();
+        assert_eq!(remaining, vec![1, 3, 4, 5, 7, 9]);
+        // Dead weak ref pruned on pass completion, live ref preserved.
+        assert_eq!(carded.lock().unwrap().len(), 1);
     }
 }

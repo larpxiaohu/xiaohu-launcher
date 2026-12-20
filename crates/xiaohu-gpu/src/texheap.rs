@@ -69,7 +69,7 @@ unsafe extern "C" {
     fn xiaohu_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn xiaohu_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn xiaohu_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
-    fn xiaohu_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn xiaohu_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64);
     fn xiaohu_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
     fn xiaohu_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32, grew: *mut i32) -> HRESULT;
     fn xiaohu_d3d12ma_demote_cold_heaps(heaps: *mut c_void, cold_ms: u64, out: *mut *mut c_void, cap: u32) -> u32;
@@ -677,16 +677,30 @@ pub(crate) fn empty_bytes() -> u64 {
 /// after the texture went, so the heaps kept are the ones emptied last.
 /// Under commit pressure the ceiling is the floor ([`empty_ceiling`]).
 pub(crate) fn keep_empty(most: u64) {
-    let most = empty_ceiling(most, crate::commit_pressure::current());
-    EMPTY_CEILING.store(most, Ordering::Relaxed);
-    if !keep_empty_enabled() {
-        return;
+    let pressure = crate::commit_pressure::current();
+    EMPTY_CEILING.store(empty_ceiling(most, pressure), Ordering::Relaxed);
+    let keep = keep_empty_enabled();
+    let live = crate::commit_pressure::live_enabled();
+    keep_empty_in(most, keep, pressure, live, |ceiling, min_age_ms| {
+        if let Some(allocator) = ALLOCATOR.get() {
+            // SAFETY: the allocator is live for the run.
+            unsafe { xiaohu_d3d12ma_keep_empty(allocator.raw, ceiling, min_age_ms) };
+        }
+    });
+}
+
+fn keep_empty_in(
+    most: u64,
+    intel: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+    live_pressure_trim: bool,
+    apply: impl FnOnce(u64, u64),
+) {
+    // Keep non-Intel spares well past the 5.0 s and 5.4 s late reads recorded above (`keep_empty`).
+    const MIN_EMPTY_AGE_MS: u64 = 10_000;
+    if intel || (live_pressure_trim && pressure != crate::commit_pressure::CommitPressure::Normal) {
+        apply(empty_ceiling(most, pressure), if intel { 0 } else { MIN_EMPTY_AGE_MS });
     }
-    let Some(allocator) = ALLOCATOR.get() else {
-        return;
-    };
-    // SAFETY: the allocator is live for the run.
-    unsafe { xiaohu_d3d12ma_keep_empty(allocator.raw, most) };
 }
 
 /// The ceiling [`keep_empty`] holds the empty heaps under: `most` when the
@@ -1199,9 +1213,28 @@ mod tests {
 
 #[cfg(test)]
 mod pressure_tests {
-    use super::empty_ceiling;
+    use super::{empty_ceiling, keep_empty_in};
     use crate::cardmem::SPARE_LEAST;
     use crate::commit_pressure::CommitPressure;
+
+    #[test]
+    fn only_intel_trims_at_normal_pressure_and_live_opt_in_trims_all_vendors_under_pressure() {
+        let most = 3 * SPARE_LEAST;
+        let trim = |intel, pressure, live| {
+            let mut applied = None;
+            keep_empty_in(most, intel, pressure, live, |bytes, age| applied = Some((bytes, age)));
+            applied
+        };
+        assert_eq!(trim(true, CommitPressure::Normal, true), Some((most, 0)));
+        assert_eq!(trim(false, CommitPressure::Normal, true), None);
+        assert_eq!(trim(false, CommitPressure::Normal, false), None);
+        for pressure in [CommitPressure::Tight, CommitPressure::Critical] {
+            assert_eq!(trim(true, pressure, false), Some((SPARE_LEAST, 0)));
+            assert_eq!(trim(false, pressure, false), None);
+            assert_eq!(trim(true, pressure, true), Some((SPARE_LEAST, 0)));
+            assert_eq!(trim(false, pressure, true), Some((SPARE_LEAST, 10_000)));
+        }
+    }
 
     #[test]
     fn commit_pressure_holds_the_empty_heaps_to_their_floor_and_normal_changes_nothing() {
@@ -1290,7 +1323,7 @@ mod spare_tests {
 
     fn keep_empty_in(allocator: *mut c_void, most: u64) {
         // SAFETY: the allocator is live.
-        unsafe { xiaohu_d3d12ma_keep_empty(allocator, most) };
+        unsafe { xiaohu_d3d12ma_keep_empty(allocator, most, 0) };
     }
 
     fn device_and_allocator() -> (ID3D12Device, *mut c_void) {
@@ -1727,7 +1760,7 @@ mod spare_tests {
             let warm: Vec<_> = (0..5 * per_heap).map(|_| place()).collect();
             let w1 = say("W1 warm-up placed (5 heaps)", w0, blocks());
             drop(warm);
-            xiaohu_d3d12ma_keep_empty(raw, 0);
+            xiaohu_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("W2 warm-up cleared", w1, blocks());
             assert_eq!(blocks()[0], 0);
             quiet("warm-up");
@@ -1759,8 +1792,7 @@ mod spare_tests {
             commit_pressure::note(Reading {
                 used: 30 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 2 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Tight);
             assert!(crate::mips::kept_bytes() <= total_bytes / 2, "Tight must halve kept_bytes");
@@ -1792,8 +1824,7 @@ mod spare_tests {
             commit_pressure::note(Reading {
                 used: 31 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 1 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Critical);
             assert_eq!(crate::mips::kept_bytes(), 0, "Critical must empty kept_bytes");
@@ -1810,7 +1841,7 @@ mod spare_tests {
                 "expected >= 384 MiB total private commit drop after Critical fence, got {} MiB",
                 total_drop >> 20
             );
-            xiaohu_d3d12ma_keep_empty(raw, 0);
+            xiaohu_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("P1_3c keep_empty(0)", p1_crit_post, blocks());
             assert_eq!(blocks()[0], 0);
             quiet("Phase 1 Critical");
@@ -1819,8 +1850,7 @@ mod spare_tests {
             commit_pressure::note(Reading {
                 used: 26 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 6 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Normal);
             xiaohu_d3d12ma_set_keep_empty(raw, 1);
@@ -1846,8 +1876,7 @@ mod spare_tests {
             commit_pressure::note(Reading {
                 used: 31 << 30,
                 limit: 32 << 30,
-                growth: 0,
-                headroom: 1 << 30,
+                ceiling: 32 << 30,
             });
             assert_eq!(commit_pressure::current(), CommitPressure::Critical);
             assert_eq!(crate::mips::kept_bytes(), 0);
@@ -1858,7 +1887,7 @@ mod spare_tests {
 
             let floor = empty_ceiling(512 << 20, CommitPressure::Critical);
             assert_eq!(floor, crate::cardmem::SPARE_LEAST);
-            xiaohu_d3d12ma_keep_empty(raw, floor);
+            xiaohu_d3d12ma_keep_empty(raw, floor, 0);
             let p2_trimmed = say("P2_3 keep_empty(SPARE_LEAST)", p2_kept_empty, blocks());
             assert_eq!(blocks()[0], 2);
             assert_eq!(blocks()[2], 2);
@@ -1870,7 +1899,7 @@ mod spare_tests {
             );
             quiet("Phase 2 Intel ceiling");
 
-            xiaohu_d3d12ma_keep_empty(raw, 0);
+            xiaohu_d3d12ma_keep_empty(raw, 0, 0);
             let _ = say("P2_4 keep_empty(0) cleanup", p2_trimmed, blocks());
             assert_eq!(blocks()[0], 0);
             crate::mips::test_clear_kept();

@@ -172,7 +172,7 @@ fn core_reaches_scoped_only_at_known_sites() {
             if trimmed.starts_with("//") {
                 continue;
             }
-            if trimmed.contains("own_bits::")
+            if (trimmed.contains("own_bits::") && !trimmed.contains("known_bits::"))
                 || trimmed.contains("alike::")
                 || trimmed.contains("rayquery::")
                 || trimmed.contains("self.synthetic(")
@@ -202,6 +202,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "rq: &'a rayquery::Plan,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
+        ("emit/lower.rs", "fn has_unbarriered_lds_cross_lane(p: &Program, rq: &rayquery::Plan) -> bool {"),
         ("emit/lower.rs", "rq: &'a rayquery::Plan,"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
@@ -218,6 +219,9 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/lower.rs", "let empty_rq = super::rayquery::Plan::default();"),
         ("emit/lower.rs", "let empty_rq = super::rayquery::Plan::default();"),
+        ("emit/lower.rs", "let rq = rayquery::Plan::default();"),
+        ("emit/lower.rs", "assert!(has_unbarriered_lds_cross_lane(&p_unbar, &rayquery::Plan::default()));"),
+        ("emit/lower.rs", "assert!(!has_unbarriered_lds_cross_lane(&p_bar, &rayquery::Plan::default()));"),
         ("emit/mod.rs", "let counted = counted::Counted::new(p);"),
         ("emit/mod.rs", "let alike: Option<alike::Alike> = None;"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),

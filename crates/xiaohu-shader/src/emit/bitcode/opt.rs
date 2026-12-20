@@ -125,6 +125,25 @@ pub const KNOWN_BITS: u32 = 32768;
 /// elision, `ftz` denormal elision, `med3` clamp collapse, `legacy_mul`
 /// relaxation; opt-in via `XIAOHU_SHADER_FP_CLEAN=1`, off by default).
 pub const FP_CLEAN: u32 = 65536;
+/// Bit-exact AMD branch-condition canonicalization: rewrites negated
+/// conditional branches `CondBr(xor(c, true), t, f)` -> `CondBr(c, f, t)`
+/// to avoid `amdxc64.dll` RDNA miscompilations (black terrain / stretched
+/// geometry). Enabled by default on native Windows AMD via
+/// `XIAOHU_SHADER_PLAIN_BRANCH` (OFF on NVIDIA/Intel/WARP/Wine).
+pub const PLAIN_BRANCH: u32 = 131_072;
+
+static PLAIN_BRANCH_SHADERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PLAIN_BRANCH_REWRITTEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(shaders_modified, branches_rewritten)` by [`PLAIN_BRANCH`].
+pub fn plain_branch_stats() -> (u64, u64) {
+    (
+        PLAIN_BRANCH_SHADERS.load(std::sync::atomic::Ordering::Relaxed),
+        PLAIN_BRANCH_REWRITTEN.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 /// The passes over the module (including opt-in [`HOIST`], [`GUARDED`], [`DIAMONDS`] and [`SINK`]).
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | HOIST | GUARDED | DIAMONDS | SINK;
@@ -1224,6 +1243,7 @@ impl Module {
         let run_sink = passes & SINK != 0;
         let run_known_bits = passes & KNOWN_BITS != 0;
         let run_fp_clean = passes & FP_CLEAN != 0;
+        let run_plain_branch = passes & PLAIN_BRANCH != 0;
         if !run_merge
             && !run_licm
             && !run_hoist
@@ -1233,6 +1253,7 @@ impl Module {
             && !run_sink
             && !run_known_bits
             && !run_fp_clean
+            && !run_plain_branch
             && dxil_opt == 0
         {
             return;
@@ -1241,7 +1262,14 @@ impl Module {
         let mut dead_clean = false;
         let mut kb_saved_total = 0usize;
         let mut fp_saved_total = 0usize;
-        if (run_merge || run_licm || run_hoist || run_guarded || run_known_bits || run_fp_clean)
+        let mut pb_rewritten_total = 0usize;
+        if (run_merge
+            || run_licm
+            || run_hoist
+            || run_guarded
+            || run_known_bits
+            || run_fp_clean
+            || run_plain_branch)
             && !self.blocks.is_empty()
         {
             // Values merged in one round can make two joins the same in
@@ -1276,6 +1304,14 @@ impl Module {
                     let n = self.simplify_fp_clean();
                     if n > 0 {
                         fp_saved_total += n;
+                        changed = true;
+                        dead_clean = false;
+                    }
+                }
+                if run_plain_branch {
+                    let n = self.branch_on_plain_conditions();
+                    if n > 0 {
+                        pb_rewritten_total += n;
                         changed = true;
                         dead_clean = false;
                     }
@@ -1367,6 +1403,14 @@ impl Module {
                 }
             }
         }
+        if run_plain_branch && !self.blocks.is_empty() {
+            let n = self.branch_on_plain_conditions();
+            if n > 0 {
+                pb_rewritten_total += n;
+                dead_clean = false;
+            }
+            Self::note_plain_branch_run(pb_rewritten_total);
+        }
         if run_dead {
             let dead_effects;
             let effects = if dxil_opt != 0 {
@@ -1387,6 +1431,74 @@ impl Module {
         }
         if run_sink {
             self.sink_to_lca();
+        }
+    }
+
+    /// If `v` is an `i1` boolean negation `xor(inner, true)` or `xor(true, inner)`,
+    /// returns `Some(inner)`.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else {
+            return None;
+        };
+        let inst = self.insts.get(id as usize)?;
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1)) {
+            return None;
+        }
+        let Op::Bin(Bin::Xor, a, b) = inst.op else {
+            return None;
+        };
+        let is_bool_true = |x: V| match x {
+            V::Const(c) => matches!(
+                self.consts.get(c as usize),
+                Some((t, Const::Int(k)))
+                    if matches!(self.types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
+            ),
+            _ => false,
+        };
+        if is_bool_true(b) {
+            Some(a)
+        } else if is_bool_true(a) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    /// [`PLAIN_BRANCH`]: rewrites conditional branches whose condition is a boolean
+    /// negation `CondBr(xor(c, true), t, f)` -> `CondBr(c, f, t)` (up to 64 stacked
+    /// negations per block), preserving CFG edges and PHI predecessors verbatim.
+    /// Returns the number of branch terminators rewritten.
+    pub(crate) fn branch_on_plain_conditions(&mut self) -> usize {
+        const MAX_NEGATIONS: usize = 64;
+        let mut rewritten = 0usize;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut flipped = 0usize;
+            while flipped < MAX_NEGATIONS {
+                let Some(inner) = self.bool_not(c) else {
+                    break;
+                };
+                c = inner;
+                std::mem::swap(&mut t, &mut f);
+                flipped += 1;
+            }
+            if flipped > 0 {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                rewritten += 1;
+            }
+        }
+        rewritten
+    }
+
+    fn note_plain_branch_run(rewritten: usize) {
+        if rewritten > 0 {
+            PLAIN_BRANCH_SHADERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PLAIN_BRANCH_REWRITTEN.fetch_add(rewritten as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -10405,5 +10517,156 @@ mod tests {
             "true arm must compute r1 + 1, got {:?}",
             m.insts[tid as usize].op
         );
+    }
+
+    #[test]
+    fn plain_branch_rewrites_negated_condbr_and_swaps_targets() {
+        for swap_xor_operands in [false, true] {
+            let Kit { mut m, b, reads, writes } = kit();
+            let z = m.i32(0);
+            let k1 = m.i32(1);
+            let k2 = m.i32(2);
+            let k_true = m.bool(true);
+            let x = m.call(b, reads, vec![z, k1]);
+            let c = m.cmp(b, pred::EQ, x, z);
+            let neg = if swap_xor_operands {
+                m.bin(b, Bin::Xor, k_true, c)
+            } else {
+                m.bin(b, Bin::Xor, c, k_true)
+            };
+            let t_blk = m.new_block();
+            let f_blk = m.new_block();
+            let join = m.new_block();
+            let i32t = m.int(32);
+            m.terminate(b, Term::CondBr(neg, t_blk, f_blk));
+            m.terminate(t_blk, Term::Br(join));
+            m.terminate(f_blk, Term::Br(join));
+            let phi = m.phi(join, i32t);
+            m.set_phi(phi, vec![(k1, t_blk), (k2, f_blk)]);
+            m.call(join, writes, vec![phi, z]);
+            m.terminate(join, Term::Ret);
+
+            m.optimise(PLAIN_BRANCH | DEAD);
+            assert!(
+                matches!(m.blocks[b].term, Some(Term::CondBr(cond, t, f)) if cond == c && t == f_blk && f == t_blk),
+                "swap_xor_operands={swap_xor_operands}, term={:?}",
+                m.blocks[b].term
+            );
+            // Unused `xor` must be dropped by `DEAD`.
+            assert!(
+                !m.blocks[b].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Xor, _, _))),
+                "dead xor must be removed"
+            );
+            m.write();
+        }
+    }
+
+    #[test]
+    fn plain_branch_unwraps_double_and_triple_negations_and_preserves_non_negations() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let z = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k_true = m.bool(true);
+        let k_false = m.bool(false);
+        let x = m.call(b, reads, vec![z, k1]);
+        let y = m.call(b, reads, vec![z, k2]);
+        let c1 = m.cmp(b, pred::EQ, x, z);
+        let c2 = m.cmp(b, pred::NE, y, z);
+
+        // Double negation -> targets stay (b2, b3).
+        let n1 = m.bin(b, Bin::Xor, c1, k_true);
+        let n2 = m.bin(b, Bin::Xor, n1, k_true);
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        let b4 = m.new_block();
+        let b5 = m.new_block();
+        let join = m.new_block();
+        m.terminate(b, Term::CondBr(n2, b2, b3));
+
+        // Triple negation -> targets swap (b5, b4).
+        let t1 = m.bin(b2, Bin::Xor, c2, k_true);
+        let t2 = m.bin(b2, Bin::Xor, k_true, t1);
+        let t3 = m.bin(b2, Bin::Xor, t2, k_true);
+        m.terminate(b2, Term::CondBr(t3, b4, b5));
+
+        // Non-negation xor(c1, false) and xor(c1, c2) must NOT swap.
+        let xor_false = m.bin(b3, Bin::Xor, c1, k_false);
+        let b6 = m.new_block();
+        let b7 = m.new_block();
+        m.terminate(b3, Term::CondBr(xor_false, b6, b7));
+
+        let xor_var = m.bin(b6, Bin::Xor, c1, c2);
+        m.terminate(b6, Term::CondBr(xor_var, b4, b5));
+
+        // Identical targets must stay untouched (returns 0 rewrites).
+        let same_neg = m.bin(b7, Bin::Xor, c2, k_true);
+        m.terminate(b7, Term::CondBr(same_neg, join, join));
+
+        m.terminate(b4, Term::Br(join));
+        m.terminate(b5, Term::Br(join));
+        m.call(join, writes, vec![x, z]);
+        m.terminate(join, Term::Ret);
+
+        let rewritten = m.branch_on_plain_conditions();
+        assert_eq!(rewritten, 2, "only double and triple negated CondBr with distinct targets rewrite");
+        assert!(matches!(m.blocks[b].term, Some(Term::CondBr(c, t, f)) if c == c1 && t == b2 && f == b3));
+        assert!(matches!(m.blocks[b2].term, Some(Term::CondBr(c, t, f)) if c == c2 && t == b5 && f == b4));
+        assert!(matches!(m.blocks[b3].term, Some(Term::CondBr(c, t, f)) if c == xor_false && t == b6 && f == b7));
+        assert!(matches!(m.blocks[b6].term, Some(Term::CondBr(c, t, f)) if c == xor_var && t == b4 && f == b5));
+        assert!(matches!(m.blocks[b7].term, Some(Term::CondBr(c, t, f)) if c == same_neg && t == join && f == join));
+        // Running a second time is a no-op (idempotent).
+        assert_eq!(m.branch_on_plain_conditions(), 0);
+        m.write();
+    }
+
+    #[test]
+    fn plain_branch_with_default_opts_folds_const_negation_and_is_idempotent() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let z = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k_true = m.bool(true);
+        let k_false = m.bool(false);
+        let i32t = m.int(32);
+        let x = m.call(b, reads, vec![z, k1]);
+        let neg_false = m.bin(b, Bin::Xor, k_false, k_true);
+        let t_blk = m.new_block();
+        let f_blk = m.new_block();
+        let join = m.new_block();
+        m.terminate(b, Term::CondBr(neg_false, t_blk, f_blk));
+        let v_t = m.bin(t_blk, Bin::Add, x, k1);
+        m.terminate(t_blk, Term::Br(join));
+        let v_f = m.bin(f_blk, Bin::Add, x, k2);
+        m.terminate(f_blk, Term::Br(join));
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, vec![(v_t, t_blk), (v_f, f_blk)]);
+        m.call(join, writes, vec![phi, z]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(DEFAULT | PLAIN_BRANCH);
+        let first = m.write();
+        m.optimise(DEFAULT | PLAIN_BRANCH);
+        let second = m.write();
+        assert_eq!(first, second, "optimise(DEFAULT | PLAIN_BRANCH) must be idempotent");
+        // `xor(false, true)` is `true`, so `t_blk` (`x + 1`) must win.
+        assert!(matches!(m.blocks[b].term, Some(Term::Br(dst)) if dst == t_blk));
+    }
+
+    #[test]
+    fn plain_branch_switch_defaults_to_windows_amd_only() {
+        use crate::emit::{parse_shader_plain_branch_for, shader_plain_branch, with_shader_plain_branch};
+        assert!(parse_shader_plain_branch_for(None, true, false), "Windows AMD default ON");
+        assert!(!parse_shader_plain_branch_for(None, true, true), "Wine AMD default OFF");
+        assert!(!parse_shader_plain_branch_for(None, false, false), "NVIDIA/Intel/WARP default OFF");
+        assert!(!parse_shader_plain_branch_for(None, false, true), "Wine non-AMD default OFF");
+        for (amd, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(parse_shader_plain_branch_for(Some("1"), amd, wine));
+            assert!(parse_shader_plain_branch_for(Some("true"), amd, wine));
+            assert!(!parse_shader_plain_branch_for(Some("0"), amd, wine));
+            assert!(!parse_shader_plain_branch_for(Some("false"), amd, wine));
+        }
+        assert!(with_shader_plain_branch(true, shader_plain_branch));
+        assert!(!with_shader_plain_branch(false, shader_plain_branch));
     }
 }

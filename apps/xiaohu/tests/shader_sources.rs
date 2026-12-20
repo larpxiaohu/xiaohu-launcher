@@ -162,7 +162,11 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }}
     }}
+#ifndef XIAOHU_COMMITTED_GUARD
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {{
         t = rq.CommittedRayT();
         float2 bary = rq.CommittedTriangleBarycentrics();

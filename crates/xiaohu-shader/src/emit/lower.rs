@@ -2161,6 +2161,14 @@ struct Lower<'a> {
     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
     /// ([`lds_wave_fence_on`]).
     lds_fences: u32,
+    /// `XIAOHU_AMD_RQ_LANE_GUARD`: emit a group-shared memory fence
+    /// (`dx.op.barrier(8)`) before LDS accesses of an unsplit compute wave
+    /// when the compute program has unbarriered cross-lane LDS R/W.
+    amd_lds_sync: bool,
+    /// Under `amd_lds_sync`: whether the most recent LDS access in the current
+    /// basic block was a `ds_read*` with no intervening write/atomic or barrier,
+    /// allowing consecutive reads to avoid redundant `dx.op.barrier(8)` fences.
+    amd_lds_last_read: bool,
     /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
     cs_group_size: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2331,6 +2339,13 @@ struct Lower<'a> {
     rq: &'a rayquery::Plan,
     /// Allocated DXIL `RayQuery` handle per lifted query index.
     rq_handles: FxMap<usize, V>,
+    /// Per lifted query index: `(header_block, trace_cond)` recording whether
+    /// this lane actually executed `TraceRayInline` (`XIAOHU_AMD_RQ_LANE_GUARD`).
+    rq_traced: FxMap<usize, (usize, V)>,
+    /// Per lifted query index: `(header_block, select(trace_cond, qidx, u32::MAX))`
+    /// fed into `rq_merge_phis` so untraced lanes arrive with `u32::MAX`
+    /// (`XIAOHU_AMD_RQ_LANE_GUARD`).
+    rq_traced_tag: FxMap<usize, (usize, V)>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
     /// Number of per-operand exponent-bitmask zero guards emitted by [`Self::legacy_mul`].
@@ -4064,6 +4079,93 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// Returns `true` when `p` contains a non-eliminated LDS read and a
+/// non-eliminated LDS write/atomic that can reach each other without crossing
+/// an `s_barrier` (within one block or across CFG/loop edges).
+fn has_unbarriered_lds_cross_lane(p: &Program, rq: &rayquery::Plan) -> bool {
+    let n = p.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let mut blk_has_barrier = vec![false; n];
+    // Bit 0 = read, bit 1 = write/atomic.
+    let mut pre_mask = vec![0u8; n];
+    let mut post_mask = vec![0u8; n];
+    let mut any_read = false;
+    let mut any_write = false;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        let mut cur = 0u8;
+        let mut saw_bar = false;
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if rq.is_eliminated(b, i) {
+                continue;
+            }
+            let name = inst.name();
+            if name == "s_barrier" {
+                if !saw_bar {
+                    pre_mask[b] = cur;
+                    saw_bar = true;
+                }
+                cur = 0;
+                continue;
+            }
+            if !matches!(inst.fields, Fields::Ds { .. })
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute")
+            {
+                continue;
+            }
+            let bit = if name.starts_with("ds_read") {
+                any_read = true;
+                1u8
+            } else {
+                any_write = true;
+                2u8
+            };
+            cur |= bit;
+            if cur == 3 {
+                return true;
+            }
+        }
+        blk_has_barrier[b] = saw_bar;
+        if !saw_bar {
+            pre_mask[b] = cur;
+        }
+        post_mask[b] = cur;
+    }
+    if !(any_read && any_write) {
+        return false;
+    }
+    let mut in_mask = vec![0u8; n];
+    let mut out_mask = post_mask;
+    let mut work: Vec<usize> = (0..n).filter(|&b| out_mask[b] != 0).collect();
+    while let Some(b) = work.pop() {
+        let bits = out_mask[b];
+        let succs: [Option<usize>; 2] = match p.blocks[b].exit {
+            Exit::Jump(t) => [Some(t), None],
+            Exit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+            Exit::End | Exit::Indirect => [None, None],
+        };
+        for t in succs.into_iter().flatten() {
+            let next_in = in_mask[t] | bits;
+            if (next_in | pre_mask[t]) == 3 {
+                return true;
+            }
+            if next_in != in_mask[t] {
+                in_mask[t] = next_in;
+                if !blk_has_barrier[t] {
+                    let next_out = out_mask[t] | next_in;
+                    if next_out != out_mask[t] {
+                        out_mask[t] = next_out;
+                        work.push(t);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
@@ -4485,10 +4587,13 @@ pub(super) fn prefer_local_waves(p: &Program, st: &Structured, res: &Resources) 
     })
 }
 
-/// The forms of a translation that are for an Intel card under Windows only (Intel's driver
-/// and its compiler `igc-default64.dll`), one bit each. Every other host (NVIDIA, AMD,
-/// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
-/// translations are what they were without them.
+/// The vendor-guarded forms of a translation (one bit each).
+/// - [`INTEL_COMMITTED_GUARD`]: default ON on native Windows Intel and AMD cards (OFF on
+///   NVIDIA, WARP/software, and Wine).
+/// - [`INTEL_TABLE_ATOMICS`] and [`INTEL_LDS_WAVE_FENCE`]: default ON on native Windows
+///   Intel cards only.
+/// On NVIDIA (and any host where all bits are 0), `intel_forms()` is 0 and shader cache
+/// keys and translations are byte-identical to without them.
 /// See [`committed_guard`].
 pub const INTEL_COMMITTED_GUARD: u8 = 1;
 /// See [`table_atomics`].
@@ -4496,23 +4601,37 @@ pub const INTEL_TABLE_ATOMICS: u8 = 2;
 /// See [`lds_wave_fence_on`].
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
 
-/// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
-/// by the host (an Intel card, not under Wine).
+/// What is asked of a guarded form by its variable: `1`/`true`/`on`/`yes` on whatever
+/// the host, `0`/`false`/`off`/`no` off, unset by the host default.
 fn intel_form_asked(xiaohu: &str, victory: &str) -> Option<bool> {
     let raw = std::env::var(xiaohu)
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::env::var(victory).ok());
-    match raw.as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
+    super::parse_bool_override(raw.as_deref())
 }
 
-/// An Intel form as it comes out: as `asked`, else on an Intel card not under Wine.
+/// An Intel-only form as it comes out: as `asked`, else on an Intel card not under Wine.
 fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
     asked.unwrap_or(intel && !wine)
+}
+
+/// `XIAOHU_COMMITTED_GUARD` as it comes out: as `asked`, else on a native Windows
+/// Intel or AMD hardware GPU (OFF on NVIDIA, software/WARP, and Wine).
+fn committed_guard_for(asked: Option<bool>, intel: bool, amd: bool, wine: bool) -> bool {
+    asked.unwrap_or((intel || amd) && !wine)
+}
+
+/// Pure resolver for `XIAOHU_COMMITTED_GUARD` / `VICTORY_COMMITTED_GUARD` from raw
+/// text and host adapter/platform properties (used by offline `shader-key` before
+/// `Host::create()` runs).
+pub fn parse_committed_guard_for(
+    value: Option<&str>,
+    intel: bool,
+    amd: bool,
+    wine: bool,
+) -> bool {
+    committed_guard_for(super::parse_bool_override(value), intel, amd, wine)
 }
 
 /// `XIAOHU_LDS_WAVE_FENCE` ([`INTEL_LDS_WAVE_FENCE`]): a shared-memory fence (`dx.op.barrier`
@@ -4664,9 +4783,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
-/// under Windows unless a form's variable asks for it. Part of the translation cache's key
-/// where it is not 0 (`xiaohu-gpu` `shader_cache`), so the keys of other hosts do not hold it.
+/// Cached env overrides for `XIAOHU_COMMITTED_GUARD` and `XIAOHU_LDS_WAVE_FENCE`.
+/// Only the raw env overrides are cached; the active host vendor flags
+/// (`host_is_intel`, `host_is_amd`, `host_on_wine`) are read live on every call so
+/// device-creation vendor resolution always takes effect before shader translation
+/// and cache keying.
+fn intel_forms_asked() -> &'static [Option<bool>; 2] {
+    static ASKED: std::sync::OnceLock<[Option<bool>; 2]> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| {
+        [
+            intel_form_asked("XIAOHU_COMMITTED_GUARD", "VICTORY_COMMITTED_GUARD"),
+            intel_form_asked("XIAOHU_LDS_WAVE_FENCE", "VICTORY_LDS_WAVE_FENCE"),
+        ]
+    })
+}
+
+/// The vendor-guarded forms that are on (`INTEL_*` bits):
+/// - `INTEL_COMMITTED_GUARD`: default ON on native Windows Intel and AMD hardware cards.
+/// - `INTEL_LDS_WAVE_FENCE` / `INTEL_TABLE_ATOMICS`: default ON on native Windows Intel only.
+/// Always 0 on NVIDIA unless a form's variable asks for it. Part of the translation cache's
+/// key where it is not 0 (`xiaohu-gpu` `shader_cache`), so NVIDIA keys stay byte-identical.
 /// The variables are read once; the host is asked at each call (it is told when the device
 /// is made, before any translation).
 pub fn intel_forms() -> u8 {
@@ -4683,22 +4819,14 @@ pub fn intel_forms() -> u8 {
             return forms;
         }
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 2]> = std::sync::OnceLock::new();
-    let asked = ASKED.get_or_init(|| {
-        [
-            intel_form_asked("XIAOHU_COMMITTED_GUARD", "VICTORY_COMMITTED_GUARD"),
-            intel_form_asked("XIAOHU_LDS_WAVE_FENCE", "VICTORY_LDS_WAVE_FENCE"),
-        ]
-    });
-    let (intel, wine) = (super::host_is_intel(), super::host_on_wine());
+    let asked = intel_forms_asked();
+    let (intel, amd, wine) = (super::host_is_intel(), super::host_is_amd(), super::host_on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE]
-        .into_iter()
-        .zip(asked)
-    {
-        if intel_form_for(*asked, intel, wine) {
-            forms |= bit;
-        }
+    if committed_guard_for(asked[0], intel, amd, wine) {
+        forms |= INTEL_COMMITTED_GUARD;
+    }
+    if intel_form_for(asked[1], intel, wine) {
+        forms |= INTEL_LDS_WAVE_FENCE;
     }
     if table_atomics_scope().is_active(intel, wine) {
         forms |= INTEL_TABLE_ATOMICS;
@@ -4708,10 +4836,34 @@ pub fn intel_forms() -> u8 {
 
 /// `XIAOHU_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
 /// getters are read in a block that only a committed triangle hit enters (`rayquery.rs`),
-/// not in every lane with the result selected after. Avoids Intel Xe2 driver hangs in
-/// ray-query passes while keeping non-Intel hosts unchanged.
-pub(super) fn committed_guard() -> bool {
+/// not in every lane with the result selected after. Avoids Intel Xe2 and AMD RDNA 4
+/// driver hangs (`0x887A0006`) on DXR 1.1 miss lanes while keeping NVIDIA unchanged.
+pub fn committed_guard_enabled() -> bool {
     intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
+/// Reason why `XIAOHU_COMMITTED_GUARD` is enabled or disabled on the current host,
+/// for startup INFO logging.
+pub fn committed_guard_reason() -> &'static str {
+    match intel_forms_asked()[0] {
+        Some(true) => "env_on",
+        Some(false) => "env_off",
+        None => {
+            if super::host_on_wine() {
+                "wine_off"
+            } else if super::host_is_amd() {
+                "amd_default"
+            } else if super::host_is_intel() {
+                "intel_default"
+            } else {
+                "default_off"
+            }
+        }
+    }
+}
+
+pub(super) fn committed_guard() -> bool {
+    committed_guard_enabled()
 }
 
 /// `XIAOHU_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
@@ -7186,6 +7338,13 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let amd_lds_sync = super::amd_rq_lane_guard()
+            && !split_lds
+            && x.native.stage == HwStage::Cs
+            && s.threads.is_some()
+            && s.lds_dwords > 0
+            && !super::by_hash::current_no_lds_fence()
+            && has_unbarriered_lds_cross_lane(p, rq);
         Lower {
             s,
             x,
@@ -7243,6 +7402,8 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             lds_fences: 0,
+            amd_lds_sync,
+            amd_lds_last_read: false,
             cs_group_size: match &x.native.io {
                 StageIo::Cs(cs) => cs.threads[0]
                     .saturating_mul(cs.threads[1])
@@ -7327,6 +7488,8 @@ impl<'a> Lower<'a> {
             ieee,
             rq,
             rq_handles: FxMap::default(),
+            rq_traced: FxMap::default(),
+            rq_traced_tag: FxMap::default(),
             rq_merge_phis: HashMap::new(),
             #[cfg(test)]
             legacy_mul_guard_checks: 0,
@@ -7978,7 +8141,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
-        if super::t252_once() {
+        if super::t252_once() || (super::amd_rq_lane_guard() && !self.rq.query_list.is_empty()) {
             self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
         }
         for (n, &b) in order.iter().enumerate() {
@@ -8096,6 +8259,7 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             self.float_mode = self.float_modes[b];
+            self.amd_lds_last_read = false;
             while i < p.blocks[b].insts.len() {
                 let run = self.float_atomic_run(b, i);
                 self.inst(b, i, run)?;
@@ -9406,10 +9570,35 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
+        let clamp_scalar = super::amd_scalar_clamp();
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let words = self.memory_load(lo, hi, None, n);
+            let words = if clamp_scalar {
+                // `XIAOHU_AMD_SCALAR_CLAMP`: on GFX12-class AMD GPUs, drop scalar
+                // memory loads whose 64-bit title VA lies outside `[64 KiB, 128 GiB)`
+                // (prevents `hi & 0xFF` modulo-1-TiB aliasing onto live pages and
+                // unguarded `SLOT_FAULTS` writes on null-page pointers while keeping
+                // low 32-bit `XMemVirtualAlloc` allocations in `[64 KiB, 4 MiB)` valid).
+                super::note_amd_scalar_clamp_mem();
+                let b = self.cur;
+                let k16 = self.s.m.i32(16);
+                let hi_limit = self.s.m.i32(32); // 128 GiB == 32 << 32
+                let page_min = self.s.m.i32(1); // 64 KiB == 1 << 16 (Win32 null guard)
+                let hi_ok = self.s.m.cmp(b, pred::IULT, hi, hi_limit);
+                let p_lo = self.s.m.bin(b, Bin::LShr, lo, k16);
+                let p_hi = self.s.m.bin(b, Bin::Shl, hi, k16);
+                let raw_page = self.s.m.bin(b, Bin::Or, p_lo, p_hi);
+                let page_ok = self.s.m.cmp(b, pred::IUGE, raw_page, page_min);
+                let in_range = self.s.m.bin(b, Bin::And, hi_ok, page_ok);
+                let zero = self.s.m.i32(0);
+                let at = self.begin_guarded(Some(in_range));
+                let loaded = self.memory_load(lo, hi, None, n);
+                let pairs: Vec<(V, V)> = loaded.into_iter().map(|w| (w, zero)).collect();
+                self.end_guarded(at, &pairs)
+            } else {
+                self.memory_load(lo, hi, None, n)
+            };
             for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
@@ -12824,14 +13013,28 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        let lds_wave_fence = !self.split_lds
+        if name == "s_barrier" {
+            self.amd_lds_last_read = false;
+        }
+        let is_lds_mem = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+        let is_lds_read = is_lds_mem && name.starts_with("ds_read");
+        let amd_lds_fence = !lds_barrier
+            && self.amd_lds_sync
+            && is_lds_mem
+            && !(is_lds_read && self.amd_lds_last_read);
+        if is_lds_mem {
+            self.amd_lds_last_read = is_lds_read;
+        }
+        let lds_wave_fence = (!self.split_lds
             && self.x.native.stage == HwStage::Cs
             && self.s.threads.is_some()
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && lds_wave_fence_on()
-            && !super::by_hash::current_no_lds_fence();
+            && !super::by_hash::current_no_lds_fence())
+            || amd_lds_fence;
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
@@ -12843,7 +13046,12 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         } else if lds_wave_fence {
-            // (see [`lds_wave_fence_on`]: the order a console wave keeps between its lanes)
+            // (see [`lds_wave_fence_on`] and `XIAOHU_AMD_RQ_LANE_GUARD`: group-shared
+            // memory fence keeping cross-lane LDS reads/writes ordered without
+            // divergent threadgroup-sync deadlock risk)
+            if amd_lds_fence {
+                super::note_amd_rq_lane_guard_lds();
+            }
             let (fence, void) = (self.s.m.i32(8), self.s.t.void);
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             self.lds_fences += 1;
@@ -13760,6 +13968,34 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Non-wrapping 32-bit unsigned addition for scalar buffer offsets under
+    /// `XIAOHU_AMD_SCALAR_CLAMP`: if `addr + off` overflows `2^32`, returns
+    /// `0xFFFF_FFFC` (`!3`, 4-byte aligned for `rawBufferLoad` with `align=4`)
+    /// so bounded buffer views stay out of bounds instead of wrapping onto byte 0.
+    fn scalar_add_clamped(&mut self, block: usize, addr: V, off: V) -> V {
+        let sum = self.s.m.bin(block, Bin::Add, addr, off);
+        if !super::amd_scalar_clamp() {
+            return sum;
+        }
+        let wrapped = self.s.m.cmp(block, pred::IULT, sum, addr);
+        let oob = self.s.m.i32(!3u32);
+        self.s.m.select(block, wrapped, oob, sum)
+    }
+
+    /// Whether `src` lowers to an unbounded D3D12 root descriptor (`RootType::Descriptor`).
+    fn is_root_descriptor(&self, src: &Source) -> bool {
+        matches!(
+            src,
+            Source::Built { address, .. }
+                if self
+                    .x
+                    .native
+                    .layout
+                    .get(address.param)
+                    .is_some_and(|p| p.root == RootType::Descriptor)
+        )
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -13831,11 +14067,16 @@ impl<'a> Lower<'a> {
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
+        let clamp_scalar = super::amd_scalar_clamp();
+        let root_desc = self.is_root_descriptor(src);
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
         if let Some(stride) = picked {
+            if clamp_scalar {
+                super::note_amd_scalar_clamp_buf();
+            }
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
@@ -13846,7 +14087,11 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if clamp_scalar && k > 0 {
+                    self.scalar_add_clamped(b, addr, off)
+                } else {
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
@@ -13873,7 +14118,11 @@ impl<'a> Lower<'a> {
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if clamp_scalar && k > 0 {
+                    self.scalar_add_clamped(b, addr, off)
+                } else {
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let x = self.cbuffer_dword(h, a);
                 both.push((x, r));
             }
@@ -13892,9 +14141,53 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src, true)?;
+            if clamp_scalar {
+                super::note_amd_scalar_clamp_buf();
+            }
+            if clamp_scalar && root_desc {
+                // Unbounded D3D12 root SRV: reject negative/wrapped (>= 2 GiB)
+                // uniform byte offsets before issuing `rawBufferLoad` so RDNA 4
+                // SQC never faults on an out-of-range scalar buffer read.
+                let limit = self.s.m.i32(0x8000_0000u32.saturating_sub(4 * count));
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULE, addr, limit);
+                let zero = self.s.m.i32(0);
+                let at = self.begin_guarded(Some(in_bounds));
+                let mut loaded = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let b = self.cur;
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8(1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(b, r, 0);
+                    let x = self.as_int(x);
+                    loaded.push((x, zero));
+                }
+                let words = self.end_guarded(at, &loaded);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                let a = if clamp_scalar && k > 0 {
+                    self.scalar_add_clamped(c, addr, off)
+                } else {
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
@@ -13983,7 +14276,11 @@ impl<'a> Lower<'a> {
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        let a = if clamp_scalar && k > 0 {
+                            self.scalar_add_clamped(c, addr, off)
+                        } else {
+                            self.s.m.bin(c, Bin::Add, addr, off)
+                        };
                         self.constants_dword(h, at, a)
                     }
                 };
@@ -13992,6 +14289,40 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        if clamp_scalar && root_desc && constant.is_none() {
+            // Unbounded D3D12 root CBV (max 64 KiB = 65536 bytes): guard dynamic
+            // scalar offsets per-dword (aligned down to 4 bytes like `cbuffer_dword`)
+            // so OOB dwords return 0 without dropping valid unaligned or straddling
+            // leading dwords, and no load ever reads past 64 KiB on RDNA 4.
+            super::note_amd_scalar_clamp_buf();
+            let whole = self.s.m.i32(!3u32);
+            let aligned = self.s.m.bin(self.cur, Bin::And, addr, whole);
+            let max_first = self.s.m.i32(65_536u32 - 4);
+            let any_in_bounds = self.s.m.cmp(self.cur, pred::IULE, aligned, max_first);
+            let zero = self.s.m.i32(0);
+            let at = self.begin_guarded(Some(any_in_bounds));
+            let mut loaded = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let b = self.cur;
+                let x = if k == 0 {
+                    self.cbuffer_dword(h, aligned)
+                } else {
+                    let limit_k = self.s.m.i32(65_536u32.saturating_sub(4 * (k + 1)));
+                    let in_k = self.s.m.cmp(b, pred::IULE, aligned, limit_k);
+                    let off = self.s.m.i32(4 * k);
+                    let next = self.s.m.bin(b, Bin::Add, aligned, off);
+                    let safe_a = self.s.m.select(b, in_k, next, aligned);
+                    let val = self.cbuffer_dword(h, safe_a);
+                    self.s.m.select(self.cur, in_k, val, zero)
+                };
+                loaded.push((x, zero));
+            }
+            let words = self.end_guarded(at, &loaded);
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -15257,7 +15588,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
+        let byte = if super::amd_scalar_clamp() {
+            super::note_amd_scalar_clamp_buf();
+            let sum = self.s.m.bin(c, Bin::Add, at, a);
+            let wrapped = self.s.m.cmp(c, pred::IULT, sum, at);
+            let oob = self.s.m.i32(!3u32);
+            self.s.m.select(c, wrapped, oob, sum)
+        } else {
+            self.s.m.bin(c, Bin::Add, at, a)
+        };
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -21763,6 +22102,7 @@ impl<'a> Lower<'a> {
         }
         // A merged query's selector: which query brought each edge (none: a miss).
         let p = self.x.p;
+        let rq_lane_guard = super::amd_rq_lane_guard();
         for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
             let mq = &self.rq.merged_queries[midx];
             let b = mq.merge_block;
@@ -21773,8 +22113,20 @@ impl<'a> Lower<'a> {
                 }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
-                incoming.push((self.s.m.i32(tag), qb));
+                let tag_v = match mq.pred_query[n] {
+                    Some(qi) if rq_lane_guard => {
+                        if let Some(&(hdr_b, traced_tag)) = self.rq_traced_tag.get(&qi)
+                            && self.dominates(hdr_b, q)
+                        {
+                            traced_tag
+                        } else {
+                            self.s.m.i32(qi as u32)
+                        }
+                    }
+                    Some(qi) => self.s.m.i32(qi as u32),
+                    None => self.s.m.i32(u32::MAX),
+                };
+                incoming.push((tag_v, qb));
             }
             self.s.m.set_phi(phi_v, incoming);
         }
@@ -24984,11 +25336,12 @@ mod int_image_load_tests {
 mod intel_form_tests {
     use super::{
         EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE,
-        INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, TableAtomicsScope, committed_guard, intel_form_for,
-        lds_wave_fence_on, parse_table_atomics_scope, table_atomics,
+        INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, TableAtomicsScope, committed_guard,
+        committed_guard_for, intel_form_for, lds_wave_fence_on, parse_committed_guard_for,
+        parse_table_atomics_scope, table_atomics,
     };
 
-    /// An Intel form is on by default on an Intel card under Windows only, and its variable
+    /// An Intel-only form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.
     #[test]
     fn an_intel_form_follows_the_host_unless_asked() {
@@ -24999,6 +25352,35 @@ mod intel_form_tests {
         for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
             assert!(intel_form_for(Some(true), intel, wine));
             assert!(!intel_form_for(Some(false), intel, wine));
+        }
+    }
+
+    /// `XIAOHU_COMMITTED_GUARD` is default ON on native Windows Intel and AMD hardware
+    /// cards, OFF on NVIDIA/software and under Wine, and honors explicit `=0`/`=1` overrides.
+    #[test]
+    fn committed_guard_defaults_on_for_windows_intel_and_amd_only() {
+        assert!(committed_guard_for(None, true, false, false), "Windows Intel default ON");
+        assert!(committed_guard_for(None, false, true, false), "Windows AMD default ON");
+        assert!(!committed_guard_for(None, false, false, false), "NVIDIA/software default OFF");
+        assert!(!committed_guard_for(None, true, false, true), "Wine Intel default OFF");
+        assert!(!committed_guard_for(None, false, true, true), "Wine AMD default OFF");
+        assert!(!committed_guard_for(None, false, false, true), "Wine NVIDIA default OFF");
+        for (intel, amd, wine) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            assert!(committed_guard_for(Some(true), intel, amd, wine));
+            assert!(!committed_guard_for(Some(false), intel, amd, wine));
+            assert!(parse_committed_guard_for(Some("1"), intel, amd, wine));
+            assert!(!parse_committed_guard_for(Some("0"), intel, amd, wine));
+            assert_eq!(
+                parse_committed_guard_for(None, intel, amd, wine),
+                (intel || amd) && !wine,
+            );
         }
     }
 
@@ -26868,5 +27250,237 @@ mod reset_words_tests {
         });
         assert!(caught.is_err());
         assert!(!TABLE_WORDS_OFF.get());
+    }
+}
+
+#[cfg(test)]
+mod rdna4_scalar_clamp_and_rq_guard_tests {
+    use super::{
+        Fixed, Parts, has_unbarriered_lds_cross_lane, lower_with, rayquery,
+    };
+    use crate::emit::{
+        amd_rq_lane_guard_counts, amd_scalar_clamp_counts, with_amd_rq_lane_guard,
+        with_amd_scalar_clamp,
+    };
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    fn ds_inst(op: u32, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
+        [
+            (0x36u32 << 26) | (op << 18),
+            u32::from(addr) | (u32::from(data0) << 8) | (u32::from(vdst) << 24),
+        ]
+    }
+
+    fn lower_cs(native: &NativeProgram) -> super::Lowered {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let rq = rayquery::Plan::default();
+        lower_with(&parts, &fixed, &fixed.ieee, rq).expect("lower_with")
+    }
+
+    #[test]
+    fn unbarriered_lds_cross_lane_detection_distinguishes_hazards_from_barriered() {
+        // 1. Unbarriered ds_write_b32 -> ds_read_b32 in one block: hazard!
+        let mut w_unbar = Vec::new();
+        w_unbar.extend_from_slice(&ds_inst(0x0D, 0, 0, 1)); // ds_write_b32 v0, v1
+        w_unbar.extend_from_slice(&ds_inst(0x36, 2, 0, 0)); // ds_read_b32 v2, v0
+        w_unbar.push(0xBF81_0000); // s_endpgm
+        let code_unbar: Vec<u8> = w_unbar.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p_unbar = ir::build(&code_unbar, false, 4).unwrap();
+        assert!(has_unbarriered_lds_cross_lane(&p_unbar, &rayquery::Plan::default()));
+
+        // 2. Barriered ds_write_b32; s_barrier; ds_read_b32; s_barrier: safe!
+        let mut w_bar = Vec::new();
+        w_bar.extend_from_slice(&ds_inst(0x0D, 0, 0, 1)); // ds_write_b32 v0, v1
+        w_bar.push(0xBF8A_0000); // s_barrier
+        w_bar.extend_from_slice(&ds_inst(0x36, 2, 0, 0)); // ds_read_b32 v2, v0
+        w_bar.push(0xBF8A_0000); // s_barrier
+        w_bar.push(0xBF81_0000); // s_endpgm
+        let code_bar: Vec<u8> = w_bar.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p_bar = ir::build(&code_bar, false, 4).unwrap();
+        assert!(!has_unbarriered_lds_cross_lane(&p_bar, &rayquery::Plan::default()));
+    }
+
+    #[test]
+    fn amd_rq_lane_guard_emits_tgsm_fence_on_wave32_unbarriered_lds_and_off_is_unchanged() {
+        let mut words = vec![
+            0x7E02_0280, // v_mov_b32 v1, 0
+        ];
+        words.extend_from_slice(&ds_inst(0x0D, 0, 0, 1)); // ds_write_b32 v0, v1
+        words.extend_from_slice(&ds_inst(0x36, 2, 0, 0)); // ds_read_b32 v2, v0
+        words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15, // 1 LDS block (128 dwords)
+                threads: [32, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let off = with_amd_rq_lane_guard(false, || lower_cs(&native));
+        let off2 = with_amd_rq_lane_guard(false, || lower_cs(&native));
+        assert_eq!(off.dxil, off2.dxil, "off path must be deterministic and byte-identical");
+        assert_eq!(off.lds_fences, 0);
+
+        let before = amd_rq_lane_guard_counts().1;
+        let on = with_amd_rq_lane_guard(true, || lower_cs(&native));
+        let after = amd_rq_lane_guard_counts().1;
+        assert!(on.lds_fences >= 2, "expected TGSM fences on unbarriered Wave32 LDS, got {}", on.lds_fences);
+        assert!(after > before, "expected amd_rq_lane_guard LDS fence counter to increment");
+        assert_ne!(on.dxil, off.dxil);
+    }
+
+    #[test]
+    fn amd_scalar_clamp_guards_dynamic_root_cbv_and_off_is_byte_identical() {
+        // Root CBV at s[2:3] (RootType::Descriptor, slot 0), dynamic offset in s4
+        // (from root constant at s4), read via s_buffer_load_dword s8, s[4:7], s0.
+        // Build a descriptor from root descriptor s[2:3] into s[8:11] via s_mov_b32
+        // and read via s_buffer_load_dword s12, s[8:11], s4.
+        let words = [
+            0xBE88_0302, // s_mov_b32 s8, s2
+            0xBE89_0303, // s_mov_b32 s9, s3
+            0xBE8A_03FF, // s_mov_b32 s10, 0x10000
+            0x0001_0000,
+            0xBE8B_03FF, // s_mov_b32 s11, 0x0002_0000
+            0x0002_0000,
+            // s_buffer_load_dword s12, s[8:11], s4 (op 0x08, sdata=12, sbase=8/2=4, soffset=4)
+            (0x3Du32 << 26) | (0x08 << 18) | (12 << 6) | 4,
+            4u32 << 25,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 1,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let off = with_amd_scalar_clamp(false, || lower_cs(&native));
+        let off2 = with_amd_scalar_clamp(false, || lower_cs(&native));
+        assert_eq!(off.dxil, off2.dxil, "off path must be byte-identical");
+
+        let before = amd_scalar_clamp_counts().1;
+        let on = with_amd_scalar_clamp(true, || lower_cs(&native));
+        let after = amd_scalar_clamp_counts().1;
+        assert!(after > before, "expected scalar buffer clamp counter to increment");
+        assert_ne!(on.dxil, off.dxil, "clamped root CBV dynamic load must emit bounds guard");
+    }
+
+    #[test]
+    fn amd_scalar_clamp_guards_memory_smem_64bit_va_and_off_is_byte_identical() {
+        // 64-bit guest VA in root constants s[2:3], read via s_load_dword s8, s[2:3], 0.
+        // op 0x00 = s_load_dword, sdata=8, sbase=2/2=1, soffset=NULL (125)
+        let words = [
+            (0x3Du32 << 26) | (0x00 << 18) | (8 << 6) | 1,
+            125u32 << 25,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 2,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let off = with_amd_scalar_clamp(false, || lower_cs(&native));
+        let off2 = with_amd_scalar_clamp(false, || lower_cs(&native));
+        assert_eq!(off.dxil, off2.dxil, "off path must be byte-identical");
+
+        let before = amd_scalar_clamp_counts().0;
+        let on = with_amd_scalar_clamp(true, || lower_cs(&native));
+        let after = amd_scalar_clamp_counts().0;
+        assert!(after > before, "expected scalar memory VA clamp counter to increment");
+        assert_ne!(on.dxil, off.dxil, "clamped scalar memory VA load must emit [64 KiB, 128 GiB) guard");
+    }
+
+    #[test]
+    fn amd_rq_lane_guard_skips_redundant_fence_between_consecutive_ds_reads() {
+        let mut words = vec![
+            0x7E02_0280, // v_mov_b32 v1, 0
+        ];
+        words.extend_from_slice(&ds_inst(0x0D, 0, 0, 1)); // ds_write_b32 v0, v1
+        words.extend_from_slice(&ds_inst(0x36, 2, 0, 0)); // ds_read_b32 v2, v0
+        words.extend_from_slice(&ds_inst(0x36, 3, 0, 0)); // ds_read_b32 v3, v0
+        words.extend_from_slice(&ds_inst(0x36, 4, 0, 0)); // ds_read_b32 v4, v0
+        words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 6,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [32, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let on = with_amd_rq_lane_guard(true, || lower_cs(&native));
+        assert_eq!(
+            on.lds_fences, 2,
+            "consecutive ds_reads in one block must share one TGSM fence after ds_write"
+        );
     }
 }

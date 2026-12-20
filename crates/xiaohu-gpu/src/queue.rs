@@ -1488,6 +1488,22 @@ extern "system" fn present<const MODS: bool>(
             }
         }
     }
+    {
+        static LOGGED_PLAIN_BRANCH: AtomicBool = AtomicBool::new(false);
+        if xiaohu_shader::emit::shader_plain_branch() && !LOGGED_PLAIN_BRANCH.load(Ordering::Relaxed) {
+            let (pb_shaders, pb_branches) = xiaohu_shader::emit::plain_branch_stats();
+            if (pb_shaders > 0 || frame >= 60) && !LOGGED_PLAIN_BRANCH.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    shaders = pb_shaders,
+                    branches = pb_branches,
+                    reason = xiaohu_shader::emit::shader_plain_branch_reason(),
+                    "shader opt pass XIAOHU_SHADER_PLAIN_BRANCH: rewritten {} negated CondBr across {} shaders",
+                    pb_branches,
+                    pb_shaders,
+                );
+            }
+        }
+    }
     crate::capture::frame_drew(frame, crate::draw::drawn());
     if crate::replay::is_enabled() {
         crate::replay::on_present(frame, crate::draw::drawn());

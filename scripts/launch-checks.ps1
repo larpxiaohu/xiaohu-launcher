@@ -1574,6 +1574,185 @@ function Get-PrebuildDiskWarning([int64]$CacheFreeMB, [int64]$DriverFreeMB, [boo
     return 'Low disk space: ' + ($parts -join '; ') + '.'
 }
 
+# Mirrors Rust archive_preload_worker_cap() + default_preload_workers() in pipeline/make.rs:
+# caps offline archive shader preparation to stay under roughly half of physical RAM.
+function Get-ArchivePrepareWorkers([int]$LogicalThreads = 0, [int64]$RamMB = 0) {
+    if ($LogicalThreads -le 0) { $LogicalThreads = [Environment]::ProcessorCount }
+    $baseCap = 8
+    if ($RamMB -gt 0) {
+        if ($RamMB -le 16896) { $baseCap = 4 }
+        elseif ($RamMB -le 25088) { $baseCap = 6 }
+        elseif ($RamMB -le 33280) { $baseCap = 12 }
+        elseif ($RamMB -le 66048) { $baseCap = 16 }
+        else { $baseCap = 24 }
+        $halfMB = [int64][Math]::Floor($RamMB / 2.0)
+        $perWorker = [int][Math]::Floor([Math]::Max(0, $halfMB - 1536) / 1024.0)
+        $halfRamCap = [Math]::Max(1, $perWorker)
+        $ramCap = [Math]::Min($baseCap, $halfRamCap)
+    } else {
+        $ramCap = $baseCap
+    }
+    $raw = if ($RamMB -gt 0 -and $RamMB -lt 20480) {
+        [Math]::Max(1, [Math]::Min([Math]::Max(2, $ramCap), [int][Math]::Floor($LogicalThreads / 2.0)))
+    } elseif ($RamMB -ge 24576) {
+        [Math]::Max(1, [Math]::Min(32, $LogicalThreads))
+    } else {
+        [Math]::Max(1, [Math]::Min(24, [int][Math]::Floor($LogicalThreads * 3 / 4.0)))
+    }
+    return [Math]::Max(1, [Math]::Min($raw, $ramCap))
+}
+
+# Estimated time for optional archive-backed offline shader preparation (~8,600 common + first-use pipelines).
+# Calibrated from measured cold builds (~8.5 min at 12 workers / 32 GB RAM) and scaled by RAM-capped workers.
+function Get-ArchivePrepareEstimate {
+    param(
+        [int]$LogicalThreads = 0,
+        [int64]$RamMB = 0,
+        [int]$AlreadyCached = 0,
+        [int]$TargetPipelines = 8600
+    )
+    if ($TargetPipelines -le 0) { $TargetPipelines = 8600 }
+    $workers = Get-ArchivePrepareWorkers -LogicalThreads $LogicalThreads -RamMB $RamMB
+    $cached = [Math]::Max(0, [Math]::Min($AlreadyCached, $TargetPipelines))
+    $rem = [Math]::Max(0, $TargetPipelines - $cached)
+    if ($rem -eq 0) {
+        return @{
+            Workers = $workers; Target = $TargetPipelines; Cached = $cached; Remaining = 0
+            Seconds = 20.0; Minutes = 1; Text = 'under 1 minute (already cached)'
+        }
+    }
+    $scale = [Math]::Pow(($workers / 12.0), 0.78)
+    $scale = [Math]::Max(0.22, [Math]::Min(1.90, $scale))
+    $frac = $rem / [double]$TargetPipelines
+    # Cold baseline at 12 workers: ~170 s shader translate + ~340 s driver PSO compile = ~510 s (~8.5 min).
+    $totalSec = (510.0 * $frac) / $scale
+    return @{
+        Workers   = $workers
+        Target    = $TargetPipelines
+        Cached    = $cached
+        Remaining = $rem
+        Seconds   = [Math]::Round($totalSec, 1)
+        Minutes   = [Math]::Max(1, [int][Math]::Round($totalSec / 60.0))
+        Text      = (Format-ApproxDuration $totalSec)
+    }
+}
+
+function Get-DriveRootFromPath([string]$PathText) {
+    if (-not $PathText) { return '' }
+    $t = $PathText.Trim().Trim('"')
+    if ($t -match '^\\\\\?\\([A-Za-z]):') { return ($Matches[1].ToUpperInvariant() + ':') }
+    if ($t -match '^([A-Za-z]):') { return ($Matches[1].ToUpperInvariant() + ':') }
+    return ''
+}
+
+function Get-FreeDriveMB([string]$DriveRoot) {
+    if (-not $DriveRoot) { return [int64]-1 }
+    try {
+        $letter = $DriveRoot.TrimEnd('\').TrimEnd(':')
+        $di = New-Object System.IO.DriveInfo($letter)
+        if ($di -and $di.IsReady) { return [int64][Math]::Floor($di.AvailableFreeSpace / 1MB) }
+    } catch { }
+    return [int64]-1
+}
+
+# Resolves the drive holding the graphics driver shader cache (NVIDIA DXCache / AMD DxCache / D3DSCache)
+# and the Xiaohu app cache drive, their free space, and the space needed for optional shader preparation.
+function Get-DriverShaderCacheDriveInfo {
+    param(
+        [string]$CacheDir = '',
+        [hashtable]$SettingsMap = $null,
+        [string]$LocalAppData = '',
+        [int64]$DriverFreeMBOverride = -2,
+        [int64]$CacheFreeMBOverride = -2
+    )
+    $lad = if ($LocalAppData) { $LocalAppData } elseif ($env:LOCALAPPDATA) { [string]$env:LOCALAPPDATA } else { '' }
+    $nvOverride = ''
+    foreach ($k in @('XIAOHU_NV_DXCACHE_DIR', 'VICTORY_NV_DXCACHE_DIR')) {
+        if ($SettingsMap -and $SettingsMap.ContainsKey($k) -and "$($SettingsMap[$k])".Trim()) {
+            $nvOverride = "$($SettingsMap[$k])".Trim()
+            break
+        }
+    }
+    if (-not $nvOverride) {
+        if ($env:XIAOHU_NV_DXCACHE_DIR -and "$($env:XIAOHU_NV_DXCACHE_DIR)".Trim()) { $nvOverride = "$($env:XIAOHU_NV_DXCACHE_DIR)".Trim() }
+        elseif ($env:VICTORY_NV_DXCACHE_DIR -and "$($env:VICTORY_NV_DXCACHE_DIR)".Trim()) { $nvOverride = "$($env:VICTORY_NV_DXCACHE_DIR)".Trim() }
+    }
+    $drvPath = if ($nvOverride -ieq 'auto' -and $CacheDir) {
+        Join-Path $CacheDir 'nv-dxcache'
+    } elseif ($nvOverride -and $nvOverride -ine 'auto') {
+        $nvOverride
+    } else {
+        $lad
+    }
+    $drvDrive = Get-DriveRootFromPath $drvPath
+    if (-not $drvDrive) { $drvDrive = 'C:' }
+    $cacheDrive = Get-DriveRootFromPath $CacheDir
+    if (-not $cacheDrive) { $cacheDrive = $drvDrive }
+    $sameDrive = ($drvDrive -ieq $cacheDrive)
+
+    $drvFreeMB = if ($DriverFreeMBOverride -ge -1) { $DriverFreeMBOverride } else { Get-FreeDriveMB $drvDrive }
+    $cacheFreeMB = if ($CacheFreeMBOverride -ge -1) {
+        $CacheFreeMBOverride
+    } elseif ($sameDrive) {
+        $drvFreeMB
+    } else {
+        Get-FreeDriveMB $cacheDrive
+    }
+
+    # Measured cold archive prepare (~8,600 pipelines): ~1.5-2.5 GB in driver shader cache, ~1.0-1.5 GB in app cache.
+    $minDrvMB = if ($sameDrive) { 2048 } else { 1536 }
+    $recDrvMB = if ($sameDrive) { 5120 } else { 3072 }
+    $minCacheMB = 1024
+    $recCacheMB = 2048
+
+    $tooLow = ''
+    $warn = ''
+    if ($sameDrive) {
+        if ($drvFreeMB -ge 0 -and $drvFreeMB -lt $minDrvMB) {
+            $tooLow = ("Not enough free disk space on {0} ({1:N1} GB free; need at least {2:N1} GB for driver + Xiaohu shader caches)." -f $drvDrive, ($drvFreeMB / 1024.0), ($minDrvMB / 1024.0))
+        } elseif ($drvFreeMB -ge 0 -and $drvFreeMB -lt $recDrvMB) {
+            $warn = ("Low disk space on {0}: {1:N1} GB free (about 2.5-4.0 GB needed, {2:N1} GB recommended for driver + Xiaohu shader caches)." -f $drvDrive, ($drvFreeMB / 1024.0), ($recDrvMB / 1024.0))
+        }
+    } else {
+        if ($drvFreeMB -ge 0 -and $drvFreeMB -lt $minDrvMB) {
+            $tooLow = ("Not enough free disk space on driver shader cache drive {0} ({1:N1} GB free; need at least {2:N1} GB)." -f $drvDrive, ($drvFreeMB / 1024.0), ($minDrvMB / 1024.0))
+        } elseif ($cacheFreeMB -ge 0 -and $cacheFreeMB -lt $minCacheMB) {
+            $tooLow = ("Not enough free disk space on Xiaohu shader cache drive {0} ({1:N1} GB free; need at least {2:N1} GB)." -f $cacheDrive, ($cacheFreeMB / 1024.0), ($minCacheMB / 1024.0))
+        } else {
+            $wParts = New-Object System.Collections.Generic.List[string]
+            if ($drvFreeMB -ge 0 -and $drvFreeMB -lt $recDrvMB) {
+                $wParts.Add(("driver cache drive {0} has {1:N1} GB free ({2:N1} GB recommended)" -f $drvDrive, ($drvFreeMB / 1024.0), ($recDrvMB / 1024.0)))
+            }
+            if ($cacheFreeMB -ge 0 -and $cacheFreeMB -lt $recCacheMB) {
+                $wParts.Add(("Xiaohu cache drive {0} has {1:N1} GB free ({2:N1} GB recommended)" -f $cacheDrive, ($cacheFreeMB / 1024.0), ($recCacheMB / 1024.0)))
+            }
+            if ($wParts.Count -gt 0) { $warn = 'Low disk space: ' + ($wParts -join '; ') + '.' }
+        }
+    }
+
+    $freeDrvTxt = if ($drvFreeMB -ge 0) { ('{0:N1} GB free' -f ($drvFreeMB / 1024.0)) } else { 'free space unknown' }
+    $freeCacheTxt = if ($cacheFreeMB -ge 0) { ('{0:N1} GB free' -f ($cacheFreeMB / 1024.0)) } else { 'free space unknown' }
+    $summary = if ($sameDrive) {
+        "$drvDrive ($freeDrvTxt; needs about 2.5-4.0 GB for driver + Xiaohu shader caches)"
+    } else {
+        "Driver shader cache on $drvDrive ($freeDrvTxt; needs about 1.5-2.5 GB); Xiaohu cache on $cacheDrive ($freeCacheTxt; needs about 1.0-1.5 GB)"
+    }
+
+    return @{
+        DriverDrive       = $drvDrive
+        DriverPath        = $drvPath
+        DriverFreeMB      = $drvFreeMB
+        DriverNeededText  = if ($sameDrive) { 'about 2.5-4.0 GB (driver + app cache)' } else { 'about 1.5-2.5 GB' }
+        CacheDrive        = $cacheDrive
+        CacheFreeMB       = $cacheFreeMB
+        CacheNeededText   = 'about 1.0-1.5 GB'
+        SameDrive         = $sameDrive
+        Summary           = $summary
+        Warning           = $warn
+        TooLow            = $tooLow
+    }
+}
+
 # Pure decision engine for whether to show the shader prebuild choice after pressing Play.
 # SavedChoice: ask | all | common | now.
 function Resolve-PrebuildDecision($Status, [string]$SavedChoice = 'ask') {
