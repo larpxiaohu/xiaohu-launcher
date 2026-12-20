@@ -62,6 +62,129 @@ const PAGE: u64 = 1 << 16;
 /// most, and a directory offset is 32 bits.
 const SECTION: u64 = crate::pieces::LARGE;
 
+/// Hand-outs already visited by this recording, independently for reads and stores.
+/// The first read must also retain the directory when there are no copies.
+#[derive(Default)]
+pub(crate) struct DirectoryUse {
+    read: Option<u64>,
+    written: u64,
+}
+
+/// Work still needed on this list. Each lower bound is exclusive.
+pub(crate) struct DirectoryPass {
+    first: bool,
+    read_after: Option<u64>,
+    write_after: Option<u64>,
+}
+
+impl DirectoryUse {
+    /// Whether this recording has yet to bind the directory.
+    pub(crate) fn unused(&self) -> bool {
+        self.read.is_none()
+    }
+
+    /// The memory guard serializes numbering and visits. A pass visits every
+    /// live copy, including idle ones, so only later hand-outs can be new.
+    /// Returning a number never revives its old id.
+    pub(crate) fn advance(&mut self, handed: u64, writes: bool) -> DirectoryPass {
+        let first = self.unused();
+        let read_after = (self.read != Some(handed)).then_some(self.read.unwrap_or(0));
+        self.read = Some(handed);
+        let write_after = (writes && self.written < handed).then_some(self.written);
+        if writes {
+            self.written = handed;
+        }
+        DirectoryPass { first, read_after, write_after }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directory_pass_matches_per_copy_keys_on_reuse_and_late_stores() {
+    use std::collections::HashSet;
+    let mut lists = [DirectoryUse::default(), DirectoryUse::default()];
+    let mut seen: [HashSet<(bool, u64)>; 2] = Default::default();
+    let mut copies = [None; 17];
+    let mut handed = 0;
+    for step in 0..2048 {
+        let slot = step * 7 % copies.len();
+        if step % 3 == 1 {
+            handed += 1;
+            copies[slot] = Some(handed);
+        } else if step % 11 == 2 {
+            handed += 1;
+            copies[slot] = None;
+        }
+        let i = step % 2;
+        if step % 97 == 0 {
+            lists[i] = DirectoryUse::default();
+            seen[i].clear();
+        }
+        let writes = step % 5 == 0;
+        let first = seen[i].insert((false, 0));
+        let pass = lists[i].advance(handed, writes);
+        assert_eq!(pass.first, first);
+        for (store, after) in [(false, pass.read_after), (true, pass.write_after)] {
+            for &id in copies.iter().flatten() {
+                let expected = (!store || writes) && seen[i].insert((store, id));
+                assert_eq!(after.is_some_and(|last| id > last), expected, "step {step}, copy {id}");
+            }
+        }
+    }
+}
+
+/// cargo test --release -p xiaohu-gpu --lib directory_pass_throughput -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore]
+fn directory_pass_throughput() {
+    use std::hint::black_box;
+    for count in [1usize, 64, COPIES as usize] {
+        let mut keys = Mutex::new(crate::host::FastSet::<usize>::default());
+        let mut epochs = Mutex::new(DirectoryUse::default());
+        let ids: Vec<_> = (1..=count as u64).collect();
+        for compact in [false, true, true, false] {
+            let start = std::time::Instant::now();
+            let mut visits = 0;
+            for _ in 0..1000 {
+                keys.get_mut().unwrap().clear();
+                *epochs.get_mut().unwrap() = DirectoryUse::default();
+                for writes in [false, true, true] {
+                    let handed = black_box(count as u64);
+                    if compact {
+                        let pass = epochs.lock().unwrap().advance(handed, writes);
+                        visits += usize::from(pass.first);
+                        for last in [pass.read_after, pass.write_after].into_iter().flatten() {
+                            for &id in black_box(&ids) {
+                                if id > last {
+                                    black_box(id);
+                                    visits += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        let insert = |key| keys.lock().unwrap().insert(key);
+                        visits += usize::from(insert(usize::MAX - 0x6d));
+                        let key = |kind: usize, id: u64| 3 << 62 | kind << 59 | id as usize;
+                        for (epoch, kind, wanted) in [(0, 2, true), (1, 3, writes)] {
+                            if wanted && insert(key(epoch, handed)) {
+                                for &id in black_box(&ids) {
+                                    if insert(key(kind, id)) {
+                                        black_box(id);
+                                        visits += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{count} copies compact={compact} {:?}, set capacity {}", start.elapsed(), keys.get_mut().unwrap().capacity());
+            assert_eq!(visits, 1000 * (2 * count + 1));
+        }
+    }
+}
+
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
@@ -79,9 +202,7 @@ struct Memory {
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
-    /// Per host view heap (by address): the first slot of its run, the
-    /// hand-out whose view each slot shows (0: the null view), and
-    /// `handed` when the run was last brought up to date.
+    /// Each heap tracks its own pending directory writes until its next dispatch.
     heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
@@ -100,7 +221,7 @@ struct Numbered {
     /// constant, a fault).
     used: std::cell::Cell<u64>,
     /// The directory pages that show it.
-    pages: Vec<u32>,
+    pages: CopyPages,
     /// Of a buffer of pieces: the section numbered, as its offset in the
     /// copy and its bytes; the directory's offsets and the
     /// raw view are the section's.
@@ -121,8 +242,55 @@ impl Numbered {
 
 struct HeapRun {
     base: u32,
-    shown: Vec<u64>,
+    slots: DirectorySlots,
     handed: u64,
+}
+
+const SLOT_BITS: usize = u64::BITS as usize;
+const SLOT_WORDS: usize = (COPIES as usize).div_ceil(SLOT_BITS);
+
+#[derive(Default)]
+struct DirectorySlots {
+    pending: [u64; SLOT_WORDS],
+    bound: [u64; SLOT_WORDS],
+}
+
+impl DirectorySlots {
+    fn new<T>(copies: &[Option<T>]) -> Self {
+        let mut slots = Self::default();
+        for (n, copy) in copies.iter().enumerate() {
+            if copy.is_some() {
+                slots.changed(n);
+            }
+        }
+        slots
+    }
+
+    fn changed(&mut self, n: usize) {
+        self.pending[n / SLOT_BITS] |= 1 << (n % SLOT_BITS);
+    }
+
+    // A heap can miss several hand-outs. Publish only the final occupant,
+    // in slot order, and never clear a slot that this heap never bound.
+    fn sync<T>(&mut self, copies: &[Option<T>], mut write: impl FnMut(usize, Option<&T>)) {
+        for (word, bits) in self.pending.iter_mut().enumerate() {
+            while *bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                let n = word * SLOT_BITS + bit;
+                let copy = copies[n].as_ref();
+                if copy.is_some() || self.bound[word] & mask != 0 {
+                    write(n, copy);
+                    if copy.is_some() {
+                        self.bound[word] |= mask;
+                    } else {
+                        self.bound[word] &= !mask;
+                    }
+                }
+                *bits &= *bits - 1;
+            }
+        }
+    }
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -236,24 +404,46 @@ fn direct_fill_offset(offset: u64) -> Result<u32, &'static str> {
     directory_offset(offset).ok_or("past the directory's 32-bit offsets")
 }
 
-/// The `(page, offset)` pairs filling a whole copy spanning
-/// `[first, first + len)`: each page-aligned page the copy holds whole
-/// that has no copy yet (`has_copy`) and whose offset fits the directory's
-/// 32 bits. A page past them is left out, so it stays unmapped (copy
-/// number 0) instead of wrapping to a wrong offset in the copy; the last
-/// directory entry likewise stays empty.
-fn whole_copy_fills(first: u64, len: u64, has_copy: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
-    let mut fills = Vec::new();
-    let mut at = first.next_multiple_of(PAGE);
-    while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-        if !has_copy(at / PAGE)
-            && let Some(off) = directory_offset(at - first)
-        {
-            fills.push((at / PAGE, off));
+/// Pages are published in ascending order for whole copies. Keep the
+/// initial consecutive run inline and record pages after gaps and direct
+/// mappings in insertion order, so retirement visits exactly what we filled.
+#[derive(Default)]
+struct CopyPages {
+    run: std::ops::Range<u32>,
+    extra: Vec<u32>,
+}
+
+impl CopyPages {
+    fn push(&mut self, page: u32) {
+        // The last directory page is reserved, so the end fits in u32.
+        if self.run.is_empty() {
+            self.run = page..page + 1;
+        } else if page == self.run.end && self.extra.is_empty() {
+            self.run.end += 1;
+        } else {
+            self.extra.push(page);
         }
-        at += PAGE;
     }
-    fills
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.run.clone().chain(self.extra.iter().copied())
+    }
+}
+
+/// Visit only full pages with representable offsets. The callback publishes
+/// unoccupied pages and returns whether this copy now owns that page.
+/// Each page is visited once, so earlier writes cannot affect later checks.
+fn whole_copy_fills(first: u64, len: u64, mut fill: impl FnMut(u64, u32) -> bool) -> CopyPages {
+    let mut pages = CopyPages::default();
+    let Some(end) = first.checked_add(len) else { return pages };
+    let limit = (end / PAGE).min(u64::from(MEMORY_PAGES) - 1);
+    for page in first.div_ceil(PAGE)..limit {
+        let Some(off) = directory_offset(page * PAGE - first) else { break };
+        if fill(page, off) {
+            pages.push(page as u32);
+        }
+    }
+    pages
 }
 
 impl Memory {
@@ -389,19 +579,18 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                for (page, off) in whole_copy_fills(first, len, |page| self.copy_number(page) != 0) {
-                    self.fill(
-                        page,
-                        CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                        off,
-                    );
-                    pages.push(page as u32);
-                }
+                let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+                let pages = whole_copy_fills(first, len, |page, off| {
+                    if self.copy_number(page) != 0 {
+                        return false;
+                    }
+                    self.fill(page, number, off);
+                    true
+                });
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -409,6 +598,9 @@ impl Memory {
                     pages,
                     section,
                 });
+                for run in self.heaps.values_mut() {
+                    run.slots.changed(n);
+                }
                 n
             }
         };
@@ -514,8 +706,11 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
+        for run in self.heaps.values_mut() {
+            run.slots.changed(n);
+        }
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
+        for page in c.pages.iter() {
             if self.copy_number(u64::from(page)) == number {
                 self.empty(u64::from(page));
             }
@@ -813,34 +1008,25 @@ pub(crate) fn ready(
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        let slots = DirectorySlots::new(&m.copies);
+        m.heaps.insert(key, HeapRun { base, slots, handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        // Each changed slot now shows its latest occupant or the null view.
+        run.slots.sync(copies, |n, copy| match copy {
+            Some(c) => {
+                let (_, len) = c.span();
+                let at = c.section.map_or(0, |s| s.0);
+                heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
-                }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
+            None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+        });
         run.handed = handed;
     }
     let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
+    let pass = list.directory_pass(m.handed, writes);
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this
@@ -849,8 +1035,7 @@ pub(crate) fn ready(
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
     // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
+    // Read and write passes advance separately: a read-only dispatch cannot cover a later store.
     //
     // Not every numbered copy: not one nothing named in the last
     // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
@@ -861,32 +1046,28 @@ pub(crate) fn ready(
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
+    for (reading, after) in [(true, pass.read_after), (false, pass.write_after)] {
+        let Some(after) = after else { continue };
         let count = |w: usize, bytes: u64| {
             WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         };
-        if each == 2 {
+        if reading {
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
+            if c.id <= after {
                 continue;
             }
             let (start, len) = c.span();
             if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
+                if reading {
                     count(W_IDLE, len);
                 }
                 continue;
             }
-            if each == 2 {
+            if reading {
                 count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
@@ -900,7 +1081,7 @@ pub(crate) fn ready(
             }
         }
     }
-    if first_read {
+    if pass.first {
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
@@ -910,6 +1091,70 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_slots_match_full_scan_across_independent_heaps() {
+        let mut copies = vec![None; COPIES as usize];
+        copies[63] = Some(1);
+        let mut heaps = [DirectorySlots::new(&copies), DirectorySlots::new(&copies)];
+        let mut shown = [vec![None; copies.len()], vec![None; copies.len()]];
+        for step in 2..2048 {
+            let n = [0, 63, 64, copies.len() - 1, step * 53 % copies.len()][step % 5];
+            copies[n] = (step % 3 != 0).then_some(step);
+            for (i, heap) in heaps.iter_mut().enumerate() {
+                heap.changed(n);
+                if i == 1 && step % 17 != 0 && step != 2047 {
+                    continue;
+                }
+                let mut writes = Vec::new();
+                heap.sync(&copies, |n, c| writes.push((n, c.copied())));
+                let expected: Vec<_> = copies.iter().copied().enumerate()
+                    .filter(|&(n, c)| shown[i][n] != c).collect();
+                assert_eq!(writes, expected, "heap {i}, step {step}");
+                shown[i].copy_from_slice(&copies);
+                heap.sync(&copies, |_, _| panic!("unchanged slot"));
+            }
+        }
+    }
+
+    /// cargo test --release -p xiaohu-gpu --lib directory_slots_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn directory_slots_throughput() {
+        use std::hint::black_box;
+        for size in [16, 256, COPIES as usize] {
+            for sparse in [false, true, true, false] {
+                let mut copies = vec![Some(1u64); size];
+                let mut shown = vec![1u64; size];
+                let mut slots = DirectorySlots::new(&copies);
+                slots.sync(&copies, |_, _| {});
+                let start = std::time::Instant::now();
+                let mut writes = 0;
+                for step in 0..50_000 {
+                    let n = step % size;
+                    copies[n] = Some(step as u64 + 2);
+                    if sparse {
+                        slots.changed(n);
+                        slots.sync(black_box(&copies), |i, value| {
+                            black_box((i, value));
+                            writes += 1;
+                        });
+                    } else {
+                        for (i, c) in black_box(&copies).iter().enumerate() {
+                            let id = c.unwrap_or(0);
+                            if shown[i] != id {
+                                black_box((i, c.as_ref()));
+                                shown[i] = id;
+                                writes += 1;
+                            }
+                        }
+                    }
+                }
+                println!("{size} slots sparse={sparse} {:?}", start.elapsed());
+                assert_eq!(writes, 50_000);
+            }
+        }
+    }
 
     #[test]
     fn directory_offsets_fit_or_stay_unmapped() {
@@ -926,16 +1171,82 @@ mod tests {
     /// directory entry.
     #[test]
     fn a_whole_copy_past_the_directory_offsets_leaves_the_page_unmapped() {
-        let fills = whole_copy_fills(0, (1 << 32) + PAGE, |_| false);
+        let mut fills = Vec::new();
+        whole_copy_fills(0, (1 << 32) + PAGE, |p, off| {
+            fills.push((p, off));
+            true
+        });
         assert!(fills.contains(&(0, 0)));
         assert!(fills.contains(&((1 << 16) - 1, 0xffff_0000)));
         assert!(
             !fills.iter().any(|&(page, _)| page == 1 << 16),
             "the page at offset 1 << 32 stays unmapped"
         );
-        assert_eq!(whole_copy_fills(0, 2 * PAGE, |page| page == 1), vec![(0, 0)]);
+        assert!(whole_copy_fills(0, 2 * PAGE, |page, _| page != 1).iter().eq([0]));
         let last = (u64::from(MEMORY_PAGES) - 1) * PAGE;
-        assert!(whole_copy_fills(last, PAGE, |_| false).is_empty());
+        assert!(whole_copy_fills(last, PAGE, |_, _| true).iter().next().is_none());
+    }
+
+    #[test]
+    fn copy_pages_preserve_holes_offsets_and_late_direct_fills() {
+        let mut writes = Vec::new();
+        let mut pages = whole_copy_fills(3, 7 * PAGE, |page, off| {
+            if page == 3 { return false; }
+            writes.push((page, off));
+            true
+        });
+        assert_eq!(writes, [1, 2, 4, 5, 6].map(|p| (p, (p * PAGE - 3) as u32)));
+        pages.push(0);
+        pages.push(3);
+        assert!(pages.iter().eq([1, 2, 4, 5, 6, 0, 3]));
+        let dense = whole_copy_fills(0, SECTION, |_, _| true);
+        assert_eq!(dense.extra.capacity(), 0);
+        assert!(dense.iter().eq(0..(SECTION / PAGE) as u32));
+    }
+
+    /// cargo test --release -p xiaohu-gpu --lib copy_pages_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn copy_pages_throughput() {
+        use std::hint::black_box;
+        for count in [1usize, 64, 4096] {
+            for stride in [0, 2] {
+                let taken: Vec<_> = (0..count).map(|p| stride != 0 && p % stride == 1).collect();
+                for stream in [false, true, true, false] {
+                    let start = std::time::Instant::now();
+                    let mut sum = 0;
+                    for _ in 0..(1_000_000 / count).min(100_000) {
+                        let occupied = black_box(&taken);
+                        let len = black_box(count as u64 * PAGE);
+                        if stream {
+                            let pages = whole_copy_fills(0, len, |p, off| {
+                                if occupied[p as usize] { return false; }
+                                black_box((p, off));
+                                true
+                            });
+                            sum += black_box(pages).iter().count();
+                        } else {
+                            let mut fills = Vec::new();
+                            let mut at = 0;
+                            while at + PAGE <= len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                                if !occupied[(at / PAGE) as usize] && let Some(off) = directory_offset(at) {
+                                    fills.push((at / PAGE, off));
+                                }
+                                at += PAGE;
+                            }
+                            let mut pages = Vec::new();
+                            for (p, off) in fills {
+                                black_box((p, off));
+                                pages.push(p as u32);
+                            }
+                            sum += black_box(pages).len();
+                        }
+                    }
+                    println!("{count} pages stride={stride} stream={stream} {sum} {:?}", start.elapsed());
+                    assert_eq!(sum, taken.iter().filter(|&&b| !b).count() * (1_000_000 / count).min(100_000));
+                }
+            }
+        }
     }
 
     /// The direct-address caller returns its fault rather than a wrapped

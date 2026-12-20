@@ -3119,7 +3119,8 @@ fn title_resource_desc(
     Some(desc)
 }
 
-/// Effective mip count of a title resource description (0 means the full chain).
+/// Effective mip count of a title resource description (0 means the full chain,
+/// or 1 for multi-sampled textures per D3D12).
 fn title_mip_count(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let depth = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -3128,6 +3129,7 @@ fn title_mip_count(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC
         1
     };
     match d.MipLevels {
+        0 if d.SampleDesc.Count > 1 => 1,
         0 => 64 - d.Width.max(u64::from(d.Height)).max(depth).max(1).leading_zeros(),
         n => u32::from(n),
     }

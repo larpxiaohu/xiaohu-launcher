@@ -998,6 +998,8 @@ pub(crate) struct State {
     raw_const_list_id: u64,
     camera_copy: Option<Box<camera_override::Cached>>,
     raw_const_views: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// Consecutive misses since the last `raw_const_views` hit in this list.
+    raw_const_misses: u16,
     /// Per-list cache of dynamic slots created by `State::view_entry` for
     /// confirmed `carried_bytes` fed-heap views (`XIAOHU_BIND_BYTE_VIEW_CACHE`):
     /// stamped by `(list_id, live_serial, stage_seq)`, keyed by
@@ -2100,6 +2102,10 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
+            if self.raw_const_misses >= RAW_CONST_CACHE_MISS_LIMIT {
+                self.raw_const_views = crate::host::FastMap::default();
+            }
+            self.raw_const_misses = 0;
             return;
         }
         if self.tables_gone {
@@ -2183,7 +2189,12 @@ impl State {
         self.refresh_cache.clear();
         self.raw_const_list_id = 0;
         self.camera_copy = None;
-        self.raw_const_views.clear();
+        if self.raw_const_misses >= RAW_CONST_CACHE_MISS_LIMIT {
+            self.raw_const_views = crate::host::FastMap::default();
+        } else {
+            crate::host::Reuse::reuse(&mut self.raw_const_views);
+        }
+        self.raw_const_misses = 0;
         self.byte_view_stamp = (0, 0, 0);
         self.byte_view_slots.clear();
         self.resolved_pipeline = (0, 0);
@@ -3397,6 +3408,8 @@ impl Bits {
 
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
+/// Consecutive misses after which new unique views stop entering `raw_const_views`.
+const RAW_CONST_CACHE_MISS_LIMIT: u16 = 2_048;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -3934,6 +3947,13 @@ impl ListDrawCounts {
         Self::bump(&self.dropped);
     }
 
+    /// Current `(drawn, dispatched)` counts on this list without resetting them.
+    /// Used by `XIAOHU_CARD_TIMES=full` at mark transitions and list close.
+    #[inline]
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (self.drawn.load(Ordering::Relaxed), self.dispatched.load(Ordering::Relaxed))
+    }
+
     /// The counts since the last take (drawn, dispatched, dropped), zeroed.
     fn take(&self) -> [u64; 3] {
         [&self.drawn, &self.dispatched, &self.dropped].map(|c| c.swap(0, Ordering::Relaxed))
@@ -4136,6 +4156,10 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Full passes since the last report: first pass, then overflows of the
+/// copy and release logs on subsequent passes (both can overflow together).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_FULL_PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -9331,6 +9355,7 @@ impl State {
             camera_copy,
             raw_const_list_id,
             raw_const_views,
+            raw_const_misses,
             byte_view_stamp,
             byte_view_slots,
             resolved_pipeline,
@@ -9430,6 +9455,7 @@ impl State {
         if camera_copy.is_some() { return Some("camera_copy"); }
         if *raw_const_list_id != 0 { return Some("raw_const_list_id"); }
         if !raw_const_views.is_empty() { return Some("raw_const_views"); }
+        if *raw_const_misses != 0 { return Some("raw_const_misses"); }
         if *byte_view_stamp != (0, 0, 0) { return Some("byte_view_stamp"); }
         if !byte_view_slots.is_empty() { return Some("byte_view_slots"); }
         if *resolved_pipeline != (0, 0) { return Some("resolved_pipeline"); }
@@ -9589,6 +9615,7 @@ impl State {
             camera_copy,
             raw_const_list_id,
             raw_const_views,
+            raw_const_misses,
             byte_view_stamp,
             byte_view_slots,
             resolved_pipeline,
@@ -9767,7 +9794,12 @@ impl State {
             refresh_cache.clear();
             *camera_copy = None;
             *raw_const_list_id = 0;
-            raw_const_views.reuse();
+            if *raw_const_misses >= RAW_CONST_CACHE_MISS_LIMIT {
+                *raw_const_views = crate::host::FastMap::default();
+            } else {
+                raw_const_views.reuse();
+            }
+            *raw_const_misses = 0;
             *byte_view_stamp = (0, 0, 0);
             byte_view_slots.reuse();
             *resolved_pipeline = (0, 0);
@@ -11746,7 +11778,7 @@ impl State {
 
     fn mark_draw_zone(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark_pipeline(list, p);
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -13845,7 +13877,24 @@ impl State {
                     why[1] = (released - before_releases) as u64;
                     why[2] = (slots.len() - released) as u64;
                 }
-                _ => picks.slots.extend_keys_into(&mut slots),
+                // Only diagnostics distinguish the reasons for a full pass.
+                #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+                (passes, changes, entries) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        if passes == 0 {
+                            HEAP_FULL_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if changes.is_none() {
+                                HEAP_FULL_PASSES[1].fetch_add(1, Ordering::Relaxed);
+                            }
+                            if entries.is_none() {
+                                HEAP_FULL_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    picks.slots.extend_keys_into(&mut slots);
+                }
             }
             let (preresolve_leftover, preresolve_deferred) = if preresolve {
                 let pending = picks.drain_preresolve_pending_with_written(
@@ -18744,22 +18793,8 @@ impl State {
                 constants(xiaohu_shader::emit::CONSTANTS_IN_HEAP | units)
             }
             Some(Constants::AtCardRef(buffer, offset)) => {
-                let aligned = u64::from(size).next_multiple_of(256);
                 let index = if crate::perf_flags::bind_raw_const_cache() {
-                    let lid = list.id();
-                    if self.raw_const_list_id != lid {
-                        self.raw_const_views.clear();
-                        self.raw_const_list_id = lid;
-                    }
-                    let key = (heap_key, buffer.as_raw() as usize, offset, aligned);
-                    if let Some(&slot) = self.raw_const_views.get(&key) {
-                        slot
-                    } else if let Some(slot) = self.try_constant_slot(heap_key, host, buffer, offset, aligned, true)? {
-                        self.raw_const_views.insert(key, slot);
-                        slot
-                    } else {
-                        self.null_constants(heap_key, host)?
-                    }
+                    self.raw_const_slot(list.id(), heap_key, host, buffer, offset, size, true)?.0
                 } else {
                     self.constant_slot_inner(heap_key, host, buffer, offset, size, true)?
                 };
@@ -18767,23 +18802,9 @@ impl State {
                 constants(index)
             }
             Some(Constants::AtCardOwned(buffer, offset)) => {
-                let aligned = u64::from(size).next_multiple_of(256);
                 let list_held = crate::perf_flags::raw_at_list_held();
                 let index = if crate::perf_flags::bind_raw_const_cache() {
-                    let lid = list.id();
-                    if self.raw_const_list_id != lid {
-                        self.raw_const_views.clear();
-                        self.raw_const_list_id = lid;
-                    }
-                    let key = (heap_key, buffer.as_raw() as usize, offset, aligned);
-                    if let Some(&slot) = self.raw_const_views.get(&key) {
-                        slot
-                    } else if let Some(slot) = self.try_constant_slot(heap_key, host, &buffer, offset, aligned, list_held)? {
-                        self.raw_const_views.insert(key, slot);
-                        slot
-                    } else {
-                        self.null_constants(heap_key, host)?
-                    }
+                    self.raw_const_slot(list.id(), heap_key, host, &buffer, offset, size, list_held)?.0
                 } else {
                     self.constant_slot_inner(heap_key, host, &buffer, offset, size, list_held)?
                 };
@@ -19281,6 +19302,62 @@ impl State {
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
         }
+    }
+
+    /// Returns a dynamic raw SRV slot for a stable card-buffer constant view,
+    /// reusing an identical binding within the open command list up to a
+    /// bounded miss streak (`RAW_CONST_CACHE_MISS_LIMIT`).
+    fn raw_const_slot(
+        &mut self,
+        lid: u64,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+        list_held: bool,
+    ) -> Option<(u32, bool)> {
+        if self.raw_const_list_id != lid {
+            self.raw_const_views.clear();
+            self.raw_const_misses = 0;
+            self.raw_const_list_id = lid;
+        }
+        let aligned = u64::from(size).next_multiple_of(256);
+        let key = (heap_key, buffer.as_raw() as usize, offset, aligned);
+        if let Some(cached) = self.raw_const_cache_hit(&key) {
+            return Some((cached, false));
+        }
+        let cache_miss = self.raw_const_cache_miss();
+        match self.try_constant_slot(heap_key, host, buffer, offset, aligned, list_held)? {
+            Some(slot) => {
+                if cache_miss && self.raw_const_views.len() < usize::from(RAW_CONST_CACHE_MISS_LIMIT) {
+                    self.raw_const_views.insert(key, slot);
+                }
+                Some((slot, true))
+            }
+            None => self.null_constants(heap_key, host).map(|slot| (slot, false)),
+        }
+    }
+
+    /// A hit starts a new run of unique views.
+    #[inline]
+    fn raw_const_cache_hit(&mut self, key: &(usize, usize, u64, u64)) -> Option<u32> {
+        if self.raw_const_misses == 0 {
+            return self.raw_const_views.get(key).copied();
+        }
+        let slot = self.raw_const_views.get(key).copied()?;
+        self.raw_const_misses = 0;
+        Some(slot)
+    }
+
+    /// Stops admitting new keys after a long miss streak; existing keys may still hit.
+    #[inline]
+    fn raw_const_cache_miss(&mut self) -> bool {
+        if self.raw_const_misses >= RAW_CONST_CACHE_MISS_LIMIT {
+            return false;
+        }
+        self.raw_const_misses += 1;
+        true
     }
 
     /// Allocates one dynamic slot and tries to publish a raw constant view in it.
@@ -23624,6 +23701,15 @@ mod tests {
         assert_ne!(null, live);
         assert_eq!(null, next, "the first refusal must reuse its slot for null");
         assert_eq!(state.null_constants(key, &heap), Some(null));
+        let (cached_null, made) = state
+            .raw_const_slot(1, key, &heap, &buffer, 1 << 32, 256, false)
+            .expect("a refused cached view must use the null slot");
+        assert_eq!(cached_null, null);
+        assert!(!made);
+        assert!(
+            state.raw_const_views.is_empty(),
+            "a refused view must not cache a null descriptor"
+        );
         #[cfg(feature = "diagnostics")]
         {
             assert_eq!(heap.shows(live, &buffer), Some(true));
@@ -25061,6 +25147,63 @@ mod tests {
         assert!(reg.begin_next_retired(next2).is_none());
     }
 
+    /// A save reloaded twice: each world's view heap goes through first
+    /// load (worker live), first foreground pass (retired), a loading gap
+    /// (`XIAOHU_PRERESOLVE_WORLD_GATE` re-arm), 3D resume (retired again)
+    /// and the teardown (`deregister_heap_for_preresolve`: dying, then out).
+    /// The next world's heap at the SAME address must start fresh (live,
+    /// not retired, not dying, not active, its own layout), the registry
+    /// must not grow, and the per-heap `Picks` of the new heap (a fresh
+    /// entry after `forget_heap`) must take worker chunks again.
+    #[test]
+    fn preresolve_registry_and_picks_survive_two_world_reloads() {
+        let mut reg = PreResolveRegistry::default();
+        let at = 0x7000usize;
+        let mut rr = 0usize;
+        for world in 0..3u64 {
+            let layout = (0x100 * (world + 1), 32, 1024 + world as u32);
+            reg.register(at, layout);
+            assert_eq!(reg.heaps.len(), 1, "world {world}: one entry for the address");
+            let e = &reg.heaps[0];
+            assert!(!e.retired && !e.dying && !e.active, "world {world}: a fresh heap");
+            assert_eq!(reg.live(), 1);
+            // Loading: the worker takes it, with this world's layout.
+            assert_eq!(reg.begin_next(&mut rr), Some((at, layout)));
+            assert!(!reg.end_active(at));
+            // First foreground pass: retired.
+            assert!(reg.retire(at));
+            assert_eq!(reg.live(), 0);
+            // A loading gap inside the world: re-armed, then retired on 3D resume.
+            let (h, l, _) = reg.begin_next_retired(0).expect("retired heap inspected");
+            assert_eq!((h, l), (at, layout));
+            assert!(!reg.end_active(at));
+            assert!(reg.unretire(at));
+            assert_eq!(reg.live(), 1);
+            assert!(reg.retire(at));
+            // Teardown: what `deregister_heap_for_preresolve` does.
+            reg.heaps.iter_mut().find(|e| e.host_ptr == at).unwrap().dying = true;
+            assert_eq!(reg.live(), 0);
+            assert!(reg.begin_next_retired(0).is_none(), "a dying heap is never re-armed");
+            reg.heaps.retain(|e| e.host_ptr != at);
+            assert!(reg.heaps.is_empty());
+
+            // The new heap's `Picks` (a fresh entry: `forget_heap` dropped the old).
+            let mut picks = Picks::<u64>::with_dense(true);
+            picks.work_queue = (0..8u32).collect();
+            let (g, c) = picks.pop_preresolve_chunk(8).expect("a fresh heap's worker takes chunks");
+            assert!(picks.apply_preresolve_chunk(g, c.iter().map(|&s| (s, None)).collect(), &[], Vec::new()));
+            let mut fg = Vec::new();
+            assert_eq!(picks.drain_preresolve_pending(&mut fg), (0, 0));
+            picks.rearm_preresolve();
+            picks.work_queue = vec![9];
+            assert!(picks.pop_preresolve_chunk(8).is_some(), "re-armed inside the world");
+            let mut fg = Vec::new();
+            assert_eq!(picks.drain_preresolve_pending(&mut fg), (1, 0), "the chunk in flight is handed over");
+            assert!(picks.in_flight.is_empty() && picks.work_queue.is_empty());
+            assert_eq!(picks.rearms, 1);
+        }
+    }
+
     #[test]
     fn preresolve_world_gate_sync_pending_blocks_sibling_recorder() {
         let claimed = std::sync::Arc::new(AtomicU64::new(10));
@@ -25739,6 +25882,61 @@ mod tests {
         state.clear();
         assert_eq!(state.first_dirty_field(), None);
         assert!(state.byte_view_slots.is_empty());
+    }
+
+    #[test]
+    fn raw_const_cache_caps_unique_views_and_drops_oversized_capacity() {
+        use super::{RAW_CONST_CACHE_MISS_LIMIT, State};
+        use std::mem::size_of;
+
+        let mut state = Box::<State>::default();
+        let repeated = (1, 0x1000, 0, 256);
+        state.raw_const_views.insert(repeated, 77);
+        state.raw_const_misses = RAW_CONST_CACHE_MISS_LIMIT;
+        assert_eq!(state.raw_const_cache_hit(&repeated), Some(77));
+        assert_eq!(state.raw_const_misses, 0, "a hit must reset the miss streak");
+
+        state.raw_const_views.clear();
+        for i in 0..u64::from(RAW_CONST_CACHE_MISS_LIMIT) {
+            assert!(state.raw_const_cache_miss());
+            if state.raw_const_views.len() < usize::from(RAW_CONST_CACHE_MISS_LIMIT) {
+                state.raw_const_views.insert((1, 0x2000, i * 256, 256), i as u32);
+            }
+        }
+        assert_eq!(state.raw_const_views.len(), usize::from(RAW_CONST_CACHE_MISS_LIMIT));
+        assert!(!state.raw_const_cache_miss(), "new keys stop entering after miss limit");
+        assert_eq!(state.raw_const_cache_hit(&(1, 0x2000, 0, 256)), Some(0));
+        assert_eq!(state.raw_const_misses, 0, "late hits remain reusable after saturation");
+        state.tables_done();
+        assert!(state.raw_const_views.is_empty());
+        assert!(state.raw_const_views.capacity() > 0, "a useful cache keeps its bounded allocation");
+
+        // Oversized map exceeding KEEP_BYTES is dropped by tables_done.
+        state.clear();
+        for i in 0..8_192u64 {
+            state.raw_const_views.insert((1, 0x3000, i * 256, 256), i as u32);
+        }
+        let bytes = state.raw_const_views.capacity().saturating_mul(size_of::<((usize, usize, u64, u64), u32)>());
+        assert!(bytes > crate::host::KEEP_BYTES, "test map must exceed the reuse cap: {bytes}");
+        state.tables_done();
+        assert!(state.raw_const_views.is_empty());
+        assert_eq!(state.raw_const_views.capacity(), 0, "tables_done must drop oversized map capacity");
+
+        // A no-hit list crossing the miss limit drops capacity even on no-op close or clear.
+        state.clear();
+        state.raw_const_views.insert(repeated, 77);
+        state.raw_const_misses = RAW_CONST_CACHE_MISS_LIMIT;
+        state.tables_done();
+        assert_eq!(state.raw_const_views.capacity(), 0);
+        assert_eq!(state.raw_const_misses, 0);
+
+        state.clear();
+        state.raw_const_views.insert(repeated, 77);
+        state.raw_const_misses = RAW_CONST_CACHE_MISS_LIMIT;
+        state.clear();
+        assert_eq!(state.raw_const_views.capacity(), 0);
+        assert_eq!(state.raw_const_misses, 0);
+        assert_eq!(state.first_dirty_field(), None);
     }
 
     #[test]

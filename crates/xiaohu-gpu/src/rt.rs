@@ -248,6 +248,100 @@ fn rt_compact() -> bool {
     RT_COMPACT.get() == Some(&true)
 }
 
+static RT_FAST_BARRIERS: OnceLock<bool> = OnceLock::new();
+
+pub fn configure_rt_fast_barriers() {
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &RT_FAST_BARRIERS,
+        "XIAOHU_RT_FAST_BARRIERS",
+        "VICTORY_RT_FAST_BARRIERS",
+        "scoped enhanced RT build barriers, redundant pre-build elision, and cross-run BLAS/TLAS overlap",
+    );
+}
+
+#[inline]
+fn rt_fast_barriers() -> bool {
+    RT_FAST_BARRIERS.get() == Some(&true)
+}
+
+/// Cumulative counters for `XIAOHU_RT_FAST_BARRIERS` (relaxed; zero writes when off).
+static FB_SCOPED_PASS_PRE: AtomicU64 = AtomicU64::new(0);
+static FB_SKIPPED_PASS_PRE: AtomicU64 = AtomicU64::new(0);
+static FB_SKIPPED_BUILD_PRE: AtomicU64 = AtomicU64::new(0);
+static FB_SCOPED_BUILD_PRE: AtomicU64 = AtomicU64::new(0);
+static FB_OVERLAP_NARROW: AtomicU64 = AtomicU64::new(0);
+static FB_SCOPED_POST: AtomicU64 = AtomicU64::new(0);
+static FB_DEFERRED_BLAS_POST: AtomicU64 = AtomicU64::new(0);
+static FB_LAST_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastBarrierStats {
+    scoped_pass_pre: u64,
+    skipped_pass_pre: u64,
+    skipped_build_pre: u64,
+    scoped_build_pre: u64,
+    overlap_narrow: u64,
+    scoped_post: u64,
+    deferred_blas_post: u64,
+}
+
+impl FastBarrierStats {
+    fn snapshot() -> Self {
+        Self {
+            scoped_pass_pre: FB_SCOPED_PASS_PRE.load(Ordering::Relaxed),
+            skipped_pass_pre: FB_SKIPPED_PASS_PRE.load(Ordering::Relaxed),
+            skipped_build_pre: FB_SKIPPED_BUILD_PRE.load(Ordering::Relaxed),
+            scoped_build_pre: FB_SCOPED_BUILD_PRE.load(Ordering::Relaxed),
+            overlap_narrow: FB_OVERLAP_NARROW.load(Ordering::Relaxed),
+            scoped_post: FB_SCOPED_POST.load(Ordering::Relaxed),
+            deferred_blas_post: FB_DEFERRED_BLAS_POST.load(Ordering::Relaxed),
+        }
+    }
+
+    fn total(self) -> u64 {
+        self.scoped_pass_pre
+            .saturating_add(self.skipped_pass_pre)
+            .saturating_add(self.skipped_build_pre)
+            .saturating_add(self.scoped_build_pre)
+            .saturating_add(self.overlap_narrow)
+            .saturating_add(self.scoped_post)
+            .saturating_add(self.deferred_blas_post)
+    }
+}
+
+fn format_fast_barriers_status_line(s: FastBarrierStats) -> String {
+    format!(
+        "  host ray tracing, fast RT barriers (XIAOHU_RT_FAST_BARRIERS): \
+         skipped_build_pre={}, skipped_pass_pre={}, deferred_blas_post={}, \
+         scoped_pass_pre={}, scoped_build_pre={}, overlap_narrow={}, scoped_post={}",
+        s.skipped_build_pre,
+        s.skipped_pass_pre,
+        s.deferred_blas_post,
+        s.scoped_pass_pre,
+        s.scoped_build_pre,
+        s.overlap_narrow,
+        s.scoped_post,
+    )
+}
+
+/// Periodic 5-second INFO status line proving `XIAOHU_RT_FAST_BARRIERS=1` ran
+/// with live counts. Silent and allocation-free when off or idle.
+pub(crate) fn fast_barriers_status_line() {
+    if !rt_fast_barriers() || made().is_none() {
+        return;
+    }
+    let stats = FastBarrierStats::snapshot();
+    let total = stats.total();
+    if total == 0 {
+        return;
+    }
+    let prev = FB_LAST_LOGGED.swap(total, Ordering::Relaxed);
+    if prev == total {
+        return;
+    }
+    tracing::info!("{}", format_fast_barriers_status_line(stats));
+}
+
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
@@ -292,6 +386,8 @@ enum InstanceSanitizeReason {
     EnvOff,
     DefaultNonNvidia,
     DefaultNvidia,
+    /// `XIAOHU_RT_TLAS_FENCE_RETIRE` only: on by default on every vendor.
+    DefaultAll,
 }
 
 impl InstanceSanitizeReason {
@@ -301,6 +397,7 @@ impl InstanceSanitizeReason {
             Self::EnvOff => "env override off",
             Self::DefaultNonNvidia => "default on (non-NVIDIA)",
             Self::DefaultNvidia => "default off (NVIDIA)",
+            Self::DefaultAll => "default on (all vendors)",
         }
     }
 }
@@ -334,10 +431,28 @@ fn instance_sanitize_policy() -> (bool, InstanceSanitizeReason) {
 }
 
 /// Pure policy for `XIAOHU_RT_TLAS_FENCE_RETIRE` / `VICTORY_RT_TLAS_FENCE_RETIRE`:
-/// explicit `=0`/`=1` env overrides win; otherwise ON for non-NVIDIA adapters
-/// (AMD/Intel) and OFF on NVIDIA so NVIDIA keeps byte-identical behavior.
+/// explicit `=0`/`=1` env overrides win; otherwise ON on every vendor.
+///
+/// A correctness fix, so on by default on NVIDIA too (3.4.1): without it a
+/// replaced or freed top level is dropped at once on the recording thread,
+/// which hands its instance array and the bottom levels' position copies
+/// back to their pools and lets go of the bottom levels it holds while a
+/// submission in flight may still build or trace it (a list recorded later
+/// can run earlier). The cost is 1-3 `host::retire` calls a frame and the
+/// memory of one or two frames' replaced top levels held until their
+/// submissions have run. `is_nvidia` stays for the call site and the tests.
 fn decide_tlas_fence_retire(raw: Option<&str>, is_nvidia: bool) -> (bool, InstanceSanitizeReason) {
-    decide_instance_sanitize(raw, is_nvidia)
+    let _ = is_nvidia;
+    match decide_instance_sanitize(raw, false) {
+        (on, reason @ (InstanceSanitizeReason::EnvOn | InstanceSanitizeReason::EnvOff)) => (on, reason),
+        _ => (true, InstanceSanitizeReason::DefaultAll),
+    }
+}
+
+/// Whether replaced/removed top levels wait for the GPU fence
+/// (`XIAOHU_RT_TLAS_FENCE_RETIRE`), for the device-removal summary.
+pub(crate) fn tlas_fence_retire_active() -> bool {
+    tlas_fence_retire_on()
 }
 
 fn tlas_fence_retire_policy() -> (bool, InstanceSanitizeReason) {
@@ -1599,14 +1714,18 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
-    let old = m.remove(&at);
-    if let Some(ref s) = old {
-        track_uncompacted(is_uncompacted_candidate(s), false);
-        if !s.top {
-            BOTTOMS.fetch_add(1, Ordering::Relaxed);
-        }
+    m.remove(&at).inspect(note_removed)
+}
+
+fn note_removed(s: &Structure) {
+    track_uncompacted(is_uncompacted_candidate(s), false);
+    if !s.top {
+        BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
-    old
+}
+
+fn take_structures(m: &mut BTreeMap<u64, Structure>, range: std::ops::Range<u64>) -> Vec<(u64, Structure)> {
+    m.extract_if(range, |_, _| true).inspect(|(_, s)| note_removed(s)).collect()
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
@@ -1787,8 +1906,9 @@ fn end_at(at: u64) {
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+    let old = heap_slots().as_mut().and_then(|s| s.built.remove(&at));
+    if let Some(old) = old {
+        old.retire();
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1817,8 +1937,7 @@ pub(crate) fn released(at: usize, len: usize) {
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
-        let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        take_structures(m, from..to)
     };
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -2109,7 +2228,7 @@ struct Lease {
     own: bool,
     at: u64,
     len: u64,
-    resource: ID3D12Resource,
+    resource: Option<ID3D12Resource>,
     /// The range's card address.
     gpu: u64,
 }
@@ -2118,6 +2237,10 @@ struct Lease {
 unsafe impl Send for Lease {}
 
 impl Lease {
+    fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("only taken during drop")
+    }
+
     /// A range for a prebuilt staging structure of `size` bytes.
     fn take(size: u64) -> Option<Lease> {
         Self::take_classed(size, false, false)
@@ -2154,7 +2277,7 @@ impl Lease {
                 Some((resource, gpu))
             },
         )?;
-        Some(Lease { slab, title, compacted, own, at, len, resource, gpu })
+        Some(Lease { slab, title, compacted, own, at, len, resource: Some(resource), gpu })
     }
 }
 
@@ -2163,7 +2286,9 @@ impl Drop for Lease {
         let emptied = slabs().give(self.slab, self.at, self.len, self.title);
         if let Some(resource) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(resource);
+            // Admission may run before field destructors release our own reference.
+            drop(self.resource.take());
+            crate::host::retire_reference(resource);
         }
     }
 }
@@ -2432,10 +2557,7 @@ pub(crate) fn freed(at: u64) -> bool {
     if let Some(block) = block {
         let ended_here: Vec<(u64, Structure)> = {
             let mut m = map();
-            m.as_mut().map_or_else(Vec::new, |m| {
-                let names: Vec<u64> = m.range(at..at + block.len).map(|(&a, _)| a).collect();
-                names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
-            })
+            m.as_mut().map_or_else(Vec::new, |m| take_structures(m, at..at + block.len))
         };
         for (name, s) in ended_here {
             ended(name, Some(s));
@@ -2443,7 +2565,12 @@ pub(crate) fn freed(at: u64) -> bool {
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        if let Some(sparse) = block.sparse {
+            // Dropping Sparse schedules tile unmaps for the next submission.
+            crate::host::retire((block.resource, sparse));
+        } else {
+            crate::host::retire_reference(block.resource);
+        }
         return false;
     }
     if !title {
@@ -2611,6 +2738,18 @@ struct Shown {
     holds: Option<Arc<Holds>>,
 }
 
+impl Shown {
+    fn retire(self) {
+        // Spans and bottom-level holds return leases and schedule sparse unmaps
+        // at completion. Only a bare view reference is release-only.
+        if self.span.is_some() || self.holds.is_some() {
+            crate::host::retire(self);
+        } else {
+            crate::host::retire_reference(self.resource);
+        }
+    }
+}
+
 /// The slots, by the title slot's handle: the title address of the top level its view names,
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
@@ -2624,6 +2763,12 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+
+impl Slots {
+    fn remove_stale(&mut self, stale: &[u64]) -> Vec<Shown> {
+        stale.iter().filter_map(|h| self.by_handle.remove(h)?.1).collect()
+    }
+}
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2647,8 +2792,8 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if !xiaohu_shader::emit::hw_rt() {
         return None;
     }
-    let mut s = heap_slots();
-    let s = s.get_or_insert_with(Slots::default);
+    let mut slots = heap_slots();
+    let s = slots.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
             resource: r.empty.clone(),
@@ -2659,7 +2804,11 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        let old = s.by_handle.insert(handle, (title, None));
+        drop(slots);
+        if let Some((_, Some(old))) = old {
+            old.retire();
+        }
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2676,8 +2825,10 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+    let old = s.by_handle.insert(handle, (title, Some(shown)));
+    drop(slots);
+    if let Some((_, Some(old))) = old {
+        old.retire();
     }
     Some(resource)
 }
@@ -2695,8 +2846,8 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
+        let mut slots = heap_slots();
+        if let Some(s) = slots.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
@@ -2705,13 +2856,17 @@ fn shown_built(
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
+            let mut retired = Vec::new();
             for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                let old = std::mem::replace(&mut now.holds, holds.clone());
+                let span = std::mem::replace(&mut now.span, span.clone());
+                if old.is_some() || span.is_some() {
+                    retired.push((old, span));
                 }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
+            }
+            drop(slots);
+            if !retired.is_empty() {
+                crate::host::retire(retired);
             }
             return;
         }
@@ -2733,32 +2888,28 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        let old;
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
-            }
+            old = s.built.insert(self.dest, shown);
             s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
                 .map(|(&h, _)| h)
                 .collect()
         };
+        if let Some(old) = old {
+            old.retire();
+        }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
-                    }
-                }
-            }
+            let removed = heap_slots().as_mut().map(|s| s.remove_stale(&stale));
+            removed.into_iter().flatten().for_each(Shown::retire);
         }
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2788,16 +2939,14 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
+    let removed;
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
+        removed = s.remove_stale(&stale);
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
+    removed.into_iter().for_each(Shown::retire);
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
@@ -3710,7 +3859,7 @@ impl Drop for Landed {
                     continue;
                 }
                 let old_size = s.size;
-                let old_resource = std::mem::replace(&mut s.resource, c.new.resource.clone());
+                let old_resource = std::mem::replace(&mut s.resource, c.new.resource().clone());
                 let old_lease = std::mem::replace(&mut s.lease, Some(c.new.clone()));
                 let old_compacted = s.compacted.take();
                 let old_updated = s.updated.take();
@@ -4027,8 +4176,8 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if copies.is_empty() {
         return;
     }
-    let before = scoped_uav_barriers(copies.iter().flat_map(|c| [&c.old.resource, &c.new.resource]));
-    let after = scoped_uav_barriers(copies.iter().map(|c| &c.new.resource));
+    let before = scoped_uav_barriers(copies.iter().flat_map(|c| [c.old.resource(), c.new.resource()]));
+    let after = scoped_uav_barriers(copies.iter().map(|c| c.new.resource()));
     let on_wine = crate::host::on_wine();
     crate::barriers::flush(l);
     l.note_rt_write();
@@ -4135,7 +4284,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 clear_destination(dest);
                 return;
             };
-            (lease.resource.clone(), lease.gpu, None, Some(lease))
+            (lease.resource().clone(), lease.gpu, None, Some(lease))
         }
     };
     if compact_on && !disjoint_copy(src_gpu, src_size, dest_gpu, size) {
@@ -5101,6 +5250,41 @@ fn build_runs(jobs: &mut [Job]) -> impl Iterator<Item = &mut [Job]> {
     jobs.chunk_by_mut(|a, b| a.top == b.top)
 }
 
+/// Cross-run barrier state carried between adjacent [`build_runs`] inside a
+/// single [`record`] call when `XIAOHU_RT_FAST_BARRIERS=1` is active.
+///
+/// Always stays empty/inactive when `RtBarrierMode` is `Legacy` or `Deferred`.
+#[derive(Default)]
+struct RunBarrierHandoff {
+    /// A preceding run in this [`record`] call already emitted `rt_before` or
+    /// `rt_post_compute` covering `SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS`, and
+    /// no title writes occurred since.
+    prior_pre_valid: bool,
+    /// The preceding BLAS run deferred its post-build barrier so this TLAS
+    /// run's `INSTANCES` compute pass can overlap with the BLAS builds; a
+    /// narrow `SYNC_BUILD_RTAS -> SYNC_BUILD_RTAS` barrier must run before the
+    /// TLAS `BuildRaytracingAccelerationStructure`, or `rt_post_compute` must
+    /// run if the TLAS run produces no builds.
+    pending_blas_to_tlas: bool,
+    /// Whether the deferred BLAS run also recorded `write_copies` compute
+    /// writes into the positions pool (`SYNC_COMPUTE_SHADING`), which must be
+    /// included in the eventual `rt_post_compute` barrier.
+    pending_compute_writes: bool,
+}
+
+impl RunBarrierHandoff {
+    fn flush_if_pending(&mut self, l: &HostList) {
+        if self.pending_blas_to_tlas {
+            let compute = self.pending_compute_writes;
+            self.pending_blas_to_tlas = false;
+            self.pending_compute_writes = false;
+            crate::barriers::rt_post_compute(l, compute);
+            FB_SCOPED_POST.fetch_add(1, Ordering::Relaxed);
+            self.prior_pre_valid = true;
+        }
+    }
+}
+
 /// Records each run on the host list of the title's list `list`: the decodes and
 /// instance passes, then the builds and the compacted sizes.
 fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
@@ -5117,16 +5301,29 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
         let mut passes = false;
         let mut rebuild_budget = 0u64;
         let mut batch_scratch = 0u64;
-        for run in build_runs(&mut jobs) {
+        let mut handoff = RunBarrierHandoff::default();
+        let mut runs: Vec<&mut [Job]> = build_runs(&mut jobs).collect();
+        for idx in 0..runs.len() {
+            let next_is_top = runs
+                .get(idx + 1)
+                .and_then(|next| next.first())
+                .is_some_and(|j| j.top);
+            let run_is_top = runs[idx].first().is_some_and(|j| j.top);
+            if !run_is_top {
+                handoff.flush_if_pending(l);
+            }
             passes |= record_jobs(
                 ready,
                 l,
-                run,
+                runs[idx],
                 rehydrate,
                 &mut rebuild_budget,
                 &mut batch_scratch,
+                next_is_top,
+                &mut handoff,
             );
         }
+        handoff.flush_if_pending(l);
         SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
         passes
     });
@@ -5389,6 +5586,7 @@ fn finish_decodes(
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
+#[allow(clippy::too_many_arguments)]
 fn record_jobs(
     ready: &Ready,
     l: &HostList,
@@ -5396,6 +5594,8 @@ fn record_jobs(
     rehydrate: bool,
     rebuild_budget: &mut u64,
     batch_scratch: &mut u64,
+    next_is_top: bool,
+    handoff: &mut RunBarrierHandoff,
 ) -> bool {
     let _zone = xiaohu_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
@@ -5406,6 +5606,7 @@ fn record_jobs(
     crate::barriers::dirty_stages::mark_all(l);
     let compact_on = rt_compact();
     if compact_on && !rehydrate && jobs.iter().any(|j| j.top) {
+        handoff.flush_if_pending(l);
         compact_prebuilt(l, &l4);
     }
     let update_fast = rt_update_fast();
@@ -5477,8 +5678,9 @@ fn record_jobs(
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
-    // The call's one global UAV barrier ahead of its passes ([`PassWait`]).
-    let mut pass_wait = PassWait::default();
+    // The call's one barrier ahead of its passes ([`PassWait`]).
+    let rt_mode = RtBarrierMode::for_list(l);
+    let mut pass_wait = PassWait::with_prior(rt_mode == RtBarrierMode::Fast && handoff.prior_pre_valid);
     if jobs.iter().any(|j| j.cached.is_none() && !j.decodes.is_empty()) {
         pass_wait.before_pass(l);
         ready.decode.bind(l);
@@ -5530,7 +5732,6 @@ fn record_jobs(
         ranges: Arc<Vec<Arc<Range>>>,
         array: u64,
     }
-    let rt_mode = RtBarrierMode::for_list(l);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     flush_before_tlas_instances(l, jobs.iter().any(|j| j.top));
     for (k, job) in jobs.iter_mut().enumerate() {
@@ -5717,7 +5918,7 @@ fn record_jobs(
                         } else {
                             Lease::take(info.ResultDataMaxSizeInBytes)
                         }
-                        .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l))))
+                        .map(|l| (l.resource().clone(), l.gpu, Some(Arc::new(l))))
                     })
                 }
             };
@@ -5771,7 +5972,7 @@ fn record_jobs(
                             pending.clear(job.dest, clear_destination);
                             continue 'jobs;
                         };
-                        resource = fresh.resource.clone();
+                        resource = fresh.resource().clone();
                         gpu = fresh.gpu;
                         lease = Some(Arc::new(fresh));
                         reused_lease = false;
@@ -6034,6 +6235,9 @@ fn record_jobs(
             _ => C_BUILDS,
         };
         C[counter].fetch_add(1, Ordering::Relaxed);
+        if job.top {
+            crate::rt_flags::note_tlas_fast_build_recorded(job.count);
+        }
         #[cfg(feature = "diagnostics")]
         if job.top {
             let described = Arc::new(std::mem::take(&mut job.described));
@@ -6097,11 +6301,15 @@ fn record_jobs(
         [rt_interval(desc.ScratchAccelerationStructureData, need), rt_interval(desc.DestAccelerationStructureData, size)]
     });
     let positions = writes.iter().map(|(_, r)| pool_interval(&ready.copies, r));
-    record_build_pre_barriers(
+    let pending_blas_to_tlas = rt_mode == RtBarrierMode::Fast && std::mem::take(&mut handoff.pending_blas_to_tlas);
+    record_build_pre_barriers_with_mode(
+        rt_mode,
         l,
         post.as_ref().map(|p| &p.resource),
         !tops.is_empty(),
         ranges.chain(positions),
+        pass_wait.recorded,
+        pending_blas_to_tlas,
     );
     l.note_rt_write();
     static RT_BUILD_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
@@ -6112,6 +6320,8 @@ fn record_jobs(
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let defer_blas_post = rt_mode == RtBarrierMode::Fast && tops.is_empty() && next_is_top && post.is_none();
+    let has_compute_writes = !writes.is_empty() || std::mem::take(&mut handoff.pending_compute_writes);
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -6127,7 +6337,7 @@ fn record_jobs(
             let scratch = build_batch_range(rt_mode, desc.ScratchAccelerationStructureData, need);
             let dest = build_batch_range(rt_mode, desc.DestAccelerationStructureData, dest_size);
             if batch_needs_barrier(rt_mode, &mut active_scratch, &mut active_dest, scratch, dest) {
-                record_build_overlap_barrier(l);
+                record_build_overlap_barrier_with_mode(rt_mode, l);
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -6136,7 +6346,14 @@ fn record_jobs(
             l.note_own("layer: ray-tracing structure build (the builder's build call)");
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        record_build_post_barrier(l);
+        record_build_post_barrier_with_mode(rt_mode, l, has_compute_writes, defer_blas_post);
+    }
+    if rt_mode == RtBarrierMode::Fast {
+        handoff.prior_pre_valid = true;
+        if defer_blas_post {
+            handoff.pending_blas_to_tlas = true;
+            handoff.pending_compute_writes = has_compute_writes;
+        }
     }
     for (k, resource, gpu, span, holds) in &tops {
         shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
@@ -6305,7 +6522,7 @@ fn give_sizes(
     let scoped = crate::perf_flags::rt_post_scoped_barriers();
     if let Some(post) = post {
         crate::barriers::flush(l);
-        if scoped || RtBarrierMode::for_list(l) == RtBarrierMode::Deferred {
+        if scoped || RtBarrierMode::for_list(l) != RtBarrierMode::Legacy {
             // SAFETY: an open list; `record_jobs` (or `flush(l)` above) already
             // ordered the build writes, so only the post-build transition to
             // copy source is needed here.
@@ -6480,8 +6697,7 @@ fn arrays() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Range>>> {
 fn arrays_end(at: u64, len: u64) {
     let ended: Vec<Arc<Range>> = {
         let mut a = arrays();
-        let names: Vec<u64> = a.range(at..at + len.max(1)).map(|(&n, _)| n).collect();
-        names.into_iter().filter_map(|n| a.remove(&n)).collect()
+        a.extract_if(at..at + len.max(1), |_, _| true).map(|(_, array)| array).collect()
     };
     retire_removed_arrays(ended);
 }
@@ -6647,25 +6863,32 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
 enum RtBarrierMode {
     Legacy,
     Deferred,
+    Fast,
 }
 
 impl RtBarrierMode {
     fn needs_instance_wait(self, has_tables: bool) -> bool {
         match self {
-            Self::Legacy | Self::Deferred => has_tables,
+            Self::Legacy | Self::Deferred | Self::Fast => has_tables,
         }
     }
 
     #[inline]
     fn for_list(list: &HostList) -> Self {
-        if list.pending_barriers.is_enabled() { Self::Deferred } else { Self::Legacy }
+        if list.pending_barriers.is_enabled() {
+            Self::Deferred
+        } else if rt_fast_barriers() {
+            Self::Fast
+        } else {
+            Self::Legacy
+        }
     }
 }
 
 #[inline]
 fn build_batch_range(mode: RtBarrierMode, addr: u64, bytes: u64) -> (u64, u64) {
     match mode {
-        RtBarrierMode::Legacy => (addr, addr.saturating_add(bytes)),
+        RtBarrierMode::Legacy | RtBarrierMode::Fast => (addr, addr.saturating_add(bytes)),
         RtBarrierMode::Deferred => rt_interval(addr, bytes),
     }
 }
@@ -6686,7 +6909,7 @@ fn batch_needs_barrier(
     dest: (u64, u64),
 ) -> bool {
     let needs_barrier = match mode {
-        RtBarrierMode::Legacy => {
+        RtBarrierMode::Legacy | RtBarrierMode::Fast => {
             active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
                 || active_dest.iter().any(|&r| ranges_overlap(dest, r))
         }
@@ -6914,7 +7137,7 @@ fn record_structure_copy_before_with_wine(
 ) {
     l.note_rt_write();
     match RtBarrierMode::for_list(l) {
-        RtBarrierMode::Legacy => {
+        RtBarrierMode::Legacy | RtBarrierMode::Fast => {
             l.noted_barrier();
             structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyBefore, on_wine);
             let (pre_targets, pre_len) =
@@ -6938,7 +7161,7 @@ fn record_structure_copy_after_with_wine(
     on_wine: bool,
 ) {
     match RtBarrierMode::for_list(l) {
-        RtBarrierMode::Legacy => {
+        RtBarrierMode::Legacy | RtBarrierMode::Fast => {
             // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
             unsafe {
                 if copy_positions {
@@ -6978,12 +7201,31 @@ fn record_structure_copy_after_with_wine(
 #[derive(Default)]
 struct PassWait {
     recorded: bool,
+    /// True only in [`RtBarrierMode::Fast`] when a preceding run in the same
+    /// [`record`] call already emitted a pre/post barrier covering
+    /// `SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS`.
+    prior_available: bool,
 }
 
 impl PassWait {
-    /// Records the barrier before a pass's first dispatch unless this call already has it;
-    /// whether it recorded it now.
-    fn before_pass(&mut self, l: &HostList) -> bool {
+    fn with_prior(prior: bool) -> Self {
+        Self { recorded: prior, prior_available: prior }
+    }
+
+    fn before_pass_with_mode(&mut self, mode: RtBarrierMode, l: &HostList) -> bool {
+        if mode == RtBarrierMode::Fast {
+            if self.prior_available {
+                self.prior_available = false;
+                FB_SKIPPED_PASS_PRE.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            if std::mem::replace(&mut self.recorded, true) {
+                return false;
+            }
+            crate::barriers::rt_before(l);
+            FB_SCOPED_PASS_PRE.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // A deferred ray-tracing post barrier (`XIAOHU_D3D12_DEFERRED_RT_BARRIERS`) goes first,
         // as before any of the layer's dispatches.
         crate::barriers::flush(l);
@@ -6995,6 +7237,43 @@ impl PassWait {
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         true
     }
+
+    /// Records the barrier before a pass's first dispatch unless this call already has it;
+    /// whether it recorded it now.
+    fn before_pass(&mut self, l: &HostList) -> bool {
+        self.before_pass_with_mode(RtBarrierMode::for_list(l), l)
+    }
+}
+
+fn record_instance_pre_barrier_with_mode(
+    mode: RtBarrierMode,
+    l: &HostList,
+    pass_wait: &mut PassWait,
+    previous: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator,
+    array: u64,
+    pool: &ID3D12Resource,
+    counts: &ID3D12Resource,
+) {
+    // The first instance dispatch of a call with no decode pass: the barrier also
+    // orders the earlier writes of the pool and counts.
+    if pass_wait.before_pass_with_mode(mode, l) {
+        return;
+    }
+    match mode {
+        RtBarrierMode::Legacy => {
+            // The array and counts may be written again in place: order the call's earlier
+            // dispatches' writes into `ready.copies.pool` and `ready.counts`.
+            // SAFETY: an open list and live process-lifetime pool and counts buffers.
+            unsafe {
+                l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
+            }
+        }
+        RtBarrierMode::Deferred | RtBarrierMode::Fast => {
+            if instance_barrier(previous, array) {
+                crate::barriers::instance_wait(l);
+            }
+        }
+    }
 }
 
 fn record_instance_pre_barrier(
@@ -7005,35 +7284,27 @@ fn record_instance_pre_barrier(
     pool: &ID3D12Resource,
     counts: &ID3D12Resource,
 ) {
-    // The first instance dispatch of a call with no decode pass: the global barrier also
-    // orders the earlier writes of the pool and counts.
-    if pass_wait.before_pass(l) {
-        return;
-    }
-    match RtBarrierMode::for_list(l) {
-        RtBarrierMode::Legacy => {
-            // The array and counts may be written again in place: order the call's earlier
-            // dispatches' writes into `ready.copies.pool` and `ready.counts`.
-            // SAFETY: an open list and live process-lifetime pool and counts buffers.
-            unsafe {
-                l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
-            }
-        }
-        RtBarrierMode::Deferred => {
-            if instance_barrier(previous, array) {
-                crate::barriers::instance_wait(l);
-            }
-        }
-    }
+    record_instance_pre_barrier_with_mode(
+        RtBarrierMode::for_list(l),
+        l,
+        pass_wait,
+        previous,
+        array,
+        pool,
+        counts,
+    );
 }
 
-fn record_build_pre_barriers(
+fn record_build_pre_barriers_with_mode(
+    mode: RtBarrierMode,
     l: &HostList,
     post_resource: Option<&ID3D12Resource>,
     top: bool,
     ranges: impl Iterator<Item = (u64, u64)> + Clone,
+    pass_waited: bool,
+    pending_blas_to_tlas: bool,
 ) {
-    match RtBarrierMode::for_list(l) {
+    match mode {
         RtBarrierMode::Legacy => {
             // One barrier for the builds and the copies of the positions: both read what shaders
             // wrote earlier on this list (skinned vertices), and a copy written again in place may
@@ -7063,11 +7334,54 @@ fn record_build_pre_barriers(
             }
             crate::barriers::begin_rt(l, top, ranges);
         }
+        RtBarrierMode::Fast => {
+            if pending_blas_to_tlas {
+                // Preceding BLAS run deferred its post-barrier to overlap with this
+                // TLAS run's INSTANCES pass; order the BLAS writes before the TLAS build.
+                crate::barriers::rt_build_overlap(l);
+                FB_OVERLAP_NARROW.fetch_add(1, Ordering::Relaxed);
+            } else if pass_waited {
+                // `PassWait` already emitted `rt_before` covering `SYNC_COMPUTE_SHADING |
+                // SYNC_BUILD_RTAS`, and `finish_decodes` transitioned all decode/instance
+                // outputs to `NON_PIXEL_SHADER_RESOURCE`: no redundant global barrier needed.
+                FB_SKIPPED_BUILD_PRE.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::barriers::rt_before(l);
+                FB_SCOPED_BUILD_PRE.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(res) = post_resource {
+                let barrier = transition(
+                    res,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                // SAFETY: the post-build buffer is new, in the common state.
+                unsafe { l.list.ResourceBarrier(&[barrier]) };
+            }
+        }
     }
 }
 
-fn record_build_overlap_barrier(l: &HostList) {
-    match RtBarrierMode::for_list(l) {
+#[cfg(test)]
+fn record_build_pre_barriers(
+    l: &HostList,
+    post_resource: Option<&ID3D12Resource>,
+    top: bool,
+    ranges: impl Iterator<Item = (u64, u64)> + Clone,
+) {
+    record_build_pre_barriers_with_mode(
+        RtBarrierMode::for_list(l),
+        l,
+        post_resource,
+        top,
+        ranges,
+        false,
+        false,
+    );
+}
+
+fn record_build_overlap_barrier_with_mode(mode: RtBarrierMode, l: &HostList) {
+    match mode {
         RtBarrierMode::Legacy => {
             // SAFETY: an open list.
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
@@ -7075,14 +7389,44 @@ fn record_build_overlap_barrier(l: &HostList) {
         RtBarrierMode::Deferred => {
             crate::barriers::rt_before(l);
         }
+        RtBarrierMode::Fast => {
+            crate::barriers::rt_build_overlap(l);
+            FB_OVERLAP_NARROW.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
-fn record_build_post_barrier(l: &HostList) {
-    if RtBarrierMode::for_list(l) == RtBarrierMode::Legacy {
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+#[cfg(test)]
+fn record_build_overlap_barrier(l: &HostList) {
+    record_build_overlap_barrier_with_mode(RtBarrierMode::for_list(l), l);
+}
+
+fn record_build_post_barrier_with_mode(
+    mode: RtBarrierMode,
+    l: &HostList,
+    has_compute_writes: bool,
+    defer_for_next_tlas: bool,
+) {
+    match mode {
+        RtBarrierMode::Legacy => {
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        }
+        RtBarrierMode::Deferred => {}
+        RtBarrierMode::Fast => {
+            if defer_for_next_tlas {
+                FB_DEFERRED_BLAS_POST.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::barriers::rt_post_compute(l, has_compute_writes);
+                FB_SCOPED_POST.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn record_build_post_barrier(l: &HostList) {
+    record_build_post_barrier_with_mode(RtBarrierMode::for_list(l), l, true, false);
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -11155,7 +11499,195 @@ mod rt_barrier_mode_tests {
 
     /// A [`super::PassWait`] that a decode pass of the call has already used.
     fn decoded() -> super::PassWait {
-        super::PassWait { recorded: true }
+        super::PassWait { recorded: true, prior_available: false }
+    }
+
+    #[test]
+    fn fast_rt_barriers_elide_redundant_pre_use_scoped_enhanced_and_overlap_runs() {
+        use super::{
+            FastBarrierStats, PassWait, RtBarrierMode, RunBarrierHandoff,
+            format_fast_barriers_status_line, record_build_overlap_barrier_with_mode,
+            record_build_post_barrier_with_mode, record_build_pre_barriers_with_mode,
+            record_instance_pre_barrier_with_mode,
+        };
+        let pool = mock_resource();
+        let counts = mock_resource();
+        let post = mock_resource();
+        let post_ptr = post.as_raw() as usize;
+
+        // 1. Standalone TLAS build under Fast mode:
+        //    PassWait emits one scoped enhanced rt_before; record_build_pre_barriers skips the
+        //    redundant global barrier completely; post barrier emits compute-scoped rt_post_compute.
+        let (list, log) = mock_host_list();
+        let mut wait = PassWait::default();
+        record_instance_pre_barrier_with_mode(
+            RtBarrierMode::Fast,
+            &list,
+            &mut wait,
+            std::iter::empty(),
+            100,
+            &pool,
+            &counts,
+        );
+        assert!(wait.recorded);
+        record_build_pre_barriers_with_mode(
+            RtBarrierMode::Fast,
+            &list,
+            None,
+            true,
+            std::iter::empty(),
+            wait.recorded,
+            false,
+        );
+        record_build_post_barrier_with_mode(RtBarrierMode::Fast, &list, false, false);
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        // Zero legacy global NULL-UAV barriers!
+        assert_eq!(ops.iter().filter(|op| **op == MockListPixOp::UavBarrier(0)).count(), 0);
+        assert_eq!(ops.len(), 3, "expected [rt_before, rt_post_compute(false), Close], got {ops:?}");
+        assert!(matches!(ops[0], MockListPixOp::Global(_)));
+        assert_eq!(ops[1], MockListPixOp::Global(crate::barriers::rt_post_compute_global(false)));
+        assert_eq!(ops[2], MockListPixOp::Close);
+        drop(ops);
+
+        // 2. BLAS run (no decode) + scratch overlap + deferred post -> TLAS run in one record():
+        //    Run 1 emits rt_before + rt_build_overlap (narrow) and defers post;
+        //    Run 2 skips PassWait for INSTANCES, then emits rt_build_overlap before TLAS build,
+        //    and finally emits rt_post_compute(true) covering Run 1's write_copies.
+        let (list, log) = mock_host_list();
+        let mut handoff = RunBarrierHandoff::default();
+        let wait1 = PassWait::with_prior(handoff.prior_pre_valid);
+        assert!(!wait1.recorded);
+        record_build_pre_barriers_with_mode(
+            RtBarrierMode::Fast,
+            &list,
+            None,
+            false,
+            std::iter::empty(),
+            wait1.recorded,
+            false,
+        );
+        record_build_overlap_barrier_with_mode(RtBarrierMode::Fast, &list);
+        record_build_post_barrier_with_mode(RtBarrierMode::Fast, &list, true, true);
+        handoff.prior_pre_valid = true;
+        handoff.pending_blas_to_tlas = true;
+        handoff.pending_compute_writes = true;
+
+        let mut wait2 = PassWait::with_prior(handoff.prior_pre_valid);
+        record_instance_pre_barrier_with_mode(
+            RtBarrierMode::Fast,
+            &list,
+            &mut wait2,
+            std::iter::empty(),
+            200,
+            &pool,
+            &counts,
+        );
+        let pending = std::mem::take(&mut handoff.pending_blas_to_tlas);
+        record_build_pre_barriers_with_mode(
+            RtBarrierMode::Fast,
+            &list,
+            Some(&post),
+            true,
+            std::iter::empty(),
+            wait2.recorded,
+            pending,
+        );
+        let compute_writes = std::mem::take(&mut handoff.pending_compute_writes);
+        record_build_post_barrier_with_mode(RtBarrierMode::Fast, &list, compute_writes, false);
+        handoff.flush_if_pending(&list);
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.iter().filter(|op| **op == MockListPixOp::UavBarrier(0)).count(), 0);
+        // [rt_before, rt_build_overlap (scratch), rt_build_overlap (BLAS->TLAS), Transition(post), rt_post_compute(true), Close]
+        assert_eq!(ops.len(), 6, "unexpected ops: {ops:?}");
+        assert!(matches!(ops[0], MockListPixOp::Global(_)));
+        assert_eq!(ops[1], MockListPixOp::Global(crate::barriers::rt_build_overlap_global()));
+        assert_eq!(ops[2], MockListPixOp::Global(crate::barriers::rt_build_overlap_global()));
+        assert_eq!(
+            ops[3],
+            MockListPixOp::Transition(
+                post_ptr,
+                D3D12_RESOURCE_STATE_COMMON.0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+            )
+        );
+        assert_eq!(ops[4], MockListPixOp::Global(crate::barriers::rt_post_compute_global(true)));
+        assert_eq!(ops[5], MockListPixOp::Close);
+        drop(ops);
+
+        // 3. Deferred BLAS post-barrier is always flushed if the following TLAS run produces 0 builds.
+        let (list, log) = mock_host_list();
+        let mut handoff = RunBarrierHandoff {
+            prior_pre_valid: true,
+            pending_blas_to_tlas: true,
+            pending_compute_writes: true,
+        };
+        handoff.flush_if_pending(&list);
+        assert!(!handoff.pending_blas_to_tlas);
+        assert!(!handoff.pending_compute_writes);
+        // Second flush is a no-op.
+        handoff.flush_if_pending(&list);
+        list.close();
+        log.assert_no_failures();
+        assert_eq!(
+            log.ops.lock().unwrap().as_slice(),
+            &[
+                MockListPixOp::Global(crate::barriers::rt_post_compute_global(true)),
+                MockListPixOp::Close,
+            ]
+        );
+
+        let line = format_fast_barriers_status_line(FastBarrierStats {
+            scoped_pass_pre: 10,
+            skipped_pass_pre: 5,
+            skipped_build_pre: 15,
+            scoped_build_pre: 3,
+            overlap_narrow: 2,
+            scoped_post: 13,
+            deferred_blas_post: 4,
+        });
+        assert!(line.contains("XIAOHU_RT_FAST_BARRIERS"), "{line}");
+        assert!(line.contains("skipped_build_pre=15"), "{line}");
+        assert!(line.contains("deferred_blas_post=4"), "{line}");
+    }
+
+    #[test]
+    fn rt_fast_barriers_switch_defaults_off_and_honors_alias() {
+        use std::process::Command;
+        const CHILD: &str = "XIAOHU_TEST_RT_FAST_BARRIERS_CHILD";
+        const EXPECT: &str = "XIAOHU_TEST_RT_FAST_BARRIERS_EXPECT";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let test = std::thread::current().name().unwrap().to_owned();
+            let cases: [(Option<&str>, Option<&str>, bool); 4] = [
+                (None, None, false),
+                (Some("1"), None, true),
+                (None, Some("1"), true),
+                (Some("0"), Some("1"), false),
+            ];
+            for (primary, alias, expect) in cases {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", &test])
+                    .env(CHILD, "1")
+                    .env(EXPECT, if expect { "1" } else { "0" })
+                    .env_remove("XIAOHU_RT_FAST_BARRIERS")
+                    .env_remove("VICTORY_RT_FAST_BARRIERS");
+                if let Some(v) = primary {
+                    cmd.env("XIAOHU_RT_FAST_BARRIERS", v);
+                }
+                if let Some(v) = alias {
+                    cmd.env("VICTORY_RT_FAST_BARRIERS", v);
+                }
+                assert!(cmd.status().unwrap().success(), "primary={primary:?} alias={alias:?}");
+            }
+            return;
+        }
+        let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+        assert!(!super::rt_fast_barriers());
+        super::configure_rt_fast_barriers();
+        assert_eq!(super::rt_fast_barriers(), expect);
     }
 
     #[test]
@@ -12148,17 +12680,20 @@ mod instance_sanitize_tests {
     }
 
     #[test]
-    fn tlas_fence_retire_defaults_non_nvidia_and_honors_overrides() {
+    fn tlas_fence_retire_defaults_on_every_vendor_and_honors_overrides() {
         use super::{InstanceSanitizeReason as R, decide_tlas_fence_retire};
 
-        assert_eq!(decide_tlas_fence_retire(None, true), (false, R::DefaultNvidia));
-        assert_eq!(decide_tlas_fence_retire(None, false), (true, R::DefaultNonNvidia));
+        // 3.4.1: a correctness fix, on by default on every vendor (NVIDIA too).
+        assert_eq!(decide_tlas_fence_retire(None, true), (true, R::DefaultAll));
+        assert_eq!(decide_tlas_fence_retire(None, false), (true, R::DefaultAll));
         assert_eq!(decide_tlas_fence_retire(Some("1"), true), (true, R::EnvOn));
         assert_eq!(decide_tlas_fence_retire(Some("on"), true), (true, R::EnvOn));
         assert_eq!(decide_tlas_fence_retire(Some("0"), false), (false, R::EnvOff));
+        assert_eq!(decide_tlas_fence_retire(Some("0"), true), (false, R::EnvOff));
         assert_eq!(decide_tlas_fence_retire(Some("off"), false), (false, R::EnvOff));
-        assert_eq!(decide_tlas_fence_retire(Some("bogus"), true), (false, R::DefaultNvidia));
-        assert_eq!(decide_tlas_fence_retire(Some("bogus"), false), (true, R::DefaultNonNvidia));
+        assert_eq!(decide_tlas_fence_retire(Some("bogus"), true), (true, R::DefaultAll));
+        assert_eq!(decide_tlas_fence_retire(Some("bogus"), false), (true, R::DefaultAll));
+        assert_eq!(R::DefaultAll.as_str(), "default on (all vendors)");
     }
 }
 

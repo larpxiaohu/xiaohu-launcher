@@ -57,11 +57,13 @@ use std::hash::{Hash, Hasher};
 #[path = "d2.rs"]
 mod d2;
 mod dxil_passes;
+mod fp_class;
 mod fp_clean;
 mod guarded_facts;
 mod known_bits;
 
 pub use dxil_passes::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
+pub use fp_class::fp_class_stats;
 pub use fp_clean::fp_clean_stats;
 pub use known_bits::known_bits_stats;
 
@@ -131,6 +133,11 @@ pub const FP_CLEAN: u32 = 65536;
 /// geometry). Enabled by default on native Windows AMD via
 /// `XIAOHU_SHADER_PLAIN_BRANCH` (OFF on NVIDIA/Intel/WARP/Wine).
 pub const PLAIN_BRANCH: u32 = 131_072;
+/// Bit-exact float-class tests on the float pipe: the integer tests of an
+/// f32's exponent field (`legacy_mul` guards) and of NaN (`med3`/`max3`
+/// guards) asked as one float compare each, after every other pass (opt-in
+/// via `XIAOHU_SHADER_FP_CLASS=1`, off by default; see `opt/fp_class.rs`).
+pub const FP_CLASS: u32 = 262_144;
 
 static PLAIN_BRANCH_SHADERS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1244,6 +1251,7 @@ impl Module {
         let run_known_bits = passes & KNOWN_BITS != 0;
         let run_fp_clean = passes & FP_CLEAN != 0;
         let run_plain_branch = passes & PLAIN_BRANCH != 0;
+        let run_fp_class = passes & FP_CLASS != 0;
         if !run_merge
             && !run_licm
             && !run_hoist
@@ -1254,6 +1262,7 @@ impl Module {
             && !run_known_bits
             && !run_fp_clean
             && !run_plain_branch
+            && !run_fp_class
             && dxil_opt == 0
         {
             return;
@@ -1411,9 +1420,19 @@ impl Module {
             }
             Self::note_plain_branch_run(pb_rewritten_total);
         }
+        // Last of the rewrites: the passes above recognise the integer forms.
+        let funcs_before_class = self.funcs.len();
+        if run_fp_class && !self.blocks.is_empty() {
+            let n = self.fp_class_tests();
+            if n > 0 {
+                dead_clean = false;
+            }
+            Self::note_fp_class_run(n);
+        }
         if run_dead {
             let dead_effects;
-            let effects = if dxil_opt != 0 {
+            // A declaration added by `FP_CLASS` has no entry in `info.effects`.
+            let effects = if dxil_opt != 0 || self.funcs.len() != funcs_before_class {
                 dead_effects = self.effects();
                 dead_effects.as_slice()
             } else {

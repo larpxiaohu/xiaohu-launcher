@@ -476,6 +476,10 @@ pub(crate) fn tls_summary_line() {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Card-before copy coalescing fallbacks since the last periodic report.
+#[cfg(feature = "diagnostics")]
+pub(crate) static CARD_COPY_MERGE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -2561,9 +2565,23 @@ fn let_go_idle_from<T, F: Fn(&T) -> bool>(
 /// thread waits for, so the reaper does it; charged whole, whoever else holds
 /// the copy.
 fn retire_copy(shadow: Arc<Shadow>) {
-    let card = shadow.card.as_ref().map_or(0, |card| card.size);
-    let bytes = usize::try_from(shadow.len.saturating_add(card)).unwrap_or(usize::MAX);
-    crate::host::retire_release(bytes, shadow);
+    crate::host::retire_release(retained_bytes(&shadow) as usize, shadow);
+}
+
+fn retained_bytes(shadow: &Shadow) -> u64 {
+    if let Some(lines) = &shadow.lines {
+        // All shifted views share this heap.
+        return lines.bytes.saturating_add(LEAD);
+    }
+    if let Some(card) = &shadow.card {
+        // Charge staging and device buffers plus room for the optional hashes.
+        // Another owner can still create them before the last reference goes.
+        return card.size.saturating_mul(2).saturating_add(card_hash_bytes(card.size));
+    }
+    if shadow.window && !shadow.owned {
+        return shadow.len;
+    }
+    shadow.len.checked_next_multiple_of(1 << 16).unwrap_or(u64::MAX)
 }
 
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
@@ -2573,7 +2591,7 @@ fn retire_idle(gone: Vec<Arc<Shadow>>) {
     });
     LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
     LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
-    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+    batch_shadow_chunks(gone, |s| retained_bytes(s), |bytes, batch| {
         crate::host::retire_release_many(batch.len(), bytes, batch);
     });
 }
@@ -2703,6 +2721,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    crate::longrun::line();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5409,6 +5428,26 @@ impl Buffers {
         self.map.remove(key)
     }
 
+    fn drain_range_if<R, F, V>(&mut self, range: R, mut pred: F, mut visit: V)
+    where
+        R: std::ops::RangeBounds<(u64, usize)>,
+        F: FnMut(&(u64, usize), &mut Entry) -> bool,
+        V: FnMut((u64, usize), Entry),
+    {
+        let aug_on = crate::perf_flags::opt_shadow_aug_tree();
+        let mut removed_any = false;
+        for (key, entry) in self.map.extract_if(range, |k, e| pred(k, e)) {
+            if aug_on {
+                self.aug.remove(&key);
+            }
+            removed_any = true;
+            visit(key, entry);
+        }
+        if removed_any && (!aug_on || self.index.get().is_some()) {
+            self.invalidate();
+        }
+    }
+
     fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
         self.map.get_mut(key)
     }
@@ -5662,7 +5701,22 @@ static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 #[cfg(feature = "diagnostics")]
 static OPENED_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The diagnostics report's line of [`KEPT_ASKS`] and [`LOST`].
+/// Diagnostics: mirrored copies placed in shared L0 slabs ([0]) versus copies
+/// falling back to `Host::shared_buffer` ([1]) since the last report.
+#[cfg(feature = "diagnostics")]
+static MIRRORED_SLAB_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(any(feature = "diagnostics", test))]
+fn note_mirrored_slab_in(counts: &[AtomicU64; 2], placed: bool) {
+    counts[usize::from(!placed)].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn take_mirrored_slab_in(counts: &[AtomicU64; 2]) -> (u64, u64) {
+    (counts[0].swap(0, Ordering::Relaxed), counts[1].swap(0, Ordering::Relaxed))
+}
+
+/// The diagnostics report's line of [`KEPT_ASKS`], [`LOST`], and [`MIRRORED_SLAB_COUNTS`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn kept_report(frames: f64) {
     let n = |k: usize| KEPT_ASKS[k].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -5675,6 +5729,12 @@ pub(crate) fn kept_report(frames: f64) {
         n(1),
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
+    );
+    let (mirrored_placed, mirrored_fallbacks) = take_mirrored_slab_in(&MIRRORED_SLAB_COUNTS);
+    tracing::debug!(
+        "mirrored shared-slab copies since the last report: {mirrored_placed} placed, {mirrored_fallbacks} fallbacks ({:.2} placed/frame, {:.2} fallbacks/frame)",
+        mirrored_placed as f64 / frames,
+        mirrored_fallbacks as f64 / frames,
     );
 }
 
@@ -6258,16 +6318,16 @@ pub(crate) fn readback_written(start: u64) -> bool {
 pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
     let gone = {
         let mut map = buffers_mut();
-        let keys: Vec<(u64, usize)> =
-            map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         let mut end = released_end.map_or(start, |end| end as u64);
         let mut gone = Vec::new();
-        for key in keys {
-            if let Some(entry) = map.remove(&key) {
+        map.drain_range_if(
+            (start, 0)..=(start, usize::MAX),
+            |_, e| e.taken,
+            |_, entry| {
                 end = end.max(entry.end);
                 gone.extend(entry.shadow);
-            }
-        }
+            },
+        );
         crate::descriptor::stage::taken_changed(start, end);
         gone
     };
@@ -7872,7 +7932,32 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let host = host()?;
+    let mut slab = None;
+    let placed = crate::perf_flags::mirrored_l0_pool()
+        .then(|| crate::ownedslab::place_shared(size))
+        .flatten()
+        .and_then(|(heap, offset, placed)| {
+            let (buffer, data) = host
+                .shared_buffer_from(&heap, offset, size)
+                .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap))?;
+            crate::host::note_buffer("shared", &buffer, size);
+            slab = Some(placed);
+            Some((buffer, data))
+        });
+    let (buffer, data) = match placed {
+        Some(made) => {
+            #[cfg(feature = "diagnostics")]
+            note_mirrored_slab_in(&MIRRORED_SLAB_COUNTS, true);
+            made
+        }
+        None => {
+            let made = host.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+            #[cfg(feature = "diagnostics")]
+            note_mirrored_slab_in(&MIRRORED_SLAB_COUNTS, false);
+            made
+        }
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some((on_card, needs_zero)) => {
@@ -7900,6 +7985,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.slab = slab;
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
@@ -10229,5 +10315,16 @@ mod carded_tests {
         assert_eq!(remaining, vec![1, 3, 4, 5, 7, 9]);
         // Dead weak ref pruned on pass completion, live ref preserved.
         assert_eq!(carded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mirrored_slab_counter_reports_only_successful_path_choices() {
+        let counts = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+        assert_eq!(super::take_mirrored_slab_in(&counts), (0, 0));
+        super::note_mirrored_slab_in(&counts, true);
+        super::note_mirrored_slab_in(&counts, false);
+        super::note_mirrored_slab_in(&counts, false);
+        assert_eq!(super::take_mirrored_slab_in(&counts), (1, 2));
+        assert_eq!(super::take_mirrored_slab_in(&counts), (0, 0));
     }
 }

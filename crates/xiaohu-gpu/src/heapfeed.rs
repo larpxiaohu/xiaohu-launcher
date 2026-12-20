@@ -241,6 +241,20 @@ impl TakenFeed {
             self.arenas[idx].as_ref().expect("arena buffer cloned for submission")
         }
     }
+
+    /// Highest global `seq` among this batch's queued copies (`0` when TLS lanes
+    /// are off or `queued` is empty).
+    #[inline]
+    pub(crate) fn max_seq(&self) -> u64 {
+        self.queued.iter().map(|q| q.seq).max().unwrap_or(0)
+    }
+
+    /// Lowest global `seq` among this batch's queued copies (`u64::MAX` when
+    /// `queued` is empty).
+    #[inline]
+    pub(crate) fn min_seq(&self) -> u64 {
+        self.queued.iter().map(|q| q.seq).min().unwrap_or(u64::MAX)
+    }
 }
 
 /// The card buffer and what it is of.
@@ -2967,15 +2981,19 @@ pub(super) fn last_writers(spans: impl Iterator<Item = (u64, u64)>) -> Vec<(usiz
     result
 }
 
+fn heap_copy_compact() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| {
+        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        is_one("XIAOHU_HEAP_COPY_COMPACT") || is_one("VICTORY_HEAP_COPY_COMPACT")
+    })
+}
+
 /// Appends fed-heap copy references into `out`; when `XIAOHU_HEAP_COPY_COMPACT=1`
 /// (or `VICTORY_HEAP_COPY_COMPACT=1`, default OFF) and copies overlap, collapses
 /// overwritten bytes to the last writer per span.
 pub(crate) fn append_copies<'a>(out: &mut Vec<CopyRef<'a>>, taken: &'a TakenFeed) {
-    static COMPACT: OnceLock<bool> = OnceLock::new();
-    let compact = *COMPACT.get_or_init(|| {
-        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-        is_one("XIAOHU_HEAP_COPY_COMPACT") || is_one("VICTORY_HEAP_COPY_COMPACT")
-    });
+    let compact = heap_copy_compact();
     let queued = &taken.queued;
     let to = &taken.to;
     let mut append = |q: &'a Queued, at, len| {
@@ -2995,6 +3013,63 @@ pub(crate) fn append_copies<'a>(out: &mut Vec<CopyRef<'a>>, taken: &'a TakenFeed
     } else {
         for q in queued {
             append(q, q.at, q.len);
+        }
+    }
+}
+
+/// Appends fed-heap copy references from two [`TakenFeed`] batches merged in
+/// global `seq` order (`a` before `b` on ties). Used when
+/// `XIAOHU_FEED_RECORD_AHEAD` observes a TLS-lane entry in the second take
+/// whose `seq` precedes an entry already taken by the helper.
+pub(crate) fn append_merged_copies<'a>(
+    out: &mut Vec<CopyRef<'a>>,
+    a: &'a TakenFeed,
+    b: &'a TakenFeed,
+) {
+    let mut merged: Vec<(bool, usize, u64)> =
+        Vec::with_capacity(a.queued.len() + b.queued.len());
+    for (i, q) in a.queued.iter().enumerate() {
+        merged.push((false, i, q.seq));
+    }
+    for (i, q) in b.queued.iter().enumerate() {
+        merged.push((true, i, q.seq));
+    }
+    merged.sort_by_key(|&(from_b, _, seq)| (seq, from_b));
+    let entry = |&(from_b, idx, _): &(bool, usize, u64)| -> (&'a TakenFeed, &'a Queued) {
+        if from_b {
+            (b, &b.queued[idx])
+        } else {
+            (a, &a.queued[idx])
+        }
+    };
+    let mut append = |taken: &'a TakenFeed, q: &'a Queued, at: u64, len: u64| {
+        out.push(CopyRef {
+            class: CopyClass::Heap,
+            to: &taken.to,
+            from: taken.source(q),
+            offset: q.offset + (at - q.at),
+            at,
+            len,
+        });
+    };
+    let needs_compact = heap_copy_compact()
+        && merged.windows(2).any(|w| {
+            let (_, q0) = entry(&w[0]);
+            let (_, q1) = entry(&w[1]);
+            q1.at < q0.at + q0.len
+        });
+    if needs_compact {
+        for (i, at, end) in last_writers(merged.iter().map(|m| {
+            let (_, q) = entry(m);
+            (q.at, q.len)
+        })) {
+            let (taken, q) = entry(&merged[i]);
+            append(taken, q, at, end - at);
+        }
+    } else {
+        for m in &merged {
+            let (taken, q) = entry(m);
+            append(taken, q, q.at, q.len);
         }
     }
 }

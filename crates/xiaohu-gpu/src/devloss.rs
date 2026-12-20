@@ -481,6 +481,142 @@ pub(crate) fn current_tdr_frame_status(tdr_delay_s: Option<u32>) -> TdrFrameStat
     FRAME_WATCH.status_at(tdr_delay_s, crate::host::now_us())
 }
 
+// ---------------------------------------------------------------------------
+// Per-queue fence progress: the last value seen finished before the removal
+// ---------------------------------------------------------------------------
+
+/// Host queues whose fence progress is kept (`crate::queues::GRAPHICS`,
+/// `crate::queues::COMPUTE`).
+pub(crate) const QUEUES: usize = 2;
+static QUEUE_DONE: [AtomicU64; QUEUES] = [const { AtomicU64::new(0) }; QUEUES];
+static QUEUE_DONE_AT_US: [AtomicU64; QUEUES] = [const { AtomicU64::new(0) }; QUEUES];
+
+/// A host queue's fence was read as `value` (`GetCompletedValue`). Keeps the
+/// highest value seen and when it was first seen. After a removal the fence
+/// reads `u64::MAX`, which is ignored, so what stays is where the card had got
+/// to before it stopped: a host queue runs its submissions in order, so the
+/// first submission of that queue with a higher value is the one the card
+/// stood in (or had not begun). Called by the thread that lands submissions,
+/// on values it read anyway: one relaxed load, and two stores when the value
+/// moved.
+#[inline]
+pub(crate) fn note_queue_done(queue: usize, value: u64) {
+    if !enabled() || value == u64::MAX || queue >= QUEUES {
+        return;
+    }
+    if value > QUEUE_DONE[queue].load(Ordering::Relaxed) {
+        QUEUE_DONE[queue].store(value, Ordering::Relaxed);
+        QUEUE_DONE_AT_US[queue].store(crate::host::now_us().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Where one host queue's fence had got to before the removal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueueProgress {
+    /// The highest fence value seen finished.
+    pub(crate) done: u64,
+    /// Milliseconds between the first sight of `done` and now (the removal's
+    /// report): about the TDR delay or more for a card that hung, short for a
+    /// fault the card met at once.
+    pub(crate) age_ms: u64,
+}
+
+/// [`QueueProgress`] per host queue, `None` for a queue whose fence was never
+/// seen to move.
+pub(crate) fn queue_progress() -> [Option<QueueProgress>; QUEUES] {
+    queue_progress_at(crate::host::now_us())
+}
+
+fn queue_progress_at(now_us: u64) -> [Option<QueueProgress>; QUEUES] {
+    std::array::from_fn(|q| {
+        let at = QUEUE_DONE_AT_US[q].load(Ordering::Relaxed);
+        (at != 0).then(|| QueueProgress {
+            done: QUEUE_DONE[q].load(Ordering::Relaxed),
+            age_ms: now_us.saturating_sub(at) / 1000,
+        })
+    })
+}
+
+/// The first submission of a host queue the card had not finished at the
+/// removal (its fence value above the queue's [`QueueProgress::done`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StuckFlight {
+    pub(crate) submission: u64,
+    pub(crate) fence: u64,
+    pub(crate) lists: usize,
+    /// The pipelines of its first lists that bound any, in the order they run
+    /// (as `say_flights` names them), at most [`STUCK_PIPELINES`].
+    pub(crate) pipelines: Vec<String>,
+}
+
+/// Pipelines named for a [`StuckFlight`].
+pub(crate) const STUCK_PIPELINES: usize = 12;
+
+/// One ERROR line per host queue at the removal: where its fence had got to,
+/// how long before the report, and the first submission it had not finished.
+/// `in_flight`: submissions of that queue in flight, `None` where they could
+/// not be read (the line was held by another thread).
+pub(crate) fn format_queue_line(
+    queue_name: &str,
+    progress: Option<QueueProgress>,
+    in_flight: Option<usize>,
+    first: Option<&StuckFlight>,
+    tdr_threshold_ms: u64,
+) -> String {
+    let mut s = format!("devloss queue {queue_name}: ");
+    match progress {
+        Some(p) => {
+            // With no flight of the queue in the line, an old fence says
+            // the queue was idle, not that a sent-ahead submission hung.
+            let kind = if in_flight == Some(0) {
+                "no flight of it in the line: not a hang of a sent-ahead submission"
+            } else if p.age_ms >= tdr_threshold_ms {
+                "no progress for a TDR delay or more: the card hung"
+            } else {
+                "progress shortly before: a fault or an invalid command more likely than a long hang"
+            };
+            let _ = write!(
+                s,
+                "last finished fence {}, first seen {} ms before this report ({kind})",
+                p.done, p.age_ms
+            );
+        }
+        None => s.push_str("no finished fence seen"),
+    }
+    match in_flight {
+        Some(n) => {
+            let _ = write!(s, "; {n} submissions of it in flight");
+        }
+        None => s.push_str("; submissions in flight not read (the line was held)"),
+    }
+    match first {
+        Some(f) => {
+            let _ = write!(
+                s,
+                "; first unfinished: submission {} fence {} ({} lists), pipelines in run order: {}",
+                f.submission,
+                f.fence,
+                f.lists,
+                if f.pipelines.is_empty() { "none named".to_owned() } else { f.pipelines.join(", ") }
+            );
+        }
+        None if in_flight.is_some_and(|n| n > 0) => s.push_str("; none above the last finished fence"),
+        None => {}
+    }
+    truncate_chars(&s, 2000)
+}
+
+/// Compact per-queue fence-age token for the <=400-char summary, only when a
+/// queue's progress is known: `fence=g2104,c37` (milliseconds since each
+/// queue's fence last moved; `-` unknown).
+fn format_fence_token(progress: &[Option<QueueProgress>; QUEUES]) -> Option<String> {
+    if progress.iter().all(Option::is_none) {
+        return None;
+    }
+    let part = |p: &Option<QueueProgress>| p.map_or_else(|| "-".to_owned(), |p| p.age_ms.to_string());
+    Some(format!("fence=g{},c{}", part(&progress[0]), part(&progress[1])))
+}
+
 /// Summary of whether a TDR-length frame preceded the device removal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TdrFrameStatus {
@@ -613,6 +749,12 @@ pub(crate) struct SummaryInput {
     pub(crate) tex_obj_ahead: TexObjAheadMode,
     pub(crate) hw_rt: bool,
     pub(crate) wave_size: u32,
+    /// `XIAOHU_RECORDER_FAST` on (said in `sw=` only when on: `recfast:1`).
+    pub(crate) recorder_fast: bool,
+    /// `XIAOHU_RT_TLAS_FENCE_RETIRE` on (said in `sw=` only when off: `tlasret:0`).
+    pub(crate) tlas_retire: bool,
+    /// Per host queue: where its fence had got to ([`queue_progress`]).
+    pub(crate) queue_progress: [Option<QueueProgress>; QUEUES],
 }
 
 /// Formats a DXGI/D3D12 device-removal HRESULT with a short symbolic tag.
@@ -697,14 +839,22 @@ fn format_switches(input: &SummaryInput) -> String {
     } else {
         "?".to_owned()
     };
-    format!(
+    let mut s = format!(
         "rep:{},preres:{},texahead:{},rt:{},wave:{}",
         input.replacements_loaded,
         u8::from(input.preresolve),
         input.tex_obj_ahead.as_str(),
         if input.hw_rt { "on" } else { "off" },
         wave,
-    )
+    );
+    // Only where they differ from the shipped defaults, to keep the ring's room.
+    if input.recorder_fast {
+        s.push_str(",recfast:1");
+    }
+    if !input.tlas_retire {
+        s.push_str(",tlasret:0");
+    }
+    s
 }
 
 /// Formats one bind entry in compact 8-hex-char form for the <=400-char summary:
@@ -881,6 +1031,11 @@ fn format_summary_body(input: &SummaryInput, max_body_chars: usize) -> String {
     let drv = format!("drv={}", truncate_chars(input.driver_version.trim(), 22));
     let vram = format!("vram={}", format_vram(input.vram_used_mb, input.vram_budget_mb));
     let tdr = format!("tdr={}", format_tdr(input.tdr_frame));
+    // The fence ages ride on the tdr token so the line keeps its fields.
+    let tdr = match format_fence_token(&input.queue_progress) {
+        Some(fence) => format!("{tdr} {fence}"),
+        None => tdr,
+    };
     let sw = format!("sw={}", format_switches(input));
 
     let fixed_len = reason.chars().count()
@@ -1164,7 +1319,84 @@ mod tests {
             tex_obj_ahead: TexObjAheadMode::Off,
             hw_rt: true,
             wave_size: 64,
+            recorder_fast: false,
+            tlas_retire: true,
+            queue_progress: [None, None],
         }
+    }
+
+    #[test]
+    fn queue_progress_keeps_highest_value_and_ignores_removed_sentinel() {
+        // Values below the stored one and the removal sentinel change nothing.
+        note_queue_done(0, 5);
+        note_queue_done(0, 3);
+        note_queue_done(0, u64::MAX);
+        note_queue_done(7, 9);
+        let p = queue_progress_at(crate::host::now_us() + 2_500_000);
+        let g = p[0].expect("graphics progress noted");
+        assert!(g.done >= 5, "{g:?}");
+        assert!(g.age_ms >= 2_500, "{g:?}");
+        assert!(QUEUE_DONE[0].load(Ordering::Relaxed) != u64::MAX);
+    }
+
+    #[test]
+    fn queue_line_names_hang_and_first_unfinished_submission() {
+        let stuck = StuckFlight {
+            submission: 109_263,
+            fence: 122_297,
+            lists: 32,
+            pipelines: vec!["[compute 5bb23d336331db1d]".to_owned(), "[mesh 05393503e72397a3]".to_owned()],
+        };
+        let hung = format_queue_line(
+            "graphics",
+            Some(QueueProgress { done: 122_296, age_ms: 9_250 }),
+            Some(17),
+            Some(&stuck),
+            2000,
+        );
+        for needle in [
+            "devloss queue graphics: last finished fence 122296",
+            "9250 ms",
+            "the card hung",
+            "17 submissions of it in flight",
+            "first unfinished: submission 109263 fence 122297 (32 lists)",
+            "[compute 5bb23d336331db1d], [mesh 05393503e72397a3]",
+        ] {
+            assert!(hung.contains(needle), "missing {needle:?} in {hung}");
+        }
+        let quick = format_queue_line("compute", Some(QueueProgress { done: 40, age_ms: 12 }), Some(1), None, 2000);
+        assert!(quick.contains("a fault or an invalid command"), "{quick}");
+        assert!(quick.contains("1 submissions of it in flight"), "{quick}");
+        assert!(quick.contains("none above the last finished fence"), "{quick}");
+        // Nothing in flight: never "hung", however old the fence.
+        let idle = format_queue_line("compute", Some(QueueProgress { done: 40, age_ms: 60_000 }), Some(0), None, 2000);
+        assert!(idle.contains("no flight of it in the line") && !idle.contains("card hung"), "{idle}");
+        assert!(idle.contains("0 submissions of it in flight"), "{idle}");
+        assert!(!idle.contains("first unfinished"), "{idle}");
+        // Flights not read: said so, not counted as none.
+        let unread = format_queue_line("graphics", Some(QueueProgress { done: 7, age_ms: 9_000 }), None, None, 2000);
+        assert!(unread.contains("not read (the line was held)") && !unread.contains("0 submissions"), "{unread}");
+        let quick = format_queue_line("compute", Some(QueueProgress { done: 40, age_ms: 12 }), Some(0), None, 2000);
+        assert!(quick.contains("0 submissions of it in flight"), "{quick}");
+        assert!(!quick.contains("first unfinished"), "{quick}");
+        let none = format_queue_line("compute", None, Some(2), None, 2000);
+        assert!(none.contains("no finished fence seen"), "{none}");
+        assert!(none.contains("none above the last finished fence"), "{none}");
+    }
+
+    #[test]
+    fn summary_adds_fence_ages_and_non_default_switches_within_400_chars() {
+        let mut input = base_input();
+        input.queue_progress = [Some(QueueProgress { done: 122_296, age_ms: 9_250 }), None];
+        input.recorder_fast = true;
+        input.tlas_retire = false;
+        let line = format_summary_line(&input);
+        assert!(line.chars().count() <= MAX_SUMMARY_CHARS, "{} chars: {line}", line.chars().count());
+        assert!(line.contains("fence=g9250,c-"), "{line}");
+        assert!(line.contains(",recfast:1,tlasret:0"), "{line}");
+        // Defaults say neither switch.
+        let line = format_summary_line(&base_input());
+        assert!(!line.contains("recfast") && !line.contains("tlasret") && !line.contains("fence="), "{line}");
     }
 
     #[test]

@@ -205,10 +205,26 @@ static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static SHADER_HEAPS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// For the long-run line (`crate::longrun`): lists of [`SHADER_HEAPS`]
+/// published (each kept for the run, [`SHADER_HEAPS_READ`]) and their bytes,
+/// and drops of heaps outside the list that published none
+/// (`XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT`).
+static SHADER_HEAPS_PUBLISHED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// (lists published, their bytes kept, unlisted drops that published none).
+pub(crate) fn shader_heap_lists() -> [u64; 3] {
+    SHADER_HEAPS_PUBLISHED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    SHADER_HEAPS_PUBLISHED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SHADER_HEAPS_PUBLISHED[1].fetch_add(
+        (size_of::<Vec<(u64, u64, usize)>>() + heaps.len() * size_of::<(u64, u64, usize)>()) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let read = Box::leak(Box::new(heaps.clone()));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
     SHADER_HEAPS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1260,6 +1276,8 @@ impl Drop for Heap {
         // unchanged list permanently allocates another reader snapshot.
         if self.desc.shader_visible() || !crate::perf_flags::skip_unregistered_heap_snapshot() {
             shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        } else {
+            SHADER_HEAPS_PUBLISHED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.

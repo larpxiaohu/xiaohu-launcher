@@ -86,6 +86,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use Ordering::Relaxed;
 
 const PAGE: usize = 64 << 10;
+/// `D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT` (4 KiB).
+const SMALL_ALIGN: u64 = 4 << 10;
+/// Maximum default-aligned size probed for 4 KiB small-texture placement
+/// (matches `d3d12ma/shim.cpp` `SMALL_MOST`).
+const SMALL_MOST: u64 = 128 << 10;
 
 /// A title object at an address of the pool.
 struct Member {
@@ -209,12 +214,23 @@ impl PoolOverlapTracker {
                 } else {
                     (address, existing.address)
                 };
-                if self.reported_pairs.insert(key) {
-                    conflicts.push(LiveOverlapConflict {
-                        existing: existing.clone(),
-                        incoming: incoming.clone(),
-                    });
+                // Pairs are by title address, which the title hands out
+                // again with every remade target (each upscaler or mode
+                // change brings a new set): once [`REPORTED_PAIRS_MOST`] are
+                // told, later ones are only counted, so neither the set nor
+                // the log grows with the length of a session.
+                if self.reported_pairs.contains(&key) {
+                    continue;
                 }
+                if self.reported_pairs.len() >= REPORTED_PAIRS_MOST {
+                    OVERLAPS_UNTOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                self.reported_pairs.insert(key);
+                conflicts.push(LiveOverlapConflict {
+                    existing: existing.clone(),
+                    incoming: incoming.clone(),
+                });
             }
             self.live.insert(raw, incoming);
         }
@@ -227,6 +243,21 @@ impl PoolOverlapTracker {
 }
 
 static OVERLAP_TRACKER: OnceLock<Mutex<PoolOverlapTracker>> = OnceLock::new();
+
+/// Live-overlap pairs told at most (`PoolOverlapTracker::reported_pairs`);
+/// a normal start tells about 170.
+const REPORTED_PAIRS_MOST: usize = 2048;
+/// Live overlaps of pairs not told, seen after [`REPORTED_PAIRS_MOST`] were
+/// told: sightings, not pairs (the set is not grown past the cap, so a pair
+/// still live is counted again by each submission that touches it).
+static OVERLAPS_UNTOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the long-run line (`crate::longrun`): live-overlap pairs told, and
+/// sightings of untold pairs after the cap ([`OVERLAPS_UNTOLD`]).
+pub(crate) fn overlap_pairs() -> (usize, u64) {
+    let told = OVERLAP_TRACKER.get().map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).reported_pairs.len());
+    (told, OVERLAPS_UNTOLD.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 fn overlap_tracker() -> std::sync::MutexGuard<'static, PoolOverlapTracker> {
     OVERLAP_TRACKER
@@ -1141,7 +1172,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and its byte span (including pool id, heap
 /// index, offset, and size). `None`: it is made with memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -1232,7 +1263,7 @@ fn collect_placed_texture_objects(
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
-    let found = place(address, &buffer_desc(size)).map(|(heap, span)| (heap, span.offset, span.pool_id));
+    let found = place(address, &buffer_desc(size)).map(|(heap, span, _)| (heap, span.offset, span.pool_id));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -1975,7 +2006,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
+fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan, u64)> {
     if layout.excluded.contains(&address) {
         return None;
     }
@@ -1997,11 +2028,12 @@ fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> 
                 size: place.size,
                 has_overlap: place.has_overlap,
             },
+            place.desc.Alignment,
         )),
     }
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool()
         && !crate::cardmem::may_share_by_need()
@@ -2102,6 +2134,113 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Whether a host texture description qualifies to probe D3D12's 4 KiB
+/// small-resource placement alignment (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`).
+fn small_tex_align_eligible(desc: &D3D12_RESOURCE_DESC, default_size: u64) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    default_size <= SMALL_MOST
+        && desc.Alignment == 0
+        && desc.SampleDesc.Count <= 1
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+}
+
+/// Resolves `(size, alignment, desc_alignment, bytes_saved)` for an alias-pool
+/// texture given its default allocation `(default_size, default_align)` and,
+/// when `small_align_on` is enabled and the texture is eligible, the probed
+/// 4 KiB allocation `(small_size, small_align)`.
+fn choose_pool_texture_alloc(
+    desc: &D3D12_RESOURCE_DESC,
+    default_size: u64,
+    default_align: u64,
+    small_align_on: bool,
+    probe_small: impl FnOnce() -> Option<(u64, u64)>,
+) -> (u64, u64, u64, u64) {
+    let base_align = default_align.max(PAGE as u64);
+    if small_align_on
+        && small_tex_align_eligible(desc, default_size)
+        && let Some((small_size, small_align)) = probe_small()
+        && small_size != u64::MAX
+        && small_align == SMALL_ALIGN
+        && small_size < default_size
+    {
+        return (small_size, SMALL_ALIGN, SMALL_ALIGN, default_size - small_size);
+    }
+    (default_size, base_align, desc.Alignment, 0)
+}
+
+// Number of member bits stored in each row word.
+const SHARE_WORD_BITS: usize = u64::BITS as usize;
+
+/// Row-major symmetric bitset representing which pairs of pool members may overlap.
+struct ShareBits {
+    words_per_row: usize,
+    bits: Vec<u64>,
+}
+
+impl ShareBits {
+    fn new(members: usize) -> Self {
+        let words_per_row = members.div_ceil(SHARE_WORD_BITS);
+        Self { words_per_row, bits: vec![0u64; members * words_per_row] }
+    }
+
+    #[inline]
+    fn set_pair(&mut self, i: usize, j: usize) {
+        if i == j {
+            return;
+        }
+        self.bits[i * self.words_per_row + j / SHARE_WORD_BITS] |= 1u64 << (j % SHARE_WORD_BITS);
+        self.bits[j * self.words_per_row + i / SHARE_WORD_BITS] |= 1u64 << (i % SHARE_WORD_BITS);
+    }
+
+    #[inline]
+    fn row(&self, i: usize) -> &[u64] {
+        &self.bits[i * self.words_per_row..(i + 1) * self.words_per_row]
+    }
+
+    #[inline]
+    fn row_has(row: &[u64], j: usize) -> bool {
+        (row[j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS))) != 0
+    }
+
+    #[inline]
+    fn get(&self, i: usize, j: usize) -> bool {
+        Self::row_has(self.row(i), j)
+    }
+}
+
+/// Build the direct shared-page relation as row-major bits.
+#[allow(dead_code)]
+fn page_share_bits<'a>(members: usize, groups: impl Iterator<Item = &'a [usize]>) -> Vec<u64> {
+    let words_per_row = members.div_ceil(SHARE_WORD_BITS);
+    let mut shares = vec![0; members * words_per_row];
+    // Reuse a sparse page mask; each member row touches only words used by that page.
+    let mut group_mask = vec![0u64; words_per_row];
+    let mut touched_words = Vec::new();
+    for group in groups {
+        for &member in group {
+            debug_assert!(member < members);
+            let word = member / SHARE_WORD_BITS;
+            if group_mask[word] == 0 {
+                touched_words.push(word);
+            }
+            group_mask[word] |= 1u64 << (member % SHARE_WORD_BITS);
+        }
+        for &member in group {
+            let row = &mut shares[member * words_per_row..(member + 1) * words_per_row];
+            for &word in &touched_words {
+                row[word] |= group_mask[word];
+            }
+            row[member / SHARE_WORD_BITS] &= !(1u64 << (member % SHARE_WORD_BITS));
+        }
+        for &word in &touched_words {
+            group_mask[word] = 0;
+        }
+        touched_words.clear();
+    }
+    shares
+}
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -2131,6 +2270,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let small_align_on = crate::perf_flags::small_tex_align();
+    let mut small_aligned_count = 0u64;
+    let mut small_saved_bytes = 0u64;
     let mut ones: Vec<One> = Vec::new();
     let mut phys_hints: Vec<(u32, u64)> = Vec::new();
     let mut section_ids: HashMap<usize, u32> = HashMap::new();
@@ -2177,6 +2319,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if !any {
             continue;
         }
+        let mut one_desc = m.desc;
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
@@ -2189,14 +2332,40 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // What it takes made castable, where the host says: no less
             // than that.
             let castable = castable_info(host, &m.desc, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
+            let default_size = info.SizeInBytes.max(castable.map_or(0, |c| c.0));
+            let default_align = info.Alignment.max(castable.map_or(0, |c| c.1));
+            let (size, alignment, desc_align, saved) = choose_pool_texture_alloc(
+                &m.desc,
+                default_size,
+                default_align,
+                small_align_on,
+                || {
+                    let small_desc = D3D12_RESOURCE_DESC { Alignment: SMALL_ALIGN, ..m.desc };
+                    // SAFETY: plain query on a live device.
+                    let on = unsafe { host.device.GetResourceAllocationInfo(0, &[small_desc]) };
+                    if on.SizeInBytes == u64::MAX || on.Alignment != SMALL_ALIGN {
+                        return None;
+                    }
+                    if !m.casts.is_empty() {
+                        let c = castable_info(host, &small_desc, &m.casts)?;
+                        if c.1 != SMALL_ALIGN {
+                            return None;
+                        }
+                        return Some((on.SizeInBytes.max(c.0), SMALL_ALIGN));
+                    }
+                    Some((on.SizeInBytes, on.Alignment))
+                },
+            );
+            one_desc.Alignment = desc_align;
+            if saved > 0 {
+                small_aligned_count += 1;
+                small_saved_bytes = small_saved_bytes.saturating_add(saved);
+            }
+            (size, alignment)
         };
         ones.push(One {
             address,
-            desc: m.desc,
+            desc: one_desc,
             initial_layout: m.initial_layout,
             size,
             alignment,
@@ -2310,7 +2479,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 "alias pool: partial page-sharing pair: {} pages of smaller member, {:.0}% ({}): {} and {}",
                 n,
                 part * 100.0,
-                if shares[i][j] { "overlapping" } else { "disjoint" },
+                if shares.get(i, j) { "overlapping" } else { "disjoint" },
                 describe(i),
                 describe(j)
             );
@@ -2377,7 +2546,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let alignment = there
+            .iter()
+            .map(|p| ones[p.2].alignment)
+            .max()
+            .unwrap_or(PAGE as u64)
+            .max(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -2530,6 +2704,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 per_strategy.join(", ")
             );
         }
+    }
+    if small_align_on {
+        tracing::info!(
+            pool_id = id,
+            textures = small_aligned_count,
+            saved_bytes = small_saved_bytes,
+            saved_kb = small_saved_bytes >> 10,
+            "alias pool: 4 KiB small-texture placement summary (XIAOHU_SMALL_TEX_ALIGN)"
+        );
     }
     Ok(Layout { id, range, placement, heaps, places, excluded: excluded_addrs })
 }
@@ -2747,7 +2930,7 @@ struct NarrowStats {
 }
 
 struct ShareAnalysis {
-    shares: Vec<Vec<bool>>,
+    shares: ShareBits,
     own_pages: Vec<u32>,
     common: HashMap<(usize, usize), u32>,
     partial: Vec<(f64, usize, usize, u32)>,
@@ -2817,9 +3000,9 @@ fn build_shares_for_policy(
     own_pages: &[u32],
     common: &HashMap<(usize, usize), u32>,
     policy: SharePolicy,
-) -> (Vec<Vec<bool>>, NarrowStats) {
+) -> (ShareBits, NarrowStats) {
     let count = descs.len();
-    let mut shares = vec![vec![false; count]; count];
+    let mut shares = ShareBits::new(count);
     let mut stats = NarrowStats::default();
     if policy == SharePolicy::Narrow {
         for desc in descs {
@@ -2839,8 +3022,7 @@ fn build_shares_for_policy(
         let is_partial = n < small;
         let allowed = pair_may_overlap(policy, &descs[i], &descs[j], own_pages[i], own_pages[j], n);
         if allowed {
-            shares[i][j] = true;
-            shares[j][i] = true;
+            shares.set_pair(i, j);
             if is_partial {
                 stats.shared_partial_pairs += 1;
             }
@@ -2874,14 +3056,13 @@ fn build_shares_from_common(
     own_pages: &[u32],
     common: &HashMap<(usize, usize), u32>,
     min: f64,
-) -> Vec<Vec<bool>> {
-    let mut shares = vec![vec![false; count]; count];
+) -> ShareBits {
+    let mut shares = ShareBits::new(count);
     for (&(i, j), &n) in common {
         let small = own_pages[i].min(own_pages[j]).max(1);
         let part = f64::from(n) / f64::from(small);
         if part >= min {
-            shares[i][j] = true;
-            shares[j][i] = true;
+            shares.set_pair(i, j);
         }
     }
     shares
@@ -2896,7 +3077,7 @@ struct PackItem {
 
 fn pack_members(
     items: &[PackItem],
-    shares: &[Vec<bool>],
+    shares: &ShareBits,
     heaps_n: usize,
 ) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
     let mut order: Vec<usize> = (0..items.len()).collect();
@@ -2907,10 +3088,15 @@ fn pack_members(
     for &i in &order {
         let item = &items[i];
         let there = &mut placed[item.heap];
+        let share_row = shares.row(i);
         let at = ends[item.heap]
             .iter()
             .map(|&end| end.next_multiple_of(item.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + item.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at || from >= at + item.size || ShareBits::row_has(share_row, j)
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + item.size, i));
@@ -2972,7 +3158,7 @@ fn rounded_heap_size(items: &[PackItem], there: &[(u64, u64, usize)]) -> u64 {
         .map(|p| items[p.2].alignment)
         .max()
         .unwrap_or(PAGE as u64)
-        .max(1);
+        .max(PAGE as u64);
     top.next_multiple_of(alignment)
 }
 
@@ -2983,19 +3169,20 @@ fn rounded_heap_size(items: &[PackItem], there: &[(u64, u64, usize)]) -> u64 {
 /// aligned offset with no forbidden overlap is found in one O(k) scan.
 fn pack_heap_first_fit(
     items: &[PackItem],
-    shares: &[Vec<bool>],
+    shares: &ShareBits,
     order: &[usize],
 ) -> Vec<(u64, u64, usize)> {
     let mut placed: Vec<(u64, u64, usize)> = Vec::with_capacity(order.len());
     for &i in order {
         let size = items[i].size;
         let align = items[i].alignment.max(1);
+        let share_row = shares.row(i);
         let mut at = 0u64;
         for &(from, to, j) in &placed {
             if from >= at.saturating_add(size) {
                 break;
             }
-            if to <= at || (shares[i][j] && shares[j][i]) {
+            if to <= at || (ShareBits::row_has(share_row, j) && shares.get(j, i)) {
                 continue;
             }
             at = to.next_multiple_of(align);
@@ -3270,7 +3457,7 @@ fn pack_heap_dsatur_affinity(
 /// baseline heap footprint.
 fn pack_members_multi(
     items: &[PackItem],
-    shares: &[Vec<bool>],
+    shares: &ShareBits,
     phys_hints: &[(u32, u64)],
     heaps_n: usize,
 ) -> MultiPackResult {
@@ -3304,9 +3491,10 @@ fn pack_members_multi(
         let mut share_bytes = vec![0u64; m];
         for li in 0..m {
             let gi = heap_items[li];
+            let share_row = shares.row(gi);
             for lj in 0..m {
                 let gj = heap_items[lj];
-                if li != lj && shares[gi][gj] && shares[gj][gi] {
+                if li != lj && ShareBits::row_has(share_row, gj) && shares.get(gj, gi) {
                     share_bits[li * words + (lj >> 6)] |= 1u64 << (lj & 63);
                     share_count[li] += 1;
                     share_bytes[li] = share_bytes[li].saturating_add(items[gj].size);
@@ -3631,12 +3819,12 @@ mod tests {
 
         let strict = compute_share_matrix(3, &by_page, 1.0);
         assert_eq!(strict.own_pages, vec![4, 4, 2]);
-        assert!(!strict.shares[0][1]);
-        assert!(!strict.shares[1][0]);
-        assert!(strict.shares[0][2]);
-        assert!(strict.shares[2][0]);
-        assert!(!strict.shares[1][2]);
-        assert!(!strict.shares[2][1]);
+        assert!(!strict.shares.get(0, 1));
+        assert!(!strict.shares.get(1, 0));
+        assert!(strict.shares.get(0, 2));
+        assert!(strict.shares.get(2, 0));
+        assert!(!strict.shares.get(1, 2));
+        assert!(!strict.shares.get(2, 1));
         assert_eq!(strict.partial.len(), 2);
 
         let items = vec![
@@ -3655,8 +3843,8 @@ mod tests {
 
         // Legacy threshold min=0.0 lets any shared page overlap (all 3 share [0..]).
         let relaxed = compute_share_matrix(3, &by_page, 0.0);
-        assert!(relaxed.shares[0][1]);
-        assert!(relaxed.shares[1][2]);
+        assert!(relaxed.shares.get(0, 1));
+        assert!(relaxed.shares.get(1, 2));
         let (offsets_relaxed, _) = pack_members(&items, &relaxed.shares, 1);
         assert_eq!(offsets_relaxed, vec![0, 0, 0]);
         assert_eq!(compute_member_overlaps(&items, &offsets_relaxed), vec![true, true, true]);
@@ -3798,21 +3986,21 @@ mod tests {
         let any = compute_share_matrix_for_policy(&descs, &by_page, SharePolicy::AnyPage);
 
         // Protected HDR colour copy (0): partial pairs with 1, 2, 5 stay DISJOINT; full subset (3) stays SHARED.
-        assert!(!narrow.shares[0][1]);
-        assert!(!narrow.shares[0][2]);
-        assert!(!narrow.shares[0][5]);
-        assert!(narrow.shares[0][3]);
+        assert!(!narrow.shares.get(0, 1));
+        assert!(!narrow.shares.get(0, 2));
+        assert!(!narrow.shares.get(0, 5));
+        assert!(narrow.shares.get(0, 3));
 
         // Protected packed-radiance reflection UAV (4): partial pairs with 1, 2, 5 stay DISJOINT.
-        assert!(!narrow.shares[4][1]);
-        assert!(!narrow.shares[4][2]);
-        assert!(!narrow.shares[4][5]);
+        assert!(!narrow.shares.get(4, 1));
+        assert!(!narrow.shares.get(4, 2));
+        assert!(!narrow.shares.get(4, 5));
 
         // Transient-to-transient partial pairs (1-2, 1-3, 1-5, 2-5) ARE SHARED under Narrow (blocked under StrictAll).
         for (a, b) in [(1, 2), (1, 3), (1, 5), (2, 5)] {
-            assert!(narrow.shares[a][b], "expected transient pair ({a},{b}) shared under Narrow");
-            assert!(any.shares[a][b], "expected transient pair ({a},{b}) shared under AnyPage");
-            assert!(!strict.shares[a][b], "expected partial pair ({a},{b}) disjoint under StrictAll");
+            assert!(narrow.shares.get(a, b), "expected transient pair ({a},{b}) shared under Narrow");
+            assert!(any.shares.get(a, b), "expected transient pair ({a},{b}) shared under AnyPage");
+            assert!(!strict.shares.get(a, b), "expected partial pair ({a},{b}) disjoint under StrictAll");
         }
 
         // Exact accounting matches the pairs above.
@@ -3855,13 +4043,13 @@ mod tests {
         by_page_sub.insert([0, 3], vec![0]);
 
         let narrow_sub = compute_share_matrix_for_policy(&[storage, target], &by_page_sub, SharePolicy::Narrow);
-        assert!(!narrow_sub.shares[0][1]);
-        assert!(!narrow_sub.shares[1][0]);
+        assert!(!narrow_sub.shares.get(0, 1));
+        assert!(!narrow_sub.shares.get(1, 0));
         assert_eq!(narrow_sub.narrow_stats.shoreline_isolated_pairs, 1);
 
         // Symmetry check (target first, storage second).
         let narrow_rev = compute_share_matrix_for_policy(&[target, storage], &by_page_sub, SharePolicy::Narrow);
-        assert!(!narrow_rev.shares[0][1]);
+        assert!(!narrow_rev.shares.get(0, 1));
         assert_eq!(narrow_rev.narrow_stats.shoreline_isolated_pairs, 1);
 
         // When both share ALL of their pages (4 == 4), mutual full overlap is allowed.
@@ -3870,7 +4058,7 @@ mod tests {
             by_page_full.insert([0, p], vec![0, 1]);
         }
         let narrow_full = compute_share_matrix_for_policy(&[storage, target], &by_page_full, SharePolicy::Narrow);
-        assert!(narrow_full.shares[0][1]);
+        assert!(narrow_full.shares.get(0, 1));
         assert_eq!(narrow_full.narrow_stats.shoreline_isolated_pairs, 0);
     }
 
@@ -4006,6 +4194,32 @@ mod tests {
         assert!(!a.overlaps(span(1, 1, 0, 4096))); // different heap
         assert!(!a.overlaps(span(2, 0, 0, 4096))); // different pool
         assert!(!a.overlaps(span(1, 0, 0, 0))); // zero size
+    }
+
+    #[test]
+    fn live_overlap_pairs_stop_being_told_past_the_cap() {
+        let mut tracker = PoolOverlapTracker::default();
+        let shape = [1, 1, 1];
+        let first = tracker.apply_list(&[(1, 0x1000, span(1, 0, 0, 4096), Some(1), shape, 0)], 0);
+        assert!(first.is_empty());
+        let untold_before = OVERLAPS_UNTOLD.load(std::sync::atomic::Ordering::Relaxed);
+        let mut told = 0;
+        let extra = 5;
+        for i in 0..REPORTED_PAIRS_MOST + extra {
+            let raw = 10 + i;
+            let address = 0x10_0000 + 0x1000 * i;
+            let mut updates = vec![(raw, address, span(1, 0, 0, 4096), Some(1), shape, 0)];
+            if i > 0 {
+                updates.insert(0, (raw - 1, address - 0x1000, span(1, 0, 0, 4096), None, shape, 0));
+            }
+            told += tracker.apply_list(&updates, i as u64).len();
+            // The same pair again is never told twice.
+            assert!(tracker.apply_list(&updates[updates.len() - 1..], i as u64).is_empty());
+        }
+        assert_eq!(told, REPORTED_PAIRS_MOST);
+        assert_eq!(tracker.reported_pairs.len(), REPORTED_PAIRS_MOST);
+        let untold = OVERLAPS_UNTOLD.load(std::sync::atomic::Ordering::Relaxed) - untold_before;
+        assert!(untold >= extra as u64, "untold {untold}");
     }
 
     #[test]
@@ -4244,7 +4458,7 @@ mod tests {
         assert_eq!(plan_ov.deferred, vec![b_overlap]);
     }
 
-    fn assert_valid_packing(items: &[PackItem], shares: &[Vec<bool>], offsets: &[u64]) {
+    fn assert_valid_packing(items: &[PackItem], shares: &ShareBits, offsets: &[u64]) {
         assert_eq!(items.len(), offsets.len());
         for i in 0..items.len() {
             let align = items[i].alignment.max(1);
@@ -4268,7 +4482,7 @@ mod tests {
                 let b_end = b_start + items[j].size;
                 if a_start < b_end && b_start < a_end {
                     assert!(
-                        shares[i][j] && shares[j][i],
+                        shares.get(i, j) && shares.get(j, i),
                         "forbidden overlap between item {i} [{a_start:#x}..{a_end:#x}) and item {j} [{b_start:#x}..{b_end:#x}) in heap {}",
                         items[i].heap
                     );
@@ -4305,12 +4519,11 @@ mod tests {
                     heap: rng.next_usize(heaps_n),
                 });
             }
-            let mut shares = vec![vec![false; n]; n];
+            let mut shares = ShareBits::new(n);
             for i in 0..n {
                 for j in (i + 1)..n {
                     if rng.next_usize(100) < share_pct {
-                        shares[i][j] = true;
-                        shares[j][i] = true;
+                        shares.set_pair(i, j);
                     }
                 }
             }
@@ -4337,7 +4550,7 @@ mod tests {
     #[test]
     fn multi_pack_never_violates_pairwise_safety_and_never_exceeds_baseline() {
         // Edge cases: empty pool, 1 item, and Tier-1 3-heap with an empty heap.
-        let empty = pack_members_multi(&[], &[], &[], 1);
+        let empty = pack_members_multi(&[], &ShareBits::new(0), &[], 1);
         assert!(empty.offsets.is_empty());
         assert_eq!(empty.best_bytes, empty.baseline_bytes);
 
@@ -4347,10 +4560,11 @@ mod tests {
             alignment: PAGE as u64,
             heap: 2,
         }];
-        let one_res = pack_members_multi(&one_item, &[vec![false]], &[(0, 0)], 3);
+        let one_shares = ShareBits::new(1);
+        let one_res = pack_members_multi(&one_item, &one_shares, &[(0, 0)], 3);
         assert_eq!(one_res.offsets, vec![0]);
         assert_eq!(one_res.best_bytes, one_res.baseline_bytes);
-        assert_valid_packing(&one_item, &[vec![false]], &one_res.offsets);
+        assert_valid_packing(&one_item, &one_shares, &one_res.offsets);
 
         // Stress across diverse densities and multi-heap configurations.
         let mut rng = TestRng(0xbadc_0ffe_e0dd_f00d);
@@ -4376,12 +4590,11 @@ mod tests {
                 });
                 hints.push((0u32, rng.next_usize(512) as u64));
             }
-            let mut shares = vec![vec![false; n]; n];
+            let mut shares = ShareBits::new(n);
             for i in 0..n {
                 for j in (i + 1)..n {
                     if rng.next_usize(100) < share_pct {
-                        shares[i][j] = true;
-                        shares[j][i] = true;
+                        shares.set_pair(i, j);
                     }
                 }
             }
@@ -4419,7 +4632,7 @@ mod tests {
             PackItem { address: 0x3000, size: 8 * MIB, alignment: 4 * MIB, heap: 0 },
             PackItem { address: 0x4000, size: 7 * MIB, alignment: PAGE as u64, heap: 0 },
         ];
-        let align_shares = vec![vec![false; 4]; 4];
+        let align_shares = ShareBits::new(4);
         let align_hints = vec![(0, 0), (0, 144), (0, 272), (0, 400)];
         let align_res = pack_members_multi(&align_items, &align_shares, &align_hints, 1);
         assert_eq!(align_res.baseline_bytes, 36 * MIB);
@@ -4443,10 +4656,9 @@ mod tests {
             PackItem { address: 0x3000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 }, // T2
             PackItem { address: 0x4000, size: 14 * MIB, alignment: PAGE as u64, heap: 0 }, // T3
         ];
-        let mut clique_shares = vec![vec![false; 4]; 4];
+        let mut clique_shares = ShareBits::new(4);
         for &(a, b) in &[(0, 1), (0, 2), (1, 3)] {
-            clique_shares[a][b] = true;
-            clique_shares[b][a] = true;
+            clique_shares.set_pair(a, b);
         }
         // Console physical pages had {T0, T2} at page 0 and {T1, T3} at page 256.
         let clique_hints = vec![(0, 0), (0, 256), (0, 0), (0, 256)];
@@ -4496,24 +4708,23 @@ mod tests {
 
         // 1. Full strict (min = 1.0): HDR targets 0, 1, 6 cannot partially overlap 2 or 5.
         let strict = compute_share_matrix(items.len(), &by_page, 1.0);
-        assert!(!strict.shares[0][2] && !strict.shares[1][2] && !strict.shares[6][2]);
+        assert!(!strict.shares.get(0, 2) && !strict.shares.get(1, 2) && !strict.shares.get(6, 2));
         let res_strict = pack_members_multi(&items, &strict.shares, &hints, 1);
         assert!(res_strict.best_bytes <= res_strict.baseline_bytes);
         assert_valid_packing(&items, &strict.shares, &res_strict.offsets);
 
         // 2. Narrow-style matrix (HDR members 0, 1, 6 stay strict; transient members 2, 3, 4, 5 share on any page).
         let is_hdr = [true, true, false, false, false, false, true];
-        let mut narrow_shares = vec![vec![false; items.len()]; items.len()];
+        let mut narrow_shares = ShareBits::new(items.len());
         for (&(i, j), &n) in &strict.common {
             let small = strict.own_pages[i].min(strict.own_pages[j]).max(1);
             let allowed = if is_hdr[i] || is_hdr[j] { n >= small } else { n > 0 };
             if allowed {
-                narrow_shares[i][j] = true;
-                narrow_shares[j][i] = true;
+                narrow_shares.set_pair(i, j);
             }
         }
-        assert!(!narrow_shares[0][2] && !narrow_shares[1][2] && !narrow_shares[6][2]);
-        assert!(narrow_shares[2][3] && narrow_shares[2][4]);
+        assert!(!narrow_shares.get(0, 2) && !narrow_shares.get(1, 2) && !narrow_shares.get(6, 2));
+        assert!(narrow_shares.get(2, 3) && narrow_shares.get(2, 4));
         let res_narrow = pack_members_multi(&items, &narrow_shares, &hints, 1);
         assert!(res_narrow.best_bytes <= res_narrow.baseline_bytes);
         assert!(res_narrow.best_bytes <= res_strict.best_bytes);
@@ -4734,13 +4945,13 @@ mod kind_tests {
         for policy in [SharePolicy::AnyPage, SharePolicy::StrictAll, SharePolicy::Narrow] {
             let analysis = compute_share_matrix_with_layouts(&descs, &layouts, &by_page, policy);
             // Transient targets may still share with each other and the buffer.
-            assert!(analysis.shares[0][1], "policy {policy:?}");
-            assert!(analysis.shares[0][4], "policy {policy:?}");
+            assert!(analysis.shares.get(0, 1), "policy {policy:?}");
+            assert!(analysis.shares.get(0, 4), "policy {policy:?}");
             // Neither persistent texture may share with ANY other member.
             for persistent in [2usize, 3] {
                 for other in 0..descs.len() {
                     assert!(
-                        !analysis.shares[persistent][other] && !analysis.shares[other][persistent],
+                        !analysis.shares.get(persistent, other) && !analysis.shares.get(other, persistent),
                         "persistent member {persistent} must not alias {other} under {policy:?}"
                     );
                 }
@@ -4786,8 +4997,8 @@ mod kind_tests {
         by_page_sub.insert([0, 3], vec![0]);
 
         let strict_sub = compute_share_matrix_for_policy(&[storage, target], &by_page_sub, SharePolicy::StrictAll);
-        assert!(!strict_sub.shares[0][1]);
-        assert!(!strict_sub.shares[1][0]);
+        assert!(!strict_sub.shares.get(0, 1));
+        assert!(!strict_sub.shares.get(1, 0));
         assert_eq!(strict_sub.narrow_stats.shoreline_isolated_pairs, 1);
 
         let mut by_page_full: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
@@ -4795,7 +5006,7 @@ mod kind_tests {
             by_page_full.insert([0, p], vec![0, 1]);
         }
         let strict_full = compute_share_matrix_for_policy(&[storage, target], &by_page_full, SharePolicy::StrictAll);
-        assert!(strict_full.shares[0][1]);
+        assert!(strict_full.shares.get(0, 1));
         assert_eq!(strict_full.narrow_stats.shoreline_isolated_pairs, 0);
     }
 
@@ -4919,9 +5130,9 @@ mod kind_tests {
         }
         for policy in [SharePolicy::AnyPage, SharePolicy::StrictAll, SharePolicy::Narrow] {
             let analysis = compute_share_matrix_with_layouts(&descs, &layouts, &by_page, policy);
-            assert!(!analysis.shares[0][1] && !analysis.shares[1][0], "policy {policy:?}");
-            assert!(!analysis.shares[0][2] && !analysis.shares[2][0], "policy {policy:?}");
-            assert!(analysis.shares[1][2] && analysis.shares[2][1], "policy {policy:?}");
+            assert!(!analysis.shares.get(0, 1) && !analysis.shares.get(1, 0), "policy {policy:?}");
+            assert!(!analysis.shares.get(0, 2) && !analysis.shares.get(2, 0), "policy {policy:?}");
+            assert!(analysis.shares.get(1, 2) && analysis.shares.get(2, 1), "policy {policy:?}");
         }
     }
 
@@ -5044,5 +5255,204 @@ mod kind_tests {
             PoolStatus::PoolIneligible,
             "unbacked pool member must stay PoolIneligible"
         );
+    }
+
+    #[test]
+    fn small_tex_align_eligibility_and_packing_saves_heap_bytes() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let small_uav = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        assert!(small_tex_align_eligible(&small_uav, 64 << 10));
+        assert!(small_tex_align_eligible(&small_uav, SMALL_MOST));
+        assert!(!small_tex_align_eligible(&small_uav, SMALL_MOST + 1));
+
+        // RT, DS, MSAA, buffers, explicit alignment, and non-UNKNOWN layouts are excluded.
+        let rt = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..small_uav };
+        let ds = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..small_uav };
+        let msaa = D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..small_uav };
+        let row_major = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..small_uav };
+        let aligned = D3D12_RESOURCE_DESC { Alignment: PAGE as u64, ..small_uav };
+        assert!(!small_tex_align_eligible(&rt, 64 << 10));
+        assert!(!small_tex_align_eligible(&ds, 64 << 10));
+        assert!(!small_tex_align_eligible(&msaa, 64 << 10));
+        assert!(!small_tex_align_eligible(&row_major, 64 << 10));
+        assert!(!small_tex_align_eligible(&aligned, 64 << 10));
+        assert!(!small_tex_align_eligible(&buffer_desc(4096), 64 << 10));
+
+        // Switch OFF never probes and preserves 64 KiB placement.
+        let mut probed = false;
+        let off = choose_pool_texture_alloc(&small_uav, 64 << 10, 64 << 10, false, || {
+            probed = true;
+            Some((4 << 10, SMALL_ALIGN))
+        });
+        assert!(!probed);
+        assert_eq!(off, (64 << 10, PAGE as u64, 0, 0));
+
+        // Switch ON accepts 4 KiB when device agrees and shrinks the allocation.
+        let on = choose_pool_texture_alloc(&small_uav, 64 << 10, 64 << 10, true, || {
+            Some((4 << 10, SMALL_ALIGN))
+        });
+        assert_eq!(on, (4 << 10, SMALL_ALIGN, SMALL_ALIGN, 60 << 10));
+
+        // Device refusal (returns 64 KiB alignment or non-smaller size) falls back cleanly.
+        let refused_align = choose_pool_texture_alloc(&small_uav, 64 << 10, 64 << 10, true, || {
+            Some((4 << 10, PAGE as u64))
+        });
+        assert_eq!(refused_align, (64 << 10, PAGE as u64, 0, 0));
+        let refused_size = choose_pool_texture_alloc(&small_uav, 64 << 10, 64 << 10, true, || {
+            Some((64 << 10, SMALL_ALIGN))
+        });
+        assert_eq!(refused_size, (64 << 10, PAGE as u64, 0, 0));
+
+        // `same()` matches caller's Alignment=0 against stored Alignment=4096.
+        let stored_4k = D3D12_RESOURCE_DESC { Alignment: SMALL_ALIGN, ..small_uav };
+        assert!(same(&stored_4k, &small_uav));
+
+        // Sixteen disjoint 4 KiB textures pack into one 64 KiB heap instead of 1 MiB.
+        let n = 16usize;
+        let items_4k: Vec<PackItem> = (0..n)
+            .map(|i| PackItem {
+                address: 0x1000_0000 + i * 0x1000,
+                size: SMALL_ALIGN,
+                alignment: SMALL_ALIGN,
+                heap: 0,
+            })
+            .collect();
+        let shares = ShareBits::new(n);
+        let (offsets, placed) = pack_members(&items_4k, &shares, 1);
+        for (i, &off) in offsets.iter().enumerate() {
+            assert_eq!(off % SMALL_ALIGN, 0, "item {i} offset {off:#x} must be 4 KiB aligned");
+        }
+        assert_eq!(rounded_heap_size(&items_4k, &placed[0]), PAGE as u64);
+
+        let multi = pack_members_multi(&items_4k, &shares, &vec![(0, 0); n], 1);
+        assert_eq!(multi.best_bytes, PAGE as u64);
+    }
+}
+
+#[cfg(test)]
+mod page_share_bits_tests {
+    use super::{SHARE_WORD_BITS, page_share_bits};
+
+    fn shares(bits: &[u64], words_per_row: usize, i: usize, j: usize) -> bool {
+        bits[i * words_per_row + j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS)) != 0
+    }
+
+    #[test]
+    fn matches_the_direct_pairwise_page_relation_across_word_boundaries() {
+        let members: usize = 130;
+        let groups = vec![
+            vec![64, 1, 63, 64],
+            vec![1, 2, 65],
+            vec![64, 65, 129],
+            vec![],
+            vec![3],
+        ];
+        let words_per_row = members.div_ceil(SHARE_WORD_BITS);
+        let actual = page_share_bits(members, groups.iter().map(Vec::as_slice));
+        let mut expected = vec![vec![false; members]; members];
+        for group in &groups {
+            for &i in group {
+                for &j in group {
+                    expected[i][j] = i != j;
+                }
+            }
+        }
+        for i in 0..members {
+            for j in 0..members {
+                assert_eq!(shares(&actual, words_per_row, i, j), expected[i][j], "pair ({i}, {j})");
+            }
+        }
+    }
+
+    #[test]
+    fn relation_is_symmetric_but_not_transitive() {
+        let groups = vec![vec![0, 1], vec![1, 2]];
+        let bits = page_share_bits(3, groups.iter().map(Vec::as_slice));
+        assert!(shares(&bits, 1, 0, 1));
+        assert!(shares(&bits, 1, 1, 0));
+        assert!(shares(&bits, 1, 1, 2));
+        assert!(shares(&bits, 1, 2, 1));
+        assert!(!shares(&bits, 1, 0, 2));
+        assert!(!shares(&bits, 1, 2, 0));
+        assert!(!shares(&bits, 1, 1, 1));
+    }
+
+    #[test]
+    fn handles_empty_member_and_page_sets() {
+        let no_groups: Vec<Vec<usize>> = Vec::new();
+        assert!(page_share_bits(0, no_groups.iter().map(Vec::as_slice)).is_empty());
+        assert_eq!(
+            page_share_bits(3, std::iter::empty::<&[usize]>()),
+            vec![0; 3],
+        );
+    }
+}
+
+#[cfg(test)]
+mod page_share_bits_bench {
+    use super::{SHARE_WORD_BITS, page_share_bits};
+
+    /// Benchmark the old byte-per-pair matrix against the row bitset.
+    /// Run with `cargo test --release -p xiaohu-gpu --lib page_share_bits_bench::bench_page_share_bits_vs_bool_matrix -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn bench_page_share_bits_vs_bool_matrix() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for members in [530usize, 4096usize] {
+            let group_count = (members - 8).div_ceil(4) + 1;
+            let groups: Vec<Vec<usize>> = (0..group_count)
+                .map(|group| {
+                    let start = group * 4;
+                    (start..(start + 8).min(members)).collect()
+                })
+                .collect();
+            let iterations = 100;
+
+            let started = Instant::now();
+            for _ in 0..iterations {
+                let mut matrix = vec![vec![false; members]; members];
+                for group in &groups {
+                    for &i in group {
+                        for &j in group {
+                            matrix[i][j] = i != j;
+                        }
+                    }
+                }
+                black_box(matrix);
+            }
+            let bool_elapsed = started.elapsed();
+
+            let started = Instant::now();
+            for _ in 0..iterations {
+                black_box(page_share_bits(members, groups.iter().map(Vec::as_slice)));
+            }
+            let bit_elapsed = started.elapsed();
+            let bool_bytes = members * members * std::mem::size_of::<bool>();
+            let bit_bytes =
+                members * members.div_ceil(SHARE_WORD_BITS) * std::mem::size_of::<u64>();
+            eprintln!(
+                "members={members}, groups={}, stride=4, max_group=8, iterations={iterations}: bool={bool_elapsed:?} ({bool_bytes} bytes), bitset={bit_elapsed:?} ({bit_bytes} bytes), speedup={:.2}x",
+                groups.len(),
+                bool_elapsed.as_secs_f64() / bit_elapsed.as_secs_f64(),
+            );
+        }
     }
 }

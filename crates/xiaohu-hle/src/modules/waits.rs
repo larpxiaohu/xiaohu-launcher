@@ -416,8 +416,8 @@ fn init_sleep_fast_mode() -> u8 {
         SLEEP_MODE_TIMED
     } else {
         // Probe `framewaits::title_sleep` once to see if `XIAOHU_CARD_TIMES` is off.
-        // We check `XIAOHU_CARD_TIMES` directly using the same switch rule as `cardzones::times()`.
-        if xiaohu_core::switch::on("XIAOHU_CARD_TIMES") || super::audio::sound_threads() {
+        // Uses `cardzones::times()` so `XIAOHU_CARD_TIMES=full` is accepted without warning.
+        if xiaohu_gpu::cardzones::times() || super::audio::sound_threads() {
             SLEEP_MODE_TIMED
         } else if xiaohu_gpu::hitch_waits() {
             SLEEP_MODE_HITCH

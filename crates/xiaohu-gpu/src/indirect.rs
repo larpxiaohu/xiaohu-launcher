@@ -659,7 +659,7 @@ const OVER: &[(&str, Grid)] = &[
 
 /// Additional indirect compute shaders whose group X count can exceed D3D12's
 /// 65,535-group limit (sorted by hash), gated by `XIAOHU_INDIRECT_OVER_EXTRA`
-/// (alias `VICTORY_INDIRECT_OVER_EXTRA`, default ON on non-NVIDIA adapters, OFF on NVIDIA).
+/// (alias `VICTORY_INDIRECT_OVER_EXTRA`, default ON for all vendors).
 const OVER_EXTRA: &[(&str, Grid)] = &[
     ("0f303afc7d91c03a", Grid::Content), // TrailMapBlitBlurCombineFade_indirect (65,536 groups)
     ("1a90e86251be0059", Grid::Content), // IndirectApplyDiffusionInScattering
@@ -677,31 +677,13 @@ fn parse_default_on_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
     )
 }
 
-fn parse_bool_override_pair(primary: Option<&str>, alias: Option<&str>) -> Option<bool> {
-    let raw = primary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
-    match raw.map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "on" | "yes") => Some(true),
-        Some("0" | "false" | "off" | "no") => Some(false),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-fn parse_non_nvidia_default_switch(primary: Option<&str>, alias: Option<&str>, is_nvidia: bool) -> bool {
-    parse_bool_override_pair(primary, alias).unwrap_or(!is_nvidia)
-}
-
 fn over_extra_enabled() -> bool {
-    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let ovr = *OVR.get_or_init(|| {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
         let primary = std::env::var("XIAOHU_INDIRECT_OVER_EXTRA").ok();
         let alias = std::env::var("VICTORY_INDIRECT_OVER_EXTRA").ok();
-        parse_bool_override_pair(primary.as_deref(), alias.as_deref())
-    });
-    ovr.unwrap_or_else(|| crate::host::host_vendor() != crate::hwrt_policy::NVIDIA_VENDOR_ID)
+        parse_default_on_switch(primary.as_deref(), alias.as_deref())
+    })
 }
 
 fn clamp_flush_enabled() -> bool {
@@ -1980,18 +1962,12 @@ void main(uint3 group : SV_GroupID) {
         assert!(parse_default_on_switch(Some(""), None));
         assert!(parse_default_on_switch(Some("1"), None));
         assert!(parse_default_on_switch(Some("on"), None));
+        assert!(parse_default_on_switch(None, Some("on")));
+        assert!(parse_default_on_switch(Some("1"), Some("0")));
         assert!(!parse_default_on_switch(Some("0"), None));
         assert!(!parse_default_on_switch(Some("off"), Some("1")));
         assert!(!parse_default_on_switch(None, Some("false")));
-        assert!(!parse_non_nvidia_default_switch(None, None, true));
-        assert!(parse_non_nvidia_default_switch(None, None, false));
-        assert!(!parse_non_nvidia_default_switch(Some(""), None, true));
-        assert!(parse_non_nvidia_default_switch(Some(""), None, false));
-        assert!(parse_non_nvidia_default_switch(Some("1"), None, true));
-        assert!(parse_non_nvidia_default_switch(None, Some("on"), true));
-        assert!(!parse_non_nvidia_default_switch(Some("0"), None, false));
-        assert!(!parse_non_nvidia_default_switch(Some("off"), Some("1"), false));
-        assert!(!parse_non_nvidia_default_switch(None, Some("false"), false));
+        assert!(!parse_default_on_switch(None, Some("no")));
     }
 
     #[test]

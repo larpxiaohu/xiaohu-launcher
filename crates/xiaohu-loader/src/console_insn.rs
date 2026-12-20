@@ -4,9 +4,11 @@
 //! `STATUS_ILLEGAL_INSTRUCTION` on Intel hosts (`clzero`, `clwb`, `monitorx`,
 //! `mwaitx`, `rdpru`, `rdpid`), with:
 //! - Re-entrancy-safe per-thread writable-region caching (`Cell`, zero
-//!   `RefCell` panic risk in a vectored exception handler, bounded hit budget
-//!   so freed/re-protected pages are never trusted indefinitely), eliminating
-//!   `VirtualQuery` stall overhead on Intel CPUs.
+//!   `RefCell` panic risk in a vectored exception handler, retained until LRU
+//!   slot eviction), eliminating periodic `VirtualQuery` stall spikes on Intel
+//!   CPUs. A remembered span only bounds how many lines one `clzero` exception
+//!   zeroes; each line write still goes through normal page protection and any
+//!   earlier write-watch VEH handler.
 //! - Fast `clzero` loop step-ahead for tight compiler-emitted zeroing loops
 //!   (both pointer-compare `add rax, 0x40; cmp rax, rEnd; jb/jbe/jne` and
 //!   counted `add rax, 0x40; sub/dec rCnt; jne` forms), collapsing thousands
@@ -39,11 +41,6 @@ const MAX_FETCH_BYTES: usize = 24;
 /// Maximum bytes zeroed in a single loop step-ahead batch (16 MiB).
 const MAX_STEP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STEP_LINES: usize = MAX_STEP_BYTES / 64;
-
-/// Number of cache hits a thread takes before refreshing its remembered
-/// writable spans against `VirtualQuery`, bounding staleness if a region is
-/// later freed or re-protected.
-const CACHE_HIT_BUDGET: u32 = 4096;
 
 /// `EFLAGS` status bits updated by `cmp` / `sub`: CF(0), PF(2), AF(4), ZF(6), SF(7), OF(11).
 const STATUS_FLAGS_MASK: u32 = 0x08D5;
@@ -518,26 +515,22 @@ struct WritableSpan {
 #[derive(Clone, Copy)]
 struct WritableCache {
     spans: [WritableSpan; 8],
-    hits: u32,
 }
 
 impl WritableCache {
     const fn empty() -> Self {
         Self {
             spans: [WritableSpan { start: 0, end: 0 }; 8],
-            hits: 0,
         }
     }
 
+    /// Returns the remembered span end covering `[addr, end)`. Spans stay
+    /// cached until evicted by LRU when a 9th distinct region is inserted;
+    /// each actual write still enforces page protection.
     fn lookup(&mut self, addr: usize, end: usize) -> Option<usize> {
-        if self.hits >= CACHE_HIT_BUDGET {
-            *self = Self::empty();
-            return None;
-        }
         for i in 0..self.spans.len() {
             let s = self.spans[i];
             if addr >= s.start && end <= s.end {
-                self.hits += 1;
                 if i != 0 {
                     // Move-to-front so active zeroing regions hit slot 0 immediately.
                     self.spans[..=i].rotate_right(1);
@@ -2050,6 +2043,74 @@ mod tests {
                 VirtualFree(rw, 0, MEM_RELEASE);
                 VirtualFree(ro, 0, MEM_RELEASE);
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn writable_cache_answers_past_old_hit_budget() {
+        let mut cache = WritableCache::empty();
+        cache.insert(0x1000, 0x2000);
+        for _ in 0..10_000 {
+            assert_eq!(cache.lookup(0x1000, 0x1040), Some(0x2000));
+        }
+    }
+
+    #[test]
+    fn writable_cache_answers_only_inside_span() {
+        let mut cache = WritableCache::empty();
+        cache.insert(0x1000, 0x2000);
+        assert_eq!(cache.lookup(0x0FC0, 0x1000), None);
+        assert_eq!(cache.lookup(0x1FC0, 0x2000), Some(0x2000));
+        assert_eq!(cache.lookup(0x1FC0, 0x2040), None);
+        assert_eq!(cache.lookup(0x2000, 0x2040), None);
+    }
+
+    #[test]
+    fn writable_cache_evicts_lru_on_ninth_region() {
+        let mut cache = WritableCache::empty();
+        for i in 1..=8usize {
+            cache.insert(i * 0x2000, i * 0x2000 + 0x1000);
+        }
+        cache.insert(0x12000, 0x13000);
+        assert_eq!(cache.lookup(0x2000, 0x2040), None);
+        for i in 2..=8usize {
+            assert_eq!(cache.lookup(i * 0x2000, i * 0x2000 + 0x40), Some(i * 0x2000 + 0x1000));
+        }
+        assert_eq!(cache.lookup(0x12000, 0x12040), Some(0x13000));
+    }
+
+    #[test]
+    fn remembered_region_survives_ten_thousand_lookups_after_protection_change() {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+
+        std::thread::spawn(|| {
+            // SAFETY: allocates 8 committed read-write pages owned by this test.
+            let base = unsafe {
+                VirtualAlloc(std::ptr::null(), 8 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            };
+            assert!(!base.is_null());
+            let start = base as usize;
+            let end = start + 8 * 4096;
+            assert_eq!(writable_span_end(start, 64), Some(end));
+
+            let mut old = 0u32;
+            // SAFETY: re-protects the second half of our own allocation.
+            assert_ne!(
+                unsafe { VirtualProtect((start + 4 * 4096) as *const _, 4 * 4096, PAGE_READONLY, &mut old) },
+                0
+            );
+            for i in 0..10_000 {
+                assert_eq!(
+                    writable_span_end(start, 64),
+                    Some(end),
+                    "remembered span must stay cached at lookup {i}"
+                );
+            }
+
+            // SAFETY: frees our own allocation.
+            unsafe { VirtualFree(base, 0, MEM_RELEASE) };
         })
         .join()
         .unwrap();

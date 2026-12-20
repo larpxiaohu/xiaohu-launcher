@@ -1589,7 +1589,12 @@ impl Registry {
 
     #[inline]
     fn filter_inc(&self, handle: u64) {
-        if !self.track_global {
+        Self::filter_inc_if(self.track_global, handle);
+    }
+
+    #[inline]
+    fn filter_inc_if(track_global: bool, handle: u64) {
+        if !track_global {
             return;
         }
         let b = &SLOT_FILTER_BUCKETS[slot_filter_bucket(handle)];
@@ -1602,7 +1607,12 @@ impl Registry {
 
     #[inline]
     fn filter_dec(&self, handle: u64) {
-        if !self.track_global {
+        Self::filter_dec_if(self.track_global, handle);
+    }
+
+    #[inline]
+    fn filter_dec_if(track_global: bool, handle: u64) {
+        if !track_global {
             return;
         }
         let b = &SLOT_FILTER_BUCKETS[slot_filter_bucket(handle)];
@@ -2520,6 +2530,8 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+const ARENA_GATE: &str = "texevents upload arenas";
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2532,17 +2544,53 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    let (want, ticket) = if matches!(want, Want::Arena) && crate::perf_flags::upload_singleflight() {
+        // Consult the gate at most once: Turn::Again still rechecks once, then
+        // falls back inline without re-entering the gate if the maker failed.
+        let ticket = match crate::staging::turn_upload_singleflight(ARENA_GATE) {
+            crate::staging::UploadTurn::Again => None,
+            crate::staging::UploadTurn::Make(ticket) => ticket,
+        };
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            drop(g);
+            drop(ticket);
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(ticket);
+                return Some(r);
+            }
+            Err(want) => (want, ticket),
+        }
+    } else {
+        (want, None)
+    };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(ticket);
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let res = q.cut(len, Some(made));
+    let (cut, spare) = match res {
+        Ok(res) => res,
+        Err(_) => {
+            drop(g);
+            drop(ticket);
+            return None;
+        }
+    };
     let r = then(q, cut);
     drop(g);
+    drop(ticket);
     drop(spare);
     Some(r)
 }
@@ -5119,16 +5167,16 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
-        for a in addresses {
-            for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
+        let track_global = r.track_global;
+        for (_, bindings) in r.by_address.extract_if(start..end, |_, _| true) {
+            for (handle, hosted) in bindings {
                 if crate::perf_flags::texevents_filter() {
                     let _ = r.by_handle.transfer_to(handle, &mut r.lingering, |shown| (shown, hosted.clone()));
                 } else if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.filter_dec(handle);
+                    Registry::filter_dec_if(track_global, handle);
                     if r.lingering.insert(handle, (shown, hosted.clone())).is_none() {
-                        r.filter_inc(handle);
+                        Registry::filter_inc_if(track_global, handle);
                     }
                 }
                 unbind.push((handle, hosted));
@@ -5395,11 +5443,46 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Monotonic insertion sequence for the diagnostics-only video-set cache.
+    last_set_sequence: u64,
+    /// Diagnostic-only cache used to avoid counting the same video set repeatedly.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
+}
+
+
+const MAX_VIDEO_SETS: usize = 64;
+
+struct VideoSet {
+    set: Option<u32>,
+    sequence: u64,
+}
+
+impl Objects {
+    /// Tracks the most recent set for the diagnostics-only VIDEO_SAME_SET counter.
+    fn record_video_set(&mut self, player: usize, set: u32) -> bool {
+        self.last_set_sequence = self.last_set_sequence.wrapping_add(1);
+        let sequence = self.last_set_sequence;
+        let entry = self
+            .last_set
+            .entry(player)
+            .or_insert(VideoSet { set: None, sequence });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.sequence = sequence;
+        if self.last_set.len() > MAX_VIDEO_SETS
+            && let Some(oldest) = self
+                .last_set
+                .iter()
+                .min_by_key(|(_, video)| video.sequence)
+                .map(|(&key, _)| key)
+        {
+            self.last_set.remove(&oldest);
+        }
+        same
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -6099,7 +6182,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    if with_objects(|o| o.record_video_set(player, set)) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -9211,5 +9294,26 @@ mod make_ahead_tests {
         assert_eq!(TEST_FILTER.bucket_count(h2), 1);
         assert_eq!(lingering.remove(&h2), Some(7));
         assert_eq!(TEST_FILTER.bucket_count(h2), 0);
+    }
+}
+
+#[cfg(test)]
+mod video_set_cache_tests {
+    use super::{MAX_VIDEO_SETS, Objects};
+
+    #[test]
+    fn video_set_cache_is_bounded_and_evicts_the_least_recent_player() {
+        let mut objects = Objects::default();
+        for player in 0..MAX_VIDEO_SETS {
+            assert!(!objects.record_video_set(player, 1));
+        }
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.record_video_set(0, 1));
+
+        assert!(!objects.record_video_set(MAX_VIDEO_SETS, 1));
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.last_set.contains_key(&0));
+        assert!(!objects.last_set.contains_key(&1));
+        assert!(objects.last_set.contains_key(&MAX_VIDEO_SETS));
     }
 }

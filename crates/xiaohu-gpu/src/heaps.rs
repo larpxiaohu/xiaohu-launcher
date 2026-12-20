@@ -2585,7 +2585,10 @@ fn retire_brief_heap(heap: Heap) {
 
 fn retire_idle_heap(kind: Kind, heap: Heap) {
     let size = heap.slots.size;
-    crate::host::retire(ReleasedHeap { kind, size, _heap: heap });
+    // List holds protect individual pieces through completion. The idle
+    // timer and budget only select spares. Every idle spare goes through
+    // the submission gate outside POOLS, since retire can drop inline.
+    crate::host::retire_release(size as usize, ReleasedHeap { kind, size, _heap: heap });
 }
 
 /// Called once a second during presentation. Under opt-in live commit pressure

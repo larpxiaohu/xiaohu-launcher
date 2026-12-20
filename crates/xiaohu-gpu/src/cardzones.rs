@@ -120,12 +120,49 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// `XIAOHU_CARD_TIMES` verbosity mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardTimesMode {
+    Off,
+    Basic,
+    Full,
+}
+
+fn parse_card_times_mode(value: Option<&std::ffi::OsStr>) -> CardTimesMode {
+    let Some(raw) = value else {
+        return CardTimesMode::Off;
+    };
+    if let Some(text) = raw.to_str()
+        && xiaohu_core::switch::unquoted(text).eq_ignore_ascii_case("full")
+    {
+        return CardTimesMode::Full;
+    }
+    if xiaohu_core::switch::value_on("XIAOHU_CARD_TIMES", Some(raw)) {
+        CardTimesMode::Basic
+    } else {
+        CardTimesMode::Off
+    }
+}
+
+#[inline(always)]
+fn mode() -> CardTimesMode {
+    static MODE: OnceLock<CardTimesMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_card_times_mode(std::env::var_os("XIAOHU_CARD_TIMES").as_deref()))
+}
+
 /// Whether the card's time is summed by what ran (`XIAOHU_CARD_TIMES` on, in
-/// the switch words of `xiaohu_core::switch`: `set XIAOHU_CARD_TIMES=0 && ...`
+/// the switch words of `xiaohu_core::switch`, or `full`: `set XIAOHU_CARD_TIMES=0 && ...`
 /// stores `"0 "`, which is off).
-pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_CARD_TIMES"))
+#[inline(always)]
+pub fn times() -> bool {
+    mode() != CardTimesMode::Off
+}
+
+/// Whether per-phase top-10 program diagnostics (`XIAOHU_CARD_TIMES=full`) are enabled.
+/// When false, no per-phase program metadata or draw/dispatch deltas are collected.
+#[inline(always)]
+pub(crate) fn full() -> bool {
+    mode() == CardTimesMode::Full
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -202,6 +239,24 @@ struct Stamps {
     count: u32,
 }
 
+/// Representative program of a pipeline mark, cached once per `HostPipeline`
+/// and collected only when `XIAOHU_CARD_TIMES=full`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProgramTag {
+    pub(crate) stage: &'static str,
+    pub(crate) hash: &'static str,
+    pub(crate) compute: bool,
+    pub(crate) replaced: bool,
+}
+
+/// Per-mark metadata collected alongside [`Mark`] only when `XIAOHU_CARD_TIMES=full`.
+#[derive(Clone, Copy, Debug)]
+struct FullMark {
+    program: Option<ProgramTag>,
+    drawn: u64,
+    dispatched: u64,
+}
+
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
@@ -213,6 +268,10 @@ struct Marks {
     stamps: Option<Stamps>,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
+    /// Parallel to `marks` when `XIAOHU_CARD_TIMES=full`; empty otherwise.
+    full_marks: Vec<FullMark>,
+    /// `(drawn, dispatched)` snapshot taken at `close` when `XIAOHU_CARD_TIMES=full`.
+    full_close_calls: (u64, u64),
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
@@ -248,6 +307,10 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        if !m.full_marks.is_empty() {
+            m.full_marks.clear();
+        }
+        m.full_close_calls = (0, 0);
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -358,7 +421,30 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        let calls = if full() { list.draw_counts.snapshot() } else { (0, 0) };
+        marked(&list.list, &list.zones, key, scope, name(), None, calls);
+    }
+}
+
+/// Before draws or dispatches of pipeline `p` are recorded into `list`: a mark
+/// named by [`pipeline`] if the last one was for another pipeline or phase.
+/// When `XIAOHU_CARD_TIMES=full`, also records the pipeline's representative
+/// [`ProgramTag`] and the list's current `(drawn, dispatched)` counts.
+#[inline(always)]
+pub(crate) fn mark_pipeline(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    if !on() {
+        return;
+    }
+    let scope = SCOPE.get();
+    let what = p.pso.as_raw() as u64;
+    let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
+    if list.zones.key.load(Ordering::Relaxed) != key {
+        let (program, calls) = if full() {
+            (pipeline_program(p), list.draw_counts.snapshot())
+        } else {
+            (None, (0, 0))
+        };
+        marked(&list.list, &list.zones, key, scope, pipeline(p), program, calls);
     }
 }
 
@@ -375,6 +461,8 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    program: Option<ProgramTag>,
+    calls: (u64, u64),
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
@@ -400,6 +488,9 @@ fn marked(
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
+    if full() {
+        m.full_marks.push(FullMark { program, drawn: calls.0, dispatched: calls.1 });
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -408,11 +499,12 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    let calls = if full() { list.draw_counts.snapshot() } else { (0, 0) };
+    close_on(&list.list, &list.zones, calls);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList, calls: (u64, u64)) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -436,6 +528,9 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
+    if full() {
+        m.full_close_calls = calls;
+    }
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -505,7 +600,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), None, (0, 0));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -518,7 +613,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
-            close_on(list, &layer.zones);
+            close_on(list, &layer.zones, (0, 0));
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
                 && times()
@@ -591,7 +686,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+        marked(list, &self.zones, key(name), None, Cow::Borrowed(name), None, (0, 0));
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -614,7 +709,7 @@ impl OwnerLanded {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+        marked(list, &self.zones, key, None, Cow::Borrowed(name), None, (0, 0));
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -623,7 +718,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        close_on(list, &self.zones);
+        close_on(list, &self.zones, (0, 0));
         if self.zones.marks().closed != 0 {
             self.sent = Sending::now(host, crate::queues::GRAPHICS);
         }
@@ -877,7 +972,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        let full_slice = if full() && m.full_marks.len() == m.marks.len() {
+            Some((m.full_marks.as_slice(), m.full_close_calls))
+        } else {
+            None
+        };
+        sum(queue, &m.marks, t, full_slice);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -928,6 +1028,13 @@ struct Sum {
     longest: u64,
 }
 
+/// Per-program totals inside one render phase (`XIAOHU_CARD_TIMES=full`).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgramSum {
+    ticks: u64,
+    calls: u64,
+}
+
 /// Per-mark and per-render-phase [`Sum`]s collected together for one host queue
 /// since the last report, kept under one lock so updates and report snapshots
 /// always cover the same completed lists.
@@ -935,12 +1042,17 @@ struct Sum {
 struct QueueSums {
     marks: std::collections::HashMap<String, Sum>,
     phases: std::collections::HashMap<&'static str, Sum>,
+    /// Populated only when `XIAOHU_CARD_TIMES=full`: per-phase per-program sums.
+    phase_programs: std::collections::HashMap<&'static str, std::collections::HashMap<ProgramTag, ProgramSum>>,
 }
 
 /// [`QueueSums`] per host queue.
 static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
 
 const OUTSIDE_PHASES: &str = "outside render phases";
+
+/// Maximum programs reported per render phase when `XIAOHU_CARD_TIMES=full`.
+const PHASE_PROGRAM_TOP_N: usize = 10;
 
 fn accumulate_phase_spans(
     phase_sums: &mut std::collections::HashMap<&'static str, Sum>,
@@ -963,10 +1075,35 @@ fn accumulate_phase_spans(
     }
 }
 
-/// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.get_or_insert_with(Default::default);
+fn accumulate_phase_programs(
+    phase_programs: &mut std::collections::HashMap<&'static str, std::collections::HashMap<ProgramTag, ProgramSum>>,
+    marks: &[Mark],
+    t: &[u64],
+    full_marks: &[FullMark],
+    close_calls: (u64, u64),
+) {
+    debug_assert_eq!(marks.len(), full_marks.len());
+    debug_assert!(t.len() > marks.len());
+    for (k, (mark, fm)) in marks.iter().zip(full_marks.iter()).enumerate() {
+        let Some(prog) = fm.program else {
+            continue;
+        };
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        let (next_drawn, next_dispatched) =
+            full_marks.get(k + 1).map_or(close_calls, |next| (next.drawn, next.dispatched));
+        let calls = if prog.compute {
+            next_dispatched.saturating_sub(fm.dispatched)
+        } else {
+            next_drawn.saturating_sub(fm.drawn)
+        };
+        let phase = mark.scope.unwrap_or(OUTSIDE_PHASES);
+        let entry = phase_programs.entry(phase).or_default().entry(prog).or_default();
+        entry.ticks += ticks;
+        entry.calls += calls;
+    }
+}
+
+fn sum_into(entry: &mut QueueSums, marks: &[Mark], t: &[u64], full_marks: Option<(&[FullMark], (u64, u64))>) {
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match entry.marks.get_mut(mark.name.as_ref()) {
@@ -978,6 +1115,16 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.longest = s.longest.max(ticks);
     }
     accumulate_phase_spans(&mut entry.phases, marks, t);
+    if let Some((fm, close_calls)) = full_marks {
+        accumulate_phase_programs(&mut entry.phase_programs, marks, t, fm, close_calls);
+    }
+}
+
+/// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
+fn sum(queue: usize, marks: &[Mark], t: &[u64], full_marks: Option<(&[FullMark], (u64, u64))>) {
+    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(Default::default);
+    sum_into(entry, marks, t, full_marks);
 }
 
 /// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
@@ -1113,6 +1260,95 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
+/// One program's per-frame stats within a render phase (`XIAOHU_CARD_TIMES=full`).
+#[derive(Clone, Copy, Debug)]
+struct PhaseProgramEntry {
+    program: ProgramTag,
+    ms_per_frame: f64,
+    calls_per_frame: f64,
+}
+
+/// Top programs of one render phase on one queue, ready to sort and format.
+struct PhaseProgramReport {
+    phase_label: String,
+    phase_ms: f64,
+    total_programs: usize,
+    top: Vec<PhaseProgramEntry>,
+}
+
+fn collect_phase_program_reports(
+    phase_sums: &std::collections::HashMap<&'static str, Sum>,
+    phase_programs: std::collections::HashMap<&'static str, std::collections::HashMap<ProgramTag, ProgramSum>>,
+    tag: &str,
+    hz: u64,
+    frames: f64,
+    out: &mut Vec<PhaseProgramReport>,
+) {
+    let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+    for (phase_name, progs) in phase_programs {
+        if progs.is_empty() {
+            continue;
+        }
+        let total_programs = progs.len();
+        let phase_ms = phase_sums.get(phase_name).map_or(0.0, |s| ms(s.ticks) / frames);
+        let mut entries: Vec<PhaseProgramEntry> = progs
+            .into_iter()
+            .map(|(program, s)| PhaseProgramEntry {
+                program,
+                ms_per_frame: ms(s.ticks) / frames,
+                calls_per_frame: s.calls as f64 / frames,
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.ms_per_frame
+                .total_cmp(&a.ms_per_frame)
+                .then_with(|| a.program.stage.cmp(b.program.stage))
+                .then_with(|| a.program.hash.cmp(b.program.hash))
+                .then_with(|| b.program.replaced.cmp(&a.program.replaced))
+        });
+        entries.truncate(PHASE_PROGRAM_TOP_N);
+        out.push(PhaseProgramReport {
+            phase_label: format!("{phase_name}{tag}"),
+            phase_ms,
+            total_programs,
+            top: entries,
+        });
+    }
+}
+
+fn format_phase_programs_line(frames: f64, report: &PhaseProgramReport) -> String {
+    let items: Vec<String> = report
+        .top
+        .iter()
+        .map(|e| {
+            let kind = if e.program.compute { "dispatches" } else { "draws" };
+            let origin = if e.program.replaced { "replaced" } else { "translated" };
+            format!(
+                "{} {} {:.3} ms ({:.1} {kind}, {origin})",
+                e.program.stage, e.program.hash, e.ms_per_frame, e.calls_per_frame
+            )
+        })
+        .collect();
+    format!(
+        "the card's time by render phase programs (XIAOHU_CARD_TIMES=full), per frame over {frames:.0} frames, \
+         {} ({:.3} ms, {} programs, top {}): {}",
+        report.phase_label,
+        report.phase_ms,
+        report.total_programs,
+        report.top.len(),
+        items.join("; "),
+    )
+}
+
+fn render_phase_program_lines(frames: f64, reports: &mut [PhaseProgramReport]) -> Vec<String> {
+    reports.sort_by(|a, b| {
+        b.phase_ms
+            .total_cmp(&a.phase_ms)
+            .then_with(|| a.phase_label.cmp(&b.phase_label))
+    });
+    reports.iter().map(|r| format_phase_programs_line(frames, r)).collect()
+}
+
 pub(crate) fn report() {
     if !times() {
         return;
@@ -1126,13 +1362,14 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     let mut phases_all: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut phase_program_reports: Vec<PhaseProgramReport> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
+        let Some(QueueSums { marks: sums, phases: phase_sums, phase_programs }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
@@ -1141,6 +1378,9 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        if full() && !phase_programs.is_empty() {
+            collect_phase_program_reports(&phase_sums, phase_programs, tag, hz, frames, &mut phase_program_reports);
+        }
         phases_all.extend(
             phase_sums
                 .into_iter()
@@ -1229,6 +1469,11 @@ pub(crate) fn report() {
             by_phase.join("; ")
         );
     }
+    if full() && !phase_program_reports.is_empty() {
+        for line in render_phase_program_lines(frames, &mut phase_program_reports) {
+            tracing::info!("{line}");
+        }
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1258,6 +1503,46 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         };
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// Interns a shader hash string once per unique hash for `XIAOHU_CARD_TIMES=full`.
+fn intern_hash(hash: &str) -> &'static str {
+    static HASHES: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
+    let mut guard = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(Default::default);
+    if let Some(&existing) = set.get(hash) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(hash.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+/// Whether `stage` actually runs a replacement from `crate::shader_replace`.
+/// `Translated::replaced` is populated by `shader_replace::apply`; fallback,
+/// lean, and quad-masked stages run unreplaced translations.
+fn stage_replaced(stage: &crate::pipeline::host::Stage) -> bool {
+    !stage.fallback && stage.translated().replaced
+}
+
+/// Representative program of `p` for `XIAOHU_CARD_TIMES=full` per-phase
+/// reporting: compute stage for compute pipelines, the first stage when
+/// `quad_stage` added a synthetic pixel stage, otherwise the last stage
+/// (pixel where present, else mesh/vertex). Computed lazily once per pipeline.
+pub(crate) fn pipeline_program(p: &crate::pipeline::host::HostPipeline) -> Option<ProgramTag> {
+    *p.card_program.get_or_init(|| {
+        let stage = if p.compute || p.quad_stage {
+            p.stages.first()?
+        } else {
+            p.stages.last()?
+        };
+        Some(ProgramTag {
+            stage: stage.shader.stage,
+            hash: intern_hash(&stage.shader.hash),
+            compute: p.compute,
+            replaced: stage_replaced(stage),
+        })
+    })
 }
 
 /// A program's name in a mark: the name the names file gives its hash
@@ -1568,7 +1853,7 @@ mod phase_tests {
             ];
             let t = [100u64, 140, 210, 230, 530];
             for i in 0..ITERS {
-                sum(queue, &marks, &t);
+                sum(queue, &marks, &t, None);
                 if i % EVERY == EVERY - 1 {
                     writer_step.wait();
                 }
@@ -1673,5 +1958,221 @@ mod present_wait_tests {
             0
         );
         assert_eq!(wait_kind_index(WAIT_COPY), usize::from(WAIT_COPY));
+    }
+}
+
+#[cfg(test)]
+mod phase_program_tests {
+    use super::{
+        CardTimesMode, FullMark, Mark, OUTSIDE_PHASES, PHASE_PROGRAM_TOP_N, PhaseProgramReport,
+        ProgramSum, ProgramTag, QueueSums, Sum, accumulate_phase_programs, accumulate_phase_spans,
+        collect_phase_program_reports, intern_hash, parse_card_times_mode,
+        render_phase_program_lines, sum_into,
+    };
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn card_times_mode_distinguishes_off_basic_and_full() {
+        assert_eq!(parse_card_times_mode(None), CardTimesMode::Off);
+        for off in ["", "0", "off", "false", "no", " 0 ", "\"0\""] {
+            assert_eq!(parse_card_times_mode(Some(OsStr::new(off))), CardTimesMode::Off, "{off:?}");
+        }
+        for basic in ["1", "on", "true", "yes", " 1 ", "\"on\""] {
+            assert_eq!(parse_card_times_mode(Some(OsStr::new(basic))), CardTimesMode::Basic, "{basic:?}");
+        }
+        for full in ["full", "FULL", " Full ", "\"full\""] {
+            assert_eq!(parse_card_times_mode(Some(OsStr::new(full))), CardTimesMode::Full, "{full:?}");
+        }
+    }
+
+    #[test]
+    fn phase_program_aggregation_separates_phases_and_counts_calls() {
+        const P_LIGHT: &str = "phase 1: lighting";
+        const P_GBUF: &str = "phase 67: g-buffer, opaque";
+
+        let cs_repl = ProgramTag { stage: "compute", hash: "5a51983c7d66607b", compute: true, replaced: true };
+        let cs_trans = ProgramTag { stage: "compute", hash: "cf7a9d328289d2a8", compute: true, replaced: false };
+        let ps_repl = ProgramTag { stage: "pixel", hash: "1cd9bc634417a981", compute: false, replaced: true };
+        let ms_trans = ProgramTag { stage: "mesh", hash: "9b330a4c15bc3e97", compute: false, replaced: false };
+
+        let marks = [
+            // Non-program list start inside lighting
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("list start, before a draw or dispatch") },
+            // 3 consecutive dispatches in one stretch
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("compute 5a51983c7d66607b") },
+            // 1 translated dispatch in lighting
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("compute cf7a9d328289d2a8") },
+            // Layer work interrupts between programs (must be excluded from program list)
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("layer: depth textures and their twins") },
+            // Same replaced compute program runs again in lighting (2 more dispatches)
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("compute 5a51983c7d66607b") },
+            // Replaced pixel draw in lighting (1 draw)
+            Mark { scope: Some(P_LIGHT), name: Cow::Borrowed("draws: vertex 25ebc92075b62822 + pixel 1cd9bc634417a981") },
+            // Same pixel shader in a DIFFERENT phase (g-buffer, 4 draws across 1 stretch)
+            Mark { scope: Some(P_GBUF), name: Cow::Borrowed("draws: mesh adc5c689b0552cc2 + pixel 1cd9bc634417a981") },
+            // Unscoped depth-only mesh draw (2 draws until list close)
+            Mark { scope: None, name: Cow::Borrowed("draws: mesh 9b330a4c15bc3e97") },
+        ];
+        let full_marks = [
+            FullMark { program: None, drawn: 0, dispatched: 0 },
+            FullMark { program: Some(cs_repl), drawn: 0, dispatched: 0 },
+            FullMark { program: Some(cs_trans), drawn: 0, dispatched: 3 },
+            FullMark { program: None, drawn: 0, dispatched: 4 },
+            FullMark { program: Some(cs_repl), drawn: 0, dispatched: 4 },
+            FullMark { program: Some(ps_repl), drawn: 0, dispatched: 6 },
+            FullMark { program: Some(ps_repl), drawn: 1, dispatched: 6 },
+            FullMark { program: Some(ms_trans), drawn: 5, dispatched: 6 },
+        ];
+        let close_calls = (7, 6);
+        let t = [100u64, 110, 310, 410, 460, 560, 640, 1040, 1190];
+
+        let mut phase_programs = HashMap::new();
+        accumulate_phase_programs(&mut phase_programs, &marks, &t, &full_marks, close_calls);
+
+        let light = phase_programs.get(P_LIGHT).expect("lighting phase present");
+        assert_eq!(light.len(), 3, "non-program marks excluded from lighting programs");
+        assert_eq!(light[&cs_repl], ProgramSum { ticks: (310 - 110) + (560 - 460), calls: 3 + 2 });
+        assert_eq!(light[&cs_trans], ProgramSum { ticks: 410 - 310, calls: 1 });
+        assert_eq!(light[&ps_repl], ProgramSum { ticks: 640 - 560, calls: 1 });
+
+        let gbuf = phase_programs.get(P_GBUF).expect("g-buffer phase present");
+        assert_eq!(gbuf.len(), 1);
+        assert_eq!(gbuf[&ps_repl], ProgramSum { ticks: 1040 - 640, calls: 4 });
+
+        let outside = phase_programs.get(OUTSIDE_PHASES).expect("outside phase present");
+        assert_eq!(outside.len(), 1);
+        assert_eq!(outside[&ms_trans], ProgramSum { ticks: 1190 - 1040, calls: 2 });
+    }
+
+    #[test]
+    fn equal_phase_scopes_at_distinct_addresses_merge_programs() {
+        let a: &'static str = Box::leak("phase 1: lighting".to_owned().into_boxed_str());
+        let b: &'static str = Box::leak("phase 1: lighting".to_owned().into_boxed_str());
+        assert_ne!(a.as_ptr(), b.as_ptr());
+
+        let prog = ProgramTag { stage: "compute", hash: "a53a7977fe762268", compute: true, replaced: true };
+        let marks = [
+            Mark { scope: Some(a), name: Cow::Borrowed("compute a53a7977fe762268") },
+            Mark { scope: Some(b), name: Cow::Borrowed("compute a53a7977fe762268") },
+        ];
+        let full_marks = [
+            FullMark { program: Some(prog), drawn: 0, dispatched: 0 },
+            FullMark { program: Some(prog), drawn: 0, dispatched: 2 },
+        ];
+        let t = [0u64, 50, 125];
+
+        let mut phase_programs = HashMap::new();
+        accumulate_phase_programs(&mut phase_programs, &marks, &t, &full_marks, (0, 5));
+
+        assert_eq!(phase_programs.len(), 1);
+        let light = phase_programs.get("phase 1: lighting").expect("merged phase");
+        assert_eq!(light[&prog], ProgramSum { ticks: 125, calls: 5 });
+    }
+
+    #[test]
+    fn top_ten_ranking_and_line_format_include_all_required_fields() {
+        const P_LIGHT: &str = "phase 1: lighting";
+        const P_POST: &str = "phase 15: scene, post effects";
+        const P_LAYER_ONLY: &str = "phase 99: layer only";
+        const HZ: u64 = 1_000_000; // 1 tick = 0.001 ms
+        const FRAMES: f64 = 10.0;
+
+        let mut marks = Vec::new();
+        let mut full_marks = Vec::new();
+        let mut t = vec![0u64];
+        let mut cur_t = 0u64;
+        let mut drawn = 0u64;
+        let mut dispatched = 0u64;
+
+        // 12 programs in lighting (11 compute + 1 pixel) so top-10 truncation is exercised.
+        let hashes: [&'static str; 12] = [
+            "0000000000000001", "0000000000000002", "0000000000000003", "0000000000000004",
+            "0000000000000005", "0000000000000006", "0000000000000007", "0000000000000008",
+            "0000000000000009", "000000000000000a", "000000000000000b", "000000000000000c",
+        ];
+        for (idx, &hash) in hashes.iter().enumerate() {
+            let is_pixel = idx == 10;
+            let prog = ProgramTag {
+                stage: if is_pixel { "pixel" } else { "compute" },
+                hash,
+                compute: !is_pixel,
+                replaced: idx % 2 == 0,
+            };
+            marks.push(Mark { scope: Some(P_LIGHT), name: Cow::Borrowed(hash) });
+            full_marks.push(FullMark { program: Some(prog), drawn, dispatched });
+            // Ticks increase with idx so reverse order is unambiguous: idx=11 heaviest (1200 ticks = 0.120 ms/f).
+            cur_t += (idx as u64 + 1) * 100;
+            t.push(cur_t);
+            if is_pixel {
+                drawn += 20; // 2.0 draws/frame
+            } else {
+                dispatched += 10; // 1.0 dispatches/frame
+            }
+        }
+
+        // 1 heavier program in post effects so post effects sorts ahead of lighting.
+        let post_prog = ProgramTag { stage: "pixel", hash: "ffffffffffffffff", compute: false, replaced: false };
+        marks.push(Mark { scope: Some(P_POST), name: Cow::Borrowed("post") });
+        full_marks.push(FullMark { program: Some(post_prog), drawn, dispatched });
+        cur_t += 10_000; // 1.000 ms/frame over 10 frames
+        t.push(cur_t);
+        drawn += 30; // 3.0 draws/frame
+
+        // A phase with only non-program layer work must emit no program line.
+        marks.push(Mark { scope: Some(P_LAYER_ONLY), name: Cow::Borrowed("layer: copy") });
+        full_marks.push(FullMark { program: None, drawn, dispatched });
+        cur_t += 500;
+        t.push(cur_t);
+
+        let mut phase_sums: HashMap<&'static str, Sum> = HashMap::new();
+        let mut phase_programs = HashMap::new();
+        accumulate_phase_spans(&mut phase_sums, &marks, &t);
+        accumulate_phase_programs(&mut phase_programs, &marks, &t, &full_marks, (drawn, dispatched));
+
+        let mut reports: Vec<PhaseProgramReport> = Vec::new();
+        collect_phase_program_reports(&phase_sums, phase_programs, "", HZ, FRAMES, &mut reports);
+        let lines = render_phase_program_lines(FRAMES, &mut reports);
+
+        assert_eq!(lines.len(), 2, "layer-only phase must not emit a line");
+        assert_eq!(
+            lines[0],
+            "the card's time by render phase programs (XIAOHU_CARD_TIMES=full), per frame over 10 frames, \
+             phase 15: scene, post effects (1.000 ms, 1 programs, top 1): \
+             pixel ffffffffffffffff 1.000 ms (3.0 draws, translated)"
+        );
+
+        assert!(lines[1].starts_with(
+            "the card's time by render phase programs (XIAOHU_CARD_TIMES=full), per frame over 10 frames, \
+             phase 1: lighting (0.780 ms, 12 programs, top 10): "
+        ));
+        let body = lines[1].split_once("): ").expect("body after header").1;
+        let items: Vec<&str> = body.split("; ").collect();
+        assert_eq!(items.len(), PHASE_PROGRAM_TOP_N);
+        assert_eq!(items[0], "compute 000000000000000c 0.120 ms (1.0 dispatches, translated)");
+        assert_eq!(items[1], "pixel 000000000000000b 0.110 ms (2.0 draws, replaced)");
+        assert_eq!(items[9], "compute 0000000000000003 0.030 ms (1.0 dispatches, replaced)");
+        assert!(!body.contains("0000000000000001"), "11th/12th programs must be truncated");
+        assert!(!body.contains("0000000000000002"), "11th/12th programs must be truncated");
+    }
+
+    #[test]
+    fn non_full_sum_leaves_phase_programs_empty() {
+        let mut entry = QueueSums::default();
+        let marks = [Mark { scope: Some("phase 1: lighting"), name: Cow::Borrowed("compute deadbeef") }];
+        let t = [10u64, 50];
+        sum_into(&mut entry, &marks, &t, None);
+        assert_eq!(entry.phases["phase 1: lighting"].ticks, 40);
+        assert!(entry.phase_programs.is_empty(), "non-full mode must not populate phase_programs");
+        assert_eq!(entry.phase_programs.capacity(), 0, "non-full mode must not allocate phase_programs");
+    }
+
+    #[test]
+    fn intern_hash_reuses_static_allocation() {
+        let a = intern_hash("5a51983c7d66607b");
+        let b = intern_hash("5a51983c7d66607b");
+        assert_eq!(a, "5a51983c7d66607b");
+        assert_eq!(a.as_ptr(), b.as_ptr());
     }
 }

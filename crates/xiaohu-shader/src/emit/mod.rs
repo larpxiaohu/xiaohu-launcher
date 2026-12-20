@@ -143,7 +143,7 @@ pub use direct::{
 };
 pub use sampler::StaticSampler;
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
-pub use bitcode::opt::{fp_clean_stats, known_bits_stats, plain_branch_stats};
+pub use bitcode::opt::{fp_class_stats, fp_clean_stats, known_bits_stats, plain_branch_stats};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
     INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
@@ -367,6 +367,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(super) static TEST_SHADER_FP_CLEAN: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHADER_FP_CLASS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the bit-exact integer known-bits and unsigned-range simplification
@@ -403,6 +405,36 @@ pub fn shader_fp_clean() -> bool {
         let alias = std::env::var("VICTORY_SHADER_FP_CLEAN").ok();
         parse_opt_in_flag(primary.as_deref(), alias.as_deref())
     })
+}
+
+/// Whether the bit-exact float-class pass (`bitcode::opt::FP_CLASS`, bit
+/// 262144) is enabled: the integer tests of an f32's exponent field and of
+/// NaN are asked as float compares. Opt-in via `XIAOHU_SHADER_FP_CLASS=1` /
+/// `VICTORY_SHADER_FP_CLASS=1`, OFF by default so translated DXIL stays
+/// byte-identical until explicitly enabled. Part of the shader cache key.
+pub fn shader_fp_class() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_FP_CLASS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHADER_FP_CLASS").ok();
+        let alias = std::env::var("VICTORY_SHADER_FP_CLASS").ok();
+        parse_opt_in_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_fp_class<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_FP_CLASS.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_FP_CLASS.replace(Some(on)));
+    f()
 }
 
 #[cfg(test)]

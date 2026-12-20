@@ -17,6 +17,7 @@ use xiaohu_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -134,35 +135,37 @@ pub(crate) struct Opened {
     outer: Option<Zone>,
     owns: bool,
     prev_owned: bool,
+    /// A place of the stage timer's (`XIAOHU_SUBMIT_STAGES`), left at the drop.
+    timed: bool,
 }
 
 fn enter_if(connected: bool, open: impl FnOnce() -> Zone) -> Opened {
     if !xiaohu_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false, timed: false };
     }
     if !connected {
         let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
-        return Opened { zone: None, outer: None, owns: false, prev_owned };
+        return Opened { zone: None, outer: None, owns: false, prev_owned, timed: false };
     }
     let prev_owned = OWNED.with(|o| o.replace(true));
     let zone = open();
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+    Opened { zone: Some(zone), outer, owns: true, prev_owned, timed: false }
 }
 
 fn submission_if(connected: bool, open_sub: impl FnOnce() -> Zone, open_lock: impl FnOnce() -> Zone) -> Opened {
     if !xiaohu_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false, timed: false };
     }
     if !connected {
         let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
-        return Opened { zone: None, outer: None, owns: false, prev_owned };
+        return Opened { zone: None, outer: None, owns: false, prev_owned, timed: false };
     }
     let prev_owned = OWNED.with(|o| o.replace(true));
     let zone = open_sub();
     let lock = open_lock();
     let outer = STAGE.with(|s| s.replace(Some(lock)));
-    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+    Opened { zone: Some(zone), outer, owns: true, prev_owned, timed: false }
 }
 
 fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
@@ -178,22 +181,32 @@ fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = stages::enter(place);
     if !xiaohu_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false, timed };
     }
-    enter_if(xiaohu_tracy::connected(), || of(place))
+    let mut opened = enter_if(xiaohu_tracy::connected(), || of(place));
+    opened.timed = timed;
+    opened
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = stages::enter(Place::Lock);
     if !xiaohu_tracy::ON {
-        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false, timed };
     }
-    submission_if(xiaohu_tracy::connected(), || xiaohu_tracy::zone!("submission"), || of(Place::Lock))
+    let mut opened =
+        submission_if(xiaohu_tracy::connected(), || xiaohu_tracy::zone!("submission"), || of(Place::Lock));
+    opened.timed = timed;
+    opened
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            stages::leave();
+        }
         if !xiaohu_tracy::ON || (!self.owns && !self.prev_owned) {
             return;
         }
@@ -211,6 +224,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    stages::to(place);
     if !xiaohu_tracy::ON {
         return;
     }
@@ -234,6 +248,172 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// `XIAOHU_SUBMIT_STAGES` (alias `VICTORY_SUBMIT_STAGES`, default OFF):
+/// processor time of the title's queue calls and present by the places and
+/// stages above, in every build (the profiler's zones need its client).
+/// Each thread keeps the places it is in; a place's own time stops while a
+/// place inside it runs and goes on after (self time, as the profiler's
+/// self column). One INFO line about every 5 s, at a title present: ms a
+/// frame per place, threads added up. Off: one relaxed load per call.
+mod stages {
+    use super::Place;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const PLACES: usize = Place::FrameWait as usize + 1;
+    static NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+    static COUNT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    thread_local! {
+        /// The places this thread is in, innermost last: (place, when its
+        /// current stretch began).
+        static STACK: RefCell<Vec<(usize, Instant)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[inline]
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::perf_flags::opt_in_with_alias("XIAOHU_SUBMIT_STAGES", "VICTORY_SUBMIT_STAGES");
+            tracing::info!(on, "perf: submit path time by stage (XIAOHU_SUBMIT_STAGES)");
+            on
+        })
+    }
+
+    fn add(place: usize, since: Instant, now: Instant) {
+        NS[place].fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Entering `place`: whether it is timed (the guard then calls [`leave`]).
+    #[inline]
+    pub(super) fn enter(place: Place) -> bool {
+        if !on() {
+            return false;
+        }
+        let now = Instant::now();
+        let place = place as usize;
+        if place == Place::Present as usize {
+            present(now);
+        }
+        STACK.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some((outer, since)) = s.last_mut() {
+                add(*outer, *since, now);
+                *since = now;
+            }
+            s.push((place, now));
+        });
+        COUNT[place].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The innermost place this thread entered is left.
+    pub(super) fn leave() {
+        let now = Instant::now();
+        STACK.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some((place, since)) = s.pop() {
+                add(place, since, now);
+            }
+            if let Some((_, since)) = s.last_mut() {
+                *since = now;
+            }
+        });
+    }
+
+    /// The innermost place this thread is in goes on as stage `place`.
+    #[inline]
+    pub(super) fn to(place: Place) {
+        if !on() {
+            return;
+        }
+        let now = Instant::now();
+        STACK.with(|s| {
+            if let Some((current, since)) = s.borrow_mut().last_mut() {
+                add(*current, *since, now);
+                *current = place as usize;
+                *since = now;
+                COUNT[place as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn name(i: usize) -> &'static str {
+        const NAMES: [&str; PLACES] = [
+            "submit: lock",
+            "submit: plan",
+            "submit: late_blocked",
+            "submit: sweep",
+            "submit: make_waiting",
+            "submit: write-watch asking",
+            "submit: steps",
+            "submit: preludes and per-list work",
+            "submit: flush",
+            "submit: snapshots",
+            "submit: pieces_send",
+            "submit: texture_send",
+            "submit: small_send (copy queue)",
+            "submit: card_before",
+            "submit: execute and signal",
+            "submit: after the send",
+            "submit: waited-for submission",
+            "title ExecuteCommandLists (outside)",
+            "execute_late: join",
+            "execute_late: list cap wait",
+            "land: lists reset",
+            "release_held",
+            "title present",
+            "title queue Signal",
+            "title queue Wait",
+            "frame event wait",
+        ];
+        NAMES[i]
+    }
+
+    /// At a title present: the line, about every 5 s.
+    fn present(now: Instant) {
+        let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(start) = *since else {
+            *since = Some(now);
+            return;
+        };
+        if now.saturating_duration_since(start).as_secs() < 5 {
+            return;
+        }
+        *since = Some(now);
+        drop(since);
+        FRAMES.store(0, Ordering::Relaxed);
+        let f = frames.max(1) as f64;
+        let mut parts: Vec<(f64, f64, usize)> = (0..PLACES)
+            .map(|i| {
+                let ms = NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+                let n = COUNT[i].swap(0, Ordering::Relaxed) as f64 / f;
+                (ms, n, i)
+            })
+            .filter(|(ms, n, _)| *ms > 0.0 || *n > 0.0)
+            .collect();
+        let submit_ms: f64 = parts.iter().filter(|p| p.2 <= Place::Sync as usize).map(|p| p.0).sum();
+        let title_ecl_ms: f64 = parts
+            .iter()
+            .filter(|p| p.2 <= Place::Land as usize && p.2 != Place::Release as usize)
+            .map(|p| p.0)
+            .sum();
+        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut text = String::new();
+        for (ms, n, i) in parts {
+            use std::fmt::Write as _;
+            let _ = write!(text, "; {} {:.3} ({:.1})", name(i), ms, n);
+        }
+        tracing::info!(
+            "submit stages (XIAOHU_SUBMIT_STAGES) per frame over {frames} frames, ms of processor time a frame with threads added up (times entered a frame): Host::submit {submit_ms:.3}, the title's ExecuteCommandLists in all {title_ecl_ms:.3}{text}"
+        );
+    }
 }
 
 #[cfg(test)]

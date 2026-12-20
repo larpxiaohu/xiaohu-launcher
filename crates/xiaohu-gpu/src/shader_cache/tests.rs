@@ -38,6 +38,7 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         shader_float_bitcast_opt: true,
         shader_known_bits: false,
         shader_fp_clean: false,
+        shader_fp_class: false,
         shader_plain_branch: false,
         defer_pixel_discards: false,
         amd_no_live_quads: None,
@@ -212,6 +213,18 @@ fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() 
     assert_ne!(both_digest, base_digest);
     assert_ne!(both_digest, kb_digest);
     assert_ne!(both_digest, fp_digest);
+
+    let mut class = base;
+    class.shader_fp_class = true;
+    let class_digest = settings_digest_from(&class);
+    assert_ne!(class_digest, base_digest);
+    assert_ne!(class_digest, kb_digest);
+    assert_ne!(class_digest, fp_digest);
+    assert_ne!(class_digest, both_digest);
+    let mut all3 = both;
+    all3.shader_fp_class = true;
+    assert_ne!(settings_digest_from(&all3), both_digest);
+    assert_ne!(settings_digest_from(&all3), class_digest);
     assert_ne!(settings_digest_from(&direct_a), settings_digest_from(&direct_b));
     assert_ne!(
         build_digest_from(&BuildKeyInputs {

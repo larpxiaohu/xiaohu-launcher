@@ -960,8 +960,51 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
             crate::outln!("dlss           {line}");
         }
         apply_rr_shadows_denoiser_bypass(hash, image.base(), image.info().size_of_image as usize);
+        apply_reflection_full_grid(hash, image.base(), image.info().size_of_image as usize);
     }
     Ok(())
+}
+
+/// `XIAOHU_REFL_FULL_GRID=<mask 1-7>|all` (default off): traces the chosen
+/// entries of the title's reflection-grid table on the full render-resolution
+/// grid instead of the stock half grid (more reflection rays; water, glass
+/// and glossy surfaces less blocky and steadier). Off, not a byte is touched.
+fn apply_reflection_full_grid(hash: &str, base: usize, image_size: usize) {
+    let raw = std::env::var("XIAOHU_REFL_FULL_GRID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_REFL_FULL_GRID").ok());
+    let mask = match xiaohu_game::parse_reflection_full_grid(raw.as_deref()) {
+        Ok(0) => return,
+        Ok(mask) => mask,
+        Err(value) => {
+            tracing::warn!(value = %value, "XIAOHU_REFL_FULL_GRID: not a mask 1-7 or 'all'; stock reflection grid kept");
+            return;
+        }
+    };
+    if xiaohu_game::identify(hash).is_none() {
+        crate::outln!("title patch    XIAOHU_REFL_FULL_GRID={mask}: reflection grid not known for this build; stock grid kept");
+        return;
+    }
+    let sites = xiaohu_game::reflection_full_grid_patches(mask);
+    // SAFETY: build hash matches `KNOWN_BUILDS`, `base..base + image_size` is the
+    // mapped PE image, every site is verified before writing, and no title thread has started.
+    match unsafe { xiaohu_game::apply_rr_patches(base, image_size, &sites) } {
+        xiaohu_game::RrPatchOutcome::Applied(applied) => {
+            tracing::info!(mask, applied, "reflections: full render-resolution grid (XIAOHU_REFL_FULL_GRID)");
+            crate::outln!(
+                "title patch    XIAOHU_REFL_FULL_GRID={mask}: {applied} reflection-grid entries set to the full grid"
+            );
+        }
+        xiaohu_game::RrPatchOutcome::Differs { name, rva } => {
+            tracing::warn!(patch = name, rva = format_args!("{rva:#x}"), "XIAOHU_REFL_FULL_GRID: stock bytes differ; stock grid kept");
+            crate::outln!("title patch    XIAOHU_REFL_FULL_GRID={mask}: site {name} (+{rva:#x}) did not match; stock grid kept");
+        }
+        xiaohu_game::RrPatchOutcome::Failed { name, rva, error } => {
+            tracing::warn!(patch = name, rva = format_args!("{rva:#x}"), error = %error, "XIAOHU_REFL_FULL_GRID: patch failed and rolled back");
+            crate::outln!("title patch    XIAOHU_REFL_FULL_GRID={mask}: site {name} (+{rva:#x}) failed ({error}); rolled back");
+        }
+    }
 }
 
 /// Applies the two verified ray-traced shadow-mask denoiser bypass sites when

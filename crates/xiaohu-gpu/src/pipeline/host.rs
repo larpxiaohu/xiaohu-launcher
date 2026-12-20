@@ -1173,6 +1173,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Representative program metadata for `XIAOHU_CARD_TIMES=full` per-phase
+    /// reporting (`crate::cardzones::pipeline_program`), filled lazily on first
+    /// mark only when `XIAOHU_CARD_TIMES=full`.
+    pub(crate) card_program: std::sync::OnceLock<Option<crate::cardzones::ProgramTag>>,
     /// Telemetry: true for mesh pipelines made by a background worker during play
     /// until their first real `SetPipelineState` on a recording thread.
     pub(crate) first_mesh_bind_pending: std::sync::atomic::AtomicBool,
@@ -1306,6 +1310,7 @@ impl HostPipeline {
             sample_mask: u32::MAX,
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
+            card_program: std::sync::OnceLock::new(),
             first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
             first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
             compute_spec: None,
@@ -2431,6 +2436,7 @@ impl HostPipeline {
                     sample_mask: u32::MAX,
                     quad_stage: false,
                     card_name: std::sync::OnceLock::new(),
+            card_program: std::sync::OnceLock::new(),
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec,
@@ -2539,6 +2545,7 @@ impl HostPipeline {
                     sample_mask: g.sample_mask,
                     quad_stage: quad_stage.is_some(),
                     card_name: std::sync::OnceLock::new(),
+            card_program: std::sync::OnceLock::new(),
                     first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec: None,
@@ -2762,6 +2769,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+            card_program: std::sync::OnceLock::new(),
                 first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
                 first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 compute_spec: None,

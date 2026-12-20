@@ -3476,6 +3476,13 @@ enum Shown {
     Kept,
 }
 
+#[derive(Clone, Copy)]
+enum PresentFrom {
+    Title,
+    Midframe,
+    Pacer,
+}
+
 /// GPU fence completion anchor for the current frame's queued pictures: once
 /// `fence_value` (signalled behind `Shown::Generated(0)`) completes on the GPU,
 /// the remaining queued deadlines shift forward by up to
@@ -4440,7 +4447,9 @@ pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
         return;
     };
     let to_present = {
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::MidframeLockWait);
         let mut presenting = held(&PRESENTING);
+        drop(wait);
         let Some(p) = presenting.as_mut() else {
             return;
         };
@@ -4504,6 +4513,7 @@ pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
             &sc,
             crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
             None,
+            PresentFrom::Midframe,
         );
     }
     drop(_swap);
@@ -5310,7 +5320,9 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     };
     let _swap = held(&SWAP_PRESENT);
     let to_present = {
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::MidframeLockWait);
         let mut presenting = held(&PRESENTING);
+        drop(wait);
         let Some(p) = presenting.as_mut() else {
             disable_midframe();
             return;
@@ -5375,6 +5387,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
             &sc,
             crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
             None,
+            PresentFrom::Midframe,
         );
     }
     drop(_swap);
@@ -5612,13 +5625,26 @@ fn present_swap_chain(
     swap_chain: &IDXGISwapChain3,
     meta: crate::present_trace::PresentMeta,
     reflex: Option<&mut Presentation<'_>>,
+    from: PresentFrom,
 ) {
     let interpolated = meta.kind == crate::present_trace::PresentKind::Generated;
     let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    if host.present_swap_chain_shown(swap_chain, reflex, meta) {
+    let presented = {
+        let _part = match from {
+            PresentFrom::Title => None,
+            PresentFrom::Midframe => Some(crate::framewaits::present_part(
+                crate::framewaits::PresentPart::MidframePresent,
+            )),
+            PresentFrom::Pacer => Some(crate::framewaits::present_part(
+                crate::framewaits::PresentPart::PacerPresent,
+            )),
+        };
+        host.present_swap_chain_shown(swap_chain, reflex, meta)
+    };
+    if presented {
         PRESENTED.fetch_add(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         if interpolated {
@@ -6777,6 +6803,7 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
                 &sc,
                 crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
                 None,
+                PresentFrom::Title,
             );
         }
         taken
@@ -6910,6 +6937,7 @@ fn step_aside<const MODS: bool>(
                 &sc,
                 crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
                 None,
+                PresentFrom::Title,
             );
         }
         notify_pacer();
@@ -6965,7 +6993,9 @@ pub(crate) fn present<const MODS: bool>(
             return false;
         }
     }
+    let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
     let mut presenting = held(&PRESENTING);
+    drop(wait);
     let each = switch_on::<MODS>(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         drop(presenting);
@@ -7005,10 +7035,13 @@ pub(crate) fn present<const MODS: bool>(
                 &sc,
                 crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
                 None,
+                PresentFrom::Title,
             );
         }
         drop(_swap);
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
         presenting = held(&PRESENTING);
+        drop(wait);
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else {
@@ -7600,7 +7633,9 @@ pub(crate) fn present<const MODS: bool>(
     // `SWAP_PRESENT`.
     let _swap = held(&SWAP_PRESENT);
     let to_present = {
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
         let mut presenting = held(&PRESENTING);
+        drop(wait);
         presenting.as_mut().and_then(|p| {
             let first = if eval_ok { Shown::Generated(0) } else { Shown::Kept };
             let before = p.sent;
@@ -7711,7 +7746,7 @@ pub(crate) fn present<const MODS: bool>(
         })
     };
     if let Some((sc, meta)) = to_present {
-        present_swap_chain(host, &sc, meta, Some(reflex));
+        present_swap_chain(host, &sc, meta, Some(reflex), PresentFrom::Title);
     }
     drop(_swap);
     if eval_ok {
@@ -8164,6 +8199,7 @@ fn pacer<const MODS: bool>() {
     loop {
         let action = {
             let mut presenting = held(&PRESENTING);
+            let mut pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             loop {
                 if let Some(p) = presenting.as_mut() {
                     p.land();
@@ -8182,8 +8218,10 @@ fn pacer<const MODS: bool>() {
                             }
                             // Event creation or registration failed. Release PRESENTING
                             // while waiting, just as for the normal timed fallback.
+                            drop(pacer_hold);
                             presenting = WAITING.wait_timeout(presenting, Duration::from_millis(1))
                                 .unwrap_or_else(|e| e.into_inner()).0;
+                            pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                             continue;
                         }
                     }
@@ -8300,10 +8338,12 @@ fn pacer<const MODS: bool>() {
                 };
                 match due {
                     None if observing => {
+                        drop(pacer_hold);
                         presenting = WAITING
                             .wait_timeout(presenting, Duration::from_micros(500))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                     None if obs_armed && !ev.is_null() => {
                         // SAFETY: valid process-lifetime event handle.
@@ -8311,17 +8351,21 @@ fn pacer<const MODS: bool>() {
                         break Action::WaitObs;
                     }
                     None => {
+                        drop(pacer_hold);
                         presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                     Some(at) => {
                         let now = Instant::now();
                         if at > now {
                             if observing {
                                 let wait = (at - now).min(Duration::from_micros(500));
+                                drop(pacer_hold);
                                 presenting = WAITING
                                     .wait_timeout(presenting, wait)
                                     .unwrap_or_else(|e| e.into_inner())
                                     .0;
+                                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                             } else {
                                 let epoch = WAITING_EPOCH.load(Relaxed);
                                 if !timer.0.is_null() && !ev.is_null() {
@@ -8332,10 +8376,12 @@ fn pacer<const MODS: bool>() {
                                     unsafe { ResetEvent(ev) };
                                     break Action::Sleep(at, epoch, obs_armed);
                                 }
+                                drop(pacer_hold);
                                 presenting = WAITING
                                     .wait_timeout(presenting, at - now)
                                     .unwrap_or_else(|e| e.into_inner())
                                     .0;
+                                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                             }
                         } else {
                             break Action::PresentNow;
@@ -8441,6 +8487,7 @@ fn pacer<const MODS: bool>() {
                     // SAFETY: our live fence.
                     let fence_done = fence_reached(unsafe { fence.GetCompletedValue() }, anchor.fence_value);
                     let mut presenting = held(&PRESENTING);
+                    let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     if let Some(p) = presenting.as_mut()
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
                     {
@@ -8543,6 +8590,7 @@ fn pacer<const MODS: bool>() {
         let mut arm_after_present: Option<(u32, usize, u64)> = None;
         let to_present = {
             let mut presenting = held(&PRESENTING);
+            let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             if let Some(p) = presenting.as_mut() {
                 let (chosen, skipped) = take_due(&mut p.waiting, Instant::now());
                 if skipped > 0 {
@@ -8660,7 +8708,7 @@ fn pacer<const MODS: bool>() {
             );
         }
         if let Some((sc, meta)) = to_present {
-            present_swap_chain(host, &sc, meta, None);
+            present_swap_chain(host, &sc, meta, None, PresentFrom::Pacer);
         }
         drop(_swap);
         if let Some((epoch, target_list, batch_id)) = arm_after_present
@@ -8668,6 +8716,7 @@ fn pacer<const MODS: bool>() {
                 == EvenShowArm::AlreadyPassed
         {
             let mut presenting = held(&PRESENTING);
+            let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             if let Some(p) = presenting.as_mut()
                 && p.even_show.armed_epoch == epoch
                 && p.even_show.armed_batch_id == batch_id

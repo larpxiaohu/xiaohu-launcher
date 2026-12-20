@@ -404,6 +404,85 @@ impl Drop for FenceRef {
     }
 }
 
+/// `XIAOHU_SIGNAL_FENCE_REF` (alias `VICTORY_SIGNAL_FENCE_REF`; default ON,
+/// `0` turns it off): a queue signal held behind a wait ([`crate::queue`]'s
+/// `Held::Signal`) or behind submissions not waited for (`crate::host`'s
+/// `Late::Signal`) keeps a reference to its fence until it is set, as a
+/// D3D12 queue does. Without it the signal named the fence by address only:
+/// a title that released the fence before the signal landed (legal, and
+/// what a world's teardown at a reload may do) had the signal written into
+/// freed memory (heap corruption, a crash some time later).
+pub(crate) fn signal_fence_ref() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_SIGNAL_FENCE_REF",
+        "VICTORY_SIGNAL_FENCE_REF",
+        "pending queue signals hold their fence",
+    )
+}
+
+/// Signals that took a reference ([`SignalFence::retain`]): the first says so.
+static SIGNAL_REFS: AtomicU64 = AtomicU64::new(0);
+
+/// The fence a pending queue signal sets: its address, and (with
+/// [`signal_fence_ref`]) a COM reference held until the signal is dropped,
+/// after it was set or with the queue that held it.
+#[derive(Debug)]
+pub(crate) struct SignalFence {
+    addr: usize,
+    owned: bool,
+}
+
+impl SignalFence {
+    /// Names `this` (a live [`Fence`]) and, with [`signal_fence_ref`],
+    /// retains it.
+    pub(crate) fn retain(this: usize) -> Self {
+        let owned = this != 0 && signal_fence_ref();
+        if owned {
+            object::add_ref(this as This);
+            if SIGNAL_REFS.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(
+                    "fences: pending queue signals hold a reference to their fence until set (XIAOHU_SIGNAL_FENCE_REF)"
+                );
+            }
+        }
+        Self { addr: this, owned }
+    }
+
+    /// A signal naming an address only (tests: no fence object there).
+    #[cfg(test)]
+    pub(crate) fn unowned(addr: usize) -> Self {
+        Self { addr, owned: false }
+    }
+
+    /// The fence's address.
+    pub(crate) fn addr(&self) -> usize {
+        self.addr
+    }
+}
+
+/// Pending signals that held the LAST reference to their fence: the title
+/// had released it before the signal was set. Each was a write into freed
+/// memory before `XIAOHU_SIGNAL_FENCE_REF`.
+static SIGNAL_LAST_HOLDER: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for SignalFence {
+    fn drop(&mut self) {
+        if self.owned && release(self.addr as This) == 0 {
+            let n = SIGNAL_LAST_HOLDER.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::warn!(
+                    count = n,
+                    fence = format_args!("{:#x}", self.addr),
+                    "fences: the title released a fence while a queue signal of it was pending; the signal kept it \
+                     alive until set (XIAOHU_SIGNAL_FENCE_REF; before 3.4.1 a write into freed memory)"
+                );
+            }
+        }
+    }
+}
+
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = xiaohu_tracy::zone_fine!("fence: completed value");

@@ -107,8 +107,9 @@ enum Held {
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's, due after what it holds before it; the
+    /// fence is held until then (`crate::fence::SignalFence`).
+    Signal(crate::fence::SignalFence, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
     Pix(PixOp),
 }
@@ -592,8 +593,10 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         let _zone = xiaohu_tracy::zone_fine!("release_held: a held signal");
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        // `fence` keeps it alive through both (a late signal
+                        // takes its own reference) and lets go after.
+                        if !crate::host::late_signal(fence.addr(), value) {
+                            crate::fence::set(fence.addr() as This, value);
                         }
                     }
                     Held::Pix(op) => {
@@ -811,7 +814,7 @@ pub(crate) fn held_report() -> Vec<String> {
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
             Some(Held::Pix(op)) => match op {
                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
                 PixOp::BeginEvent(name) => format!("a PIX event ({name})"),
@@ -822,9 +825,11 @@ pub(crate) fn held_report() -> Vec<String> {
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
-                }
+                Held::Signal(fence, value) => Some(format!(
+                    "{:#x} to {value} (now {})",
+                    fence.addr(),
+                    crate::fence::value(fence.addr() as This)
+                )),
                 _ => None,
             })
             .take(4)
@@ -1158,7 +1163,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::SignalFence::retain(fence as usize), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -1484,6 +1489,21 @@ extern "system" fn present<const MODS: bool>(
                     if fp_on { "on" } else { "off" },
                     fp_shaders,
                     fp_saved,
+                );
+            }
+        }
+    }
+    {
+        static LOGGED_FP_CLASS: AtomicBool = AtomicBool::new(false);
+        if xiaohu_shader::emit::shader_fp_class() && !LOGGED_FP_CLASS.load(Ordering::Relaxed) {
+            let (fc_shaders, fc_tests) = xiaohu_shader::emit::fp_class_stats();
+            if (fc_shaders > 0 || frame >= 60) && !LOGGED_FP_CLASS.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    fp_class_shaders = fc_shaders,
+                    fp_class_tests = fc_tests,
+                    "shader opt pass fp_class (XIAOHU_SHADER_FP_CLASS): on ({} shaders, {} float-class tests on the float pipe)",
+                    fc_shaders,
+                    fc_tests,
                 );
             }
         }
@@ -2096,7 +2116,7 @@ mod tests {
         let met = AtomicU64::new(1);
         let fence = make_fence(0);
         let between: [fn(This) -> Held; 3] = [
-            |fence| Held::Signal(fence as usize, 1),
+            |fence| Held::Signal(crate::fence::SignalFence::retain(fence as usize), 1),
             |_| Held::Pix(PixOp::EndEvent),
             // (For 0: met.)
             |fence| Held::Wait(crate::fence::FenceWait::register(fence, 0, true).expect("behind work, always in line")),
@@ -2389,6 +2409,67 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(release_com(first), 0);
         assert_eq!(release_com(gate), 0);
+    }
+
+    /// A world's teardown and rebuild, twice (a save reloaded): the title
+    /// signals a fence behind a wait its queue holds, lets go of the fence
+    /// at once (legal in D3D12: the queue holds it), then the wait clears.
+    /// The held signal must keep the fence alive until it is set, and let
+    /// go of it after; a queue destroyed with the signal still held lets go
+    /// of it too (`XIAOHU_SIGNAL_FENCE_REF`, default on).
+    #[test]
+    fn held_signal_keeps_its_fence_through_two_world_teardowns() {
+        with_idle_host_line(
+            "held_signal_keeps_its_fence_through_two_world_teardowns",
+            check_held_signal_keeps_its_fence_through_two_world_teardowns,
+        );
+    }
+
+    fn check_held_signal_keeps_its_fence_through_two_world_teardowns() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::fence::signal_fence_ref(), "default on");
+        for world in 0..2u64 {
+            let (q, gate, doomed) = (make_queue(), make_fence(0), make_fence(0));
+            assert_eq!(wait(q, gate, 1), S_OK);
+            assert_eq!(signal(q, doomed, 7 + world), S_OK);
+            // The teardown: the title's last reference goes while the
+            // signal still waits. Without the fix this freed the fence.
+            assert_eq!(release_com(doomed), 1, "the held signal holds the fence");
+            // The test's own look at it from here on.
+            crate::object::add_ref(doomed);
+            {
+                let _guard = releasing(Releaser::Helper);
+                crate::fence::set(gate, 1);
+                drain_held_with(None, |_, _| {});
+            }
+            assert_eq!(crate::fence::value(doomed), 7 + world, "the signal landed on the live fence");
+            assert!(!lock(&WAITING).contains(&(q as usize)));
+            assert_eq!(release_com(doomed), 0, "the landed signal let go of its reference");
+
+            // Last-holder drop: no extra test reference, so SignalFence::drop
+            // itself frees the fence (release() == 0) inside drain_held_with.
+            let last_holder = make_fence(0);
+            assert_eq!(wait(q, gate, 2), S_OK);
+            assert_eq!(signal(q, last_holder, 11 + world), S_OK);
+            assert_eq!(release_com(last_holder), 1, "only the held signal keeps it alive");
+            {
+                let _guard = releasing(Releaser::Helper);
+                crate::fence::set(gate, 2);
+                drain_held_with(None, |_, _| {});
+            }
+            assert!(!lock(&WAITING).contains(&(q as usize)));
+
+            // The rebuilt world's queue goes away with a signal still held.
+            let other = make_fence(0);
+            assert_eq!(wait(q, gate, 3), S_OK);
+            assert_eq!(signal(q, other, 1), S_OK);
+            assert_eq!(release_com(other), 1, "held by the queue's signal");
+            crate::object::add_ref(other);
+            assert_eq!(release_com(q), 0);
+            assert_eq!(crate::fence::value(other), 0, "never signalled");
+            assert_eq!(release_com(other), 0, "the destroyed queue let go of it");
+            assert_eq!(release_com(gate), 0);
+        }
     }
 
     #[test]

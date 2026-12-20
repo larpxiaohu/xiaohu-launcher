@@ -6176,6 +6176,100 @@ pub(super) mod gpu {
     }
 
     #[test]
+    fn shader_fp_class_is_bit_exact_across_warp_and_gpu() {
+        // Every class of f32 bit pattern the exponent and NaN tests tell apart,
+        // both signs, and the edges between them.
+        let values: [u32; 24] = [
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // least +subnormal
+            0x8000_0001, // least -subnormal
+            0x007f_ffff, // greatest +subnormal
+            0x807f_ffff, // greatest -subnormal
+            0x0080_0000, // least +normal (2^-126)
+            0x8080_0000, // least -normal
+            0x0080_0001, // just above the least normal
+            0x3f80_0000, // +1.0
+            0xbf80_0000, // -1.0
+            0x4040_0000, // +3.0
+            0x7f7f_ffff, // greatest finite
+            0xff7f_ffff, // least finite
+            0x7f80_0000, // +Inf
+            0xff80_0000, // -Inf
+            0x7fc0_0000, // qNaN
+            0xffc0_0000, // -qNaN
+            0x7f80_0001, // sNaN
+            0xff80_0001, // -sNaN
+            0x7fff_ffff, // NaN, every payload bit
+            0x1e3c_ce02, // small normal (squares to a subnormal)
+            0x5f00_0000, // 2^63 (squares past the greatest finite)
+            0xa000_0000, // -2^-63
+        ];
+        let cases: Vec<[u32; 4]> = values
+            .into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [a, b, 0, 0]))
+            .collect();
+        let v1 = u32::from(vgpr(1));
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            [0xD400_0000 | (op << 16) | vdst, (s2 << 18) | (s1 << 9) | s0]
+        };
+        // 1) Two-sided legacy multiply: v_mul_legacy_f32 v0, v1, v2.
+        let mul2 = vec![vop2(0x07, 0, v1, 2)];
+        // 2) One-sided legacy multiply by a constant: v_mul_legacy_f32 v0, 2.0 (inline 244), v1.
+        let mul1 = vec![vop2(0x07, 0, 244, 1)];
+        // 3) Legacy multiply-add: v_mad_legacy_f32 v0, v1, v2, v1.
+        let [a0, a1] = vop3(0x140, 0, v1, u32::from(vgpr(2)), v1);
+        let mad = vec![a0, a1];
+        // 4) Median of three with one constant (NaN guards): v_med3_f32 v0, v1, v2, 1.0.
+        let [m0, m1] = vop3(0x157, 0, v1, u32::from(vgpr(2)), 242);
+        let med = vec![m0, m1];
+        // 5) Greatest of three: v_max3_f32 v0, v1, v2, v1.
+        let [x0, x1] = vop3(0x154, 0, v1, u32::from(vgpr(2)), v1);
+        let max3 = vec![x0, x1];
+
+        let build = |body: &[u32], on: bool| -> (HostShader, String) {
+            super::super::with_shader_fp_class(on, || {
+                let shader = build_valu_cs(body);
+                let listing = super::super::shader::LISTING.with(|s| s.take());
+                (shader, listing)
+            })
+        };
+        let bodies = [("mul2", mul2), ("mul1", mul1), ("mad", mad), ("med3", med), ("max3", max3)];
+        let mut built = Vec::new();
+        let mut rewritten = 0usize;
+        for (name, body) in &bodies {
+            let (off, off_ir) = build(body, false);
+            let (on, on_ir) = build(body, true);
+            let masks = |ir: &str| ir.matches("Int(2139095040)").count() + ir.matches("Int(2147483647)").count();
+            assert!(masks(&on_ir) <= masks(&off_ir), "{name}: FP_CLASS must not add integer masks");
+            if masks(&on_ir) < masks(&off_ir) {
+                rewritten += 1;
+                assert!(on_ir.contains("Float(8388608)") || on_ir.contains("Cmp(8,"), "{name}:\n{on_ir}");
+            }
+            built.push((*name, off, on));
+        }
+        assert!(rewritten >= 3, "FP_CLASS must rewrite the legacy-multiply guards at least");
+
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            for (name, off, on) in &built {
+                let exp = run(host, off, &cases, None)?;
+                let got = run(host, on, &cases, None)?;
+                for ((case, a), b) in cases.iter().zip(&exp).zip(&got) {
+                    assert_eq!(
+                        a, b,
+                        "{label} {name}: fp_class mismatch for a={:#010x} b={:#010x}",
+                        case[0], case[1]
+                    );
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn dxil_opt_wave_fast_skip_is_bit_exact_on_warp_and_gpu() {
         let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
         let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;

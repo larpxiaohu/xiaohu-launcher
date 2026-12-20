@@ -231,6 +231,7 @@ struct SettingsKeyInputs<'a> {
     shader_float_bitcast_opt: bool,
     shader_known_bits: bool,
     shader_fp_clean: bool,
+    shader_fp_class: bool,
     shader_plain_branch: bool,
     defer_pixel_discards: bool,
     amd_no_live_quads: Option<&'a str>,
@@ -353,6 +354,8 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_KNOWN_BITS",
     "XIAOHU_SHADER_FP_CLEAN",
     "VICTORY_SHADER_FP_CLEAN",
+    "XIAOHU_SHADER_FP_CLASS",
+    "VICTORY_SHADER_FP_CLASS",
     "XIAOHU_SHADER_PLAIN_BRANCH",
     "VICTORY_SHADER_PLAIN_BRANCH",
     "XIAOHU_HOST_NATIVE16",
@@ -476,6 +479,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.shader_fp_clean {
         hash_tagged(hash, b"opt", b"shader_fp_clean", &[1]);
     }
+    if settings.shader_fp_class {
+        hash_tagged(hash, b"opt", b"shader_fp_class", &[1]);
+    }
     if settings.shader_plain_branch {
         hash_tagged(hash, b"opt", b"shader_plain_branch", &[1]);
     }
@@ -552,6 +558,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         shader_float_bitcast_opt: xiaohu_shader::emit::shader_float_bitcast_opt(),
         shader_known_bits: xiaohu_shader::emit::shader_known_bits(),
         shader_fp_clean: xiaohu_shader::emit::shader_fp_clean(),
+        shader_fp_class: xiaohu_shader::emit::shader_fp_class(),
         shader_plain_branch: xiaohu_shader::emit::shader_plain_branch(),
         defer_pixel_discards: xiaohu_shader::emit::defer_pixel_discards(),
         amd_no_live_quads: quads.as_deref(),

@@ -53,6 +53,67 @@ const RR_SHADOW_PATCHES: &[CodePatch] = &[
     },
 ];
 
+/// The title's reflection-grid table (Xbox Series master): three rows, one
+/// per reflection tier, of three little-endian `u32` grid shifts each
+/// (`1` = the half-resolution grid the stock title traces and resolves its
+/// reflections on, `0` = the full render-resolution grid). Read from the
+/// `post/dlss-rr2` work (rr-into-line.md: "opaque/glass/water reflection
+/// grid"); which entry is which layer is not established, so the switch
+/// below names entries by index.
+pub const REFLECTION_GRID_ROWS: [usize; 3] = [0x6b4_d780, 0x6b4_d880, 0x6b4_d980];
+
+const HALF_GRID_ENTRY: &[u8] = &[1, 0, 0, 0];
+const FULL_GRID_ENTRY: &[u8] = &[0, 0, 0, 0];
+
+const fn grid_entry(name: &'static str, row: usize, entry: usize) -> CodePatch {
+    CodePatch {
+        name,
+        rva: REFLECTION_GRID_ROWS[row] + 4 * entry,
+        expect: HALF_GRID_ENTRY,
+        write: FULL_GRID_ENTRY,
+    }
+}
+
+/// Every single-entry full-grid patch, entry-major: `[entry * 3 + row]`.
+const REFLECTION_FULL_GRID: [CodePatch; 9] = [
+    grid_entry("reflections: full grid, entry 0, tier row 0", 0, 0),
+    grid_entry("reflections: full grid, entry 0, tier row 1", 1, 0),
+    grid_entry("reflections: full grid, entry 0, tier row 2", 2, 0),
+    grid_entry("reflections: full grid, entry 1, tier row 0", 0, 1),
+    grid_entry("reflections: full grid, entry 1, tier row 1", 1, 1),
+    grid_entry("reflections: full grid, entry 1, tier row 2", 2, 1),
+    grid_entry("reflections: full grid, entry 2, tier row 0", 0, 2),
+    grid_entry("reflections: full grid, entry 2, tier row 1", 1, 2),
+    grid_entry("reflections: full grid, entry 2, tier row 2", 2, 2),
+];
+
+/// Parses `XIAOHU_REFL_FULL_GRID` (alias `VICTORY_REFL_FULL_GRID`): a bit
+/// mask of grid entries to trace on the full render-resolution grid (bit
+/// `i` = entry `i` of every tier row), `all` for the three. Unset, empty,
+/// `0` or `off` is the stock half grid (`Ok(0)`). Anything else is
+/// `Err(value)` and leaves the title untouched.
+pub fn parse_reflection_full_grid(value: Option<&str>) -> Result<u8, String> {
+    let Some(raw) = value else { return Ok(0) };
+    let v = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "0" | "off" | "false" | "no" => Ok(0),
+        "all" | "on" => Ok(0b111),
+        _ => match v.parse::<u8>() {
+            Ok(mask @ 1..=7) => Ok(mask),
+            _ => Err(raw.to_owned()),
+        },
+    }
+}
+
+/// The checked full-grid patches for the entries in `mask` (bits 0-2), each
+/// entry in all three tier rows.
+pub fn reflection_full_grid_patches(mask: u8) -> Vec<CodePatch> {
+    (0..3)
+        .filter(|e| mask & (1 << e) != 0)
+        .flat_map(|e| REFLECTION_FULL_GRID[e * 3..e * 3 + 3].iter().copied())
+        .collect()
+}
+
 /// Builds we support.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Xbox Series master",
@@ -171,6 +232,47 @@ mod tests {
                 assert_eq!(p.expect.len(), p.write.len(), "{}", p.name);
             }
         }
+    }
+
+    #[test]
+    fn reflection_full_grid_switch_parses_and_selects_entries() {
+        assert_eq!(parse_reflection_full_grid(None), Ok(0));
+        for off in ["", " 0 ", "off", "OFF", "\"0\""] {
+            assert_eq!(parse_reflection_full_grid(Some(off)), Ok(0), "{off:?}");
+        }
+        assert_eq!(parse_reflection_full_grid(Some("all")), Ok(7));
+        assert_eq!(parse_reflection_full_grid(Some("4")), Ok(4));
+        assert_eq!(parse_reflection_full_grid(Some("7")), Ok(7));
+        for bad in ["8", "-1", "water", "2,3"] {
+            assert!(parse_reflection_full_grid(Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(reflection_full_grid_patches(0).is_empty());
+        let p = reflection_full_grid_patches(4);
+        assert_eq!(
+            p.iter().map(|s| s.rva).collect::<Vec<_>>(),
+            vec![0x6b4_d788, 0x6b4_d888, 0x6b4_d988]
+        );
+        let all = reflection_full_grid_patches(7);
+        assert_eq!(all.len(), 9);
+        for s in &all {
+            assert_eq!(s.expect, &[1, 0, 0, 0]);
+            assert_eq!(s.write, &[0, 0, 0, 0]);
+            assert!(s.name.starts_with("reflections: full grid"));
+            for w in &weather::SITES {
+                assert!(s.rva + 4 <= w.rva || w.rva + w.old.len() <= s.rva, "{}", s.name);
+            }
+            for r in KNOWN_BUILDS[0].rr_shadow_patches {
+                assert!(s.rva + 4 <= r.rva || r.rva + r.expect.len() <= s.rva, "{}", s.name);
+            }
+        }
+        // Entry-wise patches tile each 12-byte row exactly (the dlss-rr2 row patch).
+        let mut rvas: Vec<_> = all.iter().map(|s| s.rva).collect();
+        rvas.sort_unstable();
+        let want: Vec<_> = REFLECTION_GRID_ROWS
+            .iter()
+            .flat_map(|r| [*r, r + 4, r + 8])
+            .collect();
+        assert_eq!(rvas, want);
     }
 
     #[test]

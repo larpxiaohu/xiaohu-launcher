@@ -64,7 +64,13 @@ struct Counts {
     reserved: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
+static DEFAULT_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
+};
+
+static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     reserved: AtomicU64::new(0),
@@ -166,7 +172,6 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
-#[cfg(test)]
 fn place_in<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
@@ -332,8 +337,15 @@ fn place_in_with_bg<H: Clone>(
     result
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
+static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &DEFAULT_COUNTS,
+    now: None,
+    spare: None,
+    refill_in_flight: false,
+});
+
+static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
     now: None,
     spare: None,
     refill_in_flight: false,
@@ -366,8 +378,8 @@ fn enabled() -> bool {
     })
 }
 
-/// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
+/// A device-local heap and an offset in it, never placed before, for a buffer
+/// of `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
@@ -375,10 +387,10 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     }
     let bg_on = crate::perf_flags::alloc_off_frame();
     place_in_with_bg(
-        &SLABS,
+        &DEFAULT_SLABS,
         size,
         bg_on,
-        make,
+        make_default,
         crate::alloc_bg::enqueue_ownedslab_refill,
         crate::alloc_bg::note_maker_spare_hit,
         || {
@@ -389,24 +401,31 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     )
 }
 
+/// A CPU-visible `WRITE_BACK` L0 heap and an offset in it, never placed before,
+/// for a mirrored buffer of `size` bytes (`XIAOHU_MIRRORED_L0_POOL`); `None` to
+/// fall back to `Host::shared_buffer`.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    place_in(&SHARED_SLABS, size, make_shared)
+}
+
 /// Called on the background allocation worker (`xiaohu-alloc-0/1`) when
 /// `XIAOHU_ALLOC_OFF_FRAME=1` to pre-create one 16 MiB `DEFAULT` spare slab
-/// ahead of `SLABS.now` filling up. Respects the 512 MiB VRAM reserve and slab
-/// budget (`may_grow`). Holds at most `16 MiB` VRAM, `0 MiB` RAM.
+/// ahead of `DEFAULT_SLABS.now` filling up. Respects the 512 MiB VRAM reserve
+/// and slab budget (`may_grow`). Holds at most `16 MiB` VRAM, `0 MiB` RAM.
 pub(crate) fn refill_from_bg() -> bool {
     if !crate::perf_flags::alloc_off_frame() || !enabled() {
-        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
         return false;
     }
     let headroom_ok = !crate::cardmem::low_reserve()
         && crate::cardmem::may_grow(HEAP)
         && crate::alloc_bg::vram_headroom_allows(HEAP);
     if !headroom_ok {
-        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+        DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
         return false;
     }
     {
-        let mut s = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         let pressure = s
             .counts
             .kept
@@ -417,12 +436,12 @@ pub(crate) fn refill_from_bg() -> bool {
             return false;
         }
     }
-    let Some(heap) = make() else {
-        SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
+    let Some(heap) = make_default() else {
+        DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
         return false;
     };
     let replaced = {
-        let mut s = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         s.refill_in_flight = false;
         s.spare.replace(heap)
     };
@@ -433,7 +452,7 @@ pub(crate) fn refill_from_bg() -> bool {
 /// Immediately drops any idle pre-made 16 MiB spare slab (under VRAM pressure).
 /// Returns bytes released (`HEAP` or `0`).
 pub(crate) fn release_spare() -> u64 {
-    let released = SLABS.lock().unwrap_or_else(|e| e.into_inner()).spare.take();
+    let released = DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).spare.take();
     match released {
         Some(heap) => {
             drop(heap);
@@ -443,14 +462,55 @@ pub(crate) fn release_spare() -> u64 {
     }
 }
 
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
+fn make_default() -> Option<ID3D12Heap> {
+    make_heap(
+        D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
+        None,
+        &DEFAULT_COUNTS,
+        &DEFAULT_SAID,
+        "host copies of memory the GPU owns",
+    )
+}
+
+fn make_shared() -> Option<ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, HEAP)?;
+    let heap = make_heap(
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Some(crate::residency::Priority::Low),
+        &SHARED_COUNTS,
+        &SHARED_SAID,
+        "host copies of mirrored buffers (shared)",
+    )?;
+    reservation.commit();
+    Some(heap)
+}
+
+/// Per pool: whether a refused heap was logged already, so each pool says so once.
+static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
+static SHARED_SAID: std::sync::Once = std::sync::Once::new();
+
+fn make_heap(
+    properties: D3D12_HEAP_PROPERTIES,
+    priority: Option<crate::residency::Priority>,
+    counts: &Counts,
+    said: &'static std::sync::Once,
+    label: &'static str,
+) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -460,18 +520,20 @@ fn make() -> Option<ID3D12Heap> {
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     drop(_hitch);
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        said.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in ({label}): each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    if let Some(priority) = priority {
+        crate::residency::set_heap(&host.device, &heap, priority);
+    }
+    crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a heap made ({label})"
     );
     Some(heap)
 }
@@ -1226,5 +1288,52 @@ mod tests {
         assert_eq!(sync_fallbacks.load(Relaxed), 1);
         drop(hold);
         slabs.lock().unwrap().now = None;
+    }
+
+    #[test]
+    fn default_and_shared_pool_accounting_is_independent() {
+        let default_wired = DEFAULT_SLABS.lock().unwrap().counts;
+        let shared_wired = SHARED_SLABS.lock().unwrap().counts;
+        assert!(std::ptr::eq(default_wired, &DEFAULT_COUNTS));
+        assert!(std::ptr::eq(shared_wired, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(default_wired, shared_wired));
+
+        let default_counts = counts();
+        let shared_counts = counts();
+        assert!(!std::ptr::eq(default_counts, shared_counts));
+        let default_slabs = Mutex::new(Slabs::<u32> {
+            counts: default_counts,
+            now: None,
+            spare: None,
+            refill_in_flight: false,
+        });
+        let shared_slabs = Mutex::new(Slabs::<u32> {
+            counts: shared_counts,
+            now: None,
+            spare: None,
+            refill_in_flight: false,
+        });
+
+        let default_a = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
+        let default_b = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
+        let shared_a = place_in(&shared_slabs, ALIGN, || Some(77)).unwrap();
+        assert_eq!((default_a.0, default_a.1), (11, 0));
+        assert_eq!((default_b.0, default_b.1), (11, ALIGN));
+        assert_eq!((shared_a.0, shared_a.1), (77, 0));
+        assert_eq!(default_counts.live.load(Relaxed), 2 * ALIGN);
+        assert_eq!(shared_counts.live.load(Relaxed), ALIGN);
+        assert_eq!(default_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(shared_counts.kept.load(Relaxed), HEAP);
+        assert_eq!(default_counts.reserved.load(Relaxed), 0);
+        assert_eq!(shared_counts.reserved.load(Relaxed), 0);
+
+        drop((default_a, default_b, shared_a));
+        let default_now = default_slabs.lock().unwrap().now.take();
+        let shared_now = shared_slabs.lock().unwrap().now.take();
+        drop((default_now, shared_now));
+        assert_eq!(default_counts.live.load(Relaxed), 0);
+        assert_eq!(shared_counts.live.load(Relaxed), 0);
+        assert_eq!(default_counts.kept.load(Relaxed), 0);
+        assert_eq!(shared_counts.kept.load(Relaxed), 0);
     }
 }

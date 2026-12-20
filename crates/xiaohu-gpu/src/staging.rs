@@ -27,6 +27,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -680,6 +681,39 @@ impl Want {
     }
 }
 
+/// Concrete host heap chosen for a staging allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadTarget {
+    /// Prefer `GPU_UPLOAD` / NVAPI CVV, falling back to `UPLOAD`.
+    CardMapped,
+    /// Standard `D3D12_HEAP_TYPE_UPLOAD`.
+    Upload,
+    /// Explicit `CUSTOM`/`L0` system memory the CPU caches (write-back), via
+    /// `Host::shared_scratch` (`XIAOHU_STAGING_HOST=1`, Wine only): keeps CPU
+    /// staging writes in host RAM so the copy engine pulls them across narrow
+    /// PCIe links instead of stalling write-combining flushes.
+    SystemL0,
+}
+
+const fn choose_upload_target(card_32mb: bool, on_wine: bool, staging_host: bool) -> UploadTarget {
+    if on_wine && staging_host {
+        UploadTarget::SystemL0
+    } else if card_32mb {
+        UploadTarget::CardMapped
+    } else {
+        UploadTarget::Upload
+    }
+}
+
+/// Opt-in `XIAOHU_STAGING_HOST=1` (off by default, alias `VICTORY_STAGING_HOST`):
+/// routes bulk staging arenas (`heapfeed`, `shadow`) to explicit `L0` system
+/// memory while keeping GPU-hot bind tables in card-mapped VRAM. Read only under
+/// Wine; ignored on native Windows.
+fn staging_host_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STAGING_HOST", "VICTORY_STAGING_HOST"))
+}
+
 /// Where a [`Want::make`] upload allocation was placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -687,40 +721,79 @@ enum Placement {
     CardMapped = 0,
     UploadFallback = 1,
     UploadOverBudget = 2,
+    /// `XIAOHU_STAGING_HOST=1`: L0 system memory (`Host::shared_scratch`).
+    SystemL0 = 3,
+    /// `XIAOHU_STAGING_HOST=1`, but the L0 heap was refused: `UPLOAD`.
+    UploadL0Refused = 4,
 }
+
+/// How many [`Placement`] variants there are.
+const PLACES: usize = 5;
 
 #[repr(align(64))]
 struct PaddedCounter(AtomicU64);
 
-static PLACEMENTS: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
-static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static PLACEMENTS: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
+static PLACEMENT_LOGGED: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
 /// Records `placement` in `counts`.
-fn record_placement(counts: &[PaddedCounter; 3], placement: Placement) {
+fn record_placement(counts: &[PaddedCounter; PLACES], placement: Placement) {
     counts[placement as usize].0.fetch_add(1, Relaxed);
 }
 
 /// Returns `true` only the first time `placement` is observed in `flags`.
-fn should_log_once(flags: &[AtomicBool; 3], placement: Placement) -> bool {
+fn should_log_once(flags: &[AtomicBool; PLACES], placement: Placement) -> bool {
     let flag = &flags[placement as usize];
     !flag.load(Relaxed) && !flag.swap(true, Relaxed)
 }
 
-fn drain_placements(counts: &[PaddedCounter; 3]) -> [u64; 3] {
-    [
-        counts[Placement::CardMapped as usize].0.swap(0, Relaxed),
-        counts[Placement::UploadFallback as usize]
-            .0
-            .swap(0, Relaxed),
-        counts[Placement::UploadOverBudget as usize]
-            .0
-            .swap(0, Relaxed),
-    ]
+fn log_placement_once(placement: Placement, bytes: u64) {
+    if !should_log_once(&PLACEMENT_LOGGED, placement) {
+        return;
+    }
+    match placement {
+        Placement::CardMapped => {
+            tracing::info!(
+                bytes,
+                "staging: upload arenas placed in card-mapped memory (XIAOHU_CARD_STAGING_32MB, said once)"
+            );
+        }
+        Placement::UploadFallback => {
+            tracing::info!(
+                bytes,
+                "staging: card-mapped upload allocation unavailable; fell back to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
+            );
+        }
+        Placement::UploadOverBudget => {
+            tracing::info!(
+                bytes,
+                "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
+            );
+        }
+        Placement::SystemL0 => {
+            tracing::info!(
+                bytes,
+                "staging: upload arenas in L0 system memory (XIAOHU_STAGING_HOST=1; said once)"
+            );
+        }
+        Placement::UploadL0Refused => {
+            tracing::warn!(
+                bytes,
+                "staging: XIAOHU_STAGING_HOST=1 but the L0 system-memory heap was refused; that arena uses UPLOAD \
+                 (said once)"
+            );
+        }
+    }
 }
 
-/// Drains per-placement staging allocation counters since the last report:
-/// `[card_mapped, upload_fallback, upload_over_budget]`.
-pub(crate) fn take_placement_counts() -> [u64; 3] {
+fn drain_placements(counts: &[PaddedCounter; PLACES]) -> [u64; PLACES] {
+    std::array::from_fn(|i| counts[i].0.swap(0, Relaxed))
+}
+
+/// Drains per-placement staging allocation counters since the last report, in
+/// [`Placement`] order: `[card_mapped, upload_fallback, upload_over_budget,
+/// system_l0, upload_l0_refused]`.
+pub(crate) fn take_placement_counts() -> [u64; PLACES] {
     drain_placements(&PLACEMENTS)
 }
 
@@ -773,49 +846,47 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = self.bytes();
-        let (buffer, data) = if self.card_32mb {
-            let slot = std::cell::RefCell::new(None);
-            let ((buffer, data), placement) = allocate_staging(
-                || {
-                    let res = crate::cardmem::reserve_committed_card(bytes)?;
-                    *slot.borrow_mut() = Some(res);
-                    Some(())
-                },
-                |()| {
-                    slot.borrow_mut().take();
-                },
-                || {
-                    let res = slot.borrow_mut().take()?;
-                    host.card_mapped_unpooled_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
-                },
-                || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
-            )?;
-            record_placement(&PLACEMENTS, placement);
-            if should_log_once(&PLACEMENT_LOGGED, placement) {
-                match placement {
-                    Placement::CardMapped => {
-                        tracing::info!(
-                            bytes,
-                            "staging: upload arenas placed in card-mapped memory (XIAOHU_CARD_STAGING_32MB, said once)"
-                        );
-                    }
-                    Placement::UploadFallback => {
-                        tracing::info!(
-                            bytes,
-                            "staging: card-mapped upload allocation unavailable; fell back to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
-                        );
-                    }
-                    Placement::UploadOverBudget => {
-                        tracing::info!(
-                            bytes,
-                            "staging: local card memory near budget; routing upload allocation to host UPLOAD memory (XIAOHU_CARD_STAGING_32MB, said once)"
-                        );
-                    }
-                }
+        let on_wine = crate::host::on_wine();
+        let target = choose_upload_target(self.card_32mb, on_wine, on_wine && staging_host_on());
+        let (buffer, data) = match target {
+            UploadTarget::CardMapped => {
+                let slot = std::cell::RefCell::new(None);
+                let ((buffer, data), placement) = allocate_staging(
+                    || {
+                        let res = crate::cardmem::reserve_committed_card(bytes)?;
+                        *slot.borrow_mut() = Some(res);
+                        Some(())
+                    },
+                    |()| {
+                        slot.borrow_mut().take();
+                    },
+                    || {
+                        let res = slot.borrow_mut().take()?;
+                        host.card_mapped_unpooled_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
+                    },
+                    || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+                )?;
+                record_placement(&PLACEMENTS, placement);
+                log_placement_once(placement, bytes);
+                (buffer, data)
             }
-            (buffer, data)
-        } else {
-            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?
+            UploadTarget::SystemL0 => {
+                // System memory the CPU caches, instead of card-mapped or
+                // vkd3d-proton BAR1 UPLOAD memory; falls back to UPLOAD if the
+                // custom heap is refused. Counted on the card-budget line and
+                // logged once per outcome, after the allocation.
+                let (buf, placement) = match host.shared_scratch(crate::hostmem::Pool::Upload, bytes) {
+                    Some(l0) => (l0, Placement::SystemL0),
+                    None => (
+                        host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?,
+                        Placement::UploadL0Refused,
+                    ),
+                };
+                record_placement(&PLACEMENTS, placement);
+                log_placement_once(placement, bytes);
+                buf
+            }
+            UploadTarget::Upload => host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?,
         };
         if !self.own {
             let name = self.name;
@@ -832,6 +903,144 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+/// Bounded wait for a sibling thread coalescing behind an active upload arena maker.
+const UPLOAD_SINGLEFLIGHT_WAIT_MOST: Duration = Duration::from_millis(250);
+
+/// Single-maker coalescing gate per upload arena kind (`XIAOHU_UPLOAD_SINGLEFLIGHT`).
+///
+/// Never held across D3D12 allocations: callers keep the returned [`UploadTicket`]
+/// across creation and drop it after installing the new arena and dropping the
+/// pool mutex.
+pub(crate) struct UploadGate {
+    state: Mutex<UploadGateState>,
+    moved: Condvar,
+    #[cfg(test)]
+    waiting_cv: Condvar,
+    waits: AtomicU64,
+    timeouts: AtomicU64,
+}
+
+struct UploadGateState {
+    making: Vec<&'static str>,
+    waiting: usize,
+}
+
+/// Exclusive right to create an upload arena for `kind`.
+///
+/// Dropping the ticket releases `kind` and wakes all coalesced waiters (including
+/// on allocation failure or unwind).
+pub(crate) struct UploadTicket<'a> {
+    gate: &'a UploadGate,
+    kind: &'static str,
+}
+
+impl Drop for UploadTicket<'_> {
+    fn drop(&mut self) {
+        let mut g = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.making.retain(|&k| k != self.kind);
+        drop(g);
+        self.gate.moved.notify_all();
+    }
+}
+
+/// Decision returned by [`UploadGate::turn_with`] for a thread that missed an upload arena.
+pub(crate) enum UploadTurn<'a> {
+    /// This thread allocates now: with an [`UploadTicket`] if it became the single
+    /// maker, or `None` if coalescing is off or the bounded wait expired.
+    Make(Option<UploadTicket<'a>>),
+    /// Another maker finished meanwhile: recheck the pool once before falling back inline.
+    Again,
+}
+
+impl UploadGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(UploadGateState {
+                making: Vec::new(),
+                waiting: 0,
+            }),
+            moved: Condvar::new(),
+            #[cfg(test)]
+            waiting_cv: Condvar::new(),
+            waits: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn waits(&self) -> u64 {
+        self.waits.load(Relaxed)
+    }
+
+    pub(crate) fn timeouts(&self) -> u64 {
+        self.timeouts.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_waiting(&self, expected: usize, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.waiting < expected {
+            let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return false;
+            };
+            g = self.waiting_cv.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_ticket(&self, kind: &'static str) -> Option<UploadTicket<'_>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.making.iter().any(|&k| k == kind) {
+            return None;
+        }
+        g.making.push(kind);
+        Some(UploadTicket { gate: self, kind })
+    }
+
+    pub(crate) fn turn_with(&self, kind: &'static str, most: Duration) -> UploadTurn<'_> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.making.iter().any(|&k| k == kind) {
+            g.making.push(kind);
+            return UploadTurn::Make(Some(UploadTicket { gate: self, kind }));
+        }
+        self.waits.fetch_add(1, Relaxed);
+        let until = Instant::now() + most;
+        g.waiting += 1;
+        #[cfg(test)]
+        self.waiting_cv.notify_all();
+        let turn = loop {
+            if !g.making.iter().any(|&k| k == kind) {
+                break UploadTurn::Again;
+            }
+            let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                self.timeouts.fetch_add(1, Relaxed);
+                break UploadTurn::Make(None);
+            };
+            g = self.moved.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        g.waiting -= 1;
+        turn
+    }
+}
+
+static UPLOAD_GATE: UploadGate = UploadGate::new();
+
+/// Coalesces an exhausted upload-arena caller for `kind` when
+/// `XIAOHU_UPLOAD_SINGLEFLIGHT` is on; otherwise falls straight back to inline creation.
+pub(crate) fn turn_upload_singleflight(kind: &'static str) -> UploadTurn<'static> {
+    if crate::perf_flags::upload_singleflight() {
+        UPLOAD_GATE.turn_with(kind, UPLOAD_SINGLEFLIGHT_WAIT_MOST)
+    } else {
+        UploadTurn::Make(None)
+    }
+}
+
+/// Returns `(waits, timeouts)` recorded by the upload singleflight gate since startup.
+pub(crate) fn upload_singleflight_counts() -> (u64, u64) {
+    (UPLOAD_GATE.waits(), UPLOAD_GATE.timeouts())
 }
 
 #[cfg(test)]
@@ -1007,14 +1216,38 @@ mod tests {
     }
 
     #[test]
+    fn staging_host_routes_only_wine_staging_to_system_l0() {
+        for (card_32mb, on_wine, staging_host, expected) in [
+            (false, false, false, UploadTarget::Upload),
+            (false, false, true, UploadTarget::Upload),
+            (true, false, false, UploadTarget::CardMapped),
+            (true, false, true, UploadTarget::CardMapped),
+            (false, true, false, UploadTarget::Upload),
+            (false, true, true, UploadTarget::SystemL0),
+            (true, true, false, UploadTarget::CardMapped),
+            (true, true, true, UploadTarget::SystemL0),
+        ] {
+            assert_eq!(
+                choose_upload_target(card_32mb, on_wine, staging_host),
+                expected,
+                "card_32mb={card_32mb} on_wine={on_wine} staging_host={staging_host}"
+            );
+        }
+    }
+
+    #[test]
     fn record_placement_counts_and_drains_each_variant() {
         assert!(std::mem::align_of::<PaddedCounter>() >= 64);
         assert!(std::mem::size_of::<PaddedCounter>() >= 64);
-        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
+        let counts: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
         record_placement(&counts, Placement::CardMapped);
         record_placement(&counts, Placement::CardMapped);
         record_placement(&counts, Placement::UploadFallback);
         record_placement(&counts, Placement::UploadOverBudget);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::SystemL0);
+        record_placement(&counts, Placement::UploadL0Refused);
         assert_eq!(counts[Placement::CardMapped as usize].0.load(Relaxed), 2);
         assert_eq!(
             counts[Placement::UploadFallback as usize].0.load(Relaxed),
@@ -1024,19 +1257,19 @@ mod tests {
             counts[Placement::UploadOverBudget as usize].0.load(Relaxed),
             1
         );
-        assert_eq!(drain_placements(&counts), [2, 1, 1]);
-        assert_eq!(drain_placements(&counts), [0, 0, 0]);
+        assert_eq!(drain_placements(&counts), [2, 1, 1, 3, 1]);
+        assert_eq!(drain_placements(&counts), [0; PLACES]);
     }
 
     #[test]
     fn should_log_once_stays_latched_after_drain() {
-        let counts: [PaddedCounter; 3] = [const { PaddedCounter(AtomicU64::new(0)) }; 3];
-        let logged: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        let counts: [PaddedCounter; PLACES] = [const { PaddedCounter(AtomicU64::new(0)) }; PLACES];
+        let logged: [AtomicBool; PLACES] = [const { AtomicBool::new(false) }; PLACES];
 
         record_placement(&counts, Placement::CardMapped);
         assert!(should_log_once(&logged, Placement::CardMapped));
         assert!(!should_log_once(&logged, Placement::CardMapped));
-        assert_eq!(drain_placements(&counts), [1, 0, 0]);
+        assert_eq!(drain_placements(&counts), [1, 0, 0, 0, 0]);
 
         record_placement(&counts, Placement::CardMapped);
         assert!(!should_log_once(&logged, Placement::CardMapped));
@@ -1091,5 +1324,53 @@ mod tests {
         assert!(!low.expired_after(12, 100, LOW_RESERVE_IDLE_MS));
         assert!(!low.expired_after(12, 100 + LOW_RESERVE_IDLE_MS - 1, LOW_RESERVE_IDLE_MS));
         assert!(low.expired_after(12, 100 + LOW_RESERVE_IDLE_MS, LOW_RESERVE_IDLE_MS));
+    }
+
+    #[test]
+    fn upload_gate_coalesces_siblings_handles_timeout_and_releases_on_panic() {
+        use std::sync::Arc;
+
+        let gate = Arc::new(UploadGate::new());
+        let UploadTurn::Make(Some(ticket)) = gate.turn_with("test-arena", Duration::from_secs(1)) else {
+            panic!("first caller must acquire ticket");
+        };
+        // A sibling hitting a short timeout falls back inline without acquiring a ticket.
+        assert!(matches!(
+            gate.turn_with("test-arena", Duration::from_millis(5)),
+            UploadTurn::Make(None)
+        ));
+        assert_eq!(gate.waits(), 1);
+        assert_eq!(gate.timeouts(), 1);
+
+        // Coalesced sibling wakes with Turn::Again once ticket drops.
+        let g2 = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            matches!(g2.turn_with("test-arena", Duration::from_secs(5)), UploadTurn::Again)
+        });
+        assert!(gate.wait_until_waiting(1, Duration::from_secs(5)));
+        drop(ticket);
+        assert!(waiter.join().unwrap());
+        assert_eq!(gate.waits(), 2);
+        assert_eq!(gate.timeouts(), 1);
+
+        // A panicking maker still releases the ticket and wakes parked siblings.
+        let g3 = Arc::clone(&gate);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panicker = std::thread::spawn(move || {
+            let UploadTurn::Make(Some(_ticket)) = g3.turn_with("panic-arena", Duration::from_secs(1)) else {
+                panic!("must acquire ticket");
+            };
+            tx.send(()).unwrap();
+            assert!(g3.wait_until_waiting(1, Duration::from_secs(5)));
+            panic!("simulated allocation panic");
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let g4 = Arc::clone(&gate);
+        let parked = std::thread::spawn(move || {
+            matches!(g4.turn_with("panic-arena", Duration::from_secs(5)), UploadTurn::Again)
+        });
+        assert!(panicker.join().is_err());
+        assert!(parked.join().unwrap());
+        assert!(gate.try_ticket("panic-arena").is_some());
     }
 }

@@ -143,14 +143,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`changes_in`]). It was 4,096: while the world streams in more
-/// than that many copies change between two frames, and the pass over the
-/// buffer views shaders pick by index (`crate::draw`), told that the log no
-/// longer had them all, looked at every slot of the heap instead: 94,000
-/// views, 290 ms, on a recording thread with the others waiting at its lock
-/// (one trace; the freezes of 0.3 to 2 s after the world appears). 24 bytes
-/// an entry: 6 MB when full.
+/// Runs of host copy changes kept for those that ask what was told since a
+/// count ([`changes_in`]). A run groups consecutive changes with identical
+/// `(range, taken)`. Keeping `1 << 18` runs avoids full-heap scans even when
+/// world streaming bursts exceed the old 4,096-entry log.
 const LOG: usize = 1 << 18;
 /// How far back [`met_since`] looks, newest first: the old size of the log.
 /// It walks the entries one by one for every view it is asked about, so it
@@ -736,7 +732,7 @@ impl Drop for Live {
 
 /// Changes of the host copies buffer views find by address (and placed texture
 /// registry / texture object address lookups): a count, and the last [`LOG`]
-/// of them, including which changed the gaps between taken buffers.
+/// runs, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
 
@@ -764,7 +760,9 @@ enum ChangeKind {
 }
 
 struct Change {
-    seq: u64,
+    // Both ends are inclusive: a reader can sample either count mid-run.
+    first: u64,
+    last: u64,
     range: (u64, u64),
     taken: bool,
 }
@@ -833,11 +831,7 @@ fn record_change(start: u64, end: u64, taken: bool, kind: ChangeKind) {
         }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back(Change { seq, range: (start, end), taken });
+        append_change(&mut log, &SEQ, (start, end), taken);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -932,6 +926,19 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
+fn append_change(log: &mut VecDeque<Change>, count: &AtomicU64, range: (u64, u64), taken: bool) {
+    // Even a repeat invalidates answers made since the previous event.
+    let seq = count.fetch_add(1, SeqCst) + 1;
+    if let Some(tail) = log.back_mut().filter(|c| c.range == range && c.taken == taken) {
+        tail.last = seq;
+        return;
+    }
+    if log.len() == LOG {
+        log.pop_front();
+    }
+    log.push_back(Change { first: seq, last: seq, range, taken });
+}
+
 /// The count of changes told ([`changed`], [`placed_texture_changed`],
 /// [`object_texture_changed`]): shared stamp for staged views and cursors into
 /// [`changes_in`] / [`met_since`].
@@ -954,20 +961,24 @@ pub(crate) fn buffer_seq() -> u64 {
     }
 }
 
-/// The changes told with counts in `(after, upto]` as (start, end); `None`
+/// One range per run intersecting `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Changes> {
-    let mut changes = Changes::default();
     if upto <= after {
-        return Some(changes);
+        return Some(Changes::default());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.seq > after + 1) {
+    logged_changes(&log, after, upto)
+}
+
+fn logged_changes(log: &VecDeque<Change>, after: u64, upto: u64) -> Option<Changes> {
+    if log.front().is_none_or(|c| c.first > after + 1) {
         return None;
     }
-    for change in log.iter().rev().skip_while(|c| c.seq > upto).take_while(|c| c.seq > after) {
+    let mut changes = Changes::default();
+    for change in log.iter().rev().skip_while(|c| c.first > upto).take_while(|c| c.last > after) {
         changes.ranges.push(change.range);
         if change.taken {
             changes.taken.push(change.range);
@@ -988,12 +999,16 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    // The oldest entry this looks at: [`MET_SCAN`] back from the newest.
+    met_in(&log, stamp, range)
+}
+
+fn met_in(log: &VecDeque<Change>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    // The oldest entry this looks at: [`MET_SCAN`] runs back from the newest.
     let oldest = log.get(log.len().saturating_sub(MET_SCAN));
-    oldest.is_some_and(|c| c.seq > stamp + 1)
-        || log.iter().rev().take(MET_SCAN).take_while(|c| c.seq > stamp).any(|c| c.range.0 < end && start < c.range.1)
+    oldest.is_some_and(|c| c.first > stamp + 1)
+        || log.iter().rev().take(MET_SCAN).take_while(|c| c.last > stamp).any(|c| c.range.0 < end && start < c.range.1)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -1585,9 +1600,8 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+    for (_, records) in named.by_place.extract_if(start..end, |_, _| true) {
+        for (i, key) in records {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
@@ -4485,6 +4499,66 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn met_since_handles_coalesced_runs_and_eviction() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        for _ in 0..3 {
+            append_change(&mut log, &count, (10, 20), false);
+        }
+        assert_eq!(log.len(), 1);
+        assert!(met_in(&log, 0, (19, 21)));
+        assert!(met_in(&log, 2, (10, 20)));
+        assert!(!met_in(&log, 3, (10, 20)));
+        assert!(!met_in(&log, 0, (0, 10)));
+        assert!(!met_in(&log, 2, (20, 30)));
+
+        append_change(&mut log, &count, (30, 40), true);
+        log.pop_front();
+        assert!(met_in(&log, 2, (0, 10)));
+        assert!(!met_in(&log, 3, (0, 10)));
+    }
+
+    #[test]
+    fn change_log_keeps_large_bursts_until_eviction() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        for i in 0..10_000 {
+            append_change(&mut log, &count, (i, i + 1), false);
+        }
+        let changes = logged_changes(&log, 0, 10_000).unwrap();
+        assert!(changes.ranges.into_iter().eq((0..10_000).rev().map(|i| (i, i + 1))));
+        let over = LOG as u64 + 1;
+        for i in 10_000..over {
+            append_change(&mut log, &count, (i, i + 1), false);
+        }
+        assert!(logged_changes(&log, 0, over).is_none());
+        assert_eq!(logged_changes(&log, 1, 2).unwrap().ranges, [(1, 2)]);
+        assert_eq!(logged_changes(&log, over - 1, over).unwrap().ranges, [(over - 1, over)]);
+    }
+
+    #[test]
+    fn change_log_repeats_reach_readers_inside_the_run() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        let range = (10, 20);
+        for _ in 0..65_537 {
+            append_change(&mut log, &count, range, false);
+        }
+        assert_eq!(count.load(SeqCst), 65_537);
+        assert_eq!(log.len(), 1);
+        append_change(&mut log, &count, range, true);
+        assert_eq!(log.len(), 2);
+        for (after, upto) in [(0, 1), (1, 2), (0, 65_537), (65_536, 65_537)] {
+            let changes = logged_changes(&log, after, upto).unwrap();
+            assert_eq!(changes.ranges, [range]);
+            assert!(changes.taken.is_empty());
+        }
+        let changes = logged_changes(&log, 65_537, 65_538).unwrap();
+        assert_eq!(changes.ranges, [range]);
+        assert_eq!(changes.taken, [range]);
+    }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {

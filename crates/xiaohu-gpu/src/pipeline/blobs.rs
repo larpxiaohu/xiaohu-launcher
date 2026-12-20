@@ -4087,6 +4087,7 @@ pub(super) mod tests {
             "COMPUTE_SPEC",
             "SCOPED_BARRIERS",
             "POOL_PACK",
+            "SMALL_TEX_ALIGN",
             "ALIAS_SHARE_NARROW",
             "BUF_COMMIT_POOL",
             "ALLOC_OFF_FRAME",

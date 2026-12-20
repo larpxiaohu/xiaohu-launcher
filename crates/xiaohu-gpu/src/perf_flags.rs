@@ -47,10 +47,15 @@ pub(crate) fn ambient_gather_tile128() -> bool {
 static SKIP_UNREGISTERED_HEAP_SNAPSHOT: OnceLock<bool> = OnceLock::new();
 
 /// Resolve this frame-path switch after startup overrides and logging setup.
+/// Default ON (alias `VICTORY_SKIP_UNREGISTERED_HEAP_SNAPSHOT`, `0` turns it
+/// off): a pure leak fix. Only shader-visible heaps are in the published
+/// list, so dropping any other heap publishes an identical list, and every
+/// publication is a reader snapshot kept for the run.
 pub fn init_skip_unregistered_heap_snapshot() {
-    env_bool_default_off(
+    env_bool_alias(
         &SKIP_UNREGISTERED_HEAP_SNAPSHOT,
         "XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT",
+        "VICTORY_SKIP_UNREGISTERED_HEAP_SNAPSHOT",
         "skip range snapshots when dropping unregistered descriptor heaps",
     );
 }
@@ -610,6 +615,29 @@ pub fn pool_pack() -> bool {
     POOL_PACK.get().copied().unwrap_or(false)
 }
 
+static SMALL_TEX_ALIGN: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_SMALL_TEX_ALIGN` (alias `VICTORY_SMALL_TEX_ALIGN`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, eligible small non-RT, non-DS textures placed in alias-pool
+/// heaps (`crate::poolheap`) probe `D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`
+/// (4 KiB) via `GetResourceAllocationInfo` and pack on 4 KiB boundaries when
+/// the device agrees and reduces allocation size. Exact 64 KiB placement when off.
+pub fn init_small_tex_align() {
+    env_bool_default_off_with_alias(
+        &SMALL_TEX_ALIGN,
+        "XIAOHU_SMALL_TEX_ALIGN",
+        "VICTORY_SMALL_TEX_ALIGN",
+        "4 KiB small-resource placement alignment for eligible alias-pool textures",
+    );
+}
+
+#[inline]
+pub fn small_tex_align() -> bool {
+    SMALL_TEX_ALIGN.get().copied().unwrap_or(false)
+}
+
 static LAZY_DEPTH_TWINS: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_LAZY_DEPTH_TWINS` (alias `VICTORY_LAZY_DEPTH_TWINS`) on
@@ -778,6 +806,32 @@ pub fn init_indirect_clamp_narrow() {
 #[inline]
 pub fn indirect_clamp_narrow() -> bool {
     INDIRECT_CLAMP_NARROW.get().copied().unwrap_or(false)
+}
+
+static BARRIER_NARROW_BUFFERS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_BARRIER_NARROW_BUFFERS` (alias `VICTORY_BARRIER_NARROW_BUFFERS`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, narrows over-broad `SYNC_ALL` / `ACCESS_COMMON` masks on title
+/// `GROUP_BUFFER` barriers (including single-sided `SYNC_NONE` acquire/release
+/// promotions and explicit `SYNC_ALL` buffer transitions) to buffer-capable
+/// pipeline stages and known buffer accesses, narrows terminal `SYNC_NONE`
+/// texture barriers on single-purpose layouts via `layout_sync_access`, and
+/// coalesces duplicate/subsumed global barriers within each `Barrier` call
+/// (respecting `XIAOHU_BARRIER_KEEP_INDIRECT_READS`).
+pub fn init_barrier_narrow_buffers() {
+    env_bool_default_off_with_alias(
+        &BARRIER_NARROW_BUFFERS,
+        "XIAOHU_BARRIER_NARROW_BUFFERS",
+        "VICTORY_BARRIER_NARROW_BUFFERS",
+        "narrow over-broad SYNC_ALL/ACCESS_COMMON masks on buffer and terminal texture barriers",
+    );
+}
+
+#[inline]
+pub fn barrier_narrow_buffers() -> bool {
+    BARRIER_NARROW_BUFFERS.get().copied().unwrap_or(false)
 }
 
 static RT_SHADOW_PRODUCT: OnceLock<bool> = OnceLock::new();
@@ -1423,7 +1477,7 @@ mod startup_test;
 
 #[test]
 fn preresolve_world_gate_startup_thread() {
-    startup_test::check(
+    startup_test::check_default_on(
         "XIAOHU_PRERESOLVE_WORLD_GATE",
         init_preresolve_world_gate,
         preresolve_world_gate,
@@ -1450,7 +1504,7 @@ fn ambient_gather_tile128_startup_thread() {
 
 #[test]
 fn skip_unregistered_heap_snapshot_startup_thread() {
-    startup_test::check(
+    startup_test::check_default_on(
         "XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT",
         init_skip_unregistered_heap_snapshot,
         skip_unregistered_heap_snapshot,
@@ -1805,6 +1859,47 @@ fn pool_pack_victory_alias() {
     assert_eq!(std::thread::spawn(pool_pack).join().unwrap(), expect);
 }
 #[test]
+fn small_tex_align_startup_thread() {
+    startup_test::check("XIAOHU_SMALL_TEX_ALIGN", init_small_tex_align, small_tex_align);
+}
+#[test]
+fn small_tex_align_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_SMALL_TEX_ALIGN_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_SMALL_TEX_ALIGN_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_SMALL_TEX_ALIGN")
+                .env_remove("VICTORY_SMALL_TEX_ALIGN");
+            if let Some(v) = primary {
+                child.env("XIAOHU_SMALL_TEX_ALIGN", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_SMALL_TEX_ALIGN", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(small_tex_align).join().unwrap());
+    init_small_tex_align();
+    assert_eq!(std::thread::spawn(small_tex_align).join().unwrap(), expect);
+}
+#[test]
 fn lazy_depth_twins_startup_thread() {
     startup_test::check(
         "XIAOHU_LAZY_DEPTH_TWINS",
@@ -2129,6 +2224,53 @@ fn indirect_clamp_narrow_victory_alias() {
     assert!(!std::thread::spawn(indirect_clamp_narrow).join().unwrap());
     init_indirect_clamp_narrow();
     assert_eq!(std::thread::spawn(indirect_clamp_narrow).join().unwrap(), expect);
+}
+
+#[test]
+fn barrier_narrow_buffers_startup_thread() {
+    startup_test::check(
+        "XIAOHU_BARRIER_NARROW_BUFFERS",
+        init_barrier_narrow_buffers,
+        barrier_narrow_buffers,
+    );
+}
+
+#[test]
+fn barrier_narrow_buffers_victory_alias() {
+    const CHILD: &str = "XIAOHU_TEST_BARRIER_NARROW_BUFFERS_ALIAS";
+    const EXPECT: &str = "XIAOHU_TEST_BARRIER_NARROW_BUFFERS_EXPECT";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let cases: [(Option<&str>, Option<&str>, bool); 3] = [
+            (None, Some("1"), true),
+            (None, Some("0"), false),
+            (Some("0"), Some("1"), false),
+        ];
+        for (primary, alias, expect) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .env(EXPECT, if expect { "1" } else { "0" })
+                .env_remove("XIAOHU_BARRIER_NARROW_BUFFERS")
+                .env_remove("VICTORY_BARRIER_NARROW_BUFFERS");
+            if let Some(v) = primary {
+                child.env("XIAOHU_BARRIER_NARROW_BUFFERS", v);
+            }
+            if let Some(v) = alias {
+                child.env("VICTORY_BARRIER_NARROW_BUFFERS", v);
+            }
+            assert!(
+                child.status().unwrap().success(),
+                "alias case primary={primary:?} alias={alias:?} expect={expect} failed"
+            );
+        }
+        return;
+    }
+    let expect = std::env::var(EXPECT).as_deref() == Ok("1");
+    assert!(!std::thread::spawn(barrier_narrow_buffers).join().unwrap());
+    init_barrier_narrow_buffers();
+    assert_eq!(std::thread::spawn(barrier_narrow_buffers).join().unwrap(), expect);
 }
 
 #[test]
@@ -4028,6 +4170,49 @@ pub(crate) fn bind_raw_const_cache() -> bool {
         &ON,
         "XIAOHU_BIND_RAW_CONST_CACHE",
         "per-list card-buffer constant SRV slot cache",
+    )
+}
+
+/// Whether pinned upload arena misses in `pieces` and `texevents` coalesce
+/// behind one maker per kind (`XIAOHU_UPLOAD_SINGLEFLIGHT`, alias
+/// `VICTORY_UPLOAD_SINGLEFLIGHT`, default OFF).
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_UPLOAD_SINGLEFLIGHT",
+        "VICTORY_UPLOAD_SINGLEFLIGHT",
+        "single-maker coalescing for upload arenas",
+    )
+}
+
+/// Whether disjoint card-before copies merge into the dirty card-update
+/// command list (`XIAOHU_CARD_BEFORE_COALESCE`, alias
+/// `VICTORY_CARD_BEFORE_COALESCE`, default OFF).
+#[inline]
+pub(crate) fn card_before_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_CARD_BEFORE_COALESCE",
+        "VICTORY_CARD_BEFORE_COALESCE",
+        "coalesce disjoint card-before copies into dirty update list",
+    )
+}
+
+/// Whether `shadow::mirrored` places CPU-visible mirrored host buffers in
+/// dedicated bump-allocated 16 MiB shared `WRITE_BACK` L0 heaps via
+/// `ownedslab::place_shared` (`XIAOHU_MIRRORED_L0_POOL`, alias
+/// `VICTORY_MIRRORED_L0_POOL`, default OFF).
+#[inline]
+pub(crate) fn mirrored_l0_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_MIRRORED_L0_POOL",
+        "VICTORY_MIRRORED_L0_POOL",
+        "pool mirrored host buffers in shared L0 heaps",
     )
 }
 
@@ -5994,6 +6179,35 @@ pub(crate) fn retire_com_no_box() -> bool {
         "XIAOHU_RETIRE_COM_NO_BOX",
         "VICTORY_RETIRE_COM_NO_BOX",
     )
+}
+
+/// `XIAOHU_FEED_RECORD_AHEAD` (alias `VICTORY_FEED_RECORD_AHEAD`, default
+/// OFF): the fed graphics heap's copies of a submission are taken and recorded
+/// into a closed copy list on a helper thread while the submitting thread
+/// prepares the lists; the submitting thread sends that list where it sent
+/// the copies before (`Host::small_and_heap_send`), in the same queue order.
+pub(crate) fn feed_record_ahead() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FEED_RECORD_AHEAD_TEST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_FEED_RECORD_AHEAD",
+        "VICTORY_FEED_RECORD_AHEAD",
+        "fed heap copies recorded ahead on a helper thread",
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static FEED_RECORD_AHEAD_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_feed_record_ahead_for_test(v: Option<bool>) {
+    FEED_RECORD_AHEAD_TEST_OVERRIDE.with(|c| c.set(v));
 }
 
 /// Reusable TLS packed-key sort and pre-sorted multi-run emission

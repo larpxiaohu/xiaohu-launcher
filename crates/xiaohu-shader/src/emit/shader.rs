@@ -1227,6 +1227,9 @@ impl Shader {
         if passes & super::bitcode::opt::FOLD != 0 && super::shader_fp_clean() {
             passes |= super::bitcode::opt::FP_CLEAN;
         }
+        if passes & super::bitcode::opt::FOLD != 0 && super::shader_fp_class() {
+            passes |= super::bitcode::opt::FP_CLASS;
+        }
         if super::shader_plain_branch() {
             passes |= super::bitcode::opt::PLAIN_BRANCH;
         }

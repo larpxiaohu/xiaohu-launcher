@@ -1237,12 +1237,14 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_alias_init();
     xiaohu_gpu::init_alias_refresh_epoch();
     xiaohu_gpu::init_pool_pack();
+    xiaohu_gpu::init_small_tex_align();
     xiaohu_gpu::init_lazy_depth_twins();
     xiaohu_gpu::init_full_view_clear();
     xiaohu_gpu::init_scoped_barriers();
     xiaohu_gpu::init_barrier_drop_covered();
     xiaohu_gpu::init_indirect_coalesce();
     xiaohu_gpu::init_indirect_clamp_narrow();
+    xiaohu_gpu::init_barrier_narrow_buffers();
     xiaohu_gpu::init_rt_shadow_product();
     xiaohu_gpu::init_barrier_dirty_stages();
     xiaohu_gpu::init_thin_pool_split();
@@ -1255,6 +1257,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_cache_disk_reserve();
     xiaohu_gpu::init_bg_commit();
     xiaohu_gpu::init_rt_fast_trace();
+    xiaohu_gpu::init_rt_tlas_fast_build();
+    xiaohu_gpu::init_rt_fast_barriers();
     xiaohu_gpu::init_warm_siblings();
     xiaohu_gpu::init_tex_refill_dedup();
     xiaohu_gpu::init_replay_capture();
