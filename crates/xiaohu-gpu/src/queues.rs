@@ -80,30 +80,77 @@ pub(crate) const COMPUTE: usize = 1;
 /// queues are fence waits, which a compute queue takes as they are.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
-/// The type host queue [`COMPUTE`] is made with: [`COMPUTE_TYPE`], or a
-/// compute queue with [`compute_typed`].
+/// Native engine for independent compute submissions.
+pub(crate) const NATIVE_COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+/// Opt-in switch (`XIAOHU_NATIVE_COMPUTE_QUEUE=1`, alias
+/// `VICTORY_NATIVE_COMPUTE_QUEUE`, default off): route classified compute-only
+/// recordings to a native D3D12 `COMPUTE` queue with ordered `DIRECT` fallback.
+const NATIVE: &str = "XIAOHU_NATIVE_COMPUTE_QUEUE";
+const NATIVE_ALIAS: &str = "VICTORY_NATIVE_COMPUTE_QUEUE";
+
+fn selected_native(shared: bool, native: Option<bool>) -> bool {
+    !shared && native == Some(true)
+}
+
+/// Whether classified native compute routing (`XIAOHU_NATIVE_COMPUTE_QUEUE=1`)
+/// is active for this process.
+pub(crate) fn native_compute_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either(NATIVE, NATIVE_ALIAS);
+        let on = selected_native(one(), asked);
+        if asked == Some(true) {
+            tracing::info!(
+                on,
+                "host queues: classified native COMPUTE queue routing ({NATIVE}){}",
+                if on { "" } else { ": not taken (XIAOHU_ONE_QUEUE=1)" }
+            );
+        }
+        on
+    })
+}
+
+/// Physical queue capable of executing a closed host list.
+pub(crate) fn physical(logical: usize, compute: bool, native: bool) -> usize {
+    if !native { logical } else if compute { COMPUTE } else { GRAPHICS }
+}
+
+/// Bridge changes of physical queue on the logical submission's timeline.
+pub(crate) fn handoff(
+    current: &mut usize,
+    next: usize,
+    signal: impl FnOnce(usize) -> u64,
+    wait: impl FnOnce(usize, u64),
+) {
+    if *current != next {
+        wait(next, signal(*current));
+        *current = next;
+    }
+}
+
+/// The type host queue [`COMPUTE`] is made with: [`NATIVE_COMPUTE_TYPE`] when
+/// [`native_compute_queue`] or legacy [`compute_typed`] is enabled, else
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT`.
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     let _ = skip_ordered_flights();
-    if compute_typed() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { COMPUTE_TYPE }
+    if native_compute_queue() || compute_typed() {
+        NATIVE_COMPUTE_TYPE
+    } else {
+        COMPUTE_TYPE
+    }
 }
 
 /// `XIAOHU_COMPUTE_QUEUE=compute` (also `1`, `on`; alias
-/// `VICTORY_COMPUTE_QUEUE`), default off: host queue [`COMPUTE`] is a
-/// compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), which a card runs
-/// beside its graphics queue (a second direct queue it runs in turn with
-/// the first). The lists of the title's compute queues are then host lists
-/// of the compute type, their preludes and lists behind too
-/// (`crate::host::HostList::is_compute`), and their barriers are given the
-/// layouts and syncs a compute queue takes (`crate::barriers`
-/// `compute_side`). It only matters where the title uses its compute queues
-/// (its async compute: with its own five recording threads,
-/// `XIAOHU_SUBRENDER_WORKERS=5`). Not with [`one`] queue or a timing run
-/// (`crate::host::late` off), where every submission runs on the graphics
-/// queue. The host copies in the card's memory are not made with it
-/// (`crate::shadow`): their compare is a direct list of its own.
+/// `VICTORY_COMPUTE_QUEUE`), default off: legacy unconditional mode where
+/// every title compute list is recorded on a `COMPUTE` host list. Superseded
+/// when [`native_compute_queue`] (`XIAOHU_NATIVE_COMPUTE_QUEUE=1`) is enabled.
 pub(crate) fn compute_typed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        if native_compute_queue() {
+            return false;
+        }
         let asked = match std::env::var("XIAOHU_COMPUTE_QUEUE_TYPE") {
             Ok(value) => parse_compute_queue(Some(&value)),
             Err(_) => parse_compute_queue(std::env::var("XIAOHU_COMPUTE_QUEUE").ok().as_deref())
@@ -168,11 +215,13 @@ fn one() -> bool {
 /// Report the selected submission route when the host creates its queues.
 pub(crate) fn log_routing() {
     if one() {
-        tracing::info!("host queues: graphics and compute share the graphics queue (XIAOHU_ONE_QUEUE opt-in)");
+        tracing::info!("host queues: graphics and compute share the DIRECT graphics queue (XIAOHU_ONE_QUEUE opt-in)");
+    } else if native_compute_queue() {
+        tracing::info!("host queues: compute uses a COMPUTE queue with DIRECT fallback (XIAOHU_NATIVE_COMPUTE_QUEUE=1)");
     } else if compute_type() == D3D12_COMMAND_LIST_TYPE_DIRECT {
         tracing::info!("host queues: compute uses a second DIRECT queue");
     } else {
-        tracing::info!("host queues: compute uses a separate queue");
+        tracing::info!("host queues: compute uses a separate COMPUTE queue (legacy XIAOHU_COMPUTE_QUEUE)");
     }
 }
 
@@ -217,9 +266,30 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// On the compute queue: behind the relay's fetch of card copies' pieces
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
+/// Internal physical queue change, independent of title value waits.
+pub(crate) const WHY_HANDOFF: usize = 6;
 /// The reasons counted.
 #[cfg(feature = "diagnostics")]
-const WHYS: usize = 6;
+const WHYS: usize = WHY_HANDOFF + 1;
+
+#[cfg(feature = "diagnostics")]
+static RUNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Count switches even where the source fence has already completed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn switched(to: usize) {
+    RUNS[to].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Count physical list types, excluding the bridge back to the logical queue.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn submitted_types(logical: usize, seen: [bool; 2], mixed_groups: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if logical == COMPUTE && seen[GRAPHICS] && !seen[COMPUTE] {
+        RUNS[2].fetch_add(1, Relaxed);
+    }
+    RUNS[3].fetch_add(mixed_groups, Relaxed);
+}
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -493,6 +563,7 @@ fn writes_line(frames: f64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
     writes_line(frames);
+    crate::list::report_routes();
     use std::sync::atomic::Ordering::Relaxed;
     let c = COUNTS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let u = UNORDERED.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
@@ -500,6 +571,16 @@ pub(crate) fn line(frames: f64) {
     let r = REPEATS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let (g, k) = (&c[GRAPHICS], &c[COMPUTE]);
     let why = |q: &[f64; 3 + WHYS], why: usize| q[3 + why];
+    let runs = RUNS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::debug!(
+        "queue runs per frame: direct->compute={:.1} compute->direct={:.1} all_direct_compute={:.1} mixed_groups={:.1} handoff waits graphics={:.1} compute={:.1}",
+        runs[COMPUTE],
+        runs[GRAPHICS],
+        runs[2],
+        runs[3],
+        why(g, WHY_HANDOFF),
+        why(k, WHY_HANDOFF)
+    );
     let t = UNTOLD.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
     let sends = UNTOLD_SENDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     let untold = |q: usize| {
@@ -518,11 +599,11 @@ pub(crate) fn line(frames: f64) {
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
          to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
-         earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
+         earlier work {:.1}, handoff={:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
          {:.1}, a texture or range both touch {:.1}, could not tell {:.1} ({untold_k}), a title list's wait for earlier work {:.1}, the relay's fetch of card \
-         copies' pieces {:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
+         copies' pieces {:.1}, handoff={:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
          for earlier work, {:.1} whose first submission did other work, not run again), compute {:.1} ({:.1}, \
          {:.1}); pairs the title's waits leave unordered, one writing what the other touches (0 if the title's \
          fences order all it shares between its queues; the layer orders those it sees): a graphics submission \
@@ -545,6 +626,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_COPIES],
         sends[SEND_TILES],
         why(g, WHY_SETUP),
+        why(g, WHY_HANDOFF),
         k[0],
         k[1],
         k[2],
@@ -555,6 +637,7 @@ pub(crate) fn line(frames: f64) {
         why(k, WHY_UNTOLD),
         why(k, WHY_SETUP),
         why(k, WHY_FETCH),
+        why(k, WHY_HANDOFF),
         r[GRAPHICS][0],
         r[GRAPHICS][1],
         r[GRAPHICS][2],
@@ -573,9 +656,42 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPUTE, GRAPHICS, SEND_COPIES, SEND_OBJECT_TEXTURES, SEND_READBACK, SEND_TILES,
-        for_kind_with, parse_compute_queue, parse_narrow, parse_one_queue, send_waits,
+        COMPUTE, GRAPHICS, NATIVE, SEND_COPIES, SEND_OBJECT_TEXTURES, SEND_READBACK, SEND_TILES,
+        for_kind_with, handoff, parse_compute_queue, parse_narrow, parse_one_queue, physical,
+        selected_native, send_waits,
     };
+
+    #[test]
+    fn compute_route_and_graphics_fallback() {
+        let select = |v: Option<&str>| selected_native(false, xiaohu_core::switch::asked_in(NATIVE, v.map(AsRef::as_ref)));
+        assert!(!select(None));
+        assert!(!select(Some("0")));
+        assert!(select(Some("1")));
+        assert!(!selected_native(true, Some(true)));
+        assert_eq!(physical(COMPUTE, false, true), GRAPHICS);
+        assert_eq!(physical(COMPUTE, true, true), COMPUTE);
+        assert_eq!(physical(COMPUTE, false, false), COMPUTE);
+    }
+
+    #[test]
+    fn mixed_lists_return_to_the_logical_fence() {
+        for (one, native, expected) in [
+            ("0", "0", vec![]),
+            ("1", "1", vec![]),
+            ("0", "1", vec![(GRAPHICS, 11), (COMPUTE, 10)]),
+        ] {
+            let shared = parse_one_queue(Some(one.as_ref()));
+            let enabled = selected_native(shared, xiaohu_core::switch::asked_in(NATIVE, Some(native.as_ref())));
+            let logical = for_kind_with(2, shared);
+            let mut current = logical;
+            let mut waits = Vec::new();
+            for next in [physical(logical, enabled, enabled), physical(logical, false, enabled), logical] {
+                handoff(&mut current, next, |q| 10 + q as u64, |q, value| waits.push((q, value)));
+            }
+            assert_eq!(waits, expected);
+            assert_eq!(current, logical);
+        }
+    }
 
     #[test]
     fn sends_wait_for_compute_flights_unless_narrowed_and_unnamed() {

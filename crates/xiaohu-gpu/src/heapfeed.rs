@@ -587,6 +587,12 @@ pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
     }
 }
 
+#[inline]
+fn try_heap_early() {
+    let bytes = QUEUED_BYTES.load(Ordering::Relaxed);
+    try_early(bytes, || crate::host::heap_early(bytes));
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -1259,7 +1265,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     };
     // Small announcements go to this thread's lane (XIAOHU_FEED_TLS_LANES).
     if len <= lanes::TLS_MAX_COPY && lanes::try_write_one(address, len, event) {
-        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+        try_heap_early();
         return;
     }
     let end = address.saturating_add(len);
@@ -1324,7 +1330,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         drop(made.take());
                         take(from, data, to - from);
                         IN_FLIGHT.finish(slot_idx, slot_gen);
-                        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+                        try_heap_early();
                         return;
                     }
                     // All 64 in-flight slots busy: complete the already-cut piece under FEED.
@@ -1336,7 +1342,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(HELD_US, held.elapsed().as_micros() as u64);
                     }
                     drop(made.take());
-                    try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+                    try_heap_early();
                     return;
                 }
             }
@@ -1381,7 +1387,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 take(from, piece.data, to - from);
                 job.finish();
                 self::feed().snapshots.retain(|(_, _, entry)| !Arc::ptr_eq(entry, &job));
-                try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+                try_heap_early();
                 return;
             }
         }
@@ -1442,7 +1448,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            try_heap_early();
             return;
         };
         match want.make() {
@@ -1557,7 +1563,7 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
         return;
     }
     if lanes::try_write_batch(&buf[..m], event) {
-        try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+        try_heap_early();
         return;
     }
 
@@ -1759,7 +1765,7 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
             idx = next_idx;
             at_override = Some(next_at);
         } else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            try_heap_early();
         }
     }
 }

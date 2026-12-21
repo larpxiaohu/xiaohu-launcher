@@ -39,6 +39,8 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         shader_known_bits: false,
         shader_fp_clean: false,
         shader_fp_class: false,
+        shader_wave_mem_opt: false,
+        shader_wave_uniform: false,
         shader_plain_branch: false,
         defer_pixel_discards: false,
         amd_no_live_quads: None,
@@ -225,6 +227,16 @@ fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() 
     all3.shader_fp_class = true;
     assert_ne!(settings_digest_from(&all3), both_digest);
     assert_ne!(settings_digest_from(&all3), class_digest);
+    let mut wave_mem = base;
+    wave_mem.shader_wave_mem_opt = true;
+    let wave_mem_digest = settings_digest_from(&wave_mem);
+    assert_ne!(wave_mem_digest, base_digest);
+    assert_ne!(wave_mem_digest, class_digest);
+    let mut wave_uni = base;
+    wave_uni.shader_wave_uniform = true;
+    let wave_uni_digest = settings_digest_from(&wave_uni);
+    assert_ne!(wave_uni_digest, base_digest);
+    assert_ne!(wave_uni_digest, wave_mem_digest);
     assert_ne!(settings_digest_from(&direct_a), settings_digest_from(&direct_b));
     assert_ne!(
         build_digest_from(&BuildKeyInputs {

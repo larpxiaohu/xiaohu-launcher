@@ -106,7 +106,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
-use crate::host::{HostList, host, transition};
+use crate::host::{HostList, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `XIAOHU_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -7435,19 +7435,6 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    }
-}
-
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
         },
     }
 }

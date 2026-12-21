@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -2042,6 +2042,10 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
         return None;
     }
     let placement = crate::regions::pool_placements();
+    // A cold cache or a failed previous probe can enter the driver. Keep it outside STATE.
+    let one_heap = crate::host::host()?
+        .options()
+        .is_some_and(|options| options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0);
     let mut dropped_ids: Vec<u64> = Vec::new();
     let mut due: Vec<Heaps> = Vec::new();
     let mut precreate_pool: Vec<usize> = Vec::new();
@@ -2063,7 +2067,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
             if s.refused.contains(&(range.0, range.1, placement)) {
                 None
             } else {
-                match lay_out(&s.members, range, placement) {
+                match lay_out(&s.members, range, placement, one_heap) {
                     Ok(layout) => {
                         laid_out_new_pool = true;
                         if crate::perf_flags::tex_obj_ahead().is_enabled() {
@@ -2136,14 +2140,10 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// Whether a host texture description qualifies to probe D3D12's 4 KiB
 /// small-resource placement alignment (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`).
+/// Shares the mip0 tile pre-screen with `texheap` / `d3d12ma/shim.cpp` so
+/// oversized mip0 textures never trigger rejected 4 KiB driver queries.
 fn small_tex_align_eligible(desc: &D3D12_RESOURCE_DESC, default_size: u64) -> bool {
-    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    default_size <= SMALL_MOST
-        && desc.Alignment == 0
-        && desc.SampleDesc.Count <= 1
-        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
-        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+    default_size <= SMALL_MOST && crate::texheap::mip0_fits_small(desc) != 0
 }
 
 /// Resolves `(size, alignment, desc_alignment, bytes_saved)` for an alias-pool
@@ -2243,7 +2243,12 @@ fn page_share_bits<'a>(members: usize, groups: impl Iterator<Item = &'a [usize]>
 }
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    one_heap: bool,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -2259,17 +2264,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         alignment: u64,
         heap: usize,
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let small_align_on = crate::perf_flags::small_tex_align();
     let mut small_aligned_count = 0u64;
     let mut small_saved_bytes = 0u64;
@@ -5293,6 +5287,9 @@ mod kind_tests {
         assert!(!small_tex_align_eligible(&row_major, 64 << 10));
         assert!(!small_tex_align_eligible(&aligned, 64 << 10));
         assert!(!small_tex_align_eligible(&buffer_desc(4096), 64 << 10));
+        // Oversized mip0 (> 16 small tiles) is pre-screened out even when default_size <= SMALL_MOST.
+        let wide_mip0 = D3D12_RESOURCE_DESC { Width: 129, Height: 128, ..small_uav };
+        assert!(!small_tex_align_eligible(&wide_mip0, SMALL_MOST));
 
         // Switch OFF never probes and preserves 64 KiB placement.
         let mut probed = false;

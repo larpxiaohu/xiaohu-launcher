@@ -1389,6 +1389,18 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KIND_COUNT]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn try_cut_card<T: Clone>(
+    pools: &Mutex<[Pool<T>; KIND_COUNT]>,
+    len: u64,
+) -> Option<(T, usize, u64, bool)> {
+    let mut pools = match pools.try_lock() {
+        Ok(pools) => pools,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    pools[Kind::Card as usize].request_existing_only(len, false).0
+}
+
 fn kind_from_index(idx: usize) -> Option<Kind> {
     match idx {
         0 => Some(Kind::Card),
@@ -3073,6 +3085,22 @@ pub(crate) fn shared_buffer_try(
     .map(|(buffer, _)| buffer)
 }
 
+/// Places an uninitialized buffer in an existing card heap, without waiting
+/// for the pool lock or growing the pool. A miss leaves allocation to the caller.
+#[track_caller]
+pub(crate) fn card_buffer_if_available(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    buffer_placed_with(device, Kind::Card, pool, size, state, flags, |len| {
+        try_cut_card(&POOLS, len)
+    })
+    .map(|(buffer, _)| buffer)
+}
+
 #[track_caller]
 fn buffer_placed(
     device: &ID3D12Device,
@@ -3083,8 +3111,23 @@ fn buffer_placed(
     flags: D3D12_RESOURCE_FLAGS,
     mode: TakeMode,
 ) -> Option<(ID3D12Resource, bool)> {
+    buffer_placed_with(device, kind, pool, size, state, flags, |len| {
+        take_inner(device, kind, len, mode)
+    })
+}
+
+#[track_caller]
+fn buffer_placed_with(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    reserve: impl FnOnce(u64) -> Option<(ID3D12Heap, usize, u64, bool)>,
+) -> Option<(ID3D12Resource, bool)> {
     let len = shared_pool_slice_len(size)?;
-    let (heap, number, at, fresh) = take_inner(device, kind, len, mode)?;
+    let (heap, number, at, fresh) = reserve(len)?;
     let initial_state = placed_buffer_initial_state(kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -3216,6 +3259,40 @@ mod tests {
 
     fn unexpected_clock() -> Instant {
         panic!("this creation state should not need the clock");
+    }
+
+    #[test]
+    fn reuse_only_card_cut_never_uses_another_kind_or_grows() {
+        let pools: Mutex<[Pool<u8>; KIND_COUNT]> = Mutex::new([const { Pool::new() }; KIND_COUNT]);
+        let card = Kind::Card as usize;
+        let brief = Kind::Brief as usize;
+        {
+            let mut table = pools.lock().unwrap();
+            table[brief].heaps.push(Some(Heap {
+                heap: 7u8,
+                slots: HeapSlots::new(HEAP),
+                empty_since: None,
+                pregrown: false,
+            }));
+        }
+        assert_eq!(try_cut_card(&pools, STEP), None);
+        {
+            let mut table = pools.lock().unwrap();
+            assert!(table[card].heaps.is_empty());
+            let mut slots = HeapSlots::new(HEAP);
+            let _ = slots.cut(0, HEAP, HEAP - STEP);
+            table[card].heaps.push(Some(Heap {
+                heap: 9u8,
+                slots,
+                empty_since: None,
+                pregrown: false,
+            }));
+        }
+        assert_eq!(try_cut_card(&pools, STEP), Some((9, 0, HEAP - STEP, true)));
+        assert_eq!(try_cut_card(&pools, STEP), None);
+        let table = pools.lock().unwrap();
+        assert_eq!(table[card].heaps.len(), 1);
+        assert!(table[brief].heaps[0].as_ref().unwrap().empty());
     }
 
     #[test]

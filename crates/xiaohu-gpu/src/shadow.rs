@@ -144,6 +144,8 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    // Positive proof only for owned_copy buffers outside the alias pool.
+    exclusive_readback: bool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -154,6 +156,10 @@ pub(crate) struct Shadow {
     /// `len` up to the 64 KiB host buffer width (and the whole buffer on
     /// staging OOM) must be zeroed on the copy queue on first upload.
     needs_zero: bool,
+    /// Partial uploads require a queued full baseline, even for zeroed copies.
+    /// Every load and store runs under `OWNED_SENDS`, using Release/Acquire so
+    /// invalidation in `no_upload()` and `read_upload()` is published to later closes.
+    upload_ready: AtomicBool,
 }
 
 /// Whether making a buffer view can succeed later on the same copy.
@@ -3100,9 +3106,11 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            exclusive_readback: false,
             held: Default::default(),
             slab: None,
             needs_zero: false,
+            upload_ready: AtomicBool::new(false),
         }
     }
 
@@ -3140,7 +3148,9 @@ impl Shadow {
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed before (`crate::ownedslab`), so it is still zeroed, unless
+    /// `crate::copyheaps::wants(size)` routes small copies (`<= 192 KiB`)
+    /// to 256 KiB packed heaps when `cardmem::pack_copies()` is active.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, pool_id)| {
@@ -3155,7 +3165,11 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let exclusive = pooled.is_none();
         let pooled = pooled.or_else(|| {
+            if crate::copyheaps::wants(size) {
+                return None;
+            }
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -3185,6 +3199,9 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            // Slab and packed placements are never reused, committed buffers
+            // have their own storage. Pool placements can have other writers.
+            shadow.exclusive_readback = exclusive;
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -3335,6 +3352,11 @@ impl Shadow {
     /// the card's writes alone).
     pub(crate) fn writes_stay(&self) -> bool {
         self.fed
+    }
+
+    /// Whether a readback write identifies an unaliased host buffer.
+    pub(crate) fn exclusive_readback(&self) -> bool {
+        self.exclusive_readback && self.readback.is_some()
     }
 
     /// The readback object this is the copy of (`crate::copyback`).
@@ -6252,6 +6274,14 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    object_lock_written(object, None)
+}
+
+/// A close with an optional observed write window in title memory.
+pub(crate) fn object_lock_written(
+    object: &Arc<crate::bufobj::Object>,
+    window: Option<(usize, usize)>,
+) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -6270,7 +6300,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload(&shadow, Upload::Written, window);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -6282,7 +6312,13 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
 /// None if no taken buffer is registered there.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
+    taken_lock_written(start, None)
+}
+
+/// As for buffer objects, an unknown write covers the entire taken copy.
+pub(crate) fn taken_lock_written(start: u64, window: Option<(usize, usize)>) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
         .range((start, 0)..=(start, usize::MAX))
@@ -6290,7 +6326,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        owned_upload(&shadow, Upload::Written, window);
         return Some(true);
     }
     let shadow = {
@@ -6304,7 +6340,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    owned_upload(&shadow, Upload::Written, window);
     Some(true)
 }
 
@@ -6326,7 +6362,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
+    owned_upload(&shadow, Upload::Readback, None);
     true
 }
 
@@ -6369,10 +6405,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
+/// from `offset` in `upload` to `at` in `copy` ahead of the
 /// submission's lists, and (when `zero_len > 0`) zeroes
 /// `[zero_at, zero_at + zero_len)` on the card from `Host::zero_card_buffer`.
 pub(crate) struct OwnedSend {
+    pub(crate) at: u64,
+    // Only the first range from a shared staging cut balances its waiting count.
+    first_range: bool,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: Option<ID3D12Resource>,
     pub(crate) offset: u64,
@@ -6385,9 +6424,162 @@ pub(crate) struct OwnedSend {
 }
 
 impl OwnedSend {
+    /// Dedicated upload bytes charged to the COM reaper for this send.
+    pub(crate) fn reaper_bytes(&self) -> usize {
+        // Each cut reserves the whole shadow even when only dirty ranges are copied.
+        if self.first_range { self.copy.len as usize } else { 0 }
+    }
+
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none() && self.upload.is_some()
+    }
+}
+
+/// `XIAOHU_SHADOW_DIRTY_PACK` (alias `VICTORY_SHADOW_DIRTY_PACK`, default OFF):
+/// opt-in partial dirty-range upload packing for tracked buffer-object and
+/// taken-buffer write closes. When off, write closes continue to snapshot the
+/// whole shadow buffer as before.
+fn shadow_dirty_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_SHADOW_DIRTY_PACK")
+            .or_else(|_| std::env::var("VICTORY_SHADOW_DIRTY_PACK"))
+            .ok();
+        let on = matches!(
+            val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        );
+        if on {
+            tracing::info!("shadow dirty-range upload packing (XIAOHU_SHADOW_DIRTY_PACK): on");
+        }
+        on
+    })
+}
+
+const MAX_DIRTY: usize = 16;
+
+/// Full snapshots at write closes, including dirty-set overflow.
+#[cfg(feature = "diagnostics")]
+pub(crate) static FULL_CLOSES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Dirty {
+    spans: [(u64, u64); MAX_DIRTY],
+    count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DirtyCopy {
+    at: u64,
+    offset: u64,
+    len: u64,
+    first_range: bool,
+}
+
+impl Dirty {
+    fn copies(&self, base: u64) -> impl Iterator<Item = DirtyCopy> + '_ {
+        self.spans[..self.count].iter().enumerate().map(move |(i, &(at, end))| {
+            let offset = base.checked_add(at).expect("range inside staging cut");
+            DirtyCopy { at, offset, len: end - at, first_range: i == 0 }
+        })
+    }
+
+    fn record(&mut self, span: (u64, u64), len: u64) -> (u64, u64) {
+        if self.insert(span) {
+            return span;
+        }
+        #[cfg(feature = "diagnostics")]
+        FULL_CLOSES.fetch_add(1, Ordering::Relaxed);
+        self.count = 1;
+        self.spans[0] = (0, len);
+        (0, len)
+    }
+
+    // All intervals are half-open. False requests a fresh full snapshot.
+    fn insert(&mut self, (mut a, mut b): (u64, u64)) -> bool {
+        let spans = &self.spans[..self.count];
+        let first = spans.partition_point(|&(_, end)| end < a);
+        let last = spans.partition_point(|&(start, _)| start <= b);
+        if first == last && self.count == MAX_DIRTY {
+            return false;
+        }
+        if first < last {
+            a = a.min(spans[first].0);
+            b = b.max(spans[last - 1].1);
+        }
+        self.spans.copy_within(last..self.count, first + 1);
+        self.spans[first] = (a, b);
+        self.count = self.count + 1 - (last - first);
+        true
+    }
+}
+
+fn read_upload(ready: &AtomicBool, src: *const u8, into: &mut [u8], full: bool) {
+    if !crate::host::read_title(src, into) {
+        into.fill(0);
+        // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
+        ready.store(false, Ordering::Release);
+    } else if full {
+        // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
+        ready.store(true, Ordering::Release);
+    }
+}
+
+fn partial_window(start: u64, len: u64, ready: bool, window: Option<(usize, usize)>) -> Option<(u64, u64)> {
+    let (ptr, size) = window?;
+    let at = (ptr as u64).checked_sub(start)?;
+    let end = at.checked_add(size as u64)?;
+    start.checked_add(len)?;
+    (ready && size != 0 && end <= len && size as u64 != len && (at | end).is_multiple_of(4))
+        .then_some((at, end))
+}
+
+// Consecutive closes share one full-sized reservation. Snapshot immediately:
+// a later lock can change title memory before submission. Never read WC memory.
+struct PendingRanges {
+    send: OwnedSend,
+    mapping: usize,
+    dirty: Dirty,
+}
+
+impl PendingRanges {
+    fn snapshot(&mut self, span: (u64, u64)) {
+        let shadow = &self.send.copy;
+        let (at, end) = self.dirty.record(span, shadow.len);
+        let len = end - at;
+        // SAFETY: OWNED_SENDS exclusively owns this mapped shadow.len cut until
+        // finish_ranges. partial_window checked both bounds and title address.
+        let into = unsafe {
+            std::slice::from_raw_parts_mut((self.mapping as *mut u8).add(at as usize), len as usize)
+        };
+        read_upload(&shadow.upload_ready, (shadow.start + at) as *const u8, into, false);
+        if let Some(object) = &shadow.uploaded {
+            crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+        } else {
+            let i = Upload::Written as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Sends {
+    fn finish_ranges(&mut self) {
+        let Some(p) = self.pending.take() else { return };
+        for DirtyCopy { at, offset, len, first_range } in p.dirty.copies(p.send.offset) {
+            self.sends.push(OwnedSend {
+                copy: p.send.copy.clone(),
+                upload: p.send.upload.clone(),
+                offset,
+                at,
+                len,
+                zero_at: 0,
+                zero_len: 0,
+                arena: p.send.arena,
+                first_range,
+            });
+        }
     }
 }
 
@@ -6446,6 +6638,7 @@ impl TakenOwnedSends {
 
 /// The uploads waiting, and the upload memory they are cut from.
 struct Sends {
+    pending: Option<PendingRanges>,
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
     /// Bitmask of [`OWNED_IN_FLIGHT`] slots claimed under `OWNED_SENDS`.
@@ -6455,6 +6648,7 @@ struct Sends {
 static OWNED_IN_FLIGHT: crate::staging::InFlightTable = crate::staging::InFlightTable::new();
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
+    pending: None,
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
     active_slots: 0,
@@ -6545,10 +6739,11 @@ fn first_zero_sends() -> std::sync::MutexGuard<'static, Sends> {
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)>) {
     let mut made: Option<crate::staging::Made> = None;
     let fast = owned_upload_fast();
-    let slots_thresh = owned_upload_slots_threshold();
+    let dirty_pack = shadow_dirty_pack();
+    let slots_thresh = if dirty_pack { None } else { owned_upload_slots_threshold() };
     let from = shadow.start as usize;
     let to = from.saturating_add(shadow.len as usize);
     loop {
@@ -6560,6 +6755,24 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 continue;
             }
         }
+        let window = window.filter(|_| dirty_pack);
+        // Deep diagnostics hash the entire object, including untouched bytes.
+        #[cfg(feature = "diagnostics")]
+        let window = window.filter(|_| !crate::copystat::deep_checks());
+        // Acquire: pairs with the Release stores in read_upload() and no_upload().
+        let range = partial_window(
+            shadow.start,
+            shadow.len,
+            shadow.upload_ready.load(Ordering::Acquire),
+            window,
+        );
+        if let Some(span) = range
+            && let Some(p) = sends.pending.as_mut()
+            && Arc::ptr_eq(&p.send.copy, shadow)
+        {
+            p.snapshot(span);
+            return;
+        }
         let cut = if fast {
             sends.staging.cut_from_raw(shadow.len, &mut made)
         } else {
@@ -6570,6 +6783,32 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         };
         match cut {
             Ok(piece) => {
+                if let Some(span) = range {
+                    sends.finish_ranges();
+                    let crate::staging::RawPiece { own: upload, offset, data, arena } = piece;
+                    let mut p = PendingRanges {
+                        send: OwnedSend {
+                            at: 0,
+                            first_range: true,
+                            copy: shadow.clone(),
+                            upload,
+                            offset,
+                            len: shadow.len,
+                            zero_at: 0,
+                            zero_len: 0,
+                            arena,
+                        },
+                        mapping: data as usize,
+                        dirty: Dirty::default(),
+                    };
+                    p.snapshot(span);
+                    sends.pending = Some(p);
+                    // Release publishes the pending cut to owned_sends_waiting.
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    drop(sends);
+                    drop(made);
+                    return;
+                }
                 if let Some(min_bytes) = slots_thresh
                     && !cfg!(feature = "diagnostics")
                     && shadow.readback.is_none()
@@ -6585,9 +6824,11 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                     };
                     let crate::staging::RawPiece { own: upload, offset, data, arena } = piece;
                     if crate::perf_flags::vec_presize_fast() && sends.sends.capacity() == 0 {
-        sends.sends.reserve(64);
-    }
-    sends.sends.push(OwnedSend {
+                        sends.sends.reserve(64);
+                    }
+                    sends.sends.push(OwnedSend {
+                        at: 0,
+                        first_range: true,
                         copy: shadow.clone(),
                         upload,
                         offset,
@@ -6629,9 +6870,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 return;
             }
             Err(want) => {
-                drop(sends);
-                drop(made.take());
-                match want.make() {
+                match unlock_for_upload_alloc(shadow, sends, made.take(), || want.make()) {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
@@ -6643,9 +6882,31 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// Invalidates `shadow.upload_ready` while still holding [`OWNED_SENDS`],
+/// then releases the lock and any previous allocation before making upload
+/// memory unlocked so a concurrent close cannot queue a partial snapshot
+/// that omits this uncommitted span if allocation fails.
+fn unlock_for_upload_alloc<T>(
+    shadow: &Shadow,
+    sends: std::sync::MutexGuard<'static, Sends>,
+    old_made: Option<crate::staging::Made>,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
+    shadow.upload_ready.store(false, Ordering::Release);
+    drop(sends);
+    drop(old_made);
+    make()
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    {
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
+        shadow.upload_ready.store(false, Ordering::Release);
+    }
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -6708,17 +6969,13 @@ fn owned_upload_held(
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; copy_len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                read_upload(&shadow.upload_ready, shadow.start as *const u8, &mut beside, true);
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
+                read_upload(&shadow.upload_ready, shadow.start as *const u8, into, true);
                 crate::bufobj::sent(object, why, into);
             }
         }
@@ -6729,9 +6986,8 @@ fn owned_upload_held(
                 let mut beside = vec![0u8; copy_len as usize];
                 crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
+            } else {
+                read_upload(&shadow.upload_ready, shadow.start as *const u8, into, true);
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -6740,10 +6996,17 @@ fn owned_upload_held(
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    if matches!(why, Upload::Written) {
+        FULL_CLOSES.fetch_add(1, Ordering::Relaxed);
+    }
+    sends.finish_ranges();
     if crate::perf_flags::vec_presize_fast() && sends.sends.capacity() == 0 {
         sends.sends.reserve(64);
     }
     sends.sends.push(OwnedSend {
+        at: 0,
+        first_range: true,
         copy: shadow.clone(),
         upload,
         offset,
@@ -6760,10 +7023,13 @@ fn owned_upload_held(
 fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
     let (zero_at, zero_len) = first_zero_range_for(shadow.len, shadow.needs_zero, false);
     if zero_len > 0 {
+        sends.finish_ranges();
         if crate::perf_flags::vec_presize_fast() && sends.sends.capacity() == 0 {
-        sends.sends.reserve(64);
-    }
-    sends.sends.push(OwnedSend {
+            sends.sends.reserve(64);
+        }
+        sends.sends.push(OwnedSend {
+            at: 0,
+            first_range: true,
             copy: shadow.clone(),
             upload: None,
             offset: 0,
@@ -6816,6 +7082,7 @@ pub(crate) fn owned_sends(number: u64) -> TakenOwnedSends {
     let (mut sends, arenas, active_n) = {
         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         OWNED_WAITING.store(false, Ordering::Release);
+        s.finish_ranges();
         if s.sends.is_empty() {
             return TakenOwnedSends::empty();
         }
@@ -6829,7 +7096,9 @@ pub(crate) fn owned_sends(number: u64) -> TakenOwnedSends {
                 if send.upload.is_none() && send.len > 0 && arenas[i].is_none() {
                     arenas[i] = Some(s.staging.arena_buffer(i).clone());
                 }
-                s.staging.taken(Some(i), number);
+                if send.first_range {
+                    s.staging.taken(Some(i), number);
+                }
             }
         }
         let active_n = if s.active_slots != 0 {
@@ -6851,6 +7120,7 @@ pub(crate) fn owned_sends(number: u64) -> TakenOwnedSends {
             // cuts carry no individual COM resource to release on this thread.
             (send.arena.is_some()
                 && send.upload.is_none()
+                && send.at == 0
                 && send.len > 0
                 && send.len == send.copy.len
                 && send.zero_len == 0
@@ -8280,6 +8550,250 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn failed_upload_reads_force_full_recovery_on_a_disjoint_close() {
+        let title = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let start = title.as_ptr() as usize;
+        for failed_full in [true, false] {
+            let ready = AtomicBool::new(false);
+            let mut staged = [0xff; 8];
+            if !failed_full {
+                read_upload(&ready, title.as_ptr(), &mut staged, true);
+                assert!(ready.load(Ordering::Relaxed));
+            }
+            let failed_len = if failed_full { 8 } else { 4 };
+            read_upload(&ready, std::ptr::null(), &mut staged[..failed_len], failed_full);
+            assert_eq!(&staged[..failed_len], &[0; 8][..failed_len]);
+            let close = || {
+                partial_window(
+                    start as u64,
+                    8,
+                    ready.load(Ordering::Relaxed),
+                    Some((start + 4, 4)),
+                )
+            };
+            assert_eq!(close(), None, "failed_full={failed_full}");
+            read_upload(&ready, title.as_ptr(), &mut staged, true);
+            assert_eq!(staged, title);
+            assert_eq!(close(), Some((4, 8)));
+        }
+    }
+
+    #[test]
+    fn no_upload_publishes_invalidation_to_cross_thread_partial_close() {
+        use crate::host::pix_test_support::mock_resource;
+
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x1000, 64));
+        {
+            let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            copy.upload_ready.store(true, Ordering::Release);
+            assert_eq!(
+                partial_window(
+                    copy.start,
+                    copy.len,
+                    copy.upload_ready.load(Ordering::Acquire),
+                    Some((0x1010, 12)),
+                ),
+                Some((16, 28))
+            );
+        }
+        no_upload(&copy);
+        let copy_other = Arc::clone(&copy);
+        let range = std::thread::spawn(move || {
+            let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            partial_window(
+                copy_other.start,
+                copy_other.len,
+                copy_other.upload_ready.load(Ordering::Acquire),
+                Some((0x1010, 12)),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(range, None);
+    }
+
+    #[test]
+    fn blocked_upload_alloc_forces_concurrent_close_to_full_snapshot() {
+        use crate::host::pix_test_support::mock_resource;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x1000, 64));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let copy_alloc = Arc::clone(&copy);
+        let alloc_thread = std::thread::spawn(move || {
+            let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            copy_alloc.upload_ready.store(true, Ordering::Release);
+            let got: Option<()> = unlock_for_upload_alloc(&copy_alloc, sends, None, || {
+                started_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                None
+            });
+            assert!(got.is_none());
+            no_upload(&copy_alloc);
+        });
+
+        // Wait until the allocating thread has released OWNED_SENDS and is blocked inside make(),
+        // strictly before no_upload() runs.
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let range = {
+            let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            partial_window(
+                copy.start,
+                copy.len,
+                copy.upload_ready.load(Ordering::Acquire),
+                Some((0x1010, 12)),
+            )
+        };
+        assert_eq!(
+            range, None,
+            "concurrent close during unlocked upload alloc must take a full snapshot"
+        );
+        resume_tx.send(()).unwrap();
+        alloc_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owned_windows_require_a_baseline_and_checked_aligned_extent() {
+        let span = Some((0x1010, 12));
+        assert_eq!(partial_window(0x1000, 64, true, span), Some((16, 28)));
+        assert_eq!(partial_window(0x1000, 64, false, span), None);
+        for bad in [
+            None,
+            Some((0x1000, 64)),
+            Some((0xffc, 8)),
+            Some((0x1001, 4)),
+            Some((0x1010, 3)),
+            Some((0x1030, 32)),
+            Some((0x1010, usize::MAX)),
+        ] {
+            assert_eq!(partial_window(0x1000, 64, true, bad), None);
+        }
+        assert_eq!(
+            partial_window(u64::MAX - 7, 16, true, Some((usize::MAX - 7, 4))),
+            None
+        );
+    }
+
+    #[test]
+    fn guarded_copy_releases_ownership_before_changed() {
+        let ownership = std::cell::RefCell::new(());
+        let mut notified = false;
+        let copied = copy_guarded_parts(
+            [(4, 12)],
+            |_, _| Some(ownership.borrow_mut()),
+            |lo, hi| {
+                assert!(ownership.try_borrow().is_err());
+                hi - lo
+            },
+            |_, _| {
+                assert!(ownership.try_borrow_mut().is_ok());
+                notified = true;
+            },
+        );
+        assert_eq!(copied, 8);
+        assert!(notified);
+    }
+
+    #[test]
+    fn dedicated_dirty_ranges_charge_one_full_cut() {
+        use crate::host::pix_test_support::mock_resource;
+
+        let size = 16 << 20;
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0, size));
+        let mut dirty = Dirty::default();
+        dirty.record((4096, 8192), size);
+        dirty.record((size - 8192, size), size);
+        let mut sends = Sends {
+            pending: Some(PendingRanges {
+                send: OwnedSend {
+                    at: 0,
+                    first_range: true,
+                    copy,
+                    upload: Some(mock_resource()),
+                    offset: 0,
+                    len: size,
+                    zero_at: 0,
+                    zero_len: 0,
+                    arena: None,
+                },
+                mapping: 0,
+                dirty,
+            }),
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new("test uploads", crate::bufobj::upload_memory),
+            active_slots: 0,
+        };
+        sends.finish_ranges();
+        let ranges = &sends.sends;
+        assert_eq!(
+            ranges.iter().map(|s| (s.at, s.offset, s.len)).collect::<Vec<_>>(),
+            [(4096, 4096, 4096), (size - 8192, size - 8192, 8192),]
+        );
+        assert_eq!(
+            ranges.iter().map(|s| s.first_range).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(
+            ranges
+                .iter()
+                .filter(|s| s.own_buffer())
+                .map(OwnedSend::reaper_bytes)
+                .collect::<Vec<_>>(),
+            [16 << 20, 0]
+        );
+    }
+
+    #[test]
+    fn owned_dirty_snapshots_merge_and_preserve_unwritten_gpu_bytes() {
+        let mut dirty = Dirty::default();
+        let mut staging = [0; 64];
+        for (span, value) in [((16, 24), 1), ((4, 12), 2), ((12, 20), 3), ((32, 36), 4)] {
+            let (a, b) = dirty.record(span, 64);
+            staging[a as usize..b as usize].fill(value);
+        }
+        let mut gpu = [9; 64];
+        assert_eq!(&dirty.spans[..dirty.count], &[(4, 24), (32, 36)]);
+        assert_eq!(
+            dirty.copies(128).collect::<Vec<_>>(),
+            [
+                DirtyCopy { at: 4, offset: 132, len: 20, first_range: true },
+                DirtyCopy { at: 32, offset: 160, len: 4, first_range: false },
+            ]
+        );
+        for DirtyCopy { at, offset, len, .. } in dirty.copies(128) {
+            let src = (offset - 128) as usize;
+            gpu[at as usize..(at + len) as usize]
+                .copy_from_slice(&staging[src..src + len as usize]);
+        }
+        assert_eq!(
+            &gpu[..],
+            [
+                vec![9; 4],
+                vec![2; 8],
+                vec![3; 8],
+                vec![1; 4],
+                vec![9; 8],
+                vec![4; 4],
+                vec![9; 28]
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn owned_dirty_overflow_requires_full_snapshot() {
+        let mut dirty = Dirty::default();
+        for i in 0..MAX_DIRTY as u64 {
+            let span = (8 * i, 8 * i + 4);
+            assert_eq!(dirty.record(span, 512), span);
+        }
+        assert_eq!(dirty.record((256, 260), 512), (0, 512));
+        assert_eq!(&dirty.spans[..dirty.count], &[(0, 512)]);
+    }
 
     #[test]
     fn taken_ranges_are_skipped_only_for_non_owned_windows() {

@@ -967,7 +967,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         };
         resolve_asked(most, None, auto_enabled, fast_cores).unwrap_or(BUILT)
     };
-    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    let scheduled = schedule::requested(blake3_hex, s.run_phases, base);
     let async_compute = xiaohu_core::switch::asked("XIAOHU_ASYNC_COMPUTE");
     let plan = Plan::new(threads, scheduled, async_compute);
     // A missing TLS index or failed expansion leaves the built-in runner intact. Only apply the

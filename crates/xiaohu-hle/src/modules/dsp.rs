@@ -88,6 +88,7 @@ fn extra_gain() -> f32 {
 #[cfg_attr(test, derive(Clone))]
 struct FastFft {
     rev: [u16; REAL_FFT_M],
+    rev9: [u16; REAL_FFT_HALF],
     stage_cos: Vec<f32>,
     stage_sin_fwd: Vec<f32>,
     stage_sin_inv: Vec<f32>,
@@ -106,6 +107,11 @@ fn fast_fft() -> &'static FastFft {
         let mut rev = [0u16; REAL_FFT_M];
         for (i, slot) in rev.iter_mut().enumerate() {
             *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
+        }
+        let bits9 = REAL_FFT_HALF.trailing_zeros();
+        let mut rev9 = [0u16; REAL_FFT_HALF];
+        for (i, slot) in rev9.iter_mut().enumerate() {
+            *slot = (i.reverse_bits() >> (usize::BITS - bits9)) as u16;
         }
         let mut stage_cos = Vec::with_capacity(REAL_FFT_M);
         let mut stage_sin_fwd = Vec::with_capacity(REAL_FFT_M);
@@ -133,6 +139,7 @@ fn fast_fft() -> &'static FastFft {
         }
         FastFft {
             rev,
+            rev9,
             stage_cos,
             stage_sin_fwd,
             stage_sin_inv,
@@ -426,6 +433,7 @@ fn pack_ri8(re: &[f32], im: &[f32], dst: &mut [f32]) {
 }
 
 impl FastFft {
+    #[cfg(test)]
     fn run_1024(&self, re: &mut [f32; REAL_FFT_M], im: &mut [f32; REAL_FFT_M], inverse: bool) {
         for i in 0..REAL_FFT_M {
             let j = self.rev[i] as usize;
@@ -482,6 +490,15 @@ impl FastFft {
                 im[start + 3] = i1 + r3;
             }
         }
+        self.run_1024_from_stage2(re, im, inverse);
+    }
+
+    fn run_1024_from_stage2(
+        &self,
+        re: &mut [f32; REAL_FFT_M],
+        im: &mut [f32; REAL_FFT_M],
+        inverse: bool,
+    ) {
         let stage_sin = if inverse {
             &self.stage_sin_inv
         } else {
@@ -531,6 +548,52 @@ impl FastFft {
         }
     }
 
+    /// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
+    /// into the 1024-point complex FFT's bit-reversed order. Stage 0 is folded by
+    /// duplicating each nonzero sample; stage 1 is applied while writing each
+    /// four-element group, avoiding a zero-fill, bit-reversal swap, and two passes.
+    #[inline]
+    fn pack_forward_zero_padded_stage1(
+        &self,
+        input: &[f32],
+        re: &mut [f32; REAL_FFT_M],
+        im: &mut [f32; REAL_FFT_M],
+    ) {
+        #[inline(always)]
+        fn finite_or_zero(v: f32) -> f32 {
+            if v.is_finite() { v } else { 0.0 }
+        }
+        for q in (0..REAL_FFT_HALF).step_by(2) {
+            let j0 = self.rev9[q] as usize;
+            let j1 = self.rev9[q + 1] as usize;
+            let a_re = finite_or_zero(input[2 * j0]);
+            let a_im = finite_or_zero(input[2 * j0 + 1]);
+            let b_re = finite_or_zero(input[2 * j1]);
+            let b_im = finite_or_zero(input[2 * j1 + 1]);
+            let base = 2 * q;
+
+            let sum_re = a_re + b_re;
+            let sum_im = a_im + b_im;
+            let diff_re = a_re - b_re;
+            let diff_im = a_im - b_im;
+
+            // The second butterfly uses the forward -i twiddle.
+            let cross_sum_re = a_re + b_im;
+            let cross_sum_im = a_im - b_re;
+            let cross_diff_re = a_re - b_im;
+            let cross_diff_im = a_im + b_re;
+
+            re[base] = sum_re;
+            re[base + 1] = cross_sum_re;
+            re[base + 2] = diff_re;
+            re[base + 3] = cross_diff_re;
+            im[base] = sum_im;
+            im[base + 1] = cross_sum_im;
+            im[base + 2] = diff_im;
+            im[base + 3] = cross_diff_im;
+        }
+    }
+
     /// Forward 2048-point real FFT of a zero-padded 1024-sample block, producing bins `0..1024`.
     fn real_forward_2048(
         &self,
@@ -540,15 +603,8 @@ impl FastFft {
         out_re: &mut [f32],
         out_im: &mut [f32],
     ) {
-        for k in 0..REAL_FFT_HALF {
-            let even = input[2 * k];
-            let odd = input[2 * k + 1];
-            re[k] = if even.is_finite() { even } else { 0.0 };
-            im[k] = if odd.is_finite() { odd } else { 0.0 };
-        }
-        re[REAL_FFT_HALF..].fill(0.0);
-        im[REAL_FFT_HALF..].fill(0.0);
-        self.run_1024(re, im, false);
+        self.pack_forward_zero_padded_stage1(input, re, im);
+        self.run_1024_from_stage2(re, im, false);
         out_re[0] = re[0] + im[0];
         out_im[0] = 0.0;
         out_re[REAL_FFT_HALF] = re[REAL_FFT_HALF];
@@ -2168,6 +2224,36 @@ mod tests {
 
             yr[bin] = 0.0;
             yi[bin] = 0.0;
+        }
+    }
+
+    #[test]
+    fn fused_forward_pack_stage1_matches_full_path_bits() {
+        let fft = fast_fft();
+        let mut samples: [f32; BLOCK_SIZE] =
+            std::array::from_fn(|i| ((i * 23) as f32 * 0.013).sin());
+        samples[7] = f32::NAN;
+        samples[19] = f32::INFINITY;
+        samples[42] = f32::NEG_INFINITY;
+
+        let mut full_re = [0.0f32; REAL_FFT_M];
+        let mut full_im = [0.0f32; REAL_FFT_M];
+        for k in 0..REAL_FFT_HALF {
+            let even = samples[2 * k];
+            let odd = samples[2 * k + 1];
+            full_re[k] = if even.is_finite() { even } else { 0.0 };
+            full_im[k] = if odd.is_finite() { odd } else { 0.0 };
+        }
+        fft.run_1024(&mut full_re, &mut full_im, false);
+
+        let mut fused_re = [f32::NAN; REAL_FFT_M];
+        let mut fused_im = [f32::NAN; REAL_FFT_M];
+        fft.pack_forward_zero_padded_stage1(&samples, &mut fused_re, &mut fused_im);
+        fft.run_1024_from_stage2(&mut fused_re, &mut fused_im, false);
+
+        for i in 0..REAL_FFT_M {
+            assert_eq!(fused_re[i].to_bits(), full_re[i].to_bits(), "re[{i}]");
+            assert_eq!(fused_im[i].to_bits(), full_im[i].to_bits(), "im[{i}]");
         }
     }
 }

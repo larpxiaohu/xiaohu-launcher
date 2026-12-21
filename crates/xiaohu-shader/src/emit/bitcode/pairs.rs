@@ -447,7 +447,16 @@ impl Module {
         };
         let k32 = self.i32(32);
         let lane_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, lane_a, k32));
-        let base = match counter {
+        let wave_mem_opt = crate::emit::shader_wave_mem_opt();
+        let needs_flat = !wave_mem_opt
+            || rpo.iter().any(|&b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| used.contains(&i) && self.dx_code(i) == Some(FLAT_THREAD_ID))
+            });
+        let mut reservation = None;
+        let base = match counter.filter(|_| needs_flat) {
             None => self.i32(0),
             Some((lds, slot, mode)) => {
                 let TypeDef::Ptr(arr, space) = self.types[self.type_of(lds).0 as usize] else {
@@ -460,21 +469,38 @@ impl Module {
                 let (zero, slot) = (self.i32(0), self.i32(slot));
                 let void = self.void();
                 let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
-                self.make(&mut pro, void, Op::Store(ptr, zero));
-                let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
-                let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
-                self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
-                let first = {
-                    let i1t = self.int(1);
-                    self.make(&mut pro, i1t, Op::Cmp(pred::EQ, lane_a, zero))
-                };
-                let k64 = self.i32(64);
-                let add = self.make(&mut pro, i32t, Op::Select(first, k64, zero));
-                let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
-                let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, add));
-                let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
-                let code = self.i32(WAVE_READ_FIRST as u32);
-                self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
+                if wave_mem_opt {
+                    let first = {
+                        let i1t = self.int(1);
+                        self.make(&mut pro, i1t, Op::Cmp(pred::EQ, lane_a, zero))
+                    };
+                    self.make(&mut pro, void, Op::Store(ptr, zero));
+                    let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+                    let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
+                    self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
+                    let k64 = self.i32(64);
+                    let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, k64));
+                    reservation = Some((ptr, old, first));
+                    let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
+                    let code = self.i32(WAVE_READ_FIRST as u32);
+                    self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
+                } else {
+                    self.make(&mut pro, void, Op::Store(ptr, zero));
+                    let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+                    let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
+                    self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
+                    let first = {
+                        let i1t = self.int(1);
+                        self.make(&mut pro, i1t, Op::Cmp(pred::EQ, lane_a, zero))
+                    };
+                    let k64 = self.i32(64);
+                    let add = self.make(&mut pro, i32t, Op::Select(first, k64, zero));
+                    let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
+                    let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, add));
+                    let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
+                    let code = self.i32(WAVE_READ_FIRST as u32);
+                    self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
+                }
             }
         };
         let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
@@ -525,6 +551,9 @@ impl Module {
             let mut op = p.m.insts[i as usize].op.clone();
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
+        }
+        if let Some((ptr, old, first)) = reservation {
+            self.guard_wave_counter(ptr, old, first)?;
         }
         self.well_formed()
     }
@@ -1341,5 +1370,53 @@ mod tests {
             }
         }
         assert!(saw_bit5_mask && saw_eq_zero, "WAVE_READ_AT must select half via (lane & 32) == 0");
+    }
+
+    #[test]
+    fn paired_counter_only_reserves_on_lane_zero_when_flat_is_used() {
+        crate::emit::with_shader_wave_mem_opt(true, || {
+            for flat in [false, true] {
+                let mut s = Shader::new(false);
+                s.lds_dwords = 1;
+                let lds = s.lds();
+                let b = s.entry;
+                let id = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+                if flat {
+                    s.m.bin(b, Bin::Add, id, id);
+                }
+                s.m.terminate(b, Term::Ret);
+                s.m.pair_lanes(Some((lds, 0, BOTH))).unwrap();
+                let m = &s.m;
+                if !flat {
+                    assert_eq!(m.blocks.len(), 1);
+                    assert!(!m.blocks[b].body.iter().any(|&i| {
+                        matches!(m.insts[i as usize].op, Op::AtomicRmw(..) | Op::Store(..))
+                    }));
+                    continue;
+                }
+                let Some(Term::CondBr(_, clear, sync)) = m.blocks[b].term else {
+                    panic!("clear")
+                };
+                assert!(matches!(m.insts[m.blocks[clear].body[0] as usize].op, Op::Store(..)));
+                assert!(m.blocks[sync].body.iter().any(|&i| m.dx_code(i) == Some(BARRIER)));
+                let Some(Term::CondBr(V::Inst(c), take, join)) = m.blocks[sync].term else {
+                    panic!("reserve")
+                };
+                let Op::Cmp(pred::EQ, V::Inst(lane), zero) = m.insts[c as usize].op else {
+                    panic!("leader")
+                };
+                assert_eq!(m.dx_code(lane), Some(WAVE_LANE_INDEX));
+                assert_eq!(m.int_k(zero), Some((32, 0)));
+                let [id] = m.blocks[take].body[..] else {
+                    panic!("one atomic")
+                };
+                let Op::AtomicRmw(Rmw::Add, _, step) = m.insts[id as usize].op else {
+                    panic!("add")
+                };
+                assert_eq!(m.int_k(step), Some((32, 64)));
+                assert_eq!(m.blocks[join].phis.len(), 1);
+                assert_eq!(m.dx_code(m.blocks[join].body[0]), Some(WAVE_READ_FIRST));
+            }
+        });
     }
 }

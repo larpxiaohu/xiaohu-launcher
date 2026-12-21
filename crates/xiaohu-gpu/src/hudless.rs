@@ -76,16 +76,12 @@ fn parse_hudless_off(
     None
 }
 
-/// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `XIAOHU_FG_HUDLESS=0`, `VICTORY_FG_HUDLESS=0`, or
-/// `VICTORY_FRAMEGEN_HUDLESS=0` (the escape hatch if the composite detection
-/// ever misbehaves on a machine: frame generation then works without UI
-/// exclusion).
+/// Whether HUD-less interface capture has been explicitly switched off via
+/// `XIAOHU_FG_HUDLESS=0`, `VICTORY_FG_HUDLESS=0`, or `VICTORY_FRAMEGEN_HUDLESS=0`.
 #[inline]
-pub(crate) fn wanted() -> bool {
+pub(crate) fn is_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    let off = *OFF.get_or_init(|| {
+    *OFF.get_or_init(|| {
         let xiaohu = std::env::var("XIAOHU_FG_HUDLESS").ok();
         let v_fg = std::env::var("VICTORY_FG_HUDLESS").ok();
         let v_framegen = std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok();
@@ -95,8 +91,18 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("Xiaohu hudless: {var}=0, interface capture off");
         }
         off
-    });
-    !off && (crate::dlssfg::generated_each() != 0 || crate::slfg::title_hudless_now())
+    })
+}
+
+/// Whether draws are looked at for the colour without the interface:
+/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// switched off with `XIAOHU_FG_HUDLESS=0`, `VICTORY_FG_HUDLESS=0`, or
+/// `VICTORY_FRAMEGEN_HUDLESS=0` (the escape hatch if the composite detection
+/// ever misbehaves on a machine: frame generation then works without UI
+/// exclusion).
+#[inline]
+pub(crate) fn wanted() -> bool {
+    !is_off() && (crate::dlssfg::generated_each() != 0 || crate::slfg::title_hudless_now())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -571,6 +577,28 @@ pub(crate) fn presented(shown: &ID3D12Resource, editor_frame: Option<u64>) -> Op
         );
     }
     first
+}
+
+/// Releases the HUD-less capture textures once frame generation is off and
+/// no pending or submitted copies still reference them.
+pub(crate) fn reclaim_idle_textures() {
+    if wanted() {
+        return;
+    }
+    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
+    if slot.is_none() {
+        return;
+    }
+    let Ok(pending) = HUD_PENDING.try_lock() else { return };
+    let Ok(submitted) = HUD_SUBMITTED.try_lock() else { return };
+    if !pending.is_empty() || !submitted.is_empty() {
+        return;
+    }
+    let old = slot.take();
+    drop((submitted, pending, slot));
+    if let Some(old) = old {
+        crate::host::retire_references(old.textures);
+    }
 }
 
 #[cfg(test)]

@@ -238,7 +238,14 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: lod_bias(self.bias),
+            // Both bias words add, as an immediate sampler's two fields do.
+            // A title may set either alone: an upscaler's bias can sit in
+            // the secondary word with the first at zero. The secondary word
+            // is not first clamped to the range of the hardware's 6-bit
+            // signed 1.4 field ([-2.0, 1.9375]), so aggressive upscaling
+            // modes such as Ultra Performance (`log2(1/3) - 1`) keep their
+            // full bias within D3D12's range.
+            MipLODBias: xiaohu_shader::emit::lod_bias(self.bias[0], self.bias[1]),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -356,26 +363,6 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Sums the console's two LOD bias words into the one host bias. Both bias
-/// the LOD, and a title may set either alone: an upscaler's bias can sit in
-/// the secondary word with the first at zero. A `NaN` word counts as no bias,
-/// so it cannot wipe out the other; a sum with no value (opposite infinities)
-/// is no bias; the sum clamps to the host D3D12 range.
-///
-/// Deliberate deviation from RDNA's 6-bit `s1.4` (`[-2.0, 1.9375]`) secondary
-/// register field: the secondary word is not pre-clamped to that range so
-/// aggressive upscaling modes such as Ultra Performance (`log2(1/3) - 1`) keep
-/// their full PC mip bias within D3D12's `[-16.0, 15.99]` range.
-fn lod_bias([primary, secondary]: [f32; 2]) -> f32 {
-    let word = |bias: f32| if bias.is_nan() { 0.0 } else { bias };
-    let sum = word(primary) + word(secondary);
-    if sum.is_nan() {
-        0.0
-    } else {
-        sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-    }
-}
-
 /// Sanitizes a border color component for D3D12, replacing `NaN` with `0.0` and clamping to `[0.0, 1.0]`.
 fn border_component(value: f32) -> f32 {
     if value.is_nan() {
@@ -472,20 +459,31 @@ pub(crate) fn console_with_mode_and_sanitize(
     }
 }
 
-/// Applies the active [`sec_bias_mode`] to a stage's decoded immediate
-/// [`StaticSampler`] list using the raw console sampler words (`raw_words`,
-/// word 2 bits 14-19 = signed 1.4 secondary bias).
+/// Applies the active [`sec_bias_mode`] and `XIAOHU_SAMPLER_SANITIZE` policy
+/// to a stage's decoded immediate [`StaticSampler`] list using the raw console
+/// sampler words (`raw_words`: word 2 bits 0-13 = signed 5.8 primary bias,
+/// bits 14-19 = signed 1.4 secondary bias).
+///
+/// `StaticSampler::from_words` decodes only the primary LOD bias so default
+/// `XIAOHU_SAMPLER_SEC_BIAS=off` preserves the exact existing picture without
+/// applying secondary bias on immediate samplers.
 ///
 /// Returns `(effective_samplers, used_secondary_bias)`:
-/// - When `mode == SecBiasMode::Off` or no sampler has non-zero secondary bias
-///   bits, borrows `static_samplers` with zero allocation and `false`.
-/// - Otherwise returns an owned copy with updated `mip_lod_bias` and `true`.
+/// - When `XIAOHU_SAMPLER_SANITIZE=0` or `mode == SecBiasMode::Off`: borrows
+///   `static_samplers` with zero allocation and `false`.
+/// - When `mode == SecBiasMode::Title` and any sampler has non-zero secondary
+///   bias bits (or primary bias outside D3D12's `[-16.0, 15.99]`): sums primary
+///   and `s1.4` secondary bias via [`xiaohu_shader::emit::lod_bias`] and returns `true`.
+/// - When `mode == SecBiasMode::Upscaler` and any sampler has non-zero
+///   secondary bias bits: recomputes `mip_lod_bias` from the raw primary and
+///   upscaler-floored secondary bias and returns `true`.
 pub(crate) fn effective_static_samplers<'a>(
     static_samplers: &'a [StaticSampler],
     raw_words: &[[u32; 4]],
 ) -> (Cow<'a, [StaticSampler]>, bool) {
+    let sanitize = crate::perf_flags::sampler_sanitize();
     let mode = sec_bias_mode();
-    if mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
+    if !sanitize || mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
         return (Cow::Borrowed(static_samplers), false);
     }
     let upscaler_floor = if mode == SecBiasMode::Upscaler {
@@ -493,17 +491,42 @@ pub(crate) fn effective_static_samplers<'a>(
     } else {
         0.0
     };
-    apply_static_samplers_sec_bias(static_samplers, raw_words, mode, upscaler_floor)
+    apply_static_samplers_sec_bias_with_sanitize(
+        static_samplers,
+        raw_words,
+        mode,
+        upscaler_floor,
+        sanitize,
+    )
 }
 
-/// Pure core of [`effective_static_samplers`] for unit testing.
+/// Pure core of [`effective_static_samplers`] with sanitization enabled.
+#[cfg(test)]
 pub(crate) fn apply_static_samplers_sec_bias<'a>(
     static_samplers: &'a [StaticSampler],
     raw_words: &[[u32; 4]],
     mode: SecBiasMode,
     upscaler_floor: f32,
 ) -> (Cow<'a, [StaticSampler]>, bool) {
-    if mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
+    apply_static_samplers_sec_bias_with_sanitize(
+        static_samplers,
+        raw_words,
+        mode,
+        upscaler_floor,
+        true,
+    )
+}
+
+/// Pure core of [`effective_static_samplers`] parameterized over both
+/// secondary-bias mode and `sanitize` (`XIAOHU_SAMPLER_SANITIZE`).
+pub(crate) fn apply_static_samplers_sec_bias_with_sanitize<'a>(
+    static_samplers: &'a [StaticSampler],
+    raw_words: &[[u32; 4]],
+    mode: SecBiasMode,
+    upscaler_floor: f32,
+    sanitize: bool,
+) -> (Cow<'a, [StaticSampler]>, bool) {
+    if !sanitize || mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
         return (Cow::Borrowed(static_samplers), false);
     }
     let any_sec = static_samplers
@@ -517,7 +540,15 @@ pub(crate) fn apply_static_samplers_sec_bias<'a>(
     for (s, w) in out.iter_mut().zip(raw_words.iter()) {
         let sec = immediate_secondary_bias(w[2]);
         if sec != 0.0 {
-            s.mip_lod_bias = combine_bias(s.mip_lod_bias, sec, mode, upscaler_floor);
+            s.mip_lod_bias = match mode {
+                SecBiasMode::Title => {
+                    xiaohu_shader::emit::lod_bias(immediate_primary_bias(w[2]), sec)
+                }
+                SecBiasMode::Upscaler => {
+                    combine_bias(immediate_primary_bias(w[2]), sec, mode, upscaler_floor)
+                }
+                SecBiasMode::Off => unreachable!(),
+            };
         }
     }
     (Cow::Owned(out), true)
@@ -580,6 +611,12 @@ impl Seen {
         self.full.store(true, Relaxed);
         false
     }
+}
+
+/// The primary LOD bias of an immediate sampler's word 2 (bits 0-13,
+/// signed 5.8: -32 to 31.99609375).
+pub(crate) fn immediate_primary_bias(word2: u32) -> f32 {
+    (((word2 & 0x3FFF) << 18) as i32 >> 18) as f32 / 256.0
 }
 
 /// The secondary LOD bias of an immediate sampler's word 2 (bits 14-19,
@@ -798,25 +835,29 @@ mod bias_note_tests {
             [0, 0, (0x38 << 14) | 0x80, 0],
         ];
         let base: Vec<StaticSampler> = raw.iter().copied().map(StaticSampler::from_words).collect();
+        // Default immediate sampler decode keeps primary bias only (no default picture change).
         for s in &base {
             assert_eq!(s.mip_lod_bias, 0.5);
         }
 
-        // Off: borrows untouched, used=false.
+        // Off: borrows untouched with zero allocation (primary bias only).
         let (off, used_off) = apply_static_samplers_sec_bias(&base, &raw, SecBiasMode::Off, -1.0);
         assert!(matches!(off, Cow::Borrowed(_)));
         assert!(!used_off);
-        assert_eq!(off[0].mip_lod_bias, 0.5);
+        for s in off.iter() {
+            assert_eq!(s.mip_lod_bias, 0.5);
+        }
 
-        // Title: adds full s1.4 secondary bias.
+        // Title (opt-in): sums primary + full s1.4 secondary bias via shared lod_bias.
         let (title, used_title) =
             apply_static_samplers_sec_bias(&base, &raw, SecBiasMode::Title, -1.0);
+        assert!(matches!(title, Cow::Owned(_)));
         assert!(used_title);
         assert_eq!(title[0].mip_lod_bias, -1.5);
         assert_eq!(title[1].mip_lod_bias, 2.4375);
         assert_eq!(title[2].mip_lod_bias, 0.0);
 
-        // Upscaler at Performance (-1.0): caps -2.0 at -1.0, leaves +1.9375 and -0.5 intact.
+        // Upscaler at Performance (-1.0): recomputes from raw primary + capped secondary (-1.0).
         let (perf, used_perf) =
             apply_static_samplers_sec_bias(&base, &raw, SecBiasMode::Upscaler, -1.0);
         assert!(used_perf);
@@ -831,6 +872,20 @@ mod bias_note_tests {
         assert_eq!(dlaa[0].mip_lod_bias, 0.5);
         assert_eq!(dlaa[1].mip_lod_bias, 2.4375);
         assert_eq!(dlaa[2].mip_lod_bias, 0.5);
+
+        // XIAOHU_SAMPLER_SANITIZE=0 rollback keeps raw primary bias even if mode is Title.
+        let (legacy, used_legacy) = super::apply_static_samplers_sec_bias_with_sanitize(
+            &base,
+            &raw,
+            SecBiasMode::Title,
+            -1.0,
+            false,
+        );
+        assert!(matches!(legacy, Cow::Borrowed(_)));
+        assert!(!used_legacy);
+        for s in legacy.iter() {
+            assert_eq!(s.mip_lod_bias, 0.5);
+        }
 
         // Zero secondary bits in every sampler: borrows untouched with zero allocation.
         let zero_raw = [[0, 0, 0x80, 0]];
@@ -1211,6 +1266,44 @@ mod tests {
         // Opposite infinities have no sum (NaN): no bias.
         assert_eq!(summed_bias(f32::INFINITY, f32::NEG_INFINITY), 0.0);
         assert_eq!(summed_bias(f32::NEG_INFINITY, f32::INFINITY), 0.0);
+    }
+
+    /// An immediate sampler's two bias fields reach the host as the same one
+    /// bias as a heap sampler given those values. This checks the immediate
+    /// decode of both fields, and that the heap path still takes its bias
+    /// from the function the decode uses; the sum and clamp themselves are
+    /// checked with plain values elsewhere. Word 2's bias fields are signed
+    /// fixed point (primary bits 0-13 with 8 fraction bits, secondary bits
+    /// 14-19 with 4).
+    #[test]
+    fn immediate_and_heap_samplers_bias_alike() {
+        for (primary, secondary, raw_primary, raw_secondary) in [
+            (0.0f32, -2.0f32, 0u32, 0x20u32),
+            (0.75, -1.0, 0xc0, 0x30),
+            (-1.5, 0.5, 0x3e80, 0x08),
+            (15.5, 1.9375, 0xf80, 0x1f),
+            (-16.0, -2.0, 0x3000, 0x20),
+            (31.99609375, 0.0, 0x1fff, 0),
+        ] {
+            let immediate = xiaohu_shader::emit::StaticSampler::from_words_with_secondary([
+                0,
+                0,
+                raw_primary | raw_secondary << 14,
+                0,
+            ]);
+            assert_eq!(
+                immediate.mip_lod_bias,
+                summed_bias(primary, secondary),
+                "primary {primary}, secondary {secondary}"
+            );
+        }
+    }
+
+    /// The shared clamp's limits are D3D12's.
+    #[test]
+    fn the_shared_bias_limits_are_d3d12s() {
+        assert_eq!(xiaohu_shader::emit::MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(xiaohu_shader::emit::MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX);
     }
 
     #[test]

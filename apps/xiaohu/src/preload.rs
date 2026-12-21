@@ -576,6 +576,17 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         hasher.update(b"shader_fp_class=1\n");
     }
 
+    let shader_wave_uniform = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::shader_wave_uniform(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
+            get("XIAOHU_SHADER_WAVE_UNIFORM").as_deref(),
+            get("VICTORY_SHADER_WAVE_UNIFORM").as_deref(),
+        ),
+    };
+    if shader_wave_uniform {
+        hasher.update(b"shader_wave_uniform=1\n");
+    }
+
     let shader_plain_branch = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::shader_plain_branch(),
         KeyInputs::Requested(_) => {
@@ -645,6 +656,8 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         "VICTORY_SHADER_FP_CLEAN",
         "XIAOHU_SHADER_FP_CLASS",
         "VICTORY_SHADER_FP_CLASS",
+        "XIAOHU_SHADER_WAVE_UNIFORM",
+        "VICTORY_SHADER_WAVE_UNIFORM",
         "XIAOHU_SHADER_PLAIN_BRANCH",
         "VICTORY_SHADER_PLAIN_BRANCH",
     ];

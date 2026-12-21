@@ -607,6 +607,19 @@ pub(crate) fn record<'a>(
     }
 }
 
+pub(crate) fn record_one(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
+    record_plane(host, list, back, size, format, plane, viewed, blend, true)
+}
+
 fn record_plane(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,

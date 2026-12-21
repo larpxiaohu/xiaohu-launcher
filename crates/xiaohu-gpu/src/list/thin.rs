@@ -71,6 +71,9 @@ const BLOCK_WORDS: usize = 4096;
 const PUBLISH_EVERY: u64 = 64;
 /// Words written after which the writer asks a translator to run.
 const KICK_EVERY: u64 = 512;
+/// Maximum buffered words kept together for whole-stream native compute
+/// classification before flushing early to DIRECT (4 MiB in prod, 16 KiB in test).
+const BACKLOG: u64 = if cfg!(test) { 4 * KICK_EVERY } else { 1024 * KICK_EVERY };
 /// The most standard blocks kept for reuse (8 MiB).
 const POOL_MOST: usize = 256;
 /// The most translating threads.
@@ -123,6 +126,16 @@ fn thin_flag(primary: &str, alias: &str) -> bool {
     let p = std::env::var(primary).ok();
     let a = std::env::var(alias).ok();
     parse_thin_flag(p.as_deref(), a.as_deref())
+}
+
+/// Buffer compute calls until their first chunk can be classified before
+/// Reset. Translation stays on the calling thread unless `XIAOHU_THIN_LISTS`
+/// is also enabled.
+pub(super) fn native_compute(kind: u32) -> bool {
+    kind == 2
+        && crate::queues::native_compute_queue()
+        && crate::host::late()
+        && crate::host::host().is_some()
 }
 
 /// Whether the title's lists are translated by threads of ours: see
@@ -391,6 +404,13 @@ pub(super) struct Rec {
     /// Queue kind (`true`: compute list, `false`: direct list) for returning
     /// stream blocks to the matching split pool bucket.
     compute: bool,
+    /// True when this recording deferred `Reset` until stream classification
+    /// selects a COMPUTE or DIRECT host list (`XIAOHU_NATIVE_COMPUTE_QUEUE=1`).
+    deferred_reset: bool,
+    /// Set once the first translation pass has chosen the host list kind.
+    native_decided: AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    route: Mutex<Option<Route>>,
     /// The list's front, for a writer that waits on itself
     /// ([`before_view_write`]); valid while the recording is registered.
     front: *mut Front,
@@ -452,6 +472,11 @@ pub(super) struct Front {
     open: bool,
     /// Queue kind of the current recording (`true`: compute, `false`: direct).
     compute: bool,
+    /// True when this list uses deferred native-compute classification.
+    native_compute: bool,
+    /// Keep an eligible native-compute recording together until Close, bounded
+    /// by [`BACKLOG`].
+    classify_whole: bool,
     /// The thread that wrote the last call ([`me`]): a list may be reset on
     /// one thread and recorded on another.
     writer: usize,
@@ -474,6 +499,8 @@ impl Front {
             last_table: (0, 0),
             open: false,
             compute: false,
+            native_compute: false,
+            classify_whole: false,
             writer: 0,
         })
     }
@@ -528,12 +555,21 @@ impl Front {
             let (at, len) = scope.map_or((0, 0), |s| (s.as_ptr() as u64, s.len() as u64));
             self.raw(SCOPE, &[at, len], &[]);
         }
-        self.raw(op, args, blobs);
-        if self.written - self.published >= PUBLISH_EVERY {
-            self.publish();
+        if self.classify_whole {
+            let need = 1 + args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>();
+            if self.written.saturating_add(need as u64) > BACKLOG && self.written > 0 {
+                self.classify_whole = false;
+                self.kick();
+            }
         }
-        if self.written - self.kicked >= KICK_EVERY {
-            self.kick();
+        self.raw(op, args, blobs);
+        if !self.classify_whole {
+            if self.written - self.published >= PUBLISH_EVERY {
+                self.publish();
+            }
+            if self.written - self.kicked >= KICK_EVERY {
+                self.kick();
+            }
         }
     }
 
@@ -574,6 +610,12 @@ impl Front {
         self.publish();
         self.kicked = self.written;
         let rec = self.rec();
+        if self.native_compute && !on() {
+            let rec = rec.clone();
+            let target = self.written;
+            settle_rec(&rec, target);
+            return;
+        }
         if translate_here_now() && translate_here(rec) {
             add(N::SelfRuns, 1);
             return;
@@ -583,6 +625,20 @@ impl Front {
 
     /// Starts a recording (the list was reset at once).
     pub(super) fn begin(&mut self, list: This) {
+        self.begin_inner(list, false);
+    }
+
+    /// Starts a deferred native-compute recording whose `Reset` waits until
+    /// stream classification chooses a COMPUTE or DIRECT host list.
+    pub(super) fn begin_native_compute(&mut self, list: This, pipeline: This) {
+        self.native_compute = true;
+        self.begin_inner(list, true);
+        self.classify_whole = true;
+        self.retain(pipeline);
+        self.raw(RESET, &[pipeline as u64], &[]);
+    }
+
+    fn begin_inner(&mut self, list: This, deferred_reset: bool) {
         let compute = is_compute_list(list);
         let first = take_block(BLOCK_WORDS, compute);
         let frame = crate::frame::global_plus_one();
@@ -590,6 +646,10 @@ impl Front {
         let rec = Arc::new(Rec {
             list: list as usize,
             compute,
+            deferred_reset,
+            native_decided: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            route: Mutex::new(None),
             front: std::ptr::from_mut(self),
             first,
             published: AtomicU64::new(0),
@@ -619,6 +679,7 @@ impl Front {
         self.last_table = (0, 0);
         self.open = true;
         self.compute = compute;
+        self.classify_whole = false;
         self.writer = me();
     }
 
@@ -627,6 +688,11 @@ impl Front {
     fn end(&mut self) {
         if let Some(rec) = self.rec.take() {
             unregister(&rec);
+            if self.written > rec.translated.load(Ordering::Acquire) {
+                // SAFETY: `end` runs after `settle_list` or in `Drop`; nobody else reads `rec`.
+                let reader = unsafe { &*rec.reader.get() };
+                drop_untranslated(reader.block, reader.pos, reader.total, self.written);
+            }
             release_refs(std::mem::take(&mut *held(&rec.refs)));
         }
         release_refs(std::mem::take(&mut self.refs));
@@ -991,6 +1057,15 @@ fn front_of<'a>(this: This) -> Option<&'a mut Front> {
 /// everything recorded into it so far is translated (here, if no thread of
 /// ours has begun). Nothing on the thread that translates it.
 pub(crate) fn settle_list(this: This) {
+    settle_list_with(this, false);
+}
+
+/// Flush the stream for an external ray tracing build or dispatch.
+pub(super) fn settle_for_rt(this: This) {
+    settle_list_with(this, true);
+}
+
+fn settle_list_with(this: This, _rt: bool) {
     if TRANSLATING.get() == this as usize {
         return;
     }
@@ -1000,7 +1075,14 @@ pub(crate) fn settle_list(this: This) {
     let Some(rec) = front.rec.clone() else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let mut rt_first = false;
     let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+        #[cfg(feature = "diagnostics")]
+        {
+            rt_first = _rt && front.classify_whole && front.written > 0;
+        }
+        front.classify_whole = false;
         front.publish();
         front.written
     } else {
@@ -1011,6 +1093,13 @@ pub(crate) fn settle_list(this: This) {
         settle_rec(&rec, target);
         add(N::OtherWaits, 1);
         add(N::OtherUs, t0.elapsed().as_micros() as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    if rt_first {
+        let mut route = held(&rec.route);
+        if *route == Some(Route::EarlyFed) {
+            *route = Some(Route::Rt);
+        }
     }
 }
 
@@ -1032,12 +1121,21 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
     let mut pending: Vec<(Arc<Rec>, u64)> = Vec::new();
     for &l in lists {
         let Some(front) = front_of(l) else {
+            #[cfg(feature = "diagnostics")]
+            if is_compute_list(l) {
+                count_route(Route::DirectEnv);
+            }
             continue;
         };
         let Some(rec) = front.rec.clone() else {
+            #[cfg(feature = "diagnostics")]
+            if is_compute_list(l) {
+                count_route(Route::DirectEnv);
+            }
             continue;
         };
         let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+            front.classify_whole = false;
             front.publish();
             front.written
         } else {
@@ -1051,6 +1149,8 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
         }
     }
     if pending.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        count_submitted_routes(lists);
         report();
         return;
     }
@@ -1101,7 +1201,21 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
         times.record(elapsed);
     }
     add(N::SubmitUs, elapsed.as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    count_submitted_routes(lists);
     report();
+}
+
+#[cfg(feature = "diagnostics")]
+fn count_submitted_routes(lists: &[This]) {
+    for &l in lists {
+        let Some(front) = front_of(l) else { continue };
+        let Some(rec) = front.rec.as_ref() else { continue };
+        if rec.compute {
+            let route = held(&rec.route).unwrap_or(Route::EarlyFed);
+            count_route(route);
+        }
+    }
 }
 
 /// Before view descriptors `[dst, dst + len)` are written by the device
@@ -1210,6 +1324,332 @@ const SYNC_CACHE: u16 = 44;
 const SYNC_WAIT: u16 = 45;
 const UPLOAD: u16 = 46;
 const MARKER: u16 = 47;
+const RESET: u16 = 48;
+
+/// Frees any `UPLOAD` or `MARKER` boxes in untranslated words of a stream
+/// dropped before translation finished.
+fn drop_untranslated(mut block: *mut Block, mut pos: usize, mut total: u64, written: u64) {
+    while total < written && !block.is_null() {
+        // SAFETY: words written by this Front before drop/end.
+        let head = unsafe { (*block).words.add(pos).read() };
+        let (op, len) = ((head & 0xffff) as u16, (head >> 16) as usize);
+        if op == NEXT {
+            // SAFETY: NEXT links to the following block.
+            block = unsafe { (*block).next.load(Ordering::Acquire) };
+            pos = 0;
+            total += 1;
+            continue;
+        }
+        // SAFETY: header covers `len` payload words inside this block.
+        let w = unsafe { std::slice::from_raw_parts((*block).words.add(pos + 1), len) };
+        pos += 1 + len;
+        total += 1 + len as u64;
+        if op == UPLOAD && !w.is_empty() && w[0] != 0 {
+            // SAFETY: owned `Box<Upload>` written by `t_allocate_upload`.
+            unsafe { drop(Box::from_raw(w[0] as *mut Upload)) };
+        } else if op == MARKER && !w.is_empty() && w[0] != 0 {
+            // SAFETY: owned `Box<DecodedMarker>` written by `marker`.
+            unsafe { drop(Box::from_raw(w[0] as *mut crate::pix::DecodedMarker)) };
+        }
+    }
+}
+
+/// Transfers owned `UPLOAD` blocks borrowed during a clean speculative compute
+/// pass onto `this`'s `uploads` list.
+fn take_uploads_blocks(this: This, mut block: *mut Block, mut pos: usize, mut total: u64, target: u64) {
+    // SAFETY: `this` is exclusively owned by this translating thread.
+    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    let mut list_uploads = None;
+    while total < target && !block.is_null() {
+        // SAFETY: published words of a live block.
+        let head = unsafe { (*block).words.add(pos).read() };
+        let (op, len) = ((head & 0xffff) as u16, (head >> 16) as usize);
+        if op == NEXT {
+            // SAFETY: NEXT links to the following block.
+            block = unsafe { (*block).next.load(Ordering::Acquire) };
+            pos = 0;
+            total += 1;
+            continue;
+        }
+        // SAFETY: published words of a live block.
+        let w = unsafe { std::slice::from_raw_parts((*block).words.add(pos + 1), len) };
+        pos += 1 + len;
+        total += 1 + len as u64;
+        if op == UPLOAD && !w.is_empty() && w[0] != 0 {
+            // SAFETY: made by `t_allocate_upload`, borrowed during speculative pass.
+            let Upload { block: bytes, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            list_uploads
+                .get_or_insert_with(|| uploads.lock().unwrap_or_else(|e| e.into_inner()))
+                .push(bytes);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    Native,
+    Idle,
+    EarlyFed,
+    GraphicsCmd,
+    LegacyBarrier,
+    Indirect,
+    #[cfg(feature = "diagnostics")]
+    Rt,
+    Copyback,
+    #[cfg(feature = "diagnostics")]
+    DirectEnv,
+}
+
+impl Route {
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::Idle)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+type RouteCounts = [AtomicU64; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+static ROUTES: RouteCounts = [const { AtomicU64::new(0) }; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn count_route(route: Route) {
+    ROUTES[route as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Submitted compute title lists since the previous report, including repeats.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report_routes() {
+    let [native, idle, early, graphics, barriers, indirect, rt, copy, env] =
+        ROUTES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let [dispatch, single, gfx, invalid, payload, split, alias, unknown, resource, twin, uav, state, after_i, after_b] =
+        DETAILS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::debug!(
+        "compute scan: indirect_dispatch={dispatch} indirect_single={single} indirect_graphics={gfx} indirect_invalid={invalid} blocked_after_indirect={after_i} blocked_after_legacy={after_b} legacy_barrier payload={payload} split={split} alias={alias} unknown={unknown} resource={resource} twin={twin} texture_uav={uav} state={state}"
+    );
+    tracing::debug!(
+        "compute lists: native={} DIRECT early_fed={early} graphics_cmd={graphics} legacy_barrier={barriers} indirect={indirect} rt={rt} copyback={copy} direct_env={env}",
+        native + idle
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    Dispatch,
+    Single,
+    Graphics,
+    Invalid,
+    Payload,
+    Split,
+    Alias,
+    Unknown,
+    Resource,
+    Twin,
+    TextureUav,
+    State,
+    #[cfg(feature = "diagnostics")]
+    AfterIndirect,
+    #[cfg(feature = "diagnostics")]
+    AfterLegacy,
+}
+
+#[cfg(feature = "diagnostics")]
+static DETAILS: [AtomicU64; Detail::AfterLegacy as usize + 1] = [const { AtomicU64::new(0) }; Detail::AfterLegacy as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn detail(reason: Detail) {
+    DETAILS[reason as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+fn compute_indirect(words: &[u64]) -> Detail {
+    let &[sig, max, arguments, offset, count, count_offset] = words else { return Detail::Invalid };
+    let Ok(max) = u32::try_from(max) else { return Detail::Invalid };
+    let Some((stride, args)) = crate::signature::layout(sig as This) else { return Detail::Invalid };
+    let Some(bytes) = super::indirect_record_bytes(args, stride, max.max(1)) else { return Detail::Invalid };
+    let kind = args[0][0];
+    if super::host_argument(kind) != 2 {
+        return Detail::Graphics;
+    }
+    if max != 0
+        && (bytes > u64::from(u32::MAX)
+            || super::indirect_address(arguments as This, offset, bytes).is_none()
+            || (count != 0 && super::indirect_address(count as This, count_offset, 4).is_none()))
+    {
+        return Detail::Invalid;
+    }
+    if kind == 105 { Detail::Single } else { Detail::Dispatch }
+}
+
+fn compute_transition(states: [u32; 2], buffer: bool) -> bool {
+    const COMPUTE_TEXTURE_STATES: u32 = 0x008 | 0x040 | 0x400 | 0x800;
+    const COMPUTE_BUFFER_STATES: u32 = COMPUTE_TEXTURE_STATES | 1 | 0x200;
+    let mask = if buffer { COMPUTE_BUFFER_STATES } else { COMPUTE_TEXTURE_STATES };
+    // state_layout folds PIXEL_SHADER_RESOURCE into the same layout as non-pixel.
+    states.into_iter().all(|s| s & !mask == 0 && (s & 0x408 == 0 || s.is_power_of_two()))
+        && (buffer || crate::barriers::compute_layouts(states.map(crate::barriers::state_layout)))
+}
+
+fn compute_legacy(words: &[u64]) -> Result<(), Detail> {
+    for b in Barrier::decode(words).ok_or(Detail::Payload)? {
+        if b.flags != 0 {
+            return Err(Detail::Split);
+        }
+        match b.kind {
+            1 => return Err(Detail::Alias),
+            2 if b.first.is_null() => continue,
+            0 | 2 => {}
+            _ => return Err(Detail::Unknown),
+        }
+        if !crate::resource::is_resource(b.first) {
+            return Err(Detail::Resource);
+        }
+        let buffer = crate::resource::buffer_bytes(b.first).is_some();
+        let texture = if buffer {
+            None
+        } else {
+            let (_, desc) = crate::resource::texture_memory(b.first).ok_or(Detail::Resource)?;
+            if crate::resource::depth_and_unordered(b.first) {
+                return Err(Detail::Twin);
+            }
+            if b.kind == 2 {
+                return Err(Detail::TextureUav);
+            }
+            Some(desc)
+        };
+        if b.kind == 0 {
+            let states = [(b.second >> 32) as u32, b.last as u32];
+            if !compute_transition(states, buffer) {
+                return Err(Detail::State);
+            }
+            if (states[0] | states[1]) & 0x008 != 0 && texture.is_some_and(|desc| desc.flags() & 0x4 == 0) {
+                return Err(Detail::TextureUav);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classifies a published stream from `first` up to `target` before Reset.
+/// A list cannot change type after Reset, so only a complete recording ending
+/// at `CLOSE` with compute-safe commands and barriers is eligible.
+fn classify_blocks(block: *mut Block, target: u64) -> Route {
+    #[cfg(feature = "diagnostics")]
+    let mut allowed = [false; 2];
+    let route = scan_blocks(
+        block,
+        target,
+        #[cfg(feature = "diagnostics")]
+        &mut allowed,
+    );
+    #[cfg(feature = "diagnostics")]
+    if !route.native() {
+        if allowed[0] {
+            detail(Detail::AfterIndirect);
+        }
+        if allowed[1] {
+            detail(Detail::AfterLegacy);
+        }
+    }
+    route
+}
+
+fn scan_blocks(mut block: *mut Block, target: u64, #[cfg(feature = "diagnostics")] allowed: &mut [bool; 2]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return Route::DirectEnv;
+    }
+    let mut pos = 0usize;
+    let mut total = 0u64;
+    let mut route = Route::Idle;
+    while total < target && !block.is_null() {
+        // SAFETY: published words of a live block.
+        let head = unsafe { (*block).words.add(pos).read() };
+        let (op, len) = ((head & 0xffff) as u16, (head >> 16) as usize);
+        if op == NEXT {
+            // SAFETY: NEXT links to the following block.
+            block = unsafe { (*block).next.load(Ordering::Acquire) };
+            pos = 0;
+            total += 1;
+            continue;
+        }
+        if total + 1 + len as u64 > target {
+            return Route::EarlyFed;
+        }
+        // SAFETY: published words of a live block.
+        let w = unsafe { std::slice::from_raw_parts((*block).words.add(pos + 1), len) };
+        pos += 1 + len;
+        total += 1 + len as u64;
+        match op {
+            CLOSE if total == target => return route,
+            FRAME | SCOPE | RESET | UPLOAD | HEAPS => {}
+            TABLE | CONSTANT | CONSTANTS | CBV | ROOT_VIEW if w.first().is_some_and(|v| v & 1 != 0) => {}
+            BARRIER_GROUPS if compute_groups(w) => route = Route::Native,
+            BARRIER => {
+                if let Err(_reason) = compute_legacy(w) {
+                    #[cfg(feature = "diagnostics")]
+                    detail(_reason);
+                    return Route::LegacyBarrier;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    allowed[1] = true;
+                }
+                route = Route::Native;
+            }
+            EXECUTE_INDIRECT => {
+                let reason = compute_indirect(w);
+                #[cfg(feature = "diagnostics")]
+                detail(reason);
+                if !matches!(reason, Detail::Dispatch | Detail::Single) {
+                    return Route::Indirect;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    allowed[0] = true;
+                }
+                route = Route::Native;
+            }
+            COPY_TEXTURE | COPY_BUFFER | COPY_RESOURCE | COPY_MEMORY => return Route::Copyback,
+            SET_PIPELINE | SYNC_CACHE => {}
+            DISPATCH | DISPATCH_X | WRITE32 | WRITE64 | WAIT32 | WAIT64 | SYNC_WAIT => route = Route::Native,
+            _ => return Route::GraphicsCmd,
+        }
+    }
+    Route::EarlyFed
+}
+
+#[cfg(test)]
+fn compute_stream_blocks(block: *mut Block, target: u64) -> bool {
+    classify_blocks(block, target).native()
+}
+
+/// Validates a `BARRIER_GROUPS` packet encoded by `t_barrier_groups` for
+/// execution on a native D3D12 COMPUTE command list.
+fn compute_groups(w: &[u64]) -> bool {
+    let [n, 1, rest @ ..] = w else { return false };
+    let n = *n as usize;
+    let Some((headers, mut records)) = rest.split_at_checked(2 * n) else { return false };
+    for pair in headers.chunks_exact(2) {
+        let head = pair[0];
+        let given = pair[1];
+        let (kind, count) = (head as u32, (head >> 32) as u32);
+        if count == 0 {
+            continue;
+        }
+        if given != 1 {
+            return false;
+        }
+        let Some(bytes) = group_record_size(kind) else { return false };
+        for _ in 0..count {
+            let Some((record, tail)) = records.split_at_checked(bytes.div_ceil(8)) else { return false };
+            if !crate::barriers::compute_record(kind, record) {
+                return false;
+            }
+            records = tail;
+        }
+    }
+    records.is_empty()
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1398,28 +1838,115 @@ fn try_merge_draws<const CAMERA: bool>(this: This, r: &Reader, target: u64, firs
     merged
 }
 
+/// Finalizes a recording once its `CLOSE` op has been translated (and confirmed
+/// not to need a compute->DIRECT replay).
+fn finalize_close(rec: &Rec) {
+    // A table writer that observes completion must see the translated close.
+    rec.done.store(true, Ordering::Release);
+    // `rec` is an `Arc`'s inside; unregistering compares pointers.
+    let refs = std::mem::take(&mut *held(&rec.refs));
+    if rec.registered.swap(false, Ordering::SeqCst) {
+        held(&TABLE_RECS).retain(|x| !std::ptr::eq(Arc::as_ptr(x), rec));
+    }
+    release_refs(refs);
+}
+
 /// Runs the calls of `rec`'s stream up to `target` on its list.
 fn translate(rec: &Rec, r: &mut Reader, target: u64) {
-    if !*xiaohu_core::mod_api::ENABLED {
-        translate_mode::<false, false>(rec, r, target);
-    } else if *super::CAMERA_DUMP {
-        translate_mode::<true, true>(rec, r, target);
+    if target <= r.total {
+        return;
+    }
+    let this = rec.list as This;
+    let (speculative, idle) = if rec.deferred_reset && !rec.native_decided.swap(true, Ordering::AcqRel) {
+        let route = classify_blocks(rec.first, target);
+        #[cfg(feature = "diagnostics")]
+        {
+            *held(&rec.route) = Some(route);
+        }
+        let compute = route.native();
+        super::ensure_host_kind(this, compute);
+        (compute, route == Route::Idle)
     } else {
-        translate_mode::<true, false>(rec, r, target);
+        (false, false)
+    };
+    if !speculative {
+        let closed = translate_dispatch(rec, r, target, true);
+        if closed {
+            finalize_close(rec);
+        }
+        return;
+    }
+    let saved_block = r.block;
+    let saved_pos = r.pos;
+    let saved_total = r.total;
+    let saved_frame = r.frame;
+    let saved_scope = r.scope;
+    let closed = translate_dispatch(rec, r, target, false);
+    if super::compute_fallback(this) {
+        #[cfg(feature = "diagnostics")]
+        {
+            *held(&rec.route) = Some(Route::GraphicsCmd);
+        }
+        super::discard_native_fallback(this, closed);
+        r.block = saved_block;
+        r.pos = saved_pos;
+        r.total = saved_total;
+        r.frame = saved_frame;
+        r.scope = saved_scope;
+        crate::frame::set_override(saved_frame);
+        crate::cardzones::title_records(saved_scope);
+        let closed = translate_dispatch(rec, r, target, true);
+        if closed {
+            finalize_close(rec);
+        }
+    } else {
+        take_uploads_blocks(this, saved_block, saved_pos, saved_total, target);
+        if idle && closed {
+            for part in super::host_lists_of(this) {
+                part.mark_binding_only();
+            }
+        }
+        if closed {
+            finalize_close(rec);
+        }
     }
 }
 
-fn translate_mode<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, target: u64) {
+fn translate_dispatch(rec: &Rec, r: &mut Reader, target: u64, consume_uploads: bool) -> bool {
+    if !*xiaohu_core::mod_api::ENABLED {
+        translate_mode::<false, false>(rec, r, target, consume_uploads)
+    } else if *super::CAMERA_DUMP {
+        translate_mode::<true, true>(rec, r, target, consume_uploads)
+    } else {
+        translate_mode::<true, false>(rec, r, target, consume_uploads)
+    }
+}
+
+fn translate_mode<const CAMERA: bool, const DUMP: bool>(
+    rec: &Rec,
+    r: &mut Reader,
+    target: u64,
+    consume_uploads: bool,
+) -> bool {
     let this = rec.list as This;
     let merge_draws = merge_draws_enabled();
+    let mut closed = false;
     let merged = translate_packets::<DUMP>(
-        r, target, merge_draws,
+        r,
+        target,
+        merge_draws,
         |r, w| try_merge_draws::<CAMERA>(this, r, target, w),
-        |r, op, w| call::<CAMERA, DUMP>(rec, r, this, op, w),
+        |r, op, w| {
+            if call::<CAMERA, DUMP>(r, this, op, w, consume_uploads) {
+                closed = true;
+            }
+            !consume_uploads && super::compute_fallback(this)
+        },
     );
     if merged != 0 {
         add(N::IndirectCallsSaved, merged);
     }
+    closed
 }
 
 fn translate_packets<const DUMP: bool>(
@@ -1427,7 +1954,7 @@ fn translate_packets<const DUMP: bool>(
     target: u64,
     merge_draws: bool,
     mut try_merge: impl FnMut(&Reader, &[u64]) -> Option<MergeRun>,
-    mut ordinary: impl FnMut(&mut Reader, u16, &[u64]),
+    mut ordinary: impl FnMut(&mut Reader, u16, &[u64]) -> bool,
 ) -> u64 {
     let mut replay_end = 0;
     let mut merged = 0;
@@ -1461,12 +1988,20 @@ fn translate_packets<const DUMP: bool>(
                 None => {}
             }
         }
-        ordinary(r, op, w);
+        if ordinary(r, op, w) {
+            break;
+        }
     }
     merged
 }
 
-fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
+fn call<const CAMERA: bool, const DUMP: bool>(
+    r: &mut Reader,
+    this: This,
+    op: u16,
+    w: &[u64],
+    consume_uploads: bool,
+) -> bool {
     let b = |i: usize| w[i] != 0;
     let lo = |i: usize| w[i] as u32;
     let hi = |i: usize| (w[i] >> 32) as u32;
@@ -1482,16 +2017,10 @@ fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: T
             });
             crate::cardzones::title_records(r.scope);
         }
+        RESET => super::reset_list(this, w[0] as This),
         CLOSE => {
             super::close(this);
-            // A table writer that observes completion must see the translated close.
-            rec.done.store(true, Ordering::Release);
-            // `rec` is an `Arc`'s inside; unregistering compares pointers.
-            let refs = std::mem::take(&mut *held(&rec.refs));
-            if rec.registered.swap(false, Ordering::SeqCst) {
-                held(&TABLE_RECS).retain(|x| !std::ptr::eq(Arc::as_ptr(x), rec));
-            }
-            release_refs(refs);
+            return true;
         }
         TOPOLOGY => state::topology(this, lo(0)),
         VIEWPORTS => state::viewports(this, lo(0), ptr_at::<D3D12_VIEWPORT>(w, 1, w[0] as usize)),
@@ -1623,12 +2152,19 @@ fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: T
         SYNC_CACHE => super::sync_cache(this, lo(0), lo(1), w[2], w[3]),
         SYNC_WAIT => super::sync_wait(this, lo(0), lo(1), w[2], w[3]),
         UPLOAD => {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload { block, at, size } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: the list this thread translates.
-            let uploads = unsafe { &(*this.cast::<List>()).uploads };
-            uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-            with_state(this, |_, s| s.upload_block(at, size));
+            if consume_uploads {
+                // SAFETY: made by `t_allocate_upload`, named once.
+                let Upload { block, at, size } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+                // SAFETY: the list this thread translates.
+                let uploads = unsafe { &(*this.cast::<List>()).uploads };
+                uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+                with_state(this, |_, s| s.upload_block(at, size));
+            } else {
+                // SAFETY: borrowed during a speculative compute pass; owned until
+                // `take_uploads_blocks` or a DIRECT replay consumes it once.
+                let Upload { at, size, .. } = unsafe { &*(w[0] as *const Upload) };
+                with_state(this, |_, s| s.upload_block(*at, *size));
+            }
         }
         MARKER => {
             // SAFETY: made by the marker methods below, named once.
@@ -1640,6 +2176,7 @@ fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: T
             ONCE.call_once(|| tracing::error!(op, "deferred lists: a call of no known kind (said once)"));
         }
     }
+    false
 }
 
 /// `D3D12_BARRIER_GROUP` as `crate::barriers` reads it.
@@ -1764,7 +2301,8 @@ extern "system" fn t_close(this: This) -> HRESULT {
     // translated.
     let refs = std::mem::take(&mut f.refs);
     held(&f.rec().refs).extend(refs);
-    f.put(CLOSE, &[], &[]);
+    f.classify_whole = false;
+    f.raw(CLOSE, &[], &[]);
     f.open = false;
     f.kick();
     S_OK
@@ -1781,8 +2319,12 @@ extern "system" fn t_reset(this: This, allocator: This, pipeline: This) -> HRESU
     // translated as it was at its calls), then the reset is made here, at
     // once, as without the switch.
     settle_list(this);
-    let inline = front.rec.as_ref().is_some_and(|rec| rec.late_at_submit.load(Ordering::Relaxed));
+    let inline = !front.native_compute && front.rec.as_ref().is_some_and(|rec| rec.late_at_submit.load(Ordering::Relaxed));
     front.end();
+    if front.native_compute {
+        front.begin_native_compute(this, pipeline);
+        return S_OK;
+    }
     let hr = super::reset(this, allocator, pipeline);
     // Without a stream the thin methods use their ordinary inline implementations.
     // The following reset probes deferred recording again.

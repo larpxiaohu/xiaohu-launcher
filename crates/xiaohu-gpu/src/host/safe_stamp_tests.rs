@@ -448,6 +448,7 @@ mod mock_host {
                 _antilag2: crate::antilag2::DeviceGuard,
                 _xell: crate::xell::DeviceGuard,
                 device: into_com(DEVICE_VTBL.0.as_ptr(), ()),
+                features: crate::host::DeviceFeatures::new(),
                 queues: [
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&graphics_state)),
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&compute_state)),
@@ -458,6 +459,7 @@ mod mock_host {
                 ],
                 submitted: Mutex::new([0; 2]),
                 graphics_turn: GraphicsTurn::default(),
+                warm_pipeline_release: WarmPipelineRelease(None),
                 present_queue: None,
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),

@@ -198,6 +198,7 @@ fn camera_dump_replays_every_indirect_packet_even_when_merging_is_enabled() {
         |_, op, packet| {
             assert_eq!(op, EXECUTE_INDIRECT);
             offsets.push(packet[3]);
+            false
         });
     assert_eq!(offsets, [0, 20, 40]);
 }
@@ -229,6 +230,7 @@ fn merged_draw_failed_execution_replays_each_packet_once() {
             assert_eq!(packet[0], 1);
             assert_eq!(packet[3], rejected as u64 * 20);
             rejected += 1;
+            false
         });
         assert_eq!(saved, 1);
         assert_eq!(rejected, count);
@@ -938,4 +940,330 @@ fn split_block_pools_separate_direct_and_compute_and_enforce_bucket_cap() {
     // SAFETY: owned blocks written above.
     assert_eq!(unsafe { d1.words.read() }, 0xD1);
     assert!(pools.pop(false).is_none());
+}
+
+fn stream_block(words: &[u64]) -> Box<Block> {
+    let block = Block::new(words.len().max(1));
+    // SAFETY: exclusively owned block with capacity >= words.len().
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), block.words, words.len()) };
+    block
+}
+
+#[test]
+fn compute_requires_a_complete_graphics_free_recording() {
+    let run = |words: &[u64]| {
+        let mut b = stream_block(words);
+        compute_stream_blocks(&mut *b, words.len() as u64)
+    };
+    let reset = u64::from(RESET) | (1 << 16);
+    let dispatch = u64::from(DISPATCH) | (3 << 16);
+    let close = u64::from(CLOSE);
+    assert!(run(&[reset, 0, dispatch, 1, 1, 1, close]));
+    assert!(!run(&[reset, 0, dispatch, 1, 1, 1]));
+    for op in [TARGETS, CLEAR_DSV, CLEAR_RTV, DRAW, BEGIN_QUERY, EXECUTE_INDIRECT, BARRIER] {
+        assert!(!run(&[reset, 0, dispatch, 1, 1, 1, u64::from(op), close]));
+    }
+    // BARRIER_GROUPS layout: [count, carried=1, head, given=1, records...]
+    assert!(compute_groups(&[1, 1, 1 << 32, 1, 0x80_0000_0080, 0]));
+    assert!(!compute_groups(&[1, 1, 1 << 32, 1, 0x40_0000_0080, 0]));
+    assert!(compute_groups(&[1, 1, (1 << 32) | 2, 1, 0x80_0000_0080, 0, 0, 0, 0]));
+    assert!(!compute_groups(&[1, 1, (1 << 32) | 1, 1, 0x80_0000_0080, 0, 2, 0, 0, 0, 0, 0]));
+}
+
+#[test]
+fn compute_fallback_replays_stream_and_consumes_uploads_once() {
+    let mut list = thin_list();
+    let (mut compute_host, _log) = crate::host::pix_test_support::mock_host_list();
+    compute_host.compute_list = true;
+    list.host = Some(Box::new(compute_host));
+    let this = this_of(&list);
+    let tex = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+    let upload = Box::into_raw(Box::new(Upload { block: vec![0; 64], at: 0, size: 64 }));
+    let stream = [
+        u64::from(UPLOAD) | (1 << 16),
+        upload as u64,
+        u64::from(DISPATCH) | (3 << 16),
+        1,
+        1,
+        1,
+        u64::from(CLOSE),
+    ];
+    let mut b = stream_block(&stream);
+    list.host.as_ref().unwrap().uses(std::ptr::null(), &tex, 0x8);
+    assert!(super::super::compute_fallback(this));
+
+    let mut r = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None };
+    let rec = Arc::new(Rec {
+        list: this as usize,
+        compute: true,
+        deferred_reset: false,
+        native_decided: AtomicBool::new(true),
+        #[cfg(feature = "diagnostics")]
+        route: Mutex::new(None),
+        front: std::ptr::null_mut(),
+        first: std::ptr::null_mut(),
+        published: AtomicU64::new(stream.len() as u64),
+        translated: AtomicU64::new(0),
+        state: AtomicU8::new(IDLE),
+        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
+        done: AtomicBool::new(false),
+        late_at_submit: AtomicBool::new(false),
+        tables: [AtomicU64::new(0), AtomicU64::new(0)],
+        registered: AtomicBool::new(false),
+        writer: AtomicUsize::new(0),
+        waiters: AtomicU32::new(0),
+        lock: Mutex::new(()),
+        moved: Condvar::new(),
+        refs: Mutex::new(Vec::new()),
+    });
+    let closed = translate_dispatch(&rec, &mut r, stream.len() as u64, false);
+    assert!(!closed, "speculative pass must stop immediately on compute_fallback");
+    assert!(list.uploads.lock().unwrap().is_empty());
+
+    // Simulate fallback cleanup and replay with consume_uploads = true.
+    list.host.as_ref().unwrap().clear_compute_fallback();
+    assert!(!super::super::compute_fallback(this));
+    let mut r2 = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None };
+    let closed2 = translate_dispatch(&rec, &mut r2, stream.len() as u64, true);
+    assert!(closed2);
+    assert_eq!(list.uploads.lock().unwrap().len(), 1);
+
+    // Clean speculative pass transfers borrowed upload via take_uploads_blocks.
+    let clean_list = thin_list();
+    let clean_this = this_of(&clean_list);
+    let upload2 = Box::into_raw(Box::new(Upload { block: vec![0; 32], at: 0, size: 32 }));
+    let stream2 = [u64::from(UPLOAD) | (1 << 16), upload2 as u64, u64::from(CLOSE)];
+    let mut b2 = stream_block(&stream2);
+    let mut r3 = Reader { block: &mut *b2, pos: 0, total: 0, frame: 0, scope: None };
+    let rec2 = Arc::new(Rec {
+        list: clean_this as usize,
+        compute: true,
+        deferred_reset: false,
+        native_decided: AtomicBool::new(true),
+        #[cfg(feature = "diagnostics")]
+        route: Mutex::new(None),
+        front: std::ptr::null_mut(),
+        first: std::ptr::null_mut(),
+        published: AtomicU64::new(stream2.len() as u64),
+        translated: AtomicU64::new(0),
+        state: AtomicU8::new(IDLE),
+        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
+        done: AtomicBool::new(false),
+        late_at_submit: AtomicBool::new(false),
+        tables: [AtomicU64::new(0), AtomicU64::new(0)],
+        registered: AtomicBool::new(false),
+        writer: AtomicUsize::new(0),
+        waiters: AtomicU32::new(0),
+        lock: Mutex::new(()),
+        moved: Condvar::new(),
+        refs: Mutex::new(Vec::new()),
+    });
+    let closed3 = translate_dispatch(&rec2, &mut r3, stream2.len() as u64, false);
+    assert!(closed3);
+    assert!(clean_list.uploads.lock().unwrap().is_empty());
+    take_uploads_blocks(clean_this, &mut *b2, 0, 0, stream2.len() as u64);
+    assert_eq!(clean_list.uploads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn compute_chunk_budget_and_routes() {
+    let classify_slice = |words: &[u64]| {
+        let mut b = stream_block(words);
+        classify_blocks(&mut *b, words.len() as u64)
+    };
+    let reset = u64::from(RESET) | (1 << 16);
+    let close = u64::from(CLOSE);
+    assert_eq!(classify_slice(&[reset, 0, close]), Route::Idle);
+    for (op, route) in [
+        (BARRIER, Route::LegacyBarrier),
+        (EXECUTE_INDIRECT, Route::Indirect),
+        (COPY_TEXTURE, Route::Copyback),
+        (TARGETS, Route::GraphicsCmd),
+        (DISPATCH, Route::Native),
+    ] {
+        assert_eq!(classify_slice(&[reset, 0, u64::from(op), close]), route);
+    }
+    assert_eq!(classify_slice(&[reset, 0, u64::from(DISPATCH)]), Route::EarlyFed);
+
+    // Whole-stream buffering keeps a compute stream past KICK_EVERY until BACKLOG overflow.
+    let mut list = thin_list();
+    list.kind = 2;
+    let this = this_of(&list);
+    let f = front(&list);
+    f.begin_native_compute(this, std::ptr::null());
+    assert!(f.classify_whole);
+    for _ in 0..(KICK_EVERY as usize / 4 + 4) {
+        f.put(DISPATCH, &[1, 1, 1], &[]);
+    }
+    assert!(f.written > KICK_EVERY);
+    assert!(f.classify_whole, "must stay buffered past KICK_EVERY while below BACKLOG");
+    assert_eq!(f.published, 0, "must not publish before Close or BACKLOG overflow");
+
+    // Overflowing BACKLOG flushes the prefix and clears classify_whole.
+    while f.classify_whole {
+        f.put(DISPATCH, &[1, 1, 1], &[]);
+    }
+    assert!(!f.classify_whole, "overflow must clear classify_whole");
+    assert!(f.published > 0 && f.published <= BACKLOG);
+    assert_eq!(classify_blocks(f.rec().first, f.published), Route::EarlyFed);
+}
+
+fn guest_resource(texture: bool, flags: u32) -> windows::core::IUnknown {
+    use std::ptr::{from_ref, null};
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    use windows::core::Interface;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: if texture { D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { D3D12_RESOURCE_DIMENSION_BUFFER },
+        Width: 64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Layout: if texture { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { D3D12_TEXTURE_LAYOUT_ROW_MAJOR },
+        Format: if !texture {
+            DXGI_FORMAT_UNKNOWN
+        } else if flags == 6 {
+            DXGI_FORMAT_D32_FLOAT
+        } else {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAGS(flags as i32),
+        ..Default::default()
+    };
+    let mut raw = null();
+    assert_eq!(
+        crate::resource::create_committed(
+            null(),
+            from_ref(&heap).cast(),
+            0,
+            from_ref(&desc).cast(),
+            0,
+            null(),
+            &crate::resource::PAGEABLE_IIDS[0],
+            &mut raw,
+        ),
+        S_OK
+    );
+    // SAFETY: successful creation transfers an owned guest COM reference.
+    unsafe { windows::core::IUnknown::from_raw(raw.cast_mut().cast()) }
+}
+
+#[test]
+fn indirect_requires_dispatch_and_complete_ranges() {
+    use windows::core::Interface;
+    let classify_slice = |words: &[u64]| {
+        let mut b = stream_block(words);
+        classify_blocks(&mut *b, words.len() as u64)
+    };
+    let buffer = guest_resource(false, 0);
+    let b = buffer.as_raw() as u64;
+    assert_eq!(compute_indirect(&[0; 5]), Detail::Invalid);
+    assert_eq!(compute_indirect(&[0; 6]), Detail::Invalid);
+    for (kind, expected) in [
+        (0, Detail::Graphics),
+        (1, Detail::Graphics),
+        (10, Detail::Graphics),
+        (99, Detail::Invalid),
+        (2, Detail::Dispatch),
+        (105, Detail::Single),
+    ] {
+        let sig = crate::signature::test_signature(20, vec![[kind, 0, 0, 0]]);
+        let ptr = std::ptr::from_ref(sig.as_ref()) as u64;
+        let args = [ptr, 3, b, 4, b, 60];
+        assert_eq!(compute_indirect(&args), expected);
+        if matches!(kind, 2 | 105) {
+            let op = u64::from(EXECUTE_INDIRECT) | (6 << 16);
+            let mut words = vec![op];
+            words.extend(args);
+            words.push(u64::from(CLOSE));
+            assert_eq!(classify_slice(&words), Route::Native);
+            words.insert(7, u64::from(DRAW));
+            assert_eq!(classify_slice(&words), Route::GraphicsCmd);
+            for (slot, bad) in [
+                (1, u32::MAX as u64),
+                (1, u64::MAX),
+                (2, 0),
+                (3, 2),
+                (3, 8),
+                (3, u64::MAX - 3),
+                (5, 1),
+                (5, 64),
+                (5, u64::MAX - 3),
+            ] {
+                let mut invalid = args;
+                invalid[slot] = bad;
+                assert_eq!(compute_indirect(&invalid), Detail::Invalid, "{invalid:?}");
+            }
+            assert_eq!(compute_indirect(&[ptr, 0, 0, 0, 0, 0]), expected);
+        }
+    }
+    for (stride, count) in [(8, 1), (13, 1), (24, 2), (12, 0)] {
+        let sig = crate::signature::test_signature(stride, vec![[2, 0, 0, 0]; count]);
+        assert_eq!(
+            compute_indirect(&[std::ptr::from_ref(sig.as_ref()) as u64, 1, b, 0, 0, 0]),
+            Detail::Invalid
+        );
+    }
+}
+
+#[test]
+fn legacy_texture_uav_entry_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(compute_legacy(&[1, 1, 0, texture.as_raw() as u64, 0, 0x008]), Err(Detail::TextureUav));
+}
+
+#[test]
+fn legacy_texture_uav_exit_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(
+        compute_legacy(&[1, 1, 0, texture.as_raw() as u64, 0x008 << 32, 0]),
+        Err(Detail::TextureUav)
+    );
+}
+
+#[test]
+fn legacy_texture_uav_allows_flagged_transitions() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0x4);
+    let t = texture.as_raw() as u64;
+    assert_eq!(compute_legacy(&[2, 1, 0, t, 0, 0x008, 0, t, 0x008 << 32, 0]), Ok(()));
+}
+
+#[test]
+fn legacy_validates_every_raw_state_before_layout_conversion() {
+    use windows::core::Interface;
+    let classify_slice = |words: &[u64]| {
+        let mut b = stream_block(words);
+        classify_blocks(&mut *b, words.len() as u64)
+    };
+    let buffer = guest_resource(false, 0);
+    let texture = guest_resource(true, 0);
+    let twin = guest_resource(true, 6);
+    let (b, t) = (buffer.as_raw() as u64, texture.as_raw() as u64);
+    assert_eq!(compute_legacy(&[0, 0]), Ok(()));
+    assert_eq!(compute_legacy(&[0, 1]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 1, 2, 0, 0, 0, 2, b, 0, 0]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 1, 0, b, 0x201 << 32, 8, 0, t, 0x40 << 32, 0x400]), Ok(()));
+    for state in [0x80, 0xc0, 0x4, 0x408, 0x48, 0x400000, 0x80000000] {
+        assert_eq!(compute_legacy(&[2, 1, 2, b, 0, 0, 0, t, state << 32, 0]), Err(Detail::State));
+        assert_eq!(compute_legacy(&[1, 1, 0, b, 0, state]), Err(Detail::State));
+    }
+    assert_eq!(compute_legacy(&[1, 1, 0, t, 0, 0x200]), Err(Detail::State));
+    assert_eq!(compute_legacy(&[1, 1, 0, twin.as_raw() as u64, 0, 8]), Err(Detail::Twin));
+    assert_eq!(compute_legacy(&[1, 1, 2, t, 0, 0]), Err(Detail::TextureUav));
+    assert_eq!(compute_legacy(&[1, 1, 1, b, 0, 0]), Err(Detail::Alias));
+    assert_eq!(compute_legacy(&[1, 1, 1 << 32, b, 0, 0]), Err(Detail::Split));
+    assert_eq!(compute_legacy(&[1, 1, 9, b, 0, 0]), Err(Detail::Unknown));
+    for bad in [&[0, 1, 0][..], &[1, 1, 2, b, 0], &[u64::MAX, 1], &[1, 0]] {
+        assert_eq!(compute_legacy(bad), Err(Detail::Payload));
+    }
+    assert_eq!(classify_slice(&[u64::from(BARRIER) | (2 << 16), 0, 1, u64::from(DRAW), u64::from(CLOSE)]), Route::GraphicsCmd);
 }

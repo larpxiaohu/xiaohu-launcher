@@ -135,7 +135,8 @@ pub(crate) const COPY: usize = 1;
 /// For compute lists: the lists of the title's compute queues where the
 /// host queue for them is a compute queue (`crate::queues::compute_typed`).
 pub(crate) const COMPUTE: usize = 2;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+/// Native types indexed by allocator pool.
+pub(crate) const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
     [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
 
 const PACKED_RECORDING: u32 = 1 << 30;
@@ -480,6 +481,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{COPY, DIRECT, HOME_MOST, Home, drain_preserving_capacity, parse_affine};
+
+    #[test]
+    fn compute_allocators_have_their_own_pool() {
+        assert_eq!(super::KINDS[super::COMPUTE], super::D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let count = AtomicUsize::new(0);
+        let home = Home::new();
+        assert_eq!(home.keep(super::COMPUTE, 42, false, &count), None);
+        assert_eq!(home.pop(DIRECT, &count), None);
+        assert_eq!(home.pop(COPY, &count), None);
+        assert_eq!(home.drain_all(&count), [42]);
+        assert_eq!(count.load(Relaxed), 0);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {

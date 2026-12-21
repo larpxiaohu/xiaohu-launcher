@@ -1,167 +1,11 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 static WARNED_MISSING_DIL: AtomicBool = AtomicBool::new(false);
 static FREE: AtomicUsize = AtomicUsize::new(0);
-static MIRROR_HANDOFF_INSTALLED: AtomicBool = AtomicBool::new(false);
-static MIRROR_HANDOFF_CAPTURED: AtomicU64 = AtomicU64::new(0);
-static MIRROR_HANDOFF_APPLIED: AtomicU64 = AtomicU64::new(0);
-static MIRROR_HANDOFF_DROPPED_STALE: AtomicU64 = AtomicU64::new(0);
 static MIRROR_HANDOFF_LOGGED: AtomicBool = AtomicBool::new(false);
-
-const MIRROR_WEIGHT_BYTES: usize = 48;
-const MIRROR_MAX_CBV_SLOT: usize = (0x70C0 - 0x5540) / 8;
-const MIRROR_SITE_RVA: usize = 0x025E_852E;
-const MIRROR_UPLOAD_RVA: usize = 0x04E3_D460;
-const MIRROR_NOTIFY_RVA: usize = 0x04DA_8E20;
-
-type MirrorUploadFn = extern "system" fn(usize, u32, *const u8, usize) -> usize;
-type MirrorNotifyFn = extern "system" fn(usize, u32, usize);
-
-#[derive(Clone, Copy)]
-struct MirrorByteCheck {
-    name: &'static str,
-    rva: usize,
-    expected: &'static [u8],
-}
-
-/// Exact retail instruction sequences verified before installing the optional
-/// split-lighting mirror weight handoff hook (`XIAOHU_MIRROR_WEIGHT_HANDOFF=1`).
-const MIRROR_BYTE_CHECKS: [MirrorByteCheck; 4] = [
-    MirrorByteCheck {
-        name: "mirror upload helper",
-        rva: MIRROR_UPLOAD_RVA,
-        expected: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB],
-    },
-    MirrorByteCheck {
-        name: "mirror notify helper",
-        rva: MIRROR_NOTIFY_RVA,
-        expected: &[0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB],
-    },
-    MirrorByteCheck {
-        name: "mirror upload call setup",
-        rva: 0x025E_851B,
-        expected: &[
-            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00, 0x89, 0xF2, 0xC1,
-            0xEB, 0x02, 0x48, 0x89, 0xF9,
-        ],
-    },
-    MirrorByteCheck {
-        name: "mirror post-upload notify and slot clear",
-        rva: 0x025E_8533,
-        expected: &[
-            0x48, 0x89, 0xF9, 0x89, 0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02, 0x66,
-            0xC7, 0x84, 0x5F, 0xC0, 0x70, 0x00, 0x00, 0x00, 0x00,
-        ],
-    },
-];
-
-/// # Safety
-/// `base` must point to a mapped image covering every checked RVA range.
-unsafe fn verify_mirror_bytes(base: usize, checks: &[MirrorByteCheck]) -> Result<(), String> {
-    for check in checks {
-        // SAFETY: caller guarantees `base + check.rva` is readable for `expected.len()` bytes.
-        let actual = unsafe { std::slice::from_raw_parts((base + check.rva) as *const u8, check.expected.len()) };
-        if actual != check.expected {
-            return Err(format!("{} at title+{:#x} bytes did not match", check.name, check.rva));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MirrorWeights {
-    generation: u64,
-    id: u32,
-    bytes: [u8; MIRROR_WEIGHT_BYTES],
-}
-
-static MIRROR_WEIGHTS: Mutex<Option<MirrorWeights>> = Mutex::new(None);
-
-impl MirrorWeights {
-    fn capture(part: Part, generation: u64, id: u32, data: &[u8]) -> Option<Self> {
-        if part != Part::A2 || id == 0 || ((id >> 2) as usize) >= MIRROR_MAX_CBV_SLOT {
-            return None;
-        }
-        Some(Self {
-            generation,
-            id,
-            bytes: data.try_into().ok()?,
-        })
-    }
-
-    fn take_for(slot: &mut Option<Self>, generation: u64) -> (Option<Self>, bool) {
-        match slot.take() {
-            Some(w) if w.generation == generation => (Some(w), false),
-            Some(_) => (None, true),
-            None => (None, false),
-        }
-    }
-
-    /// # Safety
-    /// `gctx` must be Part B's active graphics context and both helpers must
-    /// match the verified retail upload/notify ABI.
-    unsafe fn bind(&self, gctx: usize, upload: MirrorUploadFn, notify: MirrorNotifyFn) {
-        let slot = (self.id >> 2) as usize;
-        let ptr = upload(gctx, self.id, self.bytes.as_ptr(), MIRROR_WEIGHT_BYTES);
-        notify(gctx, self.id, ptr);
-        // SAFETY: verified retail context slot-flag offset matching `bind_cbv`.
-        unsafe { ((gctx + 0x70C0 + slot * 2) as *mut u16).write(0) };
-    }
-}
-
-extern "system" fn mirror_weights_upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
-    let active = ACTIVE.get();
-    if active.part == Part::A2 && len == MIRROR_WEIGHT_BYTES && !src.is_null() {
-        // SAFETY: verified retail caller passes a 48-byte stack constant block.
-        let data = unsafe { std::slice::from_raw_parts(src, len) };
-        if let Some(weights) = MirrorWeights::capture(active.part, active.generation, id, data) {
-            *MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(weights);
-            MIRROR_HANDOFF_CAPTURED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    // SAFETY: verified retail upload helper at `MIRROR_UPLOAD_RVA`.
-    let upload: MirrorUploadFn = unsafe { std::mem::transmute(image() + MIRROR_UPLOAD_RVA) };
-    upload(ctx, id, src, len)
-}
-
-fn apply_mirror_weights_for_b(generation: u64) {
-    let (weights, dropped_stale) = MirrorWeights::take_for(
-        &mut MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()),
-        generation,
-    );
-    if dropped_stale {
-        MIRROR_HANDOFF_DROPPED_STALE.fetch_add(1, Ordering::Relaxed);
-    }
-    let Some(weights) = weights else {
-        return;
-    };
-    let base = image();
-    // SAFETY: runs on Part B's worker thread with live title TLS and graphics context.
-    unsafe {
-        let block = tls();
-        if block == 0 {
-            return;
-        }
-        let gctx = *((block + 0x12A8) as *const usize);
-        if gctx != 0 {
-            let upload: MirrorUploadFn = std::mem::transmute(base + MIRROR_UPLOAD_RVA);
-            let notify: MirrorNotifyFn = std::mem::transmute(base + MIRROR_NOTIFY_RVA);
-            weights.bind(gctx, upload, notify);
-            let applied = MIRROR_HANDOFF_APPLIED.fetch_add(1, Ordering::Relaxed) + 1;
-            if !MIRROR_HANDOFF_LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::info!(
-                    captured = MIRROR_HANDOFF_CAPTURED.load(Ordering::Relaxed),
-                    applied,
-                    dropped_stale = MIRROR_HANDOFF_DROPPED_STALE.load(Ordering::Relaxed),
-                    "subrender (XIAOHU_MIRROR_WEIGHT_HANDOFF): handed off 48-byte mirror filter weights from lighting Part A2 to Part B"
-                );
-            }
-        }
-    }
-}
 
 const PAGE_COUNT: usize = 0x075D_F1C8;
 const UNRESERVED_BUDGET: usize = 0x09C3_D7EC;
@@ -177,6 +21,46 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+const MIRROR_SITE: usize = 0x025E_852E;
+const MIRROR_UPLOAD: usize = 0x04E3_D460;
+const NOTIFY: usize = 0x04DA_8E20;
+const CBV_TABLE: usize = 0x5540;
+const CBV_FLAGS: usize = 0x70C0;
+const GRAPHICS_CONTEXT: usize = 0x12A8;
+const MIRROR_BYTES: usize = 48;
+
+// Check the stack source and length, upload call, notify and slot clear, plus
+// both wrappers through their tail jumps. call_site rechecks the call at install.
+const MIRROR_CODE: [(usize, &[u8]); 3] = [
+    (
+        0x025E_851B,
+        &[
+            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00, 0x89, 0xF2, 0xC1,
+            0xEB, 0x02, 0x48, 0x89, 0xF9, 0xE8, 0x2D, 0x4F, 0x85, 0x02, 0x48, 0x89, 0xF9, 0x89,
+            0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02, 0x66, 0xC7, 0x84, 0x5F, 0xC0,
+            0x70, 0x00, 0x00, 0x00, 0x00,
+        ],
+    ),
+    (
+        MIRROR_UPLOAD,
+        &[
+            0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB,
+        ],
+    ),
+    (
+        NOTIFY,
+        &[
+            0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB,
+        ],
+    ),
+];
+
+/// Returns whether the mapped caller and both helpers match the retail ABI.
+pub(super) fn mirror_matches<'a>(mut read: impl FnMut(usize, usize) -> &'a [u8]) -> bool {
+    MIRROR_CODE
+        .iter()
+        .all(|&(rva, bytes)| read(rva, bytes.len()) == bytes)
+}
 
 unsafe extern "C" {
     fn xiaohu_light_begin();
@@ -190,6 +74,7 @@ unsafe extern "C" {
 
 /// Compare the complete direct call, including its original destination.
 fn calls(
+    install_mirror: bool,
     mut patch: impl FnMut(usize, &[u8; 5], usize) -> Result<(), String>,
 ) -> Result<(), String> {
     for (site, target, hook) in [
@@ -211,6 +96,7 @@ fn calls(
         (0x015B_4CE2, LOCK_RT, first_rt as *const ()),
         (0x015B_4E0F, DIL_CALL, xiaohu_light_dil as *const ()),
         (0x015B_5120, DEPTH, xiaohu_light_depth as *const ()),
+        (MIRROR_SITE, MIRROR_UPLOAD, mirror_upload as *const ()),
         (0x015B_5787, LOCK_RT, first_rt as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, xiaohu_light_49 as *const ()),
@@ -219,6 +105,9 @@ fn calls(
         (0x0125_8B62, MARKER, xiaohu_water_begin as *const ()),
         (0x0125_90BA, MARKER, xiaohu_water_6d as *const ()),
     ] {
+        if site == MIRROR_SITE && !install_mirror {
+            continue;
+        }
         let rel = i32::try_from(target as i64 - site as i64 - 5)
             .map_err(|_| format!("call at title+{site:#x} out of range"))?;
         let mut bytes = [0xE8; 5];
@@ -239,49 +128,15 @@ pub(in crate::subrender) fn place(
         free_phase as *const () as usize,
         &FREE,
     )?;
-    calls(|site, bytes, hook| {
-        // SAFETY: the caller checked the retail hash and runner before startup.
+    let install_mirror = mirror_weight_handoff_enabled();
+    calls(install_mirror, |site, bytes, hook| {
+        // SAFETY: the caller checked the retail hash, mirror preflight, and runner before startup.
         // Each replacement matches this call's ABI, and call_site verifies its bytes.
         unsafe { xiaohu_loader::call_site(base + site, bytes, hook) }
             .map_err(|e| format!("phase call at title+{site:#x} not replaced: {e}"))
     })?;
-    if mirror_weight_handoff_enabled() {
-        // SAFETY: retail image is mapped across all checked RVAs.
-        match unsafe { verify_mirror_bytes(base, &MIRROR_BYTE_CHECKS) } {
-            Ok(()) => {
-                let rel = i32::try_from(MIRROR_UPLOAD_RVA as i64 - MIRROR_SITE_RVA as i64 - 5)
-                    .map_err(|_| format!("call at title+{MIRROR_SITE_RVA:#x} out of range"))?;
-                let mut bytes = [0xE8; 5];
-                bytes[1..].copy_from_slice(&rel.to_le_bytes());
-                // SAFETY: caller verified the retail hash, surrounding bytes, and helpers.
-                match unsafe {
-                    xiaohu_loader::call_site(
-                        base + MIRROR_SITE_RVA,
-                        &bytes,
-                        mirror_weights_upload as *const () as usize,
-                    )
-                } {
-                    Ok(()) => {
-                        MIRROR_HANDOFF_INSTALLED.store(true, Ordering::Release);
-                        tracing::info!(
-                            "subrender (XIAOHU_MIRROR_WEIGHT_HANDOFF): mirror temporal filter weight handoff installed"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "subrender (XIAOHU_MIRROR_WEIGHT_HANDOFF): call site patch failed; continuing without mirror handoff"
-                        );
-                    }
-                }
-            }
-            Err(why) => {
-                tracing::warn!(
-                    why,
-                    "subrender (XIAOHU_MIRROR_WEIGHT_HANDOFF): retail byte verification failed; continuing without mirror handoff"
-                );
-            }
-        }
+    if !install_mirror {
+        tracing::info!("subrender: mirror filter weight handoff disabled via XIAOHU_MIRROR_WEIGHT_HANDOFF=0");
     }
     Ok(())
 }
@@ -333,15 +188,12 @@ unsafe fn bind_cbv(base: usize, ctx: usize, id_rva: usize, cbv_rva: usize) {
         }
         let slot = (id >> 2) as usize;
         let cbv = base + cbv_rva;
-        let cell = (ctx + 0x5540 + slot * 8) as *mut usize;
+        let cell = (ctx + CBV_TABLE + slot * 8) as *mut usize;
         if cell.read() != cbv {
             cell.write(cbv);
             let dirty = (ctx + 0x20) as *mut u64;
             dirty.write(dirty.read() | (0x1000u64 << (id & 3)));
-            let notify: extern "system" fn(usize, u32, u32) =
-                std::mem::transmute(base + 0x04DA_8E20);
-            notify(ctx, id, 0);
-            *((ctx + 0x70C0 + slot * 2) as *mut u16) = 0;
+            notify_cbv(ctx, id, 0, std::mem::transmute(base + NOTIFY));
         }
     }
 }
@@ -357,7 +209,7 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
     // The viewport array is grown for the added index bytes before hooks go live.
     unsafe {
         let block = tls();
-        let ctx = *((block + 0x12A8) as *const usize);
+        let ctx = *((block + GRAPHICS_CONTEXT) as *const usize);
         if part != Part::WaterB {
             *((block + 0x973) as *mut u8) = 1;
             *((block + 0x974) as *mut u32) = 0;
@@ -421,6 +273,75 @@ extern "system" fn first_rt(ctx: usize, index: u32) -> u64 {
     result
 }
 
+type Upload = extern "system" fn(usize, u32, *const u8, usize) -> usize;
+type Notify = extern "system" fn(usize, u32, usize);
+
+/// # Safety
+/// The worker owns ctx, id indexes its global CBV tables and notify is the
+/// retail setter. data is zero for a static CBV or this context's upload.
+unsafe fn notify_cbv(ctx: usize, id: u32, data: usize, notify: Notify) {
+    notify(ctx, id, data);
+    let slot = (id >> 2) as usize;
+    // SAFETY: the caller guarantees a live context and a valid slot.
+    unsafe { ((ctx + CBV_FLAGS + slot * 2) as *mut u16).write(0) };
+}
+
+/// The setup at 0x015B_5532 and resolve at 0x015B_621B use different
+/// contexts. Only the constants can cross workers, never the upload pointer.
+#[derive(Debug)]
+pub(super) struct MirrorWeights {
+    id: u32,
+    bytes: [u8; MIRROR_BYTES],
+}
+
+impl MirrorWeights {
+    fn capture(active: Active, id: u32, src: &[u8]) {
+        if !matches!(active.part, Part::A1 | Part::A2)
+            || id == 0
+            || (id >> 2) as usize >= (CBV_FLAGS - CBV_TABLE) / size_of::<usize>()
+        {
+            return;
+        }
+        let Ok(bytes) = src.try_into() else { return };
+        let mut s = state();
+        if active.generation == s.generation && !s.frame.past_46 {
+            s.frame.mirror = Some(Self { id, bytes });
+        }
+    }
+
+    fn take(active: Active) -> Option<Self> {
+        if active.part != Part::B {
+            return None;
+        }
+        let mut s = state();
+        if active.generation == s.generation {
+            s.frame.mirror.take()
+        } else {
+            None
+        }
+    }
+
+    /// # Safety
+    /// ctx is B's live graphics context. upload and notify implement the
+    /// checked retail ABI and copy the constants before returning.
+    unsafe fn bind(self, ctx: usize, upload: Upload, notify: Notify) {
+        let data = upload(ctx, self.id, self.bytes.as_ptr(), self.bytes.len());
+        // SAFETY: capture checked the slot and the allocation belongs to ctx.
+        unsafe { notify_cbv(ctx, self.id, data, notify) };
+    }
+}
+
+extern "system" fn mirror_upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+    let active = ACTIVE.get();
+    if active.part != Part::Whole && len == MIRROR_BYTES && !src.is_null() {
+        // SAFETY: the verified caller supplies the initialized block at rsp + 0x20.
+        MirrorWeights::capture(active, id, unsafe { std::slice::from_raw_parts(src, len) });
+    }
+    // SAFETY: call_site verified this target and we forward the original arguments.
+    let original: Upload = unsafe { std::mem::transmute(image() + MIRROR_UPLOAD) };
+    original(ctx, id, src, len)
+}
+
 extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
     if ACTIVE.get().part == Part::A2 {
         ACTIVE.get().publish(|f| f.past_46 = true);
@@ -432,11 +353,25 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
 }
 
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    let active = ACTIVE.get();
-    if active.part == Part::B {
-        active.wait(|f| f.past_46);
-        if MIRROR_HANDOFF_INSTALLED.load(Ordering::Acquire) {
-            apply_mirror_weights_for_b(active.generation);
+    if let Some(weights) = MirrorWeights::take(ACTIVE.get())
+        && let Some(block) = xiaohu_loader::title_tls_block()
+    {
+        // SAFETY: B runs with the same live worker TLS layout as bind_part.
+        // Both retail wrappers were checked before the scheduler was installed.
+        unsafe {
+            let ctx = *((block + GRAPHICS_CONTEXT) as *const usize);
+            if ctx != 0 {
+                weights.bind(
+                    ctx,
+                    std::mem::transmute(image() + MIRROR_UPLOAD),
+                    std::mem::transmute(image() + NOTIFY),
+                );
+                if !MIRROR_HANDOFF_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        "subrender: handed off 48-byte mirror filter weights across split lighting contexts"
+                    );
+                }
+            }
         }
     }
     // SAFETY: this is the original history call with all four register arguments.
@@ -932,6 +867,7 @@ mod tests {
             (0x015B_4CE2, 0x03D1_D5F9),
             (0x015B_4E0F, 0x03A2_373C),
             (0x015B_5120, 0x03B1_7A4B),
+            (0x025E_852E, 0x0285_4F2D),
             (0x015B_5787, 0x03D1_CB54),
             (0x015B_58AE, 0xFEDB_419D),
             (0x015B_5C66, 0xFEDB_3DE5),
@@ -942,7 +878,7 @@ mod tests {
         ];
         for fail in 0..=expected.len() {
             let mut placed = 0;
-            let result = calls(|site, bytes, hook| {
+            let result = calls(true, |site, bytes, hook| {
                 assert_eq!(site, expected[placed].0);
                 assert_eq!(bytes[0], 0xe8);
                 assert_eq!(bytes[1..], expected[placed].1.to_le_bytes());
@@ -981,94 +917,196 @@ mod tests {
     }
 
     #[test]
-    fn mirror_handoff_byte_checks_match_call_displacements_and_reject_flips() {
-        let before = &MIRROR_BYTE_CHECKS[2];
-        let after = &MIRROR_BYTE_CHECKS[3];
-        assert_eq!(before.rva + before.expected.len(), MIRROR_SITE_RVA);
-        assert_eq!(MIRROR_SITE_RVA + 5, after.rva);
-        assert_eq!(after.expected[8], 0xE8);
-        let notify_rel = i32::from_le_bytes(after.expected[9..13].try_into().unwrap());
+    fn mirror_preflight_rejects_each_changed_byte() {
+        let [(start, caller), (upload, _), (notify, _)] = MIRROR_CODE;
         assert_eq!(
-            (after.rva + 13).wrapping_add_signed(notify_rel as isize),
-            MIRROR_NOTIFY_RVA
+            (start, upload, notify),
+            (0x025E_851B, 0x04E3_D460, 0x04DA_8E20)
         );
-
-        let upload_rel = i32::try_from(MIRROR_UPLOAD_RVA as i64 - MIRROR_SITE_RVA as i64 - 5).unwrap();
-        assert_eq!(upload_rel.to_le_bytes(), [0x2D, 0x4F, 0x85, 0x02]);
-
-        for check in &MIRROR_BYTE_CHECKS {
-            let local = MirrorByteCheck { rva: 0, ..*check };
-            let mut buf = check.expected.to_vec();
-            // SAFETY: `buf` covers `local.expected.len()` bytes at offset 0.
-            unsafe { verify_mirror_bytes(buf.as_ptr() as usize, &[local]) }.unwrap();
-            for i in 0..buf.len() {
-                buf[i] ^= 1;
-                let err = unsafe { verify_mirror_bytes(buf.as_ptr() as usize, &[local]) }.unwrap_err();
-                assert!(err.contains(check.name), "missing name in error: {err}");
-                buf[i] ^= 1;
+        assert_eq!(start + caller.len(), 0x025E_854A);
+        let site = 0x025E_852E - start;
+        assert_eq!(&caller[site..site + 5], &[0xE8, 0x2D, 0x4F, 0x85, 0x02]);
+        for (offset, target) in [(site, upload), (site + 13, notify)] {
+            assert_eq!(caller[offset], 0xE8);
+            let rel = i32::from_le_bytes(caller[offset + 1..offset + 5].try_into().unwrap());
+            assert_eq!(
+                (start + offset + 5).wrapping_add_signed(rel as isize),
+                target
+            );
+        }
+        for (site, bytes) in MIRROR_CODE {
+            let verify = |data: &[u8]| {
+                mirror_matches(|rva, len| {
+                    if rva == site {
+                        &data[..len]
+                    } else {
+                        MIRROR_CODE.iter().find(|c| c.0 == rva).unwrap().1
+                    }
+                })
+            };
+            let mut data = bytes.to_vec();
+            assert!(verify(&data));
+            for i in 0..data.len() {
+                data[i] ^= 1;
+                assert!(!verify(&data), "site {site:#x}, byte {i}");
+                data[i] ^= 1;
             }
         }
     }
 
     #[test]
-    fn mirror_weights_capture_take_once_and_bind_to_context() {
-        let mut src = std::array::from_fn::<u8, MIRROR_WEIGHT_BYTES, _>(|i| (i as u8).wrapping_mul(3));
-        let expected = src;
-
-        // Only Part::A2 with valid CBV id and exact 48 bytes is captured.
-        for bad_part in [Part::Whole, Part::A1, Part::B, Part::C, Part::WaterA, Part::WaterB] {
-            assert!(MirrorWeights::capture(bad_part, 7, 12, &src).is_none());
+    fn mirror_weights_capture_before_past_46_and_reach_b_once() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        for producer in [Part::A1, Part::A2] {
+            reset_frame(Frame::default(), false);
+            let generation = state().generation;
+            let active = |part| Active {
+                part,
+                generation,
+                dil: None,
+            };
+            let mut src = std::array::from_fn::<_, 48, _>(|i| i as u8);
+            let original = src;
+            MirrorWeights::capture(active(producer), 9, &src);
+            src.fill(0);
+            for other in [Part::Whole, Part::B, Part::C, Part::WaterA, Part::WaterB] {
+                MirrorWeights::capture(active(other), 10, &src);
+            }
+            for id in [0, 3520, u32::MAX] {
+                MirrorWeights::capture(active(producer), id, &src);
+            }
+            MirrorWeights::capture(active(producer), 11, &src[..47]);
+            active(Part::A2).publish(|f| f.past_46 = true);
+            MirrorWeights::capture(active(producer), 12, &src);
+            assert!(MirrorWeights::take(active(producer)).is_none());
+            let weights = MirrorWeights::take(active(Part::B)).unwrap();
+            assert_eq!(weights.id, 9);
+            assert_eq!(weights.bytes, original);
+            assert!(MirrorWeights::take(active(Part::B)).is_none());
         }
-        assert!(MirrorWeights::capture(Part::A2, 7, 0, &src).is_none());
-        assert!(MirrorWeights::capture(Part::A2, 7, u32::MAX, &src).is_none());
-        assert!(MirrorWeights::capture(Part::A2, 7, 12, &src[..47]).is_none());
+        reset_frame(Frame::default(), false);
+    }
 
-        let captured = MirrorWeights::capture(Part::A2, 7, 12, &src).unwrap();
-        src.fill(0);
-        let mut slot = Some(captured);
-        let (taken, stale) = MirrorWeights::take_for(&mut slot, 7);
-        assert!(!stale);
-        let weights = taken.unwrap();
-        assert_eq!(weights.id, 12);
-        assert_eq!(weights.bytes, expected);
-        // Consumed once.
-        assert_eq!(MirrorWeights::take_for(&mut slot, 7), (None, false));
+    #[test]
+    fn mirror_weights_skip_empty_frames_and_stale_workers() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        let next = || {
+            reset_frame(Frame::default(), false);
+            let generation = state().generation;
+            [Part::A2, Part::B].map(|part| Active {
+                part,
+                generation,
+                dil: None,
+            })
+        };
+        let [old_a, old_b] = next();
+        MirrorWeights::capture(old_a, 9, &[1; 48]);
+        old_a.publish(|f| f.past_46 = true);
+        // B skipped the resolve, and no mirror was visible in the next frame.
+        let [a, b] = next();
+        a.publish(|f| f.past_46 = true);
+        assert!(MirrorWeights::take(b).is_none());
 
-        // Stale generation is dropped and flagged.
-        let mut stale_slot = Some(weights);
-        assert_eq!(MirrorWeights::take_for(&mut stale_slot, 8), (None, true));
-        assert!(stale_slot.is_none());
+        let [a, b] = next();
+        MirrorWeights::capture(a, 10, &[2; 48]);
+        MirrorWeights::capture(old_a, 11, &[3; 48]);
+        a.publish(|f| f.past_46 = true);
+        assert!(MirrorWeights::take(old_b).is_none());
+        assert_eq!(MirrorWeights::take(b).unwrap().bytes, [2; 48]);
+        reset_frame(Frame::default(), false);
+    }
 
-        // Bind uploads bytes, notifies with returned pointer, and clears slot flag at +0x70C0 + slot*2.
-        extern "system" fn mock_upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+    fn check_b_handoff(fallback: bool) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        reset_frame(Frame::default(), false);
+        let generation = state().generation;
+        let [a2, b] = [Part::A2, Part::B].map(|part| Active {
+            part,
+            generation,
+            dil: None,
+        });
+        a2.publish(|f| {
+            f.a1_done = true;
+            f.rt4_ready = !fallback;
+        });
+        let exit = a2.enter();
+        assert!(!state().frame.ready_to_hoist(Part::B));
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _exit = b.enter();
+            let weights = MirrorWeights::take(b);
+            assert!(MirrorWeights::take(b).is_none());
+            tx.send(weights).unwrap();
+        });
+        MirrorWeights::capture(a2, 9, &[7; 48]);
+        let mut exit = Some(exit);
+        if fallback {
+            drop(exit.take());
+        } else {
+            a2.publish(|f| f.past_46 = true);
+        }
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(exit);
+        reset_frame(Frame::default(), false);
+        worker.join().unwrap();
+        let weights = result.expect("B completes after publication").unwrap();
+        assert_eq!((weights.id, weights.bytes), (9, [7; 48]));
+    }
+
+    #[test]
+    fn part_b_waits_for_past_46_at_enter_even_after_early_rt4_ready() {
+        check_b_handoff(false);
+    }
+
+    #[test]
+    fn part_b_unblocks_on_a2_exit_fallback_and_consumes_weights() {
+        check_b_handoff(true);
+    }
+
+    #[test]
+    fn mirror_rebind_notifies_with_the_new_pointer_and_clears_only_its_slot() {
+        extern "system" fn upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+            // SAFETY: the fixture reserves 64 aligned bytes for the trace and payload.
             unsafe {
                 (ctx as *mut u32).write(id);
-                std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, len);
+                if len == 48 {
+                    std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, len);
+                }
             }
             ctx + 16
         }
-        extern "system" fn mock_notify(ctx: usize, id: u32, data: usize) {
+        extern "system" fn notify(ctx: usize, id: u32, data: usize) {
+            // SAFETY: these aligned trace fields belong to the fixture below.
             unsafe {
                 ((ctx + 4) as *mut u32).write(id);
                 ((ctx + 8) as *mut usize).write(data);
             }
         }
-        let mut ctx_mem = vec![u64::MAX; 0x7100 / 8];
-        let ctx = ctx_mem.as_mut_ptr() as usize;
-        // id = 12 => slot = 3 => byte offset 0x70C0 + 6 (bits 48..64 of u64 at 0x70C0/8).
-        unsafe { weights.bind(ctx, mock_upload, mock_notify) };
-        assert_eq!(ctx_mem[0], 12 | (12 << 32));
-        assert_eq!(ctx_mem[1], (ctx + 16) as u64);
-        assert_eq!(ctx_mem[0x70C0 / 8], 0x0000_FFFF_FFFF_FFFF);
+        let mut context = vec![u64::MAX; 0x7100 / 8];
+        let ctx = context.as_mut_ptr() as usize;
+        let weights = MirrorWeights {
+            id: 9,
+            bytes: [0xAB; 48],
+        };
+        // SAFETY: context covers the trace and slot 2, and both callbacks are synchronous.
+        unsafe { weights.bind(ctx, upload, notify) };
+        assert_eq!(context[0], 9 | (9 << 32));
+        assert_eq!(context[1], (ctx + 16) as u64);
+        assert_eq!(&context[2..8], &[0xABAB_ABAB_ABAB_ABAB; 6]);
+        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_FFFF_FFFF);
     }
 
     #[test]
-    fn mirror_handoff_switch_defaults_off_and_honors_alias() {
+    fn mirror_handoff_switch_defaults_on_and_honors_alias() {
         use std::ffi::OsStr;
-        assert!(!parse_mirror_handoff(None, None));
+        assert!(parse_mirror_handoff(None, None));
         assert!(!parse_mirror_handoff(Some(OsStr::new("0")), Some(OsStr::new("1"))));
-        assert!(parse_mirror_handoff(Some(OsStr::new("1")), None));
-        assert!(parse_mirror_handoff(None, Some(OsStr::new("1"))));
+        assert!(!parse_mirror_handoff(None, Some(OsStr::new("0"))));
+        assert!(!parse_mirror_handoff(Some(OsStr::new("")), Some(OsStr::new("off"))));
+        assert!(parse_mirror_handoff(Some(OsStr::new("1")), Some(OsStr::new("0"))));
         assert!(parse_mirror_handoff(Some(OsStr::new("")), Some(OsStr::new("on"))));
     }
 }

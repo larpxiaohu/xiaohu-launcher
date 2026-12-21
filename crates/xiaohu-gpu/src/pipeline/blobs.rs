@@ -4239,6 +4239,11 @@ pub(super) mod tests {
             "VICTORY_REFLEX_SLEEP",
             "XIAOHU_REFLEX_MIN_QUEUE",
             "VICTORY_REFLEX_MIN_QUEUE",
+            "XIAOHU_ONE_QUEUE",
+            "XIAOHU_ASYNC_COMPUTE",
+            "XIAOHU_TITLE_ASYNC_COMPUTE",
+            "XIAOHU_NATIVE_COMPUTE_QUEUE",
+            "VICTORY_NATIVE_COMPUTE_QUEUE",
         ] {
             assert!(!affects_warm_manifest(key), "{key} must keep the warm manifest");
             assert!(!fp_body.contains(key), "warm_map_fingerprint must not read {key}");
@@ -4246,6 +4251,32 @@ pub(super) mod tests {
         for key in ["XIAOHU_SHADER_REPLACE", "XIAOHU_HW_RT", "VICTORY_HW_RT"] {
             assert!(affects_warm_manifest(key), "{key} must remain in the warm manifest identity");
         }
+    }
+
+    #[test]
+    fn retired_float_switches_preserve_the_warm_manifest() {
+        for key in [
+            "XIAOHU_IEEE_MUL",
+            "Xiaohu_Ieee_Mul",
+            "XIAOHU_IEEE_MUL_KEEP",
+            "VICTORY_IEEE_MUL",
+            "VICTORY_IEEE_MUL_KEEP",
+        ] {
+            assert!(
+                !affects_warm_manifest(key),
+                "{key} must keep the warm manifest"
+            );
+        }
+        for retired in ["XIAOHU_IEEE_MUL", "XIAOHU_IEEE_MUL_KEEP"] {
+            assert!(
+                !xiaohu_shader::SWITCHES.contains(&retired),
+                "{retired} is a translator switch again"
+            );
+        }
+        assert!(
+            !affects_warm_manifest("XIAOHU_IEEE_MUL_2"),
+            "unknown unrelated env vars stay out of allowlist warm manifest"
+        );
     }
 
     #[test]

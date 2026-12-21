@@ -103,6 +103,9 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod lower_tests;
+/// Immediate sampler words decoded from synthetic samplers.
+#[cfg(test)]
+mod sampler_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -141,7 +144,7 @@ pub use direct::{
     parse_direct_bindings, root_dwords_of, stage_root_cap, startup_direct_bindings,
     with_direct_bindings,
 };
-pub use sampler::StaticSampler;
+pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use bitcode::opt::{fp_class_stats, fp_clean_stats, known_bits_stats, plain_branch_stats};
 pub use lower::{
@@ -369,6 +372,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(super) static TEST_SHADER_FP_CLASS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHADER_WAVE_MEM_OPT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHADER_WAVE_UNIFORM: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the bit-exact integer known-bits and unsigned-range simplification
@@ -423,6 +430,65 @@ pub fn shader_fp_class() -> bool {
         let alias = std::env::var("VICTORY_SHADER_FP_CLASS").ok();
         parse_opt_in_flag(primary.as_deref(), alias.as_deref())
     })
+}
+
+/// Whether the wave-counter reservation and proven memory-read reuse
+/// optimizations are enabled: opt-in via `XIAOHU_SHADER_WAVE_MEM_OPT=1` /
+/// `VICTORY_SHADER_WAVE_MEM_OPT=1`, OFF by default so translated DXIL stays
+/// byte-identical until explicitly enabled. Part of the shader cache key.
+pub fn shader_wave_mem_opt() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_WAVE_MEM_OPT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHADER_WAVE_MEM_OPT").ok();
+        let alias = std::env::var("VICTORY_SHADER_WAVE_MEM_OPT").ok();
+        parse_opt_in_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the wave-uniform first-lane read and redundant `nonUniformIndex`
+/// heap-handle pass (`bitcode::opt::WAVE_UNIFORM_FOLD`, bit 524288) is enabled:
+/// opt-in via `XIAOHU_SHADER_WAVE_UNIFORM=1` / `VICTORY_SHADER_WAVE_UNIFORM=1`,
+/// OFF by default so translated DXIL stays byte-identical until explicitly enabled.
+/// Part of the shader cache key when on.
+pub fn shader_wave_uniform() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_WAVE_UNIFORM.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SHADER_WAVE_UNIFORM").ok();
+        let alias = std::env::var("VICTORY_SHADER_WAVE_UNIFORM").ok();
+        parse_opt_in_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wave_uniform<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_WAVE_UNIFORM.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_WAVE_UNIFORM.replace(Some(on)));
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_wave_mem_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SHADER_WAVE_MEM_OPT.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_SHADER_WAVE_MEM_OPT.replace(Some(on)));
+    f()
 }
 
 #[cfg(test)]

@@ -1810,7 +1810,7 @@ impl Pending {
             if crate::host::is_intel() {
                 crate::host::retire(made);
             } else {
-                drop(made);
+                crate::host::release_warm_pipeline(made);
             }
         }
         self.notify_done();

@@ -579,7 +579,6 @@ impl Shader {
         self.op_inner(block, name, attr, ret, opcode, args, true)
     }
 
-    #[cfg(any(feature = "host", test))]
     pub fn raw_buffer_load_i32(
         &mut self,
         block: usize,
@@ -1229,6 +1228,9 @@ impl Shader {
         }
         if passes & super::bitcode::opt::FOLD != 0 && super::shader_fp_class() {
             passes |= super::bitcode::opt::FP_CLASS;
+        }
+        if passes & super::bitcode::opt::FOLD != 0 && super::shader_wave_uniform() {
+            passes |= super::bitcode::opt::WAVE_UNIFORM_FOLD;
         }
         if super::shader_plain_branch() {
             passes |= super::bitcode::opt::PLAIN_BRANCH;

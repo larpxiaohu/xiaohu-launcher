@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 
@@ -348,7 +348,9 @@ const UPLOAD_RETRIED: usize = 41;
 const UPLOAD_EXHAUSTED: usize = 42;
 const UPLOAD_UNSETTLED: usize = 43;
 const UPLOAD_RESENT: usize = 44;
-const N: usize = 45;
+#[cfg(feature = "diagnostics")]
+const GLOBAL_BATCHES: usize = 45;
+const N: usize = 46;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -474,6 +476,7 @@ impl Writes {
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
 pub(super) struct Copy {
     rb: Arc<Readback>,
+    tracked: bool,
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
@@ -507,11 +510,17 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
     }
+    let mut tracked = true;
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
+            let Some(rb) = shadow.readback().cloned() else {
+                tracked = false;
+                continue;
+            };
+            tracked &= !ranges.is_empty();
             ranges.retain_mut(|(from, to)| {
+                tracked &= *from >= rb.start && *to > *from && *to - rb.start <= rb.len;
                 *from = from.saturating_sub(rb.start);
                 *to = to.saturating_sub(rb.start).min(rb.len);
                 *from < *to
@@ -520,7 +529,11 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             }
             match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
+                Some((_, previous, merged)) => {
+                    // Joining guest ranges loses producer identity if generations differ.
+                    tracked &= Arc::ptr_eq(previous, &shadow);
+                    merged.extend(ranges);
+                }
                 None => writes.push((rb, shadow, ranges)),
             }
         }
@@ -538,6 +551,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             continue;
         };
         out.push(Copy {
+            tracked,
             rb,
             shadow,
             buffer,
@@ -561,10 +575,43 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            // Verification has no writer declaration in this submission.
+            out.push(Copy { tracked: false, rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
+}
+
+/// `XIAOHU_READBACK_NARROW_UAV` / `VICTORY_READBACK_NARROW_UAV` (default OFF):
+/// scopes pre-readback UAV barriers to proven exclusive readback producer
+/// buffers instead of emitting a global NULL UAV barrier (falling back to
+/// NULL on any uncertainty).
+fn readback_narrow_uav() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_READBACK_NARROW_UAV",
+        "VICTORY_READBACK_NARROW_UAV",
+        "scope readback copy-back UAV barriers to proven exclusive producer buffers",
+    )
+}
+
+// One entry per readback generation, each with a distinct exclusive
+// buffer. A single unproven producer replaces the whole batch with NULL.
+fn plan_barriers<'a>(
+    producers: impl Iterator<Item = (bool, Option<&'a ID3D12Resource>)>,
+    out: &mut Vec<D3D12_RESOURCE_BARRIER>,
+) -> bool {
+    out.clear();
+    for producer in producers {
+        let (true, Some(resource)) = producer else {
+            out.clear();
+            out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() });
+            return false;
+        };
+        out.push(crate::host::uav_barrier_for(resource));
+    }
+    true
 }
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
@@ -572,11 +619,34 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
+    if readback_narrow_uav() {
+        thread_local! {
+            static BARRIERS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        BARRIERS.with_borrow_mut(|batch| {
+            let producers = copies.iter().map(|c| {
+                (c.tracked, c.shadow.exclusive_readback().then_some(&c.shadow.buffer))
+            });
+            if !plan_barriers(producers, batch) {
+                #[cfg(feature = "diagnostics")]
+                add(GLOBAL_BATCHES, 1);
+            }
+            // SAFETY: copies keep the borrowed resources live through submission.
+            unsafe { list.ResourceBarrier(batch) };
+            batch.clear();
+        });
+    } else {
+        #[cfg(feature = "diagnostics")]
+        add(GLOBAL_BATCHES, 1);
+        // SAFETY: an open list; global NULL UAV barrier.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+    }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
@@ -903,7 +973,7 @@ pub(super) fn report(frames: f64) {
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
-         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
+         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); global UAV batches {:.2}; not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
          to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
         now[1].0,
@@ -919,6 +989,7 @@ pub(super) fn report(frames: f64) {
         per(WRITER_SUBMISSIONS),
         per(COPIES),
         mb(COPY_BYTES),
+        per(GLOBAL_BATCHES),
         per(NO_BUFFER),
         per(NO_LIST),
         per(BUFFERS),
