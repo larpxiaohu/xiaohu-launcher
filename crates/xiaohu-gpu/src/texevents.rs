@@ -93,10 +93,10 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1789,6 +1789,12 @@ struct Late {
     /// The drain sequence that last left it for a later one, its host texture
     /// not to be made yet ([`settle_miss`]); [`NEVER_LEFT`]: none did.
     left_by: AtomicU64,
+    /// When `XIAOHU_TEXEVENTS_DEFER_BLOCKED=1`, a blocked head registers a weak
+    /// pointer to its owning shard under `self.state` so external settlement
+    /// (drain or release) resumes only this address without stalling the shard.
+    deferred: OnceLock<std::sync::Weak<DeferShard>>,
+    /// Ensures a deferred head enqueues at most one `Resume(address)` wakeup.
+    deferred_woken: AtomicBool,
 }
 /// [`Late::left_by`] of an upload no drain left.
 const NEVER_LEFT: u64 = u64::MAX;
@@ -1825,7 +1831,39 @@ impl Late {
             state: Mutex::new(Bytes::Waiting),
             settled: std::sync::Condvar::new(),
             left_by: AtomicU64::new(NEVER_LEFT),
+            deferred: OnceLock::new(),
+            deferred_woken: AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn is_pending(bytes: &Bytes) -> bool {
+        matches!(bytes, Bytes::Waiting | Bytes::Reading)
+    }
+
+    /// Registers `shard` under `self.state` iff this event is still pending
+    /// (`Waiting` or `Reading`). Returns `true` when registered (the caller
+    /// must park this address until external settlement wakes it), or `false`
+    /// if the event is already settled (`Read`/`Skipped`/`Dropped`).
+    fn try_defer_if_pending(&self, shard: &Arc<DeferShard>) -> bool {
+        let state = self.state();
+        if !Self::is_pending(&state) {
+            return false;
+        }
+        let _ = self.deferred.get_or_init(|| Arc::downgrade(shard));
+        true
+    }
+
+    /// Wakes the shard that parked this head, at most once. Fast no-op when
+    /// `XIAOHU_TEXEVENTS_DEFER_BLOCKED` is off or this event was never parked.
+    #[inline]
+    fn wake_deferred_once(&self) {
+        if let Some(weak) = self.deferred.get()
+            && !self.deferred_woken.swap(true, AcqRel)
+            && let Some(shard) = weak.upgrade()
+        {
+            shard.resume(self.address);
+        }
     }
 
     /// Whether the drain `number` left it for a later one.
@@ -1900,9 +1938,13 @@ impl<F: Fn(u64, u64)> Reading<'_, F> {
         if kept {
             *state = to;
         }
+        let settled_now = !Late::is_pending(&state);
         self.active = false;
         drop(state);
         self.late.settled.notify_all();
+        if settled_now {
+            self.late.wake_deferred_once();
+        }
         kept
     }
 }
@@ -2420,6 +2462,242 @@ fn send_late_legacy(late: Arc<Late>, frame: u64) {
         } else {
             add(POOL_SKIPPED, 1);
         }
+    }
+}
+
+/// Work item for a per-address deferred reader shard
+/// (`XIAOHU_TEXEVENTS_DEFER_BLOCKED=1`).
+enum DeferWork {
+    Read(u64, std::sync::Weak<Late>),
+    Resume(u64),
+    #[cfg(test)]
+    Stop,
+}
+
+/// Per-address reader shard for `XIAOHU_TEXEVENTS_DEFER_BLOCKED=1`.
+///
+/// The shard lock is strictly a leaf lock: producers enqueue under `REGISTRY`
+/// and external settlers enqueue `Resume(address)` after releasing `Late.state`.
+/// The worker never holds `waiting` while reading or inspecting `Late`.
+#[derive(Default)]
+struct DeferShard {
+    waiting: Mutex<VecDeque<DeferWork>>,
+    ready: std::sync::Condvar,
+}
+
+mod defer_counters {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+    pub(super) static SHARDS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static READS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BLOCKED_HEADS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FOLLOWERS_QUEUED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static RESUMED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static OTHER_SERVED_WHILE_BLOCKED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static INFO_LOGGED: AtomicBool = AtomicBool::new(false);
+}
+
+impl DeferShard {
+    fn push(&self, address: u64, late: std::sync::Weak<Late>) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if detile_queue_cap_enabled() && waiting.len() >= LATE_QUEUE_CAP {
+            return false;
+        }
+        waiting.push_back(DeferWork::Read(address, late));
+        drop(waiting);
+        self.ready.notify_one();
+        true
+    }
+
+    fn resume(&self, address: u64) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push_front(DeferWork::Resume(address));
+        drop(waiting);
+        self.ready.notify_one();
+    }
+
+    fn next(&self) -> DeferWork {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(work) = waiting.pop_front() {
+                return work;
+            }
+            waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Processes incoming reads and external `Resume(address)` wakeups while
+    /// keeping per-address FIFO order. If an event cannot settle immediately on
+    /// the worker (for example, the drain owns `Reading`, the upload byte bound
+    /// is full, or the host allocator is not yet ready), ONLY its address is
+    /// parked in `blocked` while unrelated addresses on the shard keep running.
+    fn run_with(self: &Arc<Self>, mut attempt: impl FnMut(&Late)) {
+        let mut blocked: HashMap<u64, VecDeque<std::sync::Weak<Late>>> = HashMap::new();
+        let mut try_read = |late: std::sync::Weak<Late>, had_blocked: bool| -> bool {
+            let Some(late) = late.upgrade() else {
+                return true;
+            };
+            defer_counters::READS.fetch_add(1, Relaxed);
+            if had_blocked {
+                defer_counters::OTHER_SERVED_WHILE_BLOCKED.fetch_add(1, Relaxed);
+            }
+            attempt(&late);
+            if late.try_defer_if_pending(self) {
+                defer_counters::BLOCKED_HEADS.fetch_add(1, Relaxed);
+                false
+            } else {
+                true
+            }
+        };
+        'work: loop {
+            match self.next() {
+                DeferWork::Read(address, late) => {
+                    if let Some(followers) = blocked.get_mut(&address) {
+                        followers.push_back(late);
+                        defer_counters::FOLLOWERS_QUEUED.fetch_add(1, Relaxed);
+                    } else if !try_read(late, !blocked.is_empty()) {
+                        blocked.insert(address, VecDeque::new());
+                    }
+                }
+                DeferWork::Resume(address) => {
+                    defer_counters::RESUMED.fetch_add(1, Relaxed);
+                    let Some(followers) = blocked.get_mut(&address) else {
+                        continue;
+                    };
+                    while let Some(next_late) = followers.pop_front() {
+                        if !try_read(next_late, false) {
+                            continue 'work;
+                        }
+                    }
+                    blocked.remove(&address);
+                }
+                #[cfg(test)]
+                DeferWork::Stop => return,
+            }
+        }
+    }
+}
+
+#[inline]
+fn defer_shard_index(address: u64, count: usize) -> usize {
+    let mixed = (address >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed ^ (mixed >> 32)) as usize) % count
+}
+
+/// Initializes the per-address deferred reader shards outside `REGISTRY` when
+/// `XIAOHU_TEXEVENTS_DEFER_BLOCKED=1`.
+fn defer_shards() -> &'static [Arc<DeferShard>] {
+    static SHARDS: OnceLock<Vec<Arc<DeferShard>>> = OnceLock::new();
+    SHARDS.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| n.get() / 4)
+            .clamp(2, 3);
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(DeferShard::default());
+            let worker_shard = shard.clone();
+            let name = format!("xiaohu-textures-defer-{i}");
+            let thread_name = name.clone();
+            let spawned = std::thread::Builder::new().name(name).spawn(move || {
+                xiaohu_tracy::thread_name(&thread_name);
+                crate::host::frame_thread();
+                crate::work_queue::set_below_normal_priority();
+                worker_shard.run_with(|late| {
+                    let _ = read_late(late, false);
+                });
+            });
+            if spawned.is_ok() {
+                shards.push(shard);
+            }
+        }
+        defer_counters::SHARDS.store(shards.len(), Relaxed);
+        if shards.is_empty() {
+            tracing::warn!("texture events: no deferred texture shards started; drains read texture bytes");
+        } else {
+            tracing::debug!(
+                shards = shards.len(),
+                "texture events: per-address deferred reader shards started (XIAOHU_TEXEVENTS_DEFER_BLOCKED=1)"
+            );
+        }
+        shards
+    })
+}
+
+fn send_late_deferred(late: Arc<Late>, frame: u64, shards: &[Arc<DeferShard>]) {
+    late.hosted.queued.fetch_add(1, Relaxed);
+    let address = late.address;
+    with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+    let _zone = xiaohu_tracy::zone!("texture events: the placement handed to deferred shard");
+    if shards.is_empty() {
+        return;
+    }
+    let idx = defer_shard_index(address, shards.len());
+    if !shards[idx].push(address, Arc::downgrade(&late)) {
+        add(POOL_SKIPPED, 1);
+    }
+}
+
+/// Emits one INFO summary line per run (and on clean exit) when
+/// `XIAOHU_TEXEVENTS_DEFER_BLOCKED=1` has processed uploads, proving the
+/// per-address deferral path ran with live counts.
+pub(crate) fn defer_blocked_summary_line(exit: bool) {
+    if !crate::perf_flags::texevents_defer_blocked() {
+        return;
+    }
+    let reads = defer_counters::READS.load(Relaxed);
+    if reads == 0 {
+        return;
+    }
+    let shards = defer_counters::SHARDS.load(Relaxed);
+    let blocked_heads = defer_counters::BLOCKED_HEADS.load(Relaxed);
+    let followers_queued = defer_counters::FOLLOWERS_QUEUED.load(Relaxed);
+    let resumed = defer_counters::RESUMED.load(Relaxed);
+    let other_served = defer_counters::OTHER_SERVED_WHILE_BLOCKED.load(Relaxed);
+    if exit || !defer_counters::INFO_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            phase = if exit { "exit" } else { "active" },
+            shards,
+            reads,
+            blocked_heads,
+            followers_queued,
+            resumed,
+            other_addr_served_while_blocked = other_served,
+            "texevents (XIAOHU_TEXEVENTS_DEFER_BLOCKED): per-address deferral active"
+        );
+    } else {
+        tracing::debug!(
+            shards,
+            reads,
+            blocked_heads,
+            followers_queued,
+            resumed,
+            other_addr_served_while_blocked = other_served,
+            "texevents (XIAOHU_TEXEVENTS_DEFER_BLOCKED): per-address deferral stats"
+        );
+    }
+}
+
+enum LateTarget<'a> {
+    Deferred(&'a [Arc<DeferShard>]),
+    Pool(Option<&'a crate::work_queue::WorkQueue<std::sync::Weak<Late>>>),
+    Legacy,
+}
+
+fn prepare_late_target() -> LateTarget<'static> {
+    if crate::perf_flags::texevents_defer_blocked() {
+        LateTarget::Deferred(defer_shards())
+    } else if crate::perf_flags::tex_worker_pools() {
+        LateTarget::Pool(late_pool().map(Arc::as_ref))
+    } else {
+        LateTarget::Legacy
+    }
+}
+
+fn dispatch_late(late: Arc<Late>, frame: u64, target: &LateTarget<'_>) {
+    match *target {
+        LateTarget::Deferred(shards) => send_late_deferred(late, frame, shards),
+        LateTarget::Pool(pool) => send_late_to_pool(late, frame, pool),
+        LateTarget::Legacy => send_late_legacy(late, frame),
     }
 }
 
@@ -3191,17 +3469,14 @@ fn filled_watch() {
             continue;
         }
         let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = crate::perf_flags::tex_worker_pools().then(|| late_pool().map(Arc::as_ref));
+        let target = prepare_late_target();
         with_registry(|r| {
             if !r.entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted)) {
                 return;
             }
             FILLED[2].fetch_add(1, Relaxed);
             let late = Late::new(hosted.clone(), shape.clone(), address);
-            match pool {
-                Some(pool) => send_late_to_pool(late, frame, pool),
-                None => send_late_legacy(late, frame),
-            }
+            dispatch_late(late, frame, &target);
         });
     }
     if !done.is_empty() {
@@ -3320,9 +3595,9 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
-    // When `XIAOHU_TEX_WORKER_POOLS` is enabled, initialize the texture worker
-    // pool before taking `REGISTRY` so thread spawning never runs under the lock.
-    let pool = crate::perf_flags::tex_worker_pools().then(|| late_pool().map(Arc::as_ref));
+    // Initialize any opt-in texture worker pool/shards before taking `REGISTRY`
+    // so thread spawning never runs under the registry lock.
+    let target = prepare_late_target();
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
@@ -3419,10 +3694,7 @@ pub(crate) fn placed(view: &View) {
         }
         // Under the registry's lock: the queue's order is the registry's.
         let late = Late::new(hosted, shape, address);
-        match pool {
-            Some(pool) => send_late_to_pool(late, frame, pool),
-            None => send_late_legacy(late, frame),
-        }
+        dispatch_late(late, frame, &target);
     });
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
@@ -3452,6 +3724,7 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -5316,6 +5589,7 @@ fn release(start: u64, len: u64, why: usize) -> (u64, UnmapReap) {
                 let Some((bytes, old)) = drop_for_release(&p.late.state, &p.late.settled) else {
                     continue;
                 };
+                p.late.wake_deferred_once();
                 freed += bytes;
                 if let Bytes::Read(Some((buffer, _, _)), _) = old {
                     upload_bytes = upload_bytes.saturating_add(bytes as usize);
@@ -6715,13 +6989,17 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Skipped => continue,
+            Bytes::Skipped => {
+                late.wake_deferred_once();
+                continue;
+            }
             Bytes::Read(Some((buffer, offset, part_count)), _) => {
                 add(COPIES, part_count as u64);
                 Some((buffer, offset, late.shape.clone(), part_count))
             }
             _ => None,
         };
+        late.wake_deferred_once();
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
@@ -9758,6 +10036,135 @@ mod make_ahead_tests {
         assert_eq!(TEST_FILTER.bucket_count(h2), 1);
         assert_eq!(lingering.remove(&h2), Some(7));
         assert_eq!(TEST_FILTER.bucket_count(h2), 0);
+    }
+
+    #[test]
+    fn deferred_shard_parks_only_blocked_address_and_resumes_followers_in_fifo_order() {
+        let shard = Arc::new(super::DeferShard::default());
+        let a_head = upload(0x1000, false, Bytes::Waiting);
+        let a_mid = upload(0x1000, false, Bytes::Waiting);
+        let a_tail = upload(0x1000, false, Bytes::Waiting);
+        let b_one = upload(0x2000, false, Bytes::Waiting);
+        let c_one = upload(0x3000, false, Bytes::Waiting);
+
+        assert!(shard.push(a_head.address, Arc::downgrade(&a_head)));
+        assert!(shard.push(a_mid.address, Arc::downgrade(&a_mid)));
+        assert!(shard.push(b_one.address, Arc::downgrade(&b_one)));
+        assert!(shard.push(a_tail.address, Arc::downgrade(&a_tail)));
+        assert!(shard.push(c_one.address, Arc::downgrade(&c_one)));
+        shard.waiting.lock().unwrap().push_back(super::DeferWork::Stop);
+
+        let mut order: Vec<usize> = Vec::new();
+        let a_head_ptr = Arc::as_ptr(&a_head) as usize;
+        shard.run_with(|late| {
+            let ptr = late as *const Late as usize;
+            order.push(ptr);
+            if ptr == a_head_ptr {
+                // Leave head in Waiting (simulating over-BOUND or drain-owned read).
+                return;
+            }
+            if let Some(reading) = late.begin_read(false, |_, _| {}) {
+                let _ = reading.settle(Bytes::Read(None, 0));
+            }
+            if late.address == 0x3000 {
+                // External drain settles `a_head`, which must wake only 0x1000.
+                let drain_reading = a_head.begin_read(true, |_, _| {}).unwrap();
+                assert!(drain_reading.settle(Bytes::Read(None, 0)));
+            }
+        });
+
+        // 0x1000 head blocked -> 0x2000 and 0x3000 ran without stalling -> drain
+        // settled 0x1000 head -> 0x1000 followers ran in exact FIFO order.
+        assert_eq!(
+            order,
+            vec![
+                Arc::as_ptr(&a_head) as usize,
+                Arc::as_ptr(&b_one) as usize,
+                Arc::as_ptr(&c_one) as usize,
+                Arc::as_ptr(&a_mid) as usize,
+                Arc::as_ptr(&a_tail) as usize,
+            ]
+        );
+        assert!(matches!(*a_head.state(), Bytes::Read(..)));
+        assert!(matches!(*a_mid.state(), Bytes::Read(..)));
+        assert!(matches!(*a_tail.state(), Bytes::Read(..)));
+        assert!(matches!(*b_one.state(), Bytes::Read(..)));
+        assert!(matches!(*c_one.state(), Bytes::Read(..)));
+        assert!(shard.waiting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferred_head_wakes_shard_at_most_once_even_across_release_and_publish() {
+        let shard = Arc::new(super::DeferShard::default());
+        let head = upload(0x4000, false, Bytes::Waiting);
+        let reading = head.begin_read(true, |_, _| {}).unwrap();
+        // Worker observes Reading and parks only this address.
+        assert!(head.try_defer_if_pending(&shard));
+        // Memory release drops it while drain is reading, then drain finishes publish.
+        assert_eq!(drop_for_release(&head.state, &head.settled).map(|(b, _)| b), Some(0));
+        head.wake_deferred_once();
+        assert!(!reading.settle(Bytes::Read(None, 0)));
+
+        let mut q = shard.waiting.lock().unwrap();
+        assert!(matches!(q.pop_front(), Some(super::DeferWork::Resume(0x4000))));
+        assert!(q.is_empty(), "must enqueue at most one Resume per blocked head");
+    }
+
+    #[test]
+    fn deferred_chain_stops_at_second_blocker_until_released_and_handles_dropped_shard() {
+        let shard = Arc::new(super::DeferShard::default());
+        let weak_shard = Arc::downgrade(&shard);
+        let first = upload(0x5000, false, Bytes::Waiting);
+        let second = upload(0x5000, false, Bytes::Waiting);
+        let third = upload(0x5000, false, Bytes::Waiting);
+        let other1 = upload(0x6000, false, Bytes::Waiting);
+        let other2 = upload(0x7000, false, Bytes::Waiting);
+
+        for item in [&first, &second, &third, &other1, &other2] {
+            assert!(shard.push(item.address, Arc::downgrade(item)));
+        }
+        shard.waiting.lock().unwrap().push_back(super::DeferWork::Stop);
+
+        let mut attempts: Vec<usize> = Vec::new();
+        let first_ptr = Arc::as_ptr(&first) as usize;
+        let second_ptr = Arc::as_ptr(&second) as usize;
+        shard.run_with(|late| {
+            let ptr = late as *const Late as usize;
+            attempts.push(ptr);
+            if ptr == first_ptr || ptr == second_ptr {
+                return;
+            }
+            if let Some(r) = late.begin_read(false, |_, _| {}) {
+                let _ = r.settle(Bytes::Read(None, 0));
+            }
+            if late.address == 0x6000 {
+                let _ = drop_for_release(&first.state, &first.settled);
+                first.wake_deferred_once();
+            } else if late.address == 0x7000 {
+                let _ = drop_for_release(&second.state, &second.settled);
+                second.wake_deferred_once();
+            }
+        });
+
+        assert_eq!(
+            attempts,
+            vec![
+                first_ptr,
+                Arc::as_ptr(&other1) as usize,
+                second_ptr,
+                Arc::as_ptr(&other2) as usize,
+                Arc::as_ptr(&third) as usize,
+            ]
+        );
+        assert!(matches!(*third.state(), Bytes::Read(..)));
+
+        // Dropping the shard leaves no strong cycle from a deferred head.
+        let orphan = upload(0x8000, false, Bytes::Waiting);
+        assert!(orphan.try_defer_if_pending(&shard));
+        drop(shard);
+        assert!(weak_shard.upgrade().is_none());
+        let _ = drop_for_release(&orphan.state, &orphan.settled);
+        orphan.wake_deferred_once();
     }
 }
 

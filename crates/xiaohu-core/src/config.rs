@@ -853,6 +853,10 @@ pub fn resolve_settings_updates(
         || has_non_empty(process_env, "VICTORY_MFG_UNLOCKER");
     let mut updates: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &file_map {
+        // Test-only process-env switches must never be loaded from victory-settings.txt.
+        if k == "XIAOHU_TEST_FREE_RAM_MB" || k == "VICTORY_TEST_FREE_RAM_MB" {
+            continue;
+        }
         if explicit_tearing_env && (k == "XIAOHU_VSYNC" || k == "VICTORY_VSYNC") {
             continue;
         }
@@ -1271,17 +1275,37 @@ pub fn resolve_settings_updates(
         }
     }
 
-    // 10. Resolution (`VICTORY_RESOLUTION`, `VICTORY_NATIVE_1440P`, `VICTORY_MENU_RES`).
+    // 10. Resolution (`XIAOHU_RESOLUTION`, `VICTORY_RESOLUTION`, `VICTORY_NATIVE_1440P`, `VICTORY_MENU_RES`).
+    // Explicit resolution switches (`XIAOHU_RESOLUTION`, `VICTORY_RESOLUTION`, or
+    // `XIAOHU_NATIVE_OUTPUT`/`XIAOHU_NATIVE_SIZE` + `VICTORY_*` aliases) always
+    // take precedence over legacy `VICTORY_NATIVE_1440P` and `VICTORY_MENU_RES`.
     // Series S modes (Mode 3, 5, 7, 16) default to native 1920x1080 — never let a
     // default Series X `VICTORY_MENU_RES=1440` silently force Series S up to 1440p.
     let map_res = |raw: &str| -> Option<&'static str> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "4k" | "2160" | "2160p" | "3840x2160" => Some("3840x2160"),
             "5120x1440" => Some("5120x1440"),
+            "3840x2400" => Some("3840x2400"),
+            "4k" | "2160" | "2160p" | "3840x2160" => Some("3840x2160"),
+            "3840x1600" => Some("3840x1600"),
+            "3840x1200" => Some("3840x1200"),
+            "3840x1080" => Some("3840x1080"),
             "3440x1440" => Some("3440x1440"),
+            "2880x1920" => Some("2880x1920"),
+            "2880x1800" => Some("2880x1800"),
+            "2560x1600" => Some("2560x1600"),
             "1440" | "1440p" | "1080to1440" | "2560x1440" => Some("2560x1440"),
+            "2560x1080" => Some("2560x1080"),
+            "2160x1440" => Some("2160x1440"),
+            "1920x1200" => Some("1920x1200"),
             "1080" | "1080p" | "1920x1080" => Some("1920x1080"),
+            "1680x1050" => Some("1680x1050"),
             "936" | "936p" | "1664x936" => Some("1664x936"),
+            "1600x1200" => Some("1600x1200"),
+            "1600x900" => Some("1600x900"),
+            "1440x1080" => Some("1440x1080"),
+            "1440x900" => Some("1440x900"),
+            "1280x960" => Some("1280x960"),
+            "1280x800" => Some("1280x800"),
             "720" | "720p" | "1280x720" => Some("1280x720"),
             _ => None,
         }
@@ -1289,18 +1313,32 @@ pub fn resolve_settings_updates(
     let is_series_s = effective
         .get("VICTORY_MENU_CONSOLE")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("series-s"));
-    if let Some(res) = effective.get("VICTORY_RESOLUTION")
+    let explicit_native_output = [
+        "XIAOHU_NATIVE_OUTPUT",
+        "VICTORY_NATIVE_OUTPUT",
+        "XIAOHU_NATIVE_SIZE",
+        "VICTORY_NATIVE_SIZE",
+    ]
+    .iter()
+    .any(|k| has_non_empty(&effective, k));
+    if let Some(res) = effective.get("XIAOHU_RESOLUTION")
         && let Some(m) = map_res(res)
     {
         set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
-    } else if effective.get("VICTORY_NATIVE_1440P").is_some_and(|v| is_truthy(v)) {
-        set_mapped(&mut updates, "XIAOHU_RESOLUTION", "2560x1440".to_owned());
-    } else if let Some(res) = effective.get("VICTORY_MENU_RES") {
-        let lc = res.trim().to_ascii_lowercase();
-        if !(is_series_s && lc == "1440")
-            && let Some(m) = map_res(&lc)
-        {
-            set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
+    } else if let Some(res) = effective.get("VICTORY_RESOLUTION")
+        && let Some(m) = map_res(res)
+    {
+        set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
+    } else if !explicit_native_output {
+        if effective.get("VICTORY_NATIVE_1440P").is_some_and(|v| is_truthy(v)) {
+            set_mapped(&mut updates, "XIAOHU_RESOLUTION", "2560x1440".to_owned());
+        } else if let Some(res) = effective.get("VICTORY_MENU_RES") {
+            let lc = res.trim().to_ascii_lowercase();
+            if !(is_series_s && lc == "1440")
+                && let Some(m) = map_res(&lc)
+            {
+                set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
+            }
         }
     }
 
@@ -1669,6 +1707,27 @@ mod tests {
         let x1440 = parse_settings_file("VICTORY_MENU_CONSOLE=series-x\nVICTORY_NATIVE_1440P=1\nVICTORY_MENU_RES=1440\n");
         let u3 = resolve_settings_updates(&empty, &x1440);
         assert_eq!(u3.get("XIAOHU_RESOLUTION").map(String::as_str), Some("2560x1440"));
+
+        // Explicit XIAOHU_RESOLUTION / VICTORY_RESOLUTION (including new aspect-grouped sizes)
+        // must take precedence over VICTORY_NATIVE_1440P and VICTORY_MENU_RES.
+        let explicit_v = parse_settings_file(
+            "VICTORY_RESOLUTION=2560x1600\nVICTORY_NATIVE_1440P=1\nVICTORY_MENU_RES=1080\n",
+        );
+        let u4 = resolve_settings_updates(&empty, &explicit_v);
+        assert_eq!(u4.get("XIAOHU_RESOLUTION").map(String::as_str), Some("2560x1600"));
+
+        let explicit_x = parse_settings_file(
+            "XIAOHU_RESOLUTION=3840x1600\nVICTORY_RESOLUTION=1920x1080\nVICTORY_NATIVE_1440P=1\n",
+        );
+        let u5 = resolve_settings_updates(&empty, &explicit_x);
+        assert_eq!(u5.get("XIAOHU_RESOLUTION").map(String::as_str), Some("3840x1600"));
+
+        // Explicit XIAOHU_NATIVE_OUTPUT must not be shadowed by legacy VICTORY_MENU_RES.
+        let native_out = parse_settings_file(
+            "XIAOHU_NATIVE_OUTPUT=3840x1200\nVICTORY_NATIVE_1440P=1\nVICTORY_MENU_RES=1080\n",
+        );
+        let u6 = resolve_settings_updates(&empty, &native_out);
+        assert_eq!(u6.get("XIAOHU_RESOLUTION"), None);
     }
 
     #[test]
@@ -2424,5 +2483,18 @@ mod pipeline_dir_tests {
             }),
             Some(PathBuf::from(r"D:\xiaohu-home"))
         );
+    }
+
+    #[test]
+    fn settings_file_never_imports_test_free_ram_mb() {
+        let entries = vec![
+            ("XIAOHU_TEST_FREE_RAM_MB".to_owned(), "900".to_owned()),
+            ("VICTORY_TEST_FREE_RAM_MB".to_owned(), "900".to_owned()),
+            ("XIAOHU_UPLOAD_HEAP_KEEP".to_owned(), "0".to_owned()),
+        ];
+        let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
+        assert_eq!(updates.get("XIAOHU_TEST_FREE_RAM_MB"), None);
+        assert_eq!(updates.get("VICTORY_TEST_FREE_RAM_MB"), None);
+        assert_eq!(updates.get("XIAOHU_UPLOAD_HEAP_KEEP").map(String::as_str), Some("0"));
     }
 }

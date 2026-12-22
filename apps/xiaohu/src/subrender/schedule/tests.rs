@@ -175,6 +175,7 @@ fn split_rejects_bad_rings_serial_flags_wrong_entries_and_dependent_lighting() {
 
 #[test]
 fn split_jobs_require_their_inputs_before_hoisting() {
+    let _sync = A1Sync::set(false);
     let mut s = State::default();
     s.frame.extra = [2, 3, 4, 12];
     let ready = |s: &State, dependency| {
@@ -1049,6 +1050,8 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
         job,
     );
 
+    telemetry.record_lighting_a2_skip();
+
     let first = telemetry.poll_report().expect("first sampled frame logs");
     assert_eq!(first.frames, 2);
     assert_eq!((first.min_page_count, first.max_page_count), (64, 64));
@@ -1056,6 +1059,7 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
     assert_eq!(first.reserved_hoists, 1);
     assert_eq!(first.unreserved_skips, 1);
     assert_eq!(first.headroom_skips, 1);
+    assert_eq!(first.lighting_a2_skips, 1);
     assert_eq!(first.max_in_flight_promoted, 1);
 
     // Subsequent frames stay silent until the 1500-frame periodic report, which resets the window.
@@ -1071,6 +1075,8 @@ fn telemetry_tracks_headroom_hoists_skips_and_resets_periodically() {
         (0, 0)
     );
     assert_eq!(after_reset.reserved_hoists, 0);
+    assert_eq!(periodic.lighting_a2_skips, 1);
+    assert_eq!(after_reset.lighting_a2_skips, 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -1652,6 +1658,21 @@ fn check_retail_waves(workers: usize) {
     );
 }
 
+/// Sets the A1 sync switch for this test thread and puts it back.
+struct A1Sync(Option<bool>);
+
+impl A1Sync {
+    fn set(on: bool) -> Self {
+        Self(TEST_LIGHTING_A1_SYNC.replace(Some(on)))
+    }
+}
+
+impl Drop for A1Sync {
+    fn drop(&mut self) {
+        TEST_LIGHTING_A1_SYNC.set(self.0);
+    }
+}
+
 // Only these tests use the hook's process-wide state.
 pub(super) static LIGHT_TEST: Mutex<()> = Mutex::new(());
 
@@ -1673,7 +1694,7 @@ fn light_generation_rejects_late_publication_and_drop() {
     a1.rt_complete(1);
     a1.publish(|f| f.dil = Some(1));
     a2.rt_complete(4);
-    assert_eq!(a2.wait(|_| true), Some(1));
+    assert_eq!(a2.wait(Gate::A2Start, |_| true), Some(1));
     assert!(state().frame.rt4_ready);
     reset_frame(Frame::default(), false);
     a1.rt_complete(1);
@@ -1711,6 +1732,8 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
                 let start = start.clone();
                 let send = send.clone();
                 threads.push(std::thread::spawn(move || {
+                    // C reports before A1 is let go, which needs the older rule.
+                    let _sync = A1Sync::set(false);
                     let active = light_part(part);
                     start.wait();
                     let _exit = active.enter();
@@ -1763,4 +1786,638 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
         }
     }
     reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn lighting_a1_sync_holds_part_c_until_a1_exits_and_caps_only_unclaimed_a1() {
+    use std::time::Duration;
+
+    // 1. Switch parser: on by default, accepts XIAOHU_ primary and VICTORY_ alias.
+    assert!(parse_lighting_a1_sync(None, None));
+    assert!(!parse_lighting_a1_sync(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+    assert!(parse_lighting_a1_sync(Some(OsStr::new("1")), None));
+    assert!(parse_lighting_a1_sync(Some(OsStr::new("  ")), Some(OsStr::new("on"))));
+    assert!(!parse_lighting_a1_sync(None, Some(OsStr::new("off"))));
+
+    // 2. ready_to_hoist(Part::C): with switch ON, rt1_ready alone is not enough until a1_done.
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LIGHTING_A1_SYNC.set(self.0);
+        }
+    }
+    let mut f = Frame::default();
+    f.rt1_ready = true;
+    {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(false)));
+        assert!(f.ready_to_hoist(Part::C), "with the switch off Part C hoists once rt1_ready");
+    }
+    {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+        assert!(!f.ready_to_hoist(Part::C), "A1 sync ON must hold Part C until a1_done");
+        f.a1_done = true;
+        assert!(f.ready_to_hoist(Part::C), "Part C hoists once a1_done");
+    }
+
+    // 3. Switched off: taking Part A1 from the ring and entering must not set a1_claimed.
+    let _serial = LIGHT_TEST.lock().unwrap();
+    let take_a1_from_ring = || {
+        let mut entries = [0; CAP];
+        entries[1] = 1;
+        let mut ring = Ring {
+            entries: &mut entries,
+            read: 0,
+            count: 1,
+            write: 1,
+        };
+        let mut s = state();
+        s.frame.lighting = 1;
+        s.reorder(&mut ring, 8, false, HEALTHY, |_, task| Job {
+            task,
+            us: 5_000,
+            part: Part::A1,
+            reserved_left: 2,
+            go_flag: false,
+            ready: true,
+        });
+        pop_head(&mut ring);
+    };
+    reset_frame(Frame::default(), false);
+    {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(false)));
+        take_a1_from_ring();
+        let _a1_exit = light_part(Part::A1).enter();
+        assert!(
+            !state().frame.a1_claimed,
+            "Part A1 must not set a1_claimed when XIAOHU_LIGHTING_A1_SYNC is OFF"
+        );
+    }
+
+    // 4. wait_part_c_a1: unclaimed A1 times out at unclaimed cap; A1 claimed on ring pop
+    // waits past unclaimed cap until exit, and A1::enter alone does not claim it.
+    reset_frame(Frame::default(), false);
+    {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+        let _a1_exit = light_part(Part::A1).enter();
+        assert!(
+            !state().frame.a1_claimed,
+            "A1::enter must not set a1_claimed; claiming happens when taken from the ring"
+        );
+    }
+    reset_frame(Frame::default(), false);
+    let c = light_part(Part::C);
+    assert!(
+        !c.wait_part_c_a1(Duration::from_millis(15), Duration::from_secs(5)),
+        "unclaimed A1 must time out at cap so a skipped A1 cannot hang Part C"
+    );
+
+    reset_frame(Frame::default(), false);
+    let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+    take_a1_from_ring();
+    assert!(state().frame.a1_claimed, "taking A1 from the ring must publish a1_claimed when ON");
+    let a1 = light_part(Part::A1);
+    let c = light_part(Part::C);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let finisher = std::thread::spawn(move || {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+        let _a1_exit = a1.enter();
+        entered_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        c.wait_part_c_a1(Duration::from_millis(10), Duration::from_secs(5)),
+        "claimed A1 must wait past unclaimed cap until A1 exits and sets a1_done"
+    );
+    assert!(state().frame.a1_done);
+    finisher.join().unwrap();
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn lighting_a1_sync_claimed_failsafe_cap_bounds_stalled_a1() {
+    use std::time::{Duration, Instant};
+
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LIGHTING_A1_SYNC.set(self.0);
+        }
+    }
+
+    let _serial = LIGHT_TEST.lock().unwrap();
+    reset_frame(Frame::default(), false);
+    let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+    {
+        let mut entries = [0; CAP];
+        entries[1] = 1;
+        let mut ring = Ring {
+            entries: &mut entries,
+            read: 0,
+            count: 1,
+            write: 1,
+        };
+        let mut s = state();
+        s.frame.lighting = 1;
+        s.reorder(&mut ring, 8, false, HEALTHY, |_, task| Job {
+            task,
+            us: 5_000,
+            part: Part::A1,
+            reserved_left: 2,
+            go_flag: false,
+            ready: true,
+        });
+        pop_head(&mut ring);
+    }
+    let a1 = light_part(Part::A1);
+    let c = light_part(Part::C);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let stalled = std::thread::spawn(move || {
+        let _r = Reset(TEST_LIGHTING_A1_SYNC.replace(Some(true)));
+        let _a1_exit = a1.enter();
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(state().frame.a1_claimed);
+    assert!(!state().frame.a1_done);
+
+    let before = A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let start = Instant::now();
+    let completed = c.wait_part_c_a1(Duration::from_millis(5), Duration::from_millis(30));
+    let elapsed = start.elapsed();
+    assert!(!completed, "claimed A1 exceeding failsafe cap must return false instead of hanging");
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "Part C must wait for the claimed failsafe cap before returning (elapsed {elapsed:?})"
+    );
+    assert_eq!(A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed), before + 1);
+    assert!(!state().frame.a1_done);
+
+    release_tx.send(()).unwrap();
+    stalled.join().unwrap();
+    assert!(state().frame.a1_done);
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn a1_taken_from_ring_keeps_c_waiting_across_300ms_stall_and_unclaimed_releases_at_cap() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let _serial = LIGHT_TEST.lock().unwrap();
+    let _sync = A1Sync::set(true);
+
+    // 1. Worker takes A1 off the ring, then stalls 300 ms (3x A1_WAIT_CAP) before entering.
+    //    Part C must stay blocked until A1 enters and exits, never bolting at 100 ms.
+    reset_frame(
+        Frame {
+            lighting: 1,
+            extra: [2, 3, 4, 0],
+            ..Frame::default()
+        },
+        false,
+    );
+    let mut entries = [0; CAP];
+    entries[1..3].copy_from_slice(&[1, 4]);
+    let mut ring = Ring {
+        entries: &mut entries,
+        read: 0,
+        count: 2,
+        write: 2,
+    };
+    let job = |s: &State, task| Job {
+        task,
+        us: 5_000,
+        part: s.frame.part(task),
+        reserved_left: 2,
+        go_flag: false,
+        ready: true,
+    };
+    // Worker 1 takes A1 from the ring (pop_lock -> reorder(false)) and stalls before enter().
+    {
+        let mut s = state();
+        s.reorder(&mut ring, 8, false, HEALTHY, job);
+        assert_eq!(pop_head(&mut ring), 1);
+        assert!(s.frame.a1_claimed, "A1 must be claimed when taken from the ring");
+        assert!(!s.frame.a1_done);
+    }
+    // Worker 2 takes C from the ring and enters immediately.
+    {
+        let mut s = state();
+        s.reorder(&mut ring, 8, false, HEALTHY, job);
+        assert_eq!(pop_head(&mut ring), 4);
+    }
+    let a1 = light_part(Part::A1);
+    let c = light_part(Part::C);
+    let unclaimed_before = A1_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let claimed_before = A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let (c_entered_tx, c_entered_rx) = mpsc::channel();
+    let c_worker = std::thread::spawn(move || {
+        let _sync = A1Sync::set(true);
+        let _c_exit = c.enter();
+        c_entered_tx.send(Instant::now()).unwrap();
+    });
+
+    // 300 ms stall between taking A1 off the ring and entering A1.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        c_entered_rx.try_recv().is_err(),
+        "Part C must not run beside A1 during a 300 ms stall between take and enter"
+    );
+    let a1_exit = a1.enter();
+    assert!(
+        c_entered_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+        "Part C must remain blocked while A1 is running"
+    );
+    let released_at = Instant::now();
+    drop(a1_exit);
+    let c_entered_at = c_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Part C must continue once A1 exits");
+    c_worker.join().unwrap();
+    assert!(c_entered_at >= released_at);
+    assert_eq!(A1_WAIT_TIMEOUTS.load(Ordering::Relaxed), unclaimed_before);
+    assert_eq!(A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed), claimed_before);
+
+    // 2. Nobody ever takes A1 off the ring: Part C is released after A1_WAIT_CAP (100 ms).
+    reset_frame(
+        Frame {
+            lighting: 1,
+            extra: [2, 3, 4, 0],
+            ..Frame::default()
+        },
+        false,
+    );
+    assert!(!state().frame.a1_claimed);
+    let c = light_part(Part::C);
+    let unclaimed_before = A1_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let claimed_before = A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let start = Instant::now();
+    let _c_exit = c.enter();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
+        "unclaimed A1 must release Part C after A1_WAIT_CAP (elapsed {elapsed:?})"
+    );
+    assert_eq!(A1_WAIT_TIMEOUTS.load(Ordering::Relaxed), unclaimed_before + 1);
+    assert_eq!(A1_CLAIMED_WAIT_TIMEOUTS.load(Ordering::Relaxed), claimed_before);
+
+    // 3. Every pop path (batch-hoisted pop, late-pop pick, low headroom) claims A1.
+    for case in 0..3 {
+        let mut s = State::default();
+        s.frame.lighting = 1;
+        let mut entries = [0; CAP];
+        let (count, headroom) = match case {
+            0 => {
+                // Batch-hoisted pop (take_hoisted path).
+                entries[1..3].copy_from_slice(&[1, 9]);
+                s.hoisted[0] = 1;
+                s.hoisted_len = 1;
+                (2, HEALTHY)
+            }
+            1 => {
+                // Late-pop pick rotates A1 ahead of a light job.
+                entries[1..3].copy_from_slice(&[9, 1]);
+                s.pops = 8;
+                (2, HEALTHY)
+            }
+            _ => {
+                // Low headroom (lookahead == 0) still pops head A1.
+                entries[1..3].copy_from_slice(&[1, 9]);
+                s.pops = 8;
+                (2, Headroom { page_count: 32, unreserved: 4 })
+            }
+        };
+        let mut ring = Ring {
+            entries: &mut entries,
+            read: 0,
+            count,
+            write: count,
+        };
+        s.reorder(&mut ring, 8, false, headroom, |st, task| Job {
+            task,
+            us: if task == 1 { 5_000 } else { 50 },
+            part: st.frame.part(task),
+            reserved_left: 2,
+            go_flag: false,
+            ready: true,
+        });
+        assert_eq!(ring.entries[ring.slot(0)], 1, "case {case}");
+        assert!(s.frame.a1_claimed, "case {case} must claim A1 on pop");
+    }
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn a_lost_signal_ends_at_the_cap_and_is_counted_and_timed() {
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    reset_frame(Frame::default(), false);
+    let b = light_part(Part::B);
+    let caps = WAITS.caps.load(Ordering::Relaxed);
+    let cap = Duration::from_millis(20);
+    assert_eq!(b.wait_for(Gate::BStart, cap, |f| f.a2_done, |_| Some(1)), Some(1));
+    assert_eq!(WAITS.caps.load(Ordering::Relaxed), caps + 1);
+    assert!(WAITS.longest_us[Gate::BStart as usize].load(Ordering::Relaxed) >= 20_000);
+
+    // A signal that is already there costs neither time nor a cap.
+    state().frame.a2_done = true;
+    let total = WAITS.total_us[Gate::BStart as usize].load(Ordering::Relaxed);
+    b.wait_for(Gate::BStart, Duration::ZERO, |f| f.a2_done, |_| Some(()));
+    assert_eq!(WAITS.total_us[Gate::BStart as usize].load(Ordering::Relaxed), total);
+    assert_eq!(WAITS.caps.load(Ordering::Relaxed), caps + 1);
+
+    // The frame's end releases a waiter that belongs to it.
+    reset_frame(Frame::default(), false);
+    assert_eq!(b.wait_for(Gate::BStart, cap, |_| false, |_| Some(())), None);
+    assert_eq!(WAITS.caps.load(Ordering::Relaxed), caps + 1);
+}
+
+#[test]
+fn c_denoises_local_shadows_only_after_a2_chose_the_lights() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    for a2_skipped in [false, true] {
+        reset_frame(Frame { a1_done: true, dil: Some(1), rt1_ready: true, ..Frame::default() }, false);
+        let (a2, c) = (light_part(Part::A2), light_part(Part::C));
+        let exit = a2.enter();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            c.wait(Gate::ShadowMask, |f| f.shadow_lights_set || f.a2_done);
+            tx.send(()).unwrap();
+        });
+        // Everything else A2 publishes is not enough.
+        a2.rt_complete(4);
+        a2.publish(|f| f.past_46 = true);
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+        let mut exit = Some(exit);
+        if a2_skipped {
+            drop(exit.take());
+        } else {
+            a2.publish(|f| f.shadow_lights_set = true);
+        }
+        rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        waiter.join().unwrap();
+        drop(exit);
+    }
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn water_b_empties_the_shared_list_only_after_water_a_read_it() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    for early_exit in [false, true] {
+        reset_frame(Frame::default(), false);
+        let (a, b) = (light_part(Part::WaterA), light_part(Part::WaterB));
+        let mut exit = Some(a.enter());
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _exit = b.enter();
+            b.wait(Gate::WaterList, |f| f.water_list_read || f.water_a_done);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+        if early_exit {
+            drop(exit.take());
+        } else {
+            a.publish(|f| f.water_list_read = true);
+        }
+        rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        waiter.join().unwrap();
+        drop(exit);
+    }
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn a_later_part_makes_no_first_bind_ahead_of_the_part_that_owns_it() {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    // The earlier part binds the table, or ends without binding it.
+    for owner_binds in [true, false] {
+        reset_frame(Frame { a1_done: true, dil: Some(1), rt1_ready: true, ..Frame::default() }, false);
+        let (a2, b) = (light_part(Part::A2), light_part(Part::B));
+        let bytes = Arc::new(AtomicU32::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let bind = |part: &'static str| {
+            let (bytes, order) = (bytes.clone(), order.clone());
+            move || {
+                let written = bytes.clone();
+                bind_in_order(
+                    0x34,
+                    move |_| written.load(Ordering::Acquire) != 0,
+                    || {
+                        order.lock().unwrap().push(part);
+                        bytes.store(1, Ordering::Release);
+                        7
+                    },
+                )
+            }
+        };
+        let exit = a2.enter();
+        a2.rt_complete(4);
+        a2.publish(|f| f.past_46 = true);
+        let (tx, rx) = mpsc::channel();
+        let b_bind = bind("B");
+        let waiter = std::thread::spawn(move || {
+            let _exit = b.enter();
+            tx.send(b_bind()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+        if owner_binds {
+            assert_eq!(bind("A2")(), 7);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), 7);
+        }
+        drop(exit);
+        if !owner_binds {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(), 7);
+        }
+        waiter.join().unwrap();
+        let expected: &[&str] = if owner_binds { &["A2", "B"] } else { &["B"] };
+        assert_eq!(*order.lock().unwrap(), expected);
+    }
+    reset_frame(Frame::default(), false);
+    // Outside a split part nothing waits, and no part waits for a later one.
+    assert_eq!(bind_in_order(0x34, |_| false, || 3), 3);
+    let rank = |p| [Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB].iter().position(|&q| q == p);
+    for part in [Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB] {
+        for block in 0..62 {
+            if let Some(first) = binds_first(part, block) {
+                assert!(rank(first) < rank(part), "{part:?} waits for {first:?}");
+                assert!(waited_view_table(block), "block {block:#x} must be in waited_view_table");
+            }
+        }
+    }
+    for block in 0..62 {
+        let any_waits = [Part::A1, Part::A2, Part::B, Part::C, Part::WaterA, Part::WaterB]
+            .into_iter()
+            .any(|part| binds_first(part, block).is_some());
+        assert_eq!(waited_view_table(block), any_waits, "block {block:#x}");
+    }
+}
+
+#[test]
+fn whole_phase_binding_shared_view_table_first_wakes_sleeping_parts_at_once() {
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    let _serial = LIGHT_TEST.lock().unwrap();
+    let _sync = A1Sync::set(false);
+
+    // Every split consumer that can sleep at Gate::ViewTable: B, C, WaterB.
+    for (producer, consumer, block, enter_whole) in [
+        (Part::A2, Part::B, 0x2B, true),
+        (Part::A2, Part::B, 0x34, false),
+        (Part::B, Part::C, 0x13, true),
+        (Part::B, Part::C, 0x15, false),
+        (Part::WaterA, Part::WaterB, 0x00, true),
+        (Part::WaterA, Part::WaterB, 0x01, false),
+        (Part::WaterA, Part::WaterB, 0x0B, true),
+        (Part::WaterA, Part::WaterB, 0x34, false),
+    ] {
+        reset_frame(
+            Frame {
+                a1_done: true,
+                dil: Some(1),
+                rt1_ready: true,
+                rt4_ready: true,
+                past_46: true,
+                water_ready: true,
+                ..Frame::default()
+            },
+            false,
+        );
+        let prod = light_part(producer);
+        let cons = light_part(consumer);
+        let whole = light_part(Part::Whole);
+        let prod_exit = prod.enter();
+
+        let bytes = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let cons_bytes = bytes.clone();
+        let waiter = std::thread::spawn(move || {
+            let _sync = A1Sync::set(false);
+            let _exit = cons.enter();
+            let got = bind_in_order(
+                block,
+                move |_| cons_bytes.load(Ordering::Acquire) != 0,
+                || 11,
+            );
+            tx.send((got, Instant::now())).unwrap();
+        });
+
+        // Confirm the split consumer is sleeping at Gate::ViewTable.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "{consumer:?} should sleep on block {block:#x} while {producer:?} is open"
+        );
+
+        // A phase recorded whole binds the block first (both with enter() and with
+        // default generation 0) while the producer stays open.
+        let whole_bytes = bytes.clone();
+        let whole_thread = std::thread::spawn(move || {
+            let _whole_exit = enter_whole.then(|| whole.enter());
+            let read_bytes = whole_bytes.clone();
+            let got = bind_in_order(
+                block,
+                move |_| read_bytes.load(Ordering::Acquire) != 0,
+                || {
+                    whole_bytes.store(1, Ordering::Release);
+                    9
+                },
+            );
+            assert_eq!(got, 9);
+        });
+        whole_thread.join().unwrap();
+
+        // The sleeping consumer must wake at once, BEFORE producer exits!
+        let woke_start = Instant::now();
+        let (got, _) = rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{consumer:?} stayed stuck on block {block:#x} after Part::Whole bound it"
+                )
+            });
+        assert_eq!(got, 11);
+        assert!(
+            woke_start.elapsed() < Duration::from_millis(500),
+            "{consumer:?} woke too slowly"
+        );
+        // Producer is still open right here: consumer continued immediately, not on exit.
+        assert!(!state().frame.done(producer));
+        drop(prod_exit);
+        waiter.join().unwrap();
+    }
+
+    // Recursive path (where global_table_ordered holds a table lock and calls
+    // view_table_written directly after writing a block) also wakes immediately.
+    reset_frame(
+        Frame {
+            a1_done: true,
+            dil: Some(1),
+            rt1_ready: true,
+            rt4_ready: true,
+            past_46: true,
+            ..Frame::default()
+        },
+        false,
+    );
+    let prod_exit = light_part(Part::A2).enter();
+    let b = light_part(Part::B);
+    let bytes = Arc::new(AtomicU32::new(0));
+    let (tx, rx) = mpsc::channel();
+    let cons_bytes = bytes.clone();
+    let waiter = std::thread::spawn(move || {
+        let _exit = b.enter();
+        let got = bind_in_order(0x34, move |_| cons_bytes.load(Ordering::Acquire) != 0, || 13);
+        tx.send(got).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+    bytes.store(1, Ordering::Release);
+    view_table_written(0x34);
+    assert_eq!(rx.recv_timeout(Duration::from_millis(500)).unwrap(), 13);
+    assert!(!state().frame.a2_done);
+    drop(prod_exit);
+    waiter.join().unwrap();
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn a_deferred_start_always_leaves_room_for_every_stop_mark() {
+    // The unsplit list can be longer than what a split accepts.
+    const { assert!(MAX_DEFERRED + 8 <= CAP) };
+    const { assert!(MAX_DEFERRED < MAX_PHASES) };
+}
+
+#[test]
+fn a_summary_comes_once_a_minute_and_starts_a_new_window() {
+    use std::time::{Duration, Instant};
+    let waits = Waits::new();
+    let mut minute = Minute::default();
+    let start = Instant::now();
+    let split = Frame { lighting: 1, water: 2, ..Frame::default() };
+    assert_eq!(minute.count(&split, start, &waits), None);
+    waits.record(Gate::BStart, Duration::from_micros(4_000));
+    waits.record(Gate::ShadowMask, Duration::from_micros(2_000));
+    waits.caps.store(1, Ordering::Relaxed);
+    assert_eq!(minute.count(&Frame::default(), start + Duration::from_secs(59), &waits), None);
+    let line = minute.count(&split, start + Duration::from_secs(60), &waits).unwrap();
+    assert!(
+        line.starts_with("60 s: 3 frames, lighting split in 2, water in 2; longest wait 4.0 ms (B start); caps hit 1;"),
+        "{line}"
+    );
+    assert!(line.contains("C shadow mask 0.67, 2.0"), "{line}");
+    // Nothing carries over.
+    assert_eq!(minute.count(&split, start + Duration::from_secs(119), &waits), None);
+    let line = minute.count(&split, start + Duration::from_secs(120), &waits).unwrap();
+    assert!(line.starts_with("60 s: 2 frames, lighting split in 2, water in 2; longest wait 0.0 ms"), "{line}");
+    assert!(line.contains("caps hit 0;"), "{line}");
 }

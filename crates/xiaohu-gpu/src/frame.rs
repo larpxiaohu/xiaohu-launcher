@@ -12,12 +12,17 @@
 //! - `VICTORY_FPS_CAP` / `XIAOHU_FPS_CAP`: FPS cap (`1..=1000`, `0` = uncapped), plus live `set_fps_cap()`.
 //! - `VICTORY_LATE_WAITS=1` / `XIAOHU_LATE_WAITS=1`: opt-in sleep-to-next-tick on late frames.
 //! - `VICTORY_TIMER_LOG=1` / `XIAOHU_TIMER_LOG=1`: 5-second frame-beginning band histogram.
+//! - `XIAOHU_FRAME_PACER=1` / `VICTORY_FRAME_PACER=1`: opt-in adaptive blocking-flip pacer (non-FG).
+//! - `XIAOHU_FRAME_WAITABLE_TIMER=1` / `VICTORY_FRAME_WAITABLE_TIMER=1`: opt-in per-thread high-res waitable deadline timer.
 //! - `pacing`: `VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS` and `VICTORY_METER_ASYNC` / `XIAOHU_METER_ASYNC`.
 //! - `fg_telemetry`: silent FG skip/drop logging (`skipped_gen=`) and `VICTORY_FG_RESCUE` state machine.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod pacer;
+mod timer;
+
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -26,6 +31,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the blocking pacing wait before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -246,6 +253,8 @@ pub fn prewarm_present() {
     let _ = interval_override_us();
     let _ = fps_cap_interval();
     let _ = spin_margin();
+    let _ = pacer::enabled();
+    let _ = timer::enabled();
     skip_missed_cap_wait();
     pace::on();
     fg_telemetry::rescue_switches();
@@ -415,6 +424,9 @@ pub fn pace_fps_cap() {
 
 pub(crate) fn wait_for_cap_target(target: Instant) -> Instant {
     let spin_guard = Duration::from_millis(2);
+    if timer::enabled() {
+        return timer::wait_until_deadline(target, spin_guard).wake;
+    }
     loop {
         let now = Instant::now();
         if now >= target {
@@ -463,14 +475,56 @@ pub fn set_menu_uncapped(mode: Option<bool>) {
         .max()
         .unwrap_or(0);
     let mut guard = clock();
-    if guard.is_some() {
-        *guard = Some(Clock {
-            start: Instant::now(),
-            pacing: Pacing::for_interval(interval, spin_margin),
+    if let Some(prev) = guard.as_ref() {
+        let changed = prev.pacing.interval != interval;
+        let keep_pacer = (!changed).then(|| prev.pacer.clone()).flatten();
+        if keep_pacer.is_none() {
+            ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+        }
+        let mut next = Clock::new(
+            Instant::now(),
+            Pacing::for_interval(interval, spin_margin),
             first,
-        });
+        );
+        next.pacer = keep_pacer;
+        *guard = Some(next);
+        if changed {
+            hold_to_vblanks(None);
+        }
     }
     tracing::info!(?mode, ?interval, "frame pacing updated from settings menu");
+}
+
+/// Optional flip-only vblank-divisor lead interval in nanoseconds (`0` = off).
+/// Kept separate from `Clock::pacing.interval` so divisor selection and origin
+/// ticks always observe the configured base cap.
+static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks whether the adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`) is
+/// currently actively holding frames, so VSync divisor holds automatically yield.
+static ADAPTIVE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets or clears the flip-only lead hold period used when
+/// `XIAOHU_VSYNC_DIVISOR_HOLD` is active.
+pub(crate) fn hold_to_vblanks(hold: Option<Duration>) {
+    let ns = hold.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    VBLANK_HOLD_NS.store(ns, Ordering::Relaxed);
+}
+
+/// Whether the adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`) is
+/// currently holding frames.
+#[inline]
+pub(crate) fn adaptive_holding() -> bool {
+    pacer::enabled() && ADAPTIVE_HOLDING.load(Ordering::Relaxed)
+}
+
+/// Active non-zero frame-cap interval (`XIAOHU_FPS_CAP` / `set_fps_cap` or the
+/// live frame clock's base interval), or `None` when uncapped.
+pub(crate) fn active_cap_interval() -> Option<Duration> {
+    if MENU_PACING.load(Ordering::Relaxed) == MENU_UNCAPPED {
+        return None;
+    }
+    fps_cap_interval().or_else(|| pace_interval().filter(|d| !d.is_zero()))
 }
 
 fn effective_interval(asked_by_title: Duration) -> Duration {
@@ -490,6 +544,49 @@ struct Clock {
     pacing: Pacing,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// Per-cap adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`, default off).
+    pacer: Option<Arc<Mutex<pacer::AdaptivePacer>>>,
+    /// Flip-event anchor and effective period (diverges from `start`/`pacing.interval`
+    /// only while `XIAOHU_VSYNC_DIVISOR_HOLD` supplies a shorter lead hold).
+    flip_start: Instant,
+    flip_interval: Duration,
+    flip_first: u64,
+}
+
+impl Clock {
+    fn new(start: Instant, pacing: Pacing, first: u64) -> Self {
+        Self {
+            start,
+            pacing,
+            first,
+            pacer: None,
+            flip_start: start,
+            flip_interval: pacing.interval,
+            flip_first: first,
+        }
+    }
+
+    fn flip_schedule(&mut self, last_flip: u64, hold_ns: u64) -> (Instant, u64, Duration) {
+        let period = if hold_ns == 0 {
+            self.pacing.interval
+        } else {
+            self.pacing.interval.min(Duration::from_nanos(hold_ns))
+        };
+        if period != self.flip_interval {
+            // Keep the last flip tick's wall time fixed when toggling between
+            // the base cap and the vblank lead period so releasing the hold
+            // never adds seconds to the next wait.
+            if let Ok(ticks) = u32::try_from(last_flip.saturating_sub(self.flip_first))
+                && let Some(span) = self.flip_interval.checked_mul(ticks)
+                && let Some(at) = self.flip_start.checked_add(span)
+            {
+                self.flip_start = at;
+                self.flip_first = self.flip_first.max(last_flip);
+            }
+            self.flip_interval = period;
+        }
+        (self.flip_start, self.flip_first, self.flip_interval)
+    }
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -585,11 +682,24 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        pacing: Pacing::for_interval(interval, spin_margin),
+    let mut guard = clock();
+    let changed = guard.as_ref().is_none_or(|c| c.pacing.interval != interval);
+    let keep_pacer = (!changed)
+        .then(|| guard.as_ref().and_then(|prev| prev.pacer.clone()))
+        .flatten();
+    if keep_pacer.is_none() {
+        ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+    }
+    let mut next = Clock::new(
+        Instant::now(),
+        Pacing::for_interval(interval, spin_margin),
         first,
-    });
+    );
+    next.pacer = keep_pacer;
+    *guard = Some(next);
+    if changed {
+        hold_to_vblanks(None);
+    }
     S_OK
 }
 
@@ -655,30 +765,62 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Pacing) {
+/// let the next one end on the same tick), how long until it, and the active
+/// adaptive flip pacer handle when `kind == FLIP` and `XIAOHU_FRAME_PACER=1`.
+fn next_tick(kind: u32) -> (u64, Duration, Pacing, Option<Arc<Mutex<pacer::AdaptivePacer>>>) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        pacing: Pacing::for_interval(effective_interval(SIXTIETH), spin_margin),
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        Clock::new(
+            Instant::now(),
+            Pacing::for_interval(effective_interval(SIXTIETH), spin_margin),
+            0,
+        )
     });
+    let flip_pacer = if kind == FLIP && pacer::enabled() {
+        Some(Arc::clone(
+            c.pacer
+                .get_or_insert_with(|| Arc::new(Mutex::new(pacer::AdaptivePacer::new()))),
+        ))
+    } else {
+        None
+    };
     if c.pacing.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO, c.pacing);
+        return (tick, Duration::ZERO, c.pacing, flip_pacer);
     }
-    let elapsed = c.start.elapsed().as_nanos();
-    let pacing = c.pacing;
+    let last_tick = last(kind).load(Ordering::Relaxed);
+    let (start, first, interval) = if kind == FLIP {
+        let hold_ns = if adaptive_holding() { 0 } else { VBLANK_HOLD_NS.load(Ordering::Relaxed) };
+        c.flip_schedule(last_tick, hold_ns)
+    } else {
+        (c.start, c.first, c.pacing.interval)
+    };
+    let elapsed = start.elapsed().as_nanos();
+    let pacing = Pacing { interval, margin: c.pacing.margin };
     let interval_ns = pacing.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
+    let tick = (first + (elapsed / interval_ns + 1) as u64).max(last_tick + 1);
+    let at = u128::from(tick - first) * interval_ns;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
         pacing,
+        flip_pacer,
     )
+}
+
+/// Floor frame interval used by the adaptive blocking-flip pacer.
+///
+/// When a non-zero effective cap is active (e.g. 60/40/30 FPS), uses that cap
+/// directly. When uncapped (`interval == 0`), uses the title's requested
+/// interval (at least 16.667 ms / 60 Hz) so fast menus (>60 FPS) stay unheld
+/// while CPU-bound sub-60 FPS world play can still be smoothed.
+fn adaptive_floor_interval(effective: Duration) -> Duration {
+    if !effective.is_zero() {
+        effective
+    } else {
+        Duration::from_nanos(LAST_TITLE_INTERVAL_NS.load(Ordering::Relaxed)).max(SIXTIETH)
+    }
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -696,7 +838,7 @@ pub(crate) extern "system" fn wait(
     xiaohu_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, pacing) = next_tick(kind);
+    let (mut tick, mut wait, pacing, flip_pacer) = next_tick(kind);
     let interval = pacing.interval;
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
@@ -728,10 +870,83 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    let plan = pacing.split_wait(wait, limit);
-    let slept = plan.slept_us();
-    crate::framewaits::slept(slept);
-    plan.run();
+
+    // Opt-in adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`, default off).
+    // Only intercepts successful blocking FLIP waits (`kind == FLIP`, non-poll,
+    // within `limit`) and suspends/resets automatically while FG is live.
+    let native_wait = wait;
+    let mut adaptive_sampled = false;
+    let mut adaptive_added = Duration::ZERO;
+    let mut arrival_now = None;
+    if let Some(ref pacer_arc) = flip_pacer {
+        let floor = adaptive_floor_interval(interval);
+        let blocking_flip = limit >= floor && native_wait <= limit;
+        if crate::dlssfg::is_live() {
+            let now = Instant::now();
+            pacer_arc.lock().unwrap_or_else(|e| e.into_inner()).suspend_for_fg(now);
+            ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+        } else if blocking_flip {
+            let now = Instant::now();
+            arrival_now = Some(now);
+            let floor_us = floor.as_micros().min(u128::from(u32::MAX)) as u32;
+            let decision = pacer_arc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_arrival(now, floor_us);
+            ADAPTIVE_HOLDING.store(decision.is_some(), Ordering::Relaxed);
+            adaptive_sampled = true;
+            if let Some(decision) = decision
+                && decision.hold > native_wait
+            {
+                let total = decision.hold.min(limit);
+                adaptive_added = total.saturating_sub(native_wait);
+                wait = total;
+            }
+        }
+    }
+
+    let use_waitable = timer::enabled()
+        && !wait.is_zero()
+        && !pacing.is_poll(limit)
+        && wait <= limit;
+    let mut wake_now = None;
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let slept = if use_waitable {
+        let base = arrival_now.unwrap_or_else(Instant::now);
+        if let Some(deadline) = base.checked_add(wait) {
+            let outcome = timer::wait_until_deadline(deadline, pacing.margin);
+            wake_now = Some(outcome.wake);
+            let measured = outcome.actual.as_micros() as u64;
+            crate::framewaits::slept(measured);
+            measured
+        } else {
+            0
+        }
+    } else {
+        let plan = pacing.split_wait(wait, limit);
+        let slept = plan.slept_us();
+        crate::framewaits::slept(slept);
+        plan.run();
+        slept
+    };
+
+    if adaptive_sampled
+        && let Some(ref pacer_arc) = flip_pacer
+    {
+        let release = wake_now.unwrap_or_else(Instant::now);
+        let added_us = if !adaptive_added.is_zero() {
+            let total_blocked = arrival_now
+                .map_or(Duration::ZERO, |start| release.saturating_duration_since(start));
+            total_blocked.saturating_sub(native_wait).as_micros() as u64
+        } else {
+            0
+        };
+        pacer_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_release(release, added_us, !adaptive_added.is_zero());
+    }
+
     let hr = if wait > limit {
         TIMEOUT
     } else {
@@ -760,6 +975,7 @@ pub(crate) extern "system" fn wait(
         xiaohu_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::resource::idle_residency_tick(frame);
         crate::stall::start();
         crate::ramtrim::start();
         // The frame begins here for Reflex's count of frames. Its submission
@@ -1932,5 +2148,38 @@ mod tests {
         assert_eq!(parse_spin_margin(Some("750")), (Duration::from_micros(750), false));
         assert_eq!(parse_spin_margin(Some("25000")), (Duration::from_micros(10_000), false));
         assert_eq!(parse_spin_margin(Some("bad")), (default, true));
+    }
+
+    #[test]
+    fn adaptive_floor_uses_effective_cap_or_title_sixtieth_floor() {
+        assert_eq!(adaptive_floor_interval(Duration::from_millis(25)), Duration::from_millis(25));
+        assert_eq!(adaptive_floor_interval(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert!(adaptive_floor_interval(Duration::ZERO) >= SIXTIETH);
+    }
+
+    #[test]
+    fn adaptive_pacer_and_waitable_timer_switches_default_off() {
+        assert!(!pacer::enabled());
+        assert!(!timer::enabled());
+    }
+
+    #[test]
+    fn vblank_hold_shortens_only_flip_and_preserves_anchor_on_release() {
+        let start = Instant::now();
+        let cap = Duration::from_micros(33_333);
+        let held = Duration::from_micros(33_300);
+        let mut c = Clock::new(start, Pacing { interval: cap, margin: Duration::ZERO }, 0);
+        hold_to_vblanks(Some(held));
+        let ns = VBLANK_HOLD_NS.load(Ordering::Relaxed);
+        hold_to_vblanks(None);
+        assert_eq!(VBLANK_HOLD_NS.load(Ordering::Relaxed), 0);
+        assert_eq!(c.flip_schedule(0, ns).2, held);
+        let (rebased_start, rebased_first, released_period) = c.flip_schedule(90_000, 0);
+        assert_eq!(released_period, cap);
+        assert_eq!(rebased_first, 90_000);
+        assert_eq!(rebased_start, start + held * 90_000);
+        assert_eq!(c.flip_schedule(90_000, u64::MAX).2, cap);
+        assert_eq!(c.pacing.interval, cap);
+        assert_eq!(c.start, start);
     }
 }

@@ -526,7 +526,11 @@ pub(crate) fn release_all_spares() -> (usize, u64) {
     let bytes: u64 = removed.iter().map(|b| b.bytes).sum();
     if n > 0 {
         COUNTS[C_TRIMMED].fetch_add(n as u64, Relaxed);
-        drop(removed);
+        if crate::perf_flags::defer_empty_drops() {
+            crate::host::release_later(crate::host::DeferredDropKind::Heap, removed, bytes);
+        } else {
+            drop(removed);
+        }
     }
     (n, bytes)
 }

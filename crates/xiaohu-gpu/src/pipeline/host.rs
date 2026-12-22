@@ -6,7 +6,8 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use xiaohu_core::pipeline_in_flight::{
     IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS,
@@ -1099,6 +1100,8 @@ pub(crate) struct StaticDispatchMeta {
     pub(crate) bounded_indirect: Option<crate::indirect::Bound>,
     pub(crate) tess_domain_mesh: bool,
     pub(crate) needs_exposure_check: bool,
+    pub(crate) window_mask: bool,
+    pub(crate) hair_resolve: bool,
 }
 
 impl StaticDispatchMeta {
@@ -1110,13 +1113,14 @@ impl StaticDispatchMeta {
             let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
             Some((param, word.index))
         });
-        let (is_rt_shadow, ambient_role, bounded_indirect) = match first_compute {
+        let (is_rt_shadow, ambient_role, bounded_indirect, hair_resolve) = match first_compute {
             Some(stage) => (
                 crate::ambient::is_rt_shadow_hash(&stage.shader.hash),
                 crate::ambient::role_by_hash(&stage.shader.hash),
                 group_base.and_then(|_| crate::indirect::bounded(stage.shader.hash.as_str())),
+                crate::hairtables::is_hair_resolve(&stage.shader.hash),
             ),
-            None => (false, None, None),
+            None => (false, None, None, false),
         };
         let tess_domain_mesh = mesh && stages.iter().any(|s| s.shader.is_tess_domain_mesh());
         let needs_exposure_check = compute
@@ -1124,6 +1128,10 @@ impl StaticDispatchMeta {
                 s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_SUMS)
                     || s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_METERS)
             });
+        let window_mask = !compute
+            && stages
+                .iter()
+                .any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7");
         Self {
             is_rt_shadow,
             ambient_role,
@@ -1131,8 +1139,144 @@ impl StaticDispatchMeta {
             bounded_indirect,
             tess_domain_mesh,
             needs_exposure_check,
+            window_mask,
+            hair_resolve,
         }
     }
+}
+
+/// Serializes the first `SetPipelineState` call of each host PSO across
+/// threads so concurrent deferred/recording threads cannot trigger a driver
+/// race inside `nvwgf2umx.dll` on first bind.
+///
+/// Opt-in, default OFF (`XIAOHU_PSO_FIRST_BIND_LOCK=1` /
+/// `VICTORY_PSO_FIRST_BIND_LOCK=1`). Kept opt-in because holding a 64-stripe
+/// lock across a background `warm_mesh` first-bind can stall an unrelated PSO's
+/// first bind on a recording thread if their pointers share a stripe, and the
+/// underlying race is specific to NVIDIA's driver. When enabled, after a PSO's
+/// first bind finishes, every subsequent bind checks a single `Acquire` load
+/// with no mutex and no atomic RMW.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+static FIRST_BIND_SERIALIZED: AtomicU64 = AtomicU64::new(0);
+static FIRST_BIND_CONTENDED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_first_bind_lock(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    raw.is_some_and(|v| {
+        let v = v.trim_matches('"').trim();
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|on| v.eq_ignore_ascii_case(on))
+    })
+}
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let p = std::env::var("XIAOHU_PSO_FIRST_BIND_LOCK").ok();
+        let a = std::env::var("VICTORY_PSO_FIRST_BIND_LOCK").ok();
+        parse_first_bind_lock(p.as_deref(), a.as_deref())
+    })
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = ((key as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 58) as usize) & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` under the PSO's stripe lock until its first bind completes
+    /// (when `XIAOHU_PSO_FIRST_BIND_LOCK=1`), then locklessly on all subsequent
+    /// binds. When the switch is off, runs `bind` directly without touching
+    /// per-PSO atomic state.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if !first_bind_lock_enabled() || self.0.load(Ordering::Acquire) {
+            return bind();
+        }
+        self.run_slow(key, bind)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_when_enabled<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(Ordering::Acquire) {
+            return bind();
+        }
+        self.run_slow(key, bind)
+    }
+
+    #[cold]
+    fn run_slow<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let guard = match stripe.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                FIRST_BIND_CONTENDED.fetch_add(1, Ordering::Relaxed);
+                stripe.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        if self.0.load(Ordering::Acquire) {
+            drop(guard);
+            return bind();
+        }
+        let out = bind();
+        self.0.store(true, Ordering::Release);
+        FIRST_BIND_SERIALIZED.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn done(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Runs `bind` under the stripe lock for `key` (when `XIAOHU_PSO_FIRST_BIND_LOCK`
+/// is active), used by off-path pre-warmers that hold a cloned `ID3D12PipelineState`
+/// without a reference to its owning [`HostPipeline`].
+pub(crate) fn serialize_pso_bind<R>(key: usize, bind: impl FnOnce() -> R) -> R {
+    if !first_bind_lock_enabled() {
+        return bind();
+    }
+    let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+    let _guard = match stripe.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            FIRST_BIND_CONTENDED.fetch_add(1, Ordering::Relaxed);
+            stripe.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    bind()
+}
+
+/// Emits one INFO line summarizing `XIAOHU_PSO_FIRST_BIND_LOCK` status and
+/// first-bind serialization counts once per run when enabled.
+pub(crate) fn log_first_bind_once() {
+    if !first_bind_lock_enabled() {
+        return;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        enabled = true,
+        first_binds = FIRST_BIND_SERIALIZED.load(Ordering::Relaxed),
+        contended = FIRST_BIND_CONTENDED.load(Ordering::Relaxed),
+        "pipelines (XIAOHU_PSO_FIRST_BIND_LOCK): per-PSO first SetPipelineState serialization"
+    );
 }
 
 pub(crate) struct HostPipeline {
@@ -1144,6 +1288,8 @@ pub(crate) struct HostPipeline {
     /// Precomputed immutable compute/mesh dispatch metadata.
     pub(crate) static_meta: StaticDispatchMeta,
     pub(crate) pso: ID3D12PipelineState,
+    /// Serializes concurrent first `SetPipelineState` calls for this PSO.
+    pub(crate) first_bind: FirstBind,
     /// Keeps the `blob_key`-deduplicated `SharedPso` alive while this
     /// `HostPipeline` is resident (`None` when dedup is off).
     _shared_pso: Option<Arc<SharedPso>>,
@@ -1297,6 +1443,7 @@ impl HostPipeline {
             mesh: false,
             static_meta,
             pso,
+            first_bind: FirstBind::default(),
             _shared_pso: None,
             root,
             stages,
@@ -2422,6 +2569,7 @@ impl HostPipeline {
                     mesh: false,
                     static_meta,
                     pso,
+                    first_bind: FirstBind::default(),
                     _shared_pso: shared_pso,
                     root,
                     stages: bound,
@@ -2531,6 +2679,7 @@ impl HostPipeline {
                     mesh: true,
                     static_meta,
                     pso,
+                    first_bind: FirstBind::default(),
                     _shared_pso: shared_pso,
                     root,
                     stages: bound,
@@ -2756,6 +2905,7 @@ impl HostPipeline {
                 mesh: false,
                 static_meta,
                 pso,
+                first_bind: FirstBind::default(),
                 _shared_pso: shared_pso,
                 root,
                 stages: bound,

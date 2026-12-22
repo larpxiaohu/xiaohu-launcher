@@ -646,6 +646,12 @@ impl Staging {
                 released.push(arena.buffer);
             }
         }
+        // Only discard the absent suffix: queued cuts and pins keep the
+        // indices of all live arenas, and the next install still takes the
+        // first hole (or appends at that same index if it was in the suffix).
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
         if !released.is_empty() {
             tracing::debug!(
                 arenas = released.len(),

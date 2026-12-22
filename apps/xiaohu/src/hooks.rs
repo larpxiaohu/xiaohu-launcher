@@ -1917,7 +1917,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
-    xiaohu_hle::streamed::placed(pager_windows(), &chunks);
+    xiaohu_hle::streamed::placed_owned(pager_windows(), chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -2737,6 +2737,24 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
     global_table_bound::<1>(context, block)
 }
 
+/// `global_table_bound` while lighting and water record in parts: the parts of a
+/// phase also make a frame's first binds in the title's order. A setter may bind
+/// another block, so a thread that already holds a block never waits here.
+extern "system" fn global_table_ordered<const N: usize>(context: u64, block: u64) -> u64 {
+    let index = block as u32 as usize;
+    if GLOBAL_TABLE_INSIDE.get() || GLOBAL_TABLE_HELD_MASK.get() != 0 {
+        let was_written = global_table_is_written(index);
+        let result = global_table_bound::<N>(context, block);
+        if !was_written {
+            crate::subrender::view_table_written(index);
+        }
+        return result;
+    }
+    crate::subrender::bind_in_order(index, global_table_is_written, || {
+        global_table_bound::<N>(context, block)
+    })
+}
+
 /// Detours the two functions that bind a global block's shared table in
 /// the image at `base`, if it is a build we have them for, so that one
 /// thread rewrites a block's table in a frame and no other thread records
@@ -2749,10 +2767,18 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
-    let binds = [
-        ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
-        ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
-    ];
+    // Chosen here, so that recording without parts runs none of the ordering.
+    let binds = if crate::subrender::split_recording() {
+        [
+            ("desc_global_table_bind_gfx_q", global_table_ordered::<0> as *const () as usize),
+            ("desc_global_table_bind_compute_q", global_table_ordered::<1> as *const () as usize),
+        ]
+    } else {
+        [
+            ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
+            ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
+        ]
+    };
     for (((name, hook), f), original) in binds.into_iter().zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
@@ -2771,11 +2797,8 @@ static BOOT_POOLS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static BOOT_POOL_GUARD_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn parse_boot_pool_guard(raw: Option<&std::ffi::OsStr>) -> bool {
-    raw.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("yes")
+    !raw.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        ["0", "false", "off", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
     })
 }
 
@@ -2841,12 +2864,13 @@ extern "system" fn boot_overlay_flush_hook(obj: u64, bind_gfx: u64) -> u64 {
     )
 }
 
-/// Optional boot-order guard (`XIAOHU_BOOT_POOL_GUARD=1`, default off): defers
+/// Boot-order guard (on; `XIAOHU_BOOT_POOL_GUARD=0` leaves it out): defers
 /// the loading-screen render thread's `loading_screen_overlay_flush(obj, 1)`
 /// call (`+0x0122190`) until `frame_linear_pools_init` (`+0x0cc8170`) has
 /// returned, preventing the `+0x031f50` `int3` crash when CPU oversubscription
 /// widens the window between boot task `0x36cc186c` publishing `[+0x9aae570]`
-/// and boot task `0x3e459916` initializing `[+0x77ae340]`.
+/// and boot task `0x3e459916` initializing `[+0x77ae340]`. Without it 7 of
+/// 258 starts of the last versions ended there within 10 seconds.
 pub fn boot_pool_guard(blake3_hex: &str, base: usize) {
     if !boot_pool_guard_enabled() {
         return;
@@ -5295,10 +5319,10 @@ mod tests {
     }
 
     #[test]
-    fn boot_pool_guard_switch_is_default_off() {
+    fn boot_pool_guard_switch_is_default_on() {
         use std::ffi::OsStr;
-        assert!(!super::parse_boot_pool_guard(None));
-        assert!(!super::parse_boot_pool_guard(Some(OsStr::new(""))));
+        assert!(super::parse_boot_pool_guard(None));
+        assert!(super::parse_boot_pool_guard(Some(OsStr::new(""))));
         assert!(!super::parse_boot_pool_guard(Some(OsStr::new("0"))));
         assert!(!super::parse_boot_pool_guard(Some(OsStr::new("off"))));
         assert!(!super::parse_boot_pool_guard(Some(OsStr::new("false"))));
@@ -5426,6 +5450,71 @@ pub fn mainwake(hash: &str, base: usize) -> Option<xiaohu_gpu::mainwake::Recorde
     mainwake::start()
 }
 
+const LETTERBOX_SITE: usize = 0x191_4942;
+const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
+    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
+    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
+    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
+];
+/// `vxorps xmm0, xmm2, xmm2` — zeroes letterbox bar height in place of `vmulps xmm0, xmm2, xmm0`.
+const LETTERBOX_ZERO: [u8; 4] = [0xC5, 0xE8, 0x57, 0xC2];
+
+fn letterbox_supported(hash: &str, image_size: usize) -> bool {
+    hash == RETAIL_BUILD
+        && LETTERBOX_GUARDS
+            .iter()
+            .all(|(rva, bytes)| rva.saturating_add(bytes.len()) <= image_size)
+}
+
+fn letterbox_mismatch<'a>(
+    read: impl Fn(usize, usize) -> &'a [u8],
+) -> Option<(usize, &'a [u8], &'static [u8])> {
+    LETTERBOX_GUARDS.iter().find_map(|&(rva, expected)| {
+        let found = read(rva, expected.len());
+        (found != expected).then_some((rva, found, expected))
+    })
+}
+
+/// Opt-in startup patch to remove cinematic black letterbox bars
+/// (`XIAOHU_NO_LETTERBOX`, alias `VICTORY_NO_LETTERBOX`, default OFF).
+/// Zero title bytes are touched when off.
+pub fn no_letterbox(blake3_hex: &str, base: usize, image_size: usize) {
+    if !xiaohu_core::switch::on_either("XIAOHU_NO_LETTERBOX", "VICTORY_NO_LETTERBOX") {
+        return;
+    }
+    if !letterbox_supported(blake3_hex, image_size) {
+        tracing::warn!(
+            "hook: XIAOHU_NO_LETTERBOX=1 skipped (unsupported build or image size)"
+        );
+        return;
+    }
+    // SAFETY: `base..base + image_size` is the mapped title PE image and every
+    // guard range was bounds-checked above; no title thread has started yet.
+    if let Some((rva, found, expected)) = letterbox_mismatch(|rva, len| unsafe {
+        std::slice::from_raw_parts((base + rva) as *const u8, len)
+    }) {
+        tracing::warn!(
+            rva = format_args!("{rva:#x}"),
+            found = format_args!("{found:02x?}"),
+            expected = format_args!("{expected:02x?}"),
+            "hook: XIAOHU_NO_LETTERBOX=1 skipped (guard byte mismatch; image untouched)"
+        );
+        return;
+    }
+    // SAFETY: exact retail build, all guard bytes verified above, before title start.
+    match unsafe { xiaohu_loader::patch(base + LETTERBOX_SITE, LETTERBOX_GUARDS[1].1, &LETTERBOX_ZERO) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{LETTERBOX_SITE:#x}"),
+            "hook: cinematic letterboxing disabled (XIAOHU_NO_LETTERBOX=1)"
+        ),
+        Err(error) => tracing::warn!(
+            rva = format_args!("{LETTERBOX_SITE:#x}"),
+            %error,
+            "hook: XIAOHU_NO_LETTERBOX=1 failed to patch site"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod own_upscaler_size_tests {
     use super::{RETAIL_BUILD, own_sizes_if_both, own_upscaler_sizes};
@@ -5444,5 +5533,34 @@ mod own_upscaler_size_tests {
         let kept = own_sizes_if_both(2560, 1440);
         xiaohu_hle::dlss::ask_own_scale(None);
         assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn no_letterbox_checks_build_size_and_guard_bytes() {
+        assert!(super::letterbox_supported(RETAIL_BUILD, 0x200_0000));
+        assert!(!super::letterbox_supported("deadbeef", 0x200_0000));
+        assert!(!super::letterbox_supported(RETAIL_BUILD, 0x191_4946));
+
+        assert!(super::letterbox_mismatch(|rva, len| {
+            super::LETTERBOX_GUARDS
+                .iter()
+                .find(|&&(g, _)| g == rva)
+                .map(|&(_, b)| &b[..len])
+                .unwrap()
+        }).is_none());
+
+        let bad = [0x90u8; 4];
+        let mismatch = super::letterbox_mismatch(|rva, len| {
+            if rva == super::LETTERBOX_SITE {
+                &bad[..len]
+            } else {
+                super::LETTERBOX_GUARDS
+                    .iter()
+                    .find(|&&(g, _)| g == rva)
+                    .map(|&(_, b)| &b[..len])
+                    .unwrap()
+            }
+        });
+        assert_eq!(mismatch.map(|(rva, _, _)| rva), Some(super::LETTERBOX_SITE));
     }
 }

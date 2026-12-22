@@ -1089,6 +1089,13 @@ pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Whether any frame generator (DLSS NGX, FSR FG, MVFG, or Streamline DLSS-G)
+/// is currently live and generating frames.
+pub(crate) fn is_live() -> bool {
+    generated_each() != 0
+        || (crate::slfg::live() && asked_count() != 0 && !min_fps_paused())
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3548,6 +3555,172 @@ struct QueuedPicture {
     batch_base: Instant,
     interval: Duration,
     each: u32,
+    /// True only when `XIAOHU_FSR_KEPT_TIMER=1` scheduled this FSR `Shown::Kept` picture.
+    fsr_kept: bool,
+}
+
+const DEFAULT_FSR_KEPT_SPIN_US: u64 = 750;
+const MAX_FSR_KEPT_SPIN_US: u64 = 3000;
+
+fn parse_fsr_kept_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FSR_KEPT_SPIN_US, |us| us.min(MAX_FSR_KEPT_SPIN_US))
+}
+
+fn fsr_kept_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = env_var("VICTORY_FSR_KEPT_SPIN_US", "XIAOHU_FSR_KEPT_SPIN_US");
+        let us = parse_fsr_kept_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(
+                spin_us = us,
+                "FSR kept-frame pacer: spin tail configured (XIAOHU_FSR_KEPT_SPIN_US)"
+            );
+        }
+        Duration::from_micros(us)
+    })
+}
+
+/// Computes a bounded phase-locked deadline for FSR's kept picture relative to
+/// the previous scheduled kept deadline, recovering lag gradually (`1/8` step)
+/// while guaranteeing at least `3/4` step after entry and capping carried debt
+/// at `1/2` step. Returns `(deadline, lag_recovered)`.
+fn fsr_cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) -> (Instant, bool) {
+    let ideal = entered + step;
+    let Some(previous) = previous else {
+        return (ideal, false);
+    };
+    let next = previous + step;
+    let lagging = next.saturating_duration_since(entered) > step / 2;
+    let paced = next + if lagging { step * 7 / 8 } else { step };
+    let floor = step * 3 / 4;
+    (paced.clamp(entered + floor, ideal + step / 2), lagging)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsrWaitOutcome {
+    TimedOut,
+    Interrupted,
+    Failed,
+}
+
+/// Self-contained interruptible Windows high-resolution waitable timer for FSR
+/// kept-frame pacing (`XIAOHU_FSR_KEPT_TIMER=1`). Uses unnamed auto-reset
+/// kernel objects so a wake signalled between lock release and wait entry is
+/// never lost, and guards waits with a bounded timeout so a stalled kernel
+/// timer degrades cleanly to the condition-variable path.
+struct FsrKeptTimer {
+    timer: std::os::windows::io::OwnedHandle,
+    wake: std::os::windows::io::OwnedHandle,
+}
+
+impl FsrKeptTimer {
+    fn new() -> Option<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+            SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
+        };
+        // SAFETY: fresh unnamed auto-reset kernel handles, each owned once.
+        unsafe {
+            let raw_timer = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            );
+            if raw_timer.is_null() {
+                return None;
+            }
+            let timer = std::os::windows::io::OwnedHandle::from_raw_handle(raw_timer);
+            let raw_wake = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if raw_wake.is_null() {
+                return None;
+            }
+            let wake = std::os::windows::io::OwnedHandle::from_raw_handle(raw_wake);
+            Some(Self { timer, wake })
+        }
+    }
+
+    fn wake(&self) {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: owned auto-reset event handle stays live for the call.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.wake.as_raw_handle());
+        }
+    }
+
+    fn reset_wake(&self) {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: owned auto-reset event handle stays live for the call.
+        unsafe {
+            windows_sys::Win32::System::Threading::ResetEvent(self.wake.as_raw_handle());
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> FsrWaitOutcome {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return FsrWaitOutcome::TimedOut;
+        }
+        let ticks = -(left.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
+        let timeout_ms = (left.as_millis().min(u128::from(u32::MAX - 50)) as u32) + 50;
+        let handles = [self.timer.as_raw_handle(), self.wake.as_raw_handle()];
+        // SAFETY: both owned handles outlive this synchronous wait and only
+        // the pacer thread arms the timer.
+        unsafe {
+            if SetWaitableTimer(handles[0], &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return FsrWaitOutcome::Failed;
+            }
+            let res = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
+            if res == WAIT_OBJECT_0 {
+                FsrWaitOutcome::TimedOut
+            } else if res == WAIT_OBJECT_0 + 1 {
+                FsrWaitOutcome::Interrupted
+            } else {
+                FsrWaitOutcome::Failed
+            }
+        }
+    }
+}
+
+static FSR_KEPT_TIMER: OnceLock<Option<FsrKeptTimer>> = OnceLock::new();
+static FSR_TIMER_SCHEDULED: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_LAG_ADJUSTED: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_WAITS: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_LATE_US_SUM: AtomicU64 = AtomicU64::new(0);
+static FSR_TIMER_LATE_US_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Emits one periodic `INFO` summary line when `XIAOHU_FSR_KEPT_TIMER` is
+/// active. Silent when the switch is off.
+pub(crate) fn fsr_kept_timer_status_line() {
+    if !crate::perf_flags::fsr_kept_timer() {
+        return;
+    }
+    let scheduled = FSR_TIMER_SCHEDULED.load(Relaxed);
+    let lag_adjusted = FSR_TIMER_LAG_ADJUSTED.load(Relaxed);
+    let waits = FSR_TIMER_WAITS.load(Relaxed);
+    let interrupts = FSR_TIMER_INTERRUPTS.load(Relaxed);
+    let fallbacks = FSR_TIMER_FALLBACKS.load(Relaxed);
+    let late_sum = FSR_TIMER_LATE_US_SUM.load(Relaxed);
+    let late_max = FSR_TIMER_LATE_US_MAX.load(Relaxed);
+    let avg_late_us = if waits > 0 { late_sum / waits } else { 0 };
+    tracing::info!(
+        scheduled,
+        lag_adjusted,
+        waits,
+        interrupts,
+        fallbacks,
+        avg_late_us,
+        max_late_us = late_max,
+        "FSR kept-frame timer summary (XIAOHU_FSR_KEPT_TIMER)"
+    );
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
@@ -3837,6 +4010,8 @@ struct Presenting {
     mid: Midframe,
     /// Closed-loop shown-frame pacer for single-queue 2x FG (`XIAOHU_FG_EVEN_SHOW`, default off).
     even_show: EvenShowPacer,
+    /// Previous scheduled FSR kept-frame deadline for phase-locked pacing (`XIAOHU_FSR_KEPT_TIMER`).
+    fsr_kept_due: Option<Instant>,
 }
 
 /// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
@@ -5555,6 +5730,9 @@ fn wake_event() -> windows_sys::Win32::Foundation::HANDLE {
 
 fn notify_pacer() {
     WAITING_EPOCH.fetch_add(1, Relaxed);
+    if let Some(Some(timer)) = FSR_KEPT_TIMER.get() {
+        timer.wake();
+    }
     WAITING.notify_one();
     let ev = wake_event();
     if !ev.is_null() {
@@ -5722,6 +5900,7 @@ impl Presenting {
             vram_sample_tick: 0,
             mid: Midframe::new(),
             even_show: EvenShowPacer::new(),
+            fsr_kept_due: None,
         })
     }
 
@@ -6062,6 +6241,7 @@ impl Presenting {
         disarm_midframe_injection();
         self.anchor = None;
         self.copy_spacing = None;
+        self.fsr_kept_due = None;
         let waiting = std::mem::take(&mut self.waiting);
         let mut latest_kept: Option<Arc<Pictures>> = None;
         let mut dropped = 0u64;
@@ -6917,6 +7097,7 @@ fn step_aside<const MODS: bool>(
         p.earlier = None;
         p.copy_spacing = None;
         p.even_show.reset();
+        p.fsr_kept_due = None;
         need_drain = !p.waiting.is_empty();
     }
     drop(presenting);
@@ -6990,6 +7171,11 @@ pub(crate) fn present<const MODS: bool>(
         // While off the slot can still own a previous generation whose drain
         // timed out. Poll it on both stay-off and re-enable presents.
         if drain_off::<MODS>(host, current).is_err() || target.1 == 0 {
+            return false;
+        }
+        // Do not activate frame generation until native Reflex low-latency
+        // mode has been restored from any feed/CPU-pause suspension.
+        if !crate::reflex::ensure_native_low_latency() {
             return false;
         }
     }
@@ -7503,6 +7689,11 @@ pub(crate) fn present<const MODS: bool>(
     }
     let interval = p.interval;
     let use_even_show = even_show_enabled() && !fence_spacing_enabled() && !midframe_on(host);
+    let use_fsr_kept_timer =
+        crate::perf_flags::fsr_kept_timer() && generator == Generator::Fsr && each == 1 && !use_even_show && !midframe_on(host);
+    if !eval_ok || !use_fsr_kept_timer {
+        p.fsr_kept_due = None;
+    }
     if !eval_ok {
         p.even_show.reset();
     }
@@ -7581,6 +7772,17 @@ pub(crate) fn present<const MODS: bool>(
             } else {
                 step * each
             };
+            let kept_at = if use_fsr_kept_timer {
+                let (due, lagged) = fsr_cadence_due(p.fsr_kept_due, base, step);
+                p.fsr_kept_due = Some(due);
+                FSR_TIMER_SCHEDULED.fetch_add(1, Relaxed);
+                if lagged {
+                    FSR_TIMER_LAG_ADJUSTED.fetch_add(1, Relaxed);
+                }
+                due
+            } else {
+                base + kept_delay
+            };
             p.waiting.push_back(QueuedPicture {
                 at: base,
                 shown: Shown::Generated(0),
@@ -7589,6 +7791,7 @@ pub(crate) fn present<const MODS: bool>(
                 batch_base: base,
                 interval,
                 each,
+                fsr_kept: false,
             });
             for k in 1..each {
                 p.waiting.push_back(QueuedPicture {
@@ -7599,16 +7802,18 @@ pub(crate) fn present<const MODS: bool>(
                     batch_base: base,
                     interval,
                     each,
+                    fsr_kept: false,
                 });
             }
             p.waiting.push_back(QueuedPicture {
-                at: base + kept_delay,
+                at: kept_at,
                 shown: Shown::Kept,
                 pictures,
                 batch_id,
                 batch_base: base,
                 interval,
                 each,
+                fsr_kept: use_fsr_kept_timer,
             });
         } else {
             p.waiting.push_back(QueuedPicture {
@@ -7619,6 +7824,7 @@ pub(crate) fn present<const MODS: bool>(
                 batch_base: base,
                 interval,
                 each,
+                fsr_kept: false,
             });
         }
         drop(presenting);
@@ -7697,6 +7903,17 @@ pub(crate) fn present<const MODS: bool>(
                         injected: false,
                     });
                 }
+                let kept_at = if use_fsr_kept_timer {
+                    let (due, lagged) = fsr_cadence_due(p.fsr_kept_due, base, step);
+                    p.fsr_kept_due = Some(due);
+                    FSR_TIMER_SCHEDULED.fetch_add(1, Relaxed);
+                    if lagged {
+                        FSR_TIMER_LAG_ADJUSTED.fetch_add(1, Relaxed);
+                    }
+                    due
+                } else {
+                    base + kept_delay
+                };
                 for k in 1..each {
                     p.waiting.push_back(QueuedPicture {
                         at: base + step * k,
@@ -7706,16 +7923,18 @@ pub(crate) fn present<const MODS: bool>(
                         batch_base: base,
                         interval,
                         each,
+                        fsr_kept: false,
                     });
                 }
                 p.waiting.push_back(QueuedPicture {
-                    at: base + kept_delay,
+                    at: kept_at,
                     shown: Shown::Kept,
                     pictures: pictures.clone(),
                     batch_id,
                     batch_base: base,
                     interval,
                     each,
+                    fsr_kept: use_fsr_kept_timer,
                 });
                 p.anchor = if !use_even_show && sc.is_some() && pace_made_enabled() {
                     Some(PaceAnchor {
@@ -7789,10 +8008,13 @@ fn should_release_fsr_feature_before_make(
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// On timeout keep the chain and retry on the next title present.
 pub(crate) fn before_resize() -> Option<()> {
-    let Ok(drained) = take_for_resize() else {
+    let Ok(mut drained) = take_for_resize() else {
         let _ = for_streamline(false);
         return None;
     };
+    if let Some(p) = drained.as_mut() {
+        p.fsr_kept_due = None;
+    }
     *held(&PRESENTING) = drained;
     Some(())
 }
@@ -8183,6 +8405,7 @@ fn pacer<const MODS: bool>() {
         CopyFence,
         WaitObs,
         Sleep(Instant, u64, bool),
+        FsrKeptSleep(Instant, u64),
         PresentNow,
     }
 
@@ -8196,6 +8419,16 @@ fn pacer<const MODS: bool>() {
     let even_pace = spacing || even_pace_enabled();
     let use_even_show = even_show_enabled() && !spacing && !midframe_on(host);
     let obs_fence_ev = if use_even_show { Some(FenceEvent::new()) } else { None };
+    let mut fsr_timer = if crate::perf_flags::fsr_kept_timer() {
+        FSR_KEPT_TIMER.get_or_init(FsrKeptTimer::new).as_ref()
+    } else {
+        None
+    };
+    let fsr_spin = if crate::perf_flags::fsr_kept_timer() {
+        fsr_kept_spin_margin()
+    } else {
+        Duration::ZERO
+    };
     loop {
         let action = {
             let mut presenting = held(&PRESENTING);
@@ -8305,7 +8538,9 @@ fn pacer<const MODS: bool>() {
                     }
                 }
                 let due = presenting.as_ref().and_then(|p| {
-                    p.waiting.front().map(|w| p.copy_spacing.map_or(w.at, |gate| gate.deadline(w.at)))
+                    p.waiting
+                        .front()
+                        .map(|w| (p.copy_spacing.map_or(w.at, |gate| gate.deadline(w.at)), w.fsr_kept))
                 });
                 let observing =
                     midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
@@ -8355,10 +8590,30 @@ fn pacer<const MODS: bool>() {
                         presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
                         pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
-                    Some(at) => {
+                    Some((at, fsr_kept)) => {
                         let now = Instant::now();
                         if at > now {
-                            if observing {
+                            if fsr_kept {
+                                let epoch = WAITING_EPOCH.load(Relaxed);
+                                let sleep_for = (at - now).saturating_sub(fsr_spin);
+                                if sleep_for.is_zero() || fsr_timer.is_some() {
+                                    if let Some(clock) = fsr_timer {
+                                        // Clear any stale wake under `PRESENTING` so only a
+                                        // subsequent `notify_pacer()` interrupts this wait.
+                                        clock.reset_wake();
+                                    }
+                                    break Action::FsrKeptSleep(at, epoch);
+                                }
+                                // Timer unavailable or degraded: fall back cleanly to the
+                                // condition variable instead of busy-spinning the full sleep.
+                                FSR_TIMER_FALLBACKS.fetch_add(1, Relaxed);
+                                drop(pacer_hold);
+                                presenting = WAITING
+                                    .wait_timeout(presenting, sleep_for)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                            } else if observing {
                                 let wait = (at - now).min(Duration::from_micros(500));
                                 drop(pacer_hold);
                                 presenting = WAITING
@@ -8574,6 +8829,43 @@ fn pacer<const MODS: bool>() {
                 if !woken {
                     while Instant::now() < at && WAITING_EPOCH.load(Relaxed) == epoch {
                         std::hint::spin_loop();
+                    }
+                }
+                continue;
+            }
+            Action::FsrKeptSleep(at, epoch) => {
+                let now = Instant::now();
+                let sleep_for = at.saturating_duration_since(now).saturating_sub(fsr_spin);
+                let mut interrupted = false;
+                if !sleep_for.is_zero() {
+                    if let Some(clock) = fsr_timer {
+                        match clock.wait_until(now + sleep_for) {
+                            FsrWaitOutcome::TimedOut => {}
+                            FsrWaitOutcome::Interrupted => {
+                                FSR_TIMER_INTERRUPTS.fetch_add(1, Relaxed);
+                                interrupted = true;
+                            }
+                            FsrWaitOutcome::Failed => {
+                                FSR_TIMER_FALLBACKS.fetch_add(1, Relaxed);
+                                fsr_timer = None;
+                                interrupted = true;
+                            }
+                        }
+                    } else {
+                        interrupted = true;
+                    }
+                }
+                if !interrupted {
+                    while Instant::now() < at && WAITING_EPOCH.load(Relaxed) == epoch {
+                        std::hint::spin_loop();
+                    }
+                    if WAITING_EPOCH.load(Relaxed) == epoch {
+                        let late_us = Instant::now().saturating_duration_since(at).as_micros() as u64;
+                        FSR_TIMER_WAITS.fetch_add(1, Relaxed);
+                        FSR_TIMER_LATE_US_SUM.fetch_add(late_us, Relaxed);
+                        FSR_TIMER_LATE_US_MAX.fetch_max(late_us, Relaxed);
+                    } else {
+                        FSR_TIMER_INTERRUPTS.fetch_add(1, Relaxed);
                     }
                 }
                 continue;
@@ -11895,5 +12187,71 @@ mod dlss_history_tests {
             assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
             assert_eq!(reset.ngx_value(2), 0);
         }
+    }
+
+    #[test]
+    fn fsr_cadence_due_tracks_phase_and_recovers_lag_with_bounds() {
+        use super::fsr_cadence_due;
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let step = ms(8);
+        assert_eq!(fsr_cadence_due(None, t, step), (t + step, false));
+        let prev = Some(t + step);
+        // Small entry jitter in either direction preserves the locked phase.
+        for entry_ms in [15, 16, 17] {
+            assert_eq!(fsr_cadence_due(prev, t + ms(entry_ms), step), (t + ms(24), false));
+        }
+        // A late generated flip still leaves at least 3/4 step for the kept frame.
+        assert_eq!(fsr_cadence_due(prev, t + ms(20), step), (t + ms(26), false));
+        // Exactly half a step behind keeps a full step; further behind catches up by 1/8 step.
+        assert_eq!(fsr_cadence_due(prev, t + ms(12), step), (t + ms(24), false));
+        assert_eq!(
+            fsr_cadence_due(prev, t + Duration::from_micros(11_500), step),
+            (t + ms(23), true)
+        );
+        // Carried debt is capped at ideal + step / 2.
+        assert_eq!(fsr_cadence_due(prev, t + ms(8), step), (t + ms(20), true));
+    }
+
+    #[test]
+    fn fsr_kept_timer_waits_and_consumes_prior_wake_signal() {
+        use super::{FsrKeptTimer, FsrWaitOutcome};
+        let Some(timer) = FsrKeptTimer::new() else { return };
+        timer.wake();
+        let far = Instant::now() + Duration::from_secs(5);
+        assert_eq!(timer.wait_until(far), FsrWaitOutcome::Interrupted);
+        assert!(Instant::now() < far);
+        let due = Instant::now() + Duration::from_millis(5);
+        assert_eq!(timer.wait_until(due), FsrWaitOutcome::TimedOut);
+        assert!(Instant::now() >= due);
+    }
+
+    #[test]
+    fn fsr_kept_timer_interrupts_active_wait_from_another_thread() {
+        use super::{FsrKeptTimer, FsrWaitOutcome};
+        let Some(timer) = FsrKeptTimer::new() else { return };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let timer = &timer;
+            let worker = scope.spawn(move || {
+                let far = Instant::now() + Duration::from_secs(5);
+                tx.send(()).unwrap();
+                assert_eq!(timer.wait_until(far), FsrWaitOutcome::Interrupted);
+                assert!(Instant::now() < far);
+            });
+            rx.recv().unwrap();
+            timer.wake();
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn fsr_kept_spin_us_parses_default_zero_and_clamps() {
+        use super::parse_fsr_kept_spin_us;
+        assert_eq!(parse_fsr_kept_spin_us(None), 750);
+        assert_eq!(parse_fsr_kept_spin_us(Some("bad")), 750);
+        assert_eq!(parse_fsr_kept_spin_us(Some("0")), 0);
+        assert_eq!(parse_fsr_kept_spin_us(Some(" 1200 ")), 1200);
+        assert_eq!(parse_fsr_kept_spin_us(Some("9999")), 3000);
     }
 }

@@ -477,9 +477,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` saw a texture with description flag 0x40 that still has
+    /// a non-zero memory field; the title logs/asserts and continues releasing.
+    ReleaseFlag40,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1860,9 +1863,12 @@ extern "system" fn release(texture: u64) -> u64 {
     // parts block lives through the call.
     unsafe {
         let memory = get::<u64>(tex + 0x18);
-        // 0x144FB0465
+        // 0x144FB0465: title checks flag 0x40 with non-zero memory, reports in
+        // dev builds, and falls back to normal release at 0x144FB0479.
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            warn(Warn::ReleaseFlag40, || {
+                format!("tex_release: texture {texture:#x} has flag 0x40 with memory {memory:#x}; continuing release")
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.

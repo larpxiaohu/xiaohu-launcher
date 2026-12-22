@@ -1227,28 +1227,48 @@ pub fn resolve_vsync_choice(
     settings_vsync.unwrap_or(false)
 }
 
+/// Resolves environment-only V-Sync / tearing overrides once (`None` falls back
+/// to `settings.ini` / [`asked_vsync`]).
+fn vsync_env_override() -> Option<bool> {
+    static CHOICE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let env_opt = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        };
+        let xv = env_opt("XIAOHU_VSYNC");
+        let vv = env_opt("VICTORY_VSYNC");
+        let xt = env_opt("XIAOHU_TEARING");
+        let vt = env_opt("VICTORY_TEARING");
+        let xnt = env_opt("XIAOHU_NO_TEARING");
+        let vnt = env_opt("VICTORY_NO_TEARING");
+        // Probe with both settings defaults: if both agree, an env var decided it.
+        let with_false = resolve_vsync_choice(
+            xv.as_deref(),
+            vv.as_deref(),
+            xt.as_deref(),
+            vt.as_deref(),
+            xnt.as_deref(),
+            vnt.as_deref(),
+            Some(false),
+        );
+        let with_true = resolve_vsync_choice(
+            xv.as_deref(),
+            vv.as_deref(),
+            xt.as_deref(),
+            vt.as_deref(),
+            xnt.as_deref(),
+            vnt.as_deref(),
+            Some(true),
+        );
+        (with_false == with_true).then_some(with_false)
+    })
+}
+
 /// Whether V-Sync (no tearing) is requested via environment variables or `settings.ini`.
 pub fn vsync_requested() -> bool {
-    let env_opt = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    };
-    let xv = env_opt("XIAOHU_VSYNC");
-    let vv = env_opt("VICTORY_VSYNC");
-    let xt = env_opt("XIAOHU_TEARING");
-    let vt = env_opt("VICTORY_TEARING");
-    let xnt = env_opt("XIAOHU_NO_TEARING");
-    let vnt = env_opt("VICTORY_NO_TEARING");
-    resolve_vsync_choice(
-        xv.as_deref(),
-        vv.as_deref(),
-        xt.as_deref(),
-        vt.as_deref(),
-        xnt.as_deref(),
-        vnt.as_deref(),
-        asked_vsync(),
-    )
+    vsync_env_override().unwrap_or_else(|| asked_vsync().unwrap_or(false))
 }
 
 /// Start-line description of the active V-Sync / tearing mode.

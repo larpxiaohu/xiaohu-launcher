@@ -311,10 +311,10 @@ pub fn unquoted(text: &str) -> &str {
 /// empty value included). For a reader whose variable takes other values
 /// beside the switch words, as a list.
 pub fn on_off(text: &str) -> Option<bool> {
-    let word = text.trim().to_ascii_lowercase();
-    if ON_WORDS.contains(&word.as_str()) {
+    let text = text.trim();
+    if ON_WORDS.iter().any(|word| text.eq_ignore_ascii_case(word)) {
         Some(true)
-    } else if OFF_WORDS.contains(&word.as_str()) {
+    } else if OFF_WORDS.iter().any(|word| text.eq_ignore_ascii_case(word)) {
         Some(false)
     } else {
         None
@@ -688,5 +688,65 @@ mod tests {
         assert_eq!(asked(Some(""), Some("0")), Some(false));
         assert_eq!(asked(Some("maybe"), Some("0")), None);
         assert_eq!(asked(None, Some("\"off\"")), Some(false));
+    }
+
+    fn legacy_on_off(text: &str) -> Option<bool> {
+        let word = text.trim().to_ascii_lowercase();
+        if super::ON_WORDS.contains(&word.as_str()) {
+            Some(true)
+        } else if super::OFF_WORDS.contains(&word.as_str()) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Manual microbenchmark; run with:
+    /// `cargo test --release --offline --locked -p xiaohu-core --lib -- --ignored --nocapture bench_on_off_without_lowercase_allocation`
+    #[test]
+    #[ignore = "manual benchmark; see doc comment"]
+    fn bench_on_off_without_lowercase_allocation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const INPUTS: [&str; 8] = [" TRUE ", "Off", "maybe", "1", "NO", "bad", " yes ", "0"];
+        const ITERATIONS: usize = 1_000_000;
+        const SAMPLES: usize = 9;
+        let mut legacy = Vec::with_capacity(SAMPLES);
+        let mut current = Vec::with_capacity(SAMPLES);
+        for value in INPUTS {
+            assert_eq!(on_off(value), legacy_on_off(value), "{value:?}");
+        }
+
+        for sample in 0..SAMPLES {
+            if sample % 2 == 0 {
+                let started = Instant::now();
+                for i in 0..ITERATIONS {
+                    black_box(legacy_on_off(black_box(INPUTS[i & 7])));
+                }
+                legacy.push(started.elapsed().as_nanos());
+                let started = Instant::now();
+                for i in 0..ITERATIONS {
+                    black_box(on_off(black_box(INPUTS[i & 7])));
+                }
+                current.push(started.elapsed().as_nanos());
+            } else {
+                let started = Instant::now();
+                for i in 0..ITERATIONS {
+                    black_box(on_off(black_box(INPUTS[i & 7])));
+                }
+                current.push(started.elapsed().as_nanos());
+                let started = Instant::now();
+                for i in 0..ITERATIONS {
+                    black_box(legacy_on_off(black_box(INPUTS[i & 7])));
+                }
+                legacy.push(started.elapsed().as_nanos());
+            }
+        }
+        legacy.sort_unstable();
+        current.sort_unstable();
+        let old_ns = legacy[SAMPLES / 2] / ITERATIONS as u128;
+        let new_ns = current[SAMPLES / 2] / ITERATIONS as u128;
+        println!("switch::on_off: legacy={old_ns} ns/call, allocation-free={new_ns} ns/call, speedup={:.2}x", old_ns as f64 / new_ns.max(1) as f64);
     }
 }

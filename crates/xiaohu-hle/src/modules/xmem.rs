@@ -2008,6 +2008,36 @@ fn shown_already_fast(physical: &Physical, base: usize, pages: &[usize]) -> bool
     true
 }
 
+// Reuse the per-call `shown` snapshot instead of allocating a Vec for every
+// scatter mapping call. Keep scratch only for requests up to this limit so an
+// unusually large batch does not pin a large buffer for the thread lifetime.
+const SCATTER_SHOWN_RETAIN_LIMIT: usize = 1 << 17;
+thread_local! {
+    static SCATTER_SHOWN: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with reusable per-thread storage for the scatter `shown` snapshot.
+/// A nested call falls back to temporary storage rather than panicking or
+/// overwriting the outer call's snapshot.
+fn with_scatter_shown<R>(n: usize, f: impl FnOnce(&mut Vec<bool>) -> R) -> R {
+    if n > SCATTER_SHOWN_RETAIN_LIMIT {
+        let mut shown = vec![false; n];
+        return f(&mut shown);
+    }
+    SCATTER_SHOWN.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut shown) => {
+            shown.clear();
+            shown.resize(n, false);
+            f(&mut shown)
+        }
+        Err(_) => {
+            let mut shown = vec![false; n];
+            f(&mut shown)
+        }
+    })
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -2067,86 +2097,89 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
     const SCATTER_STACK: usize = 64;
-    let mut shown_stack = [false; SCATTER_STACK];
-    let mut shown_heap: Vec<bool> = Vec::new();
-    let shown: &[bool] = if xmem_map_fast() {
-        let physical = physical();
-        let mut cached: Option<(usize, usize, *const Section, usize)> = None;
-        let mut check_one = |i: usize| -> bool {
-            if clear(i) {
-                return false;
+    let map_runs = |shown: &[bool]| -> i32 {
+        let mut i = 0;
+        while i < n {
+            if shown[i] {
+                xiaohu_gpu::mapping_note(3, 1);
+                i += 1;
+                continue;
             }
-            let at = address(i) as usize;
+            let mut run = 1;
+            while i + run < n
+                && !shown[i + run]
+                && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
+                && clear(i + run) == clear(i)
+            {
+                run += 1;
+            }
             // SAFETY: inside the title's `n` pages.
-            let page = unsafe { *pages.add(i) };
-            let Some((want_sec, want_idx)) = physical.placed_ref(page) else {
-                return false;
-            };
-            let want_ptr = Arc::as_ptr(want_sec);
-            let (start, sec_ptr, base_idx) = match cached {
-                Some((s, e, p, idx)) if at >= s && at < e => (s, p, idx),
-                _ => {
-                    let Some((&s, view)) = physical
-                        .views
-                        .range(..=at)
-                        .next_back()
-                        .filter(|(start, view)| view.ready && at < *start + view.len)
-                    else {
-                        return false;
-                    };
-                    let slice = &view.slice;
-                    let p = Arc::as_ptr(&slice.section);
-                    cached = Some((s, s + view.len, p, slice.index));
-                    (s, p, slice.index)
-                }
-            };
-            sec_ptr == want_ptr && base_idx + (at - start) / PAGE == want_idx
-        };
-        if n <= SCATTER_STACK {
-            for i in 0..n {
-                shown_stack[i] = check_one(i);
+            let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
+            if XMemMapPhysicalPages(address(i), run, page).is_null() {
+                return 0;
             }
-            &shown_stack[..n]
-        } else {
-            shown_heap.resize(n, false);
-            for i in 0..n {
-                shown_heap[i] = check_one(i);
-            }
-            &shown_heap[..n]
+            i += run;
         }
-    } else {
-        let physical = physical();
-        shown_heap = (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already_legacy(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect();
-        &shown_heap[..n]
+        1
     };
-    let mut i = 0;
-    while i < n {
-        if shown[i] {
-            xiaohu_gpu::mapping_note(3, 1);
-            i += 1;
-            continue;
+    let fill_shown = |shown: &mut [bool]| {
+        if xmem_map_fast() {
+            let physical = physical();
+            let mut cached: Option<(usize, usize, *const Section, usize)> = None;
+            for (i, slot) in shown.iter_mut().enumerate() {
+                if clear(i) {
+                    *slot = false;
+                    continue;
+                }
+                let at = address(i) as usize;
+                // SAFETY: inside the title's `n` pages.
+                let page = unsafe { *pages.add(i) };
+                let Some((want_sec, want_idx)) = physical.placed_ref(page) else {
+                    *slot = false;
+                    continue;
+                };
+                let want_ptr = Arc::as_ptr(want_sec);
+                let (start, sec_ptr, base_idx) = match cached {
+                    Some((s, e, p, idx)) if at >= s && at < e => (s, p, idx),
+                    _ => {
+                        let Some((&s, view)) = physical
+                            .views
+                            .range(..=at)
+                            .next_back()
+                            .filter(|(start, view)| view.ready && at < *start + view.len)
+                        else {
+                            *slot = false;
+                            continue;
+                        };
+                        let slice = &view.slice;
+                        let p = Arc::as_ptr(&slice.section);
+                        cached = Some((s, s + view.len, p, slice.index));
+                        (s, p, slice.index)
+                    }
+                };
+                *slot = sec_ptr == want_ptr && base_idx + (at - start) / PAGE == want_idx;
+            }
+        } else {
+            let physical = physical();
+            for (i, slot) in shown.iter_mut().enumerate() {
+                // SAFETY: inside the title's `n` pages.
+                *slot = !clear(i)
+                    && shown_already_legacy(&physical, address(i) as usize, unsafe {
+                        std::slice::from_raw_parts(pages.add(i), 1)
+                    });
+            }
         }
-        let mut run = 1;
-        while i + run < n
-            && !shown[i + run]
-            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
-            && clear(i + run) == clear(i)
-        {
-            run += 1;
-        }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
-            return 0;
-        }
-        i += run;
+    };
+    if n <= SCATTER_STACK {
+        let mut shown_stack = [false; SCATTER_STACK];
+        fill_shown(&mut shown_stack[..n]);
+        map_runs(&shown_stack[..n])
+    } else {
+        with_scatter_shown(n, |shown| {
+            fill_shown(shown);
+            map_runs(shown)
+        })
     }
-    1
 }
 
 /// Whether the section pages shown by a fresh mapping are already committed.
@@ -3634,6 +3667,44 @@ mod tests {
 
     fn physical_bytes_guard() -> MutexGuard<'static, ()> {
         PHYSICAL_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn scatter_shown_scratch_reuses_capacity_after_warmup() {
+        let first_capacity = with_scatter_shown(32, |shown| {
+            assert_eq!(shown.len(), 32);
+            shown[0] = true;
+            shown.capacity()
+        });
+        let second_capacity = with_scatter_shown(16, |shown| {
+            assert_eq!(shown.len(), 16);
+            assert!(!shown[0], "a reused snapshot is cleared");
+            shown.capacity()
+        });
+        assert_eq!(first_capacity, second_capacity, "steady-size calls reuse storage");
+    }
+
+    #[test]
+    fn scatter_shown_scratch_reentrant_call_uses_temporary_storage() {
+        with_scatter_shown(4, |outer| {
+            outer[0] = true;
+            with_scatter_shown(2, |inner| {
+                assert_eq!(inner.len(), 2);
+                assert!(!inner[0]);
+                inner[0] = true;
+            });
+            assert!(outer[0], "a nested call must not overwrite the outer snapshot");
+        });
+    }
+
+    #[test]
+    fn scatter_shown_scratch_does_not_retain_oversized_requests() {
+        let before = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        with_scatter_shown(SCATTER_SHOWN_RETAIN_LIMIT + 1, |shown| {
+            assert_eq!(shown.len(), SCATTER_SHOWN_RETAIN_LIMIT + 1);
+        });
+        let after = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        assert_eq!(after, before, "large requests use temporary storage");
     }
 
     #[test]

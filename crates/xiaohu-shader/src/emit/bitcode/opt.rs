@@ -212,6 +212,60 @@ fn licm_cbuf() -> u32 {
     })
 }
 
+/// Asphalt road material pixel program hash (`road_normal_gradients`).
+const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_DERIV_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ROAD_SAMPLE_GRAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static DERIV_LANES_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROAD_SAMPLE_GRAD_REWRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in (`XIAOHU_DERIV_LANES=1`, alias `VICTORY_DERIV_LANES`, default OFF):
+/// classifies DXIL screen-space derivative intrinsics (`dx.op.unary.*` opcodes
+/// 83..=86: `DerivCoarseX/Y`, `DerivFineX/Y`) as lane-dependent (`Effect::Lanes`),
+/// keeping them out of CSE across discards and out of loop-invariant hoisting.
+pub fn deriv_lanes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DERIV_LANES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_DERIV_LANES", "VICTORY_DERIV_LANES")
+            .unwrap_or(false)
+    })
+}
+
+/// Number of DXIL derivative calls guarded by `XIAOHU_DERIV_LANES` this run.
+pub fn deriv_lanes_count() -> u64 {
+    DERIV_LANES_SITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Opt-in (`XIAOHU_ROAD_SAMPLE_GRAD=1`, alias `VICTORY_ROAD_SAMPLE_GRAD`, default OFF):
+/// computes fine screen-space gradients of the road material's two parallaxed UV
+/// pairs at their dominating join block and rewrites its four conditional normal
+/// reads from implicit `Sample` to explicit `SampleGrad`.
+pub fn road_sample_grad() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROAD_SAMPLE_GRAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_ROAD_SAMPLE_GRAD", "VICTORY_ROAD_SAMPLE_GRAD")
+            .unwrap_or(false)
+    })
+}
+
+/// Number of road material translations rewritten to explicit `SampleGrad` this run.
+pub fn road_sample_grad_count() -> u64 {
+    ROAD_SAMPLE_GRAD_REWRITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1268,6 +1322,8 @@ impl Module {
         let run_plain_branch = passes & PLAIN_BRANCH != 0;
         let run_fp_class = passes & FP_CLASS != 0;
         let run_wave_uniform = passes & WAVE_UNIFORM_FOLD != 0;
+        let run_road_grad =
+            road_sample_grad() && crate::emit::by_hash::current_hash() == ROAD_MATERIAL;
         if !run_merge
             && !run_licm
             && !run_hoist
@@ -1280,6 +1336,7 @@ impl Module {
             && !run_plain_branch
             && !run_fp_class
             && !run_wave_uniform
+            && !run_road_grad
             && dxil_opt == 0
         {
             return;
@@ -1477,6 +1534,152 @@ impl Module {
         if run_sink {
             self.sink_to_lca();
         }
+        // Run last so no earlier value-motion or CSE pass relocates the
+        // gradients away from the join block where both UV pairs converge.
+        if run_road_grad && self.road_normal_gradients() {
+            ROAD_SAMPLE_GRAD_REWRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// True for DXIL screen-space derivative calls (`dx.op.unary.*` opcodes
+    /// `83..=86`: `DerivCoarseX/Y`, `DerivFineX/Y`), which read quad neighbours
+    /// and must not cross control flow or `discard`.
+    fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs
+            .get(f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.unary."))
+            && args
+                .first()
+                .and_then(|&v| self.int_value(v))
+                .is_some_and(|code| matches!(code, 83..=86))
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        match v {
+            V::Inst(id) => self.insts.get(id as usize).map(|inst| &inst.op),
+            _ => None,
+        }
+    }
+
+    fn emit_dx_op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let op = self.i32(opcode);
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(op);
+        full.extend_from_slice(args);
+        let full_name = format!("dx.op.{name}");
+        let f = if let Some(&id) = self.func_ids.get(&full_name) {
+            id
+        } else {
+            let param_tys: Vec<Ty> = full.iter().map(|&v| self.type_of(v)).collect();
+            let fty = self.func_ty(ret, param_tys);
+            self.ptr(fty);
+            let V::Func(id) = self.function(&full_name, fty, Some(attr), false) else {
+                unreachable!("function() returns a function")
+            };
+            id
+        };
+        self.call(block, V::Func(f), full)
+    }
+
+    /// Rewrites the asphalt road material (`0xd4f7cbbbf181e452`) so its four
+    /// conditional two-channel normal reads take explicit `SampleGrad`
+    /// derivatives computed at the dominating join block where both parallaxed
+    /// UV pairs converge. Leaves the module untouched unless all four sites
+    /// match the expected structure.
+    fn road_normal_gradients(&mut self) -> bool {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
+            return false;
+        };
+        let reached = self.reached();
+        let mut joins: FxMap<V, usize> = FxMap::default();
+        let mut channels: FxMap<u32, u32> = FxMap::default();
+        for (block, b) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            for &id in &b.phis {
+                joins.insert(V::Inst(id), block);
+            }
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(read), channel) = self.insts[id as usize].op {
+                    *channels.entry(read).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        let mut sites = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            for (at, &id) in b.body.iter().enumerate() {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if *f != sample || args.len() != 11 || channels.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                    (self.op_of(args[3]), self.op_of(args[4]))
+                else {
+                    continue;
+                };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else {
+                    continue;
+                };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, at, id, cond, join, uv));
+                }
+            }
+        }
+        let &[(.., join, uv), _, _, _] = sites.as_slice() else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, .., j, pairs)| {
+            j == join && pairs == uv && block != join && dominates(&tree.idom, join, block)
+        }) {
+            return false;
+        }
+
+        let float = self.float();
+        let gradients = [85u32, 86u32].map(|fine| {
+            uv.map(|x| self.emit_dx_op(join, "unary.f32", Attr::ReadNone, float, fine, &[x]))
+        });
+        let undef = self.undef(float);
+        for &(block, at, id, cond, ..) in sites.iter().rev() {
+            let rest = self.blocks[block].body.split_off(at);
+            let axes = gradients.map(|[u, v, s, t]| {
+                let x = self.select(block, cond, u, s);
+                let y = self.select(block, cond, v, t);
+                [x, y, undef]
+            });
+            let Op::Call(_, args) = &self.insts[id as usize].op else {
+                unreachable!()
+            };
+            let mut grad_args = args[1..].to_vec();
+            grad_args.splice(9..9, axes.into_iter().flatten());
+            let ret = self.insts[id as usize].ty;
+            let V::Inst(read) =
+                self.emit_dx_op(block, "sampleGrad.f32", Attr::ReadOnly, ret, 63, &grad_args)
+            else {
+                unreachable!()
+            };
+            self.blocks[block].body.pop();
+            self.insts[id as usize].op = self.insts[read as usize].op.clone();
+            self.blocks[block].body.extend(rest);
+        }
+        self.drop_unused_functions();
+        true
     }
 
     /// If `v` is an `i1` boolean negation `xor(inner, true)` or `xor(true, inner)`,
@@ -2664,7 +2867,14 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                if deriv_lanes() && self.is_derivative_call(*f, args) {
+                    DERIV_LANES_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Effect::Lanes
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -3639,6 +3849,10 @@ impl Module {
             }
             Op::Call(f, args) => {
                 if effects[*f as usize] != Effect::Pure {
+                    return false;
+                }
+                if deriv_lanes() && self.is_derivative_call(*f, args) {
+                    DERIV_LANES_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
                 let name = self.funcs[*f as usize].name.as_str();
@@ -5256,7 +5470,7 @@ impl Module {
                     ViewCall::IsHelperLane
                 } else if effect(f) == Effect::Lanes {
                     ViewCall::Lanes
-                } else if name == "unary.f32" {
+                } else if name == "unary.f32" || (deriv_lanes() && name.starts_with("unary.")) {
                     ViewCall::MaybeDeriv
                 } else if name.starts_with("bufferStore")
                     || name.starts_with("rawBufferStore")
@@ -11629,5 +11843,287 @@ mod wave_uniform_fold_tests {
             }
         }).collect();
         assert_eq!(marks, vec![true, true], "handles merged by Phi across divergent branch must keep nonUniformIndex=true");
+    }
+}
+
+#[cfg(test)]
+mod deriv_lanes_and_road_grad_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    struct ResetOptSwitches(Option<bool>, Option<bool>);
+    impl Drop for ResetOptSwitches {
+        fn drop(&mut self) {
+            TEST_DERIV_LANES.set(self.0);
+            TEST_ROAD_SAMPLE_GRAD.set(self.1);
+        }
+    }
+
+    fn with_opt_switches<T>(deriv: bool, road: bool, f: impl FnOnce() -> T) -> T {
+        let _r = ResetOptSwitches(
+            TEST_DERIV_LANES.replace(Some(deriv)),
+            TEST_ROAD_SAMPLE_GRAD.replace(Some(road)),
+        );
+        f()
+    }
+
+    #[test]
+    fn deriv_lanes_blocks_cse_across_discard_and_licm_hoisting_when_on() {
+        // 1. LICM: loop header runs DerivFineX (85) and FAbs (6) on a loop-invariant f32.
+        let make_loop = || {
+            let mut s = Shader::new(true);
+            let entry = s.entry;
+            let hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let h_uav = s.root_uav_handle(0);
+            let load = s.raw_buffer_load_i32(entry, h_uav, zero, 1, 4, true);
+            let x_i = s.m.extract(entry, load, 0);
+            let x_f = s.m.cast(entry, Cast::Bitcast, x_i, f32t);
+            s.m.terminate(entry, Term::Br(hdr));
+
+            let i_phi = s.m.phi(hdr, i32t);
+            let acc_phi = s.m.phi(hdr, f32t);
+            let d = s.op(hdr, "unary.f32", Attr::ReadNone, f32t, 85, &[x_f]); // DerivFineX
+            let a = s.op(hdr, "unary.f32", Attr::ReadNone, f32t, 6, &[x_f]); // FAbs
+            let sum = s.m.bin(hdr, Bin::Add, d, a);
+            let acc_next = s.m.bin(hdr, Bin::Add, acc_phi, sum);
+            let i_next = s.m.bin(hdr, Bin::Add, i_phi, one);
+            let cond = s.m.cmp(hdr, pred::IULT, i_next, four);
+            s.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+            let zero_f = s.m.f32(0);
+            s.m.set_phi(i_phi, vec![(zero, entry), (i_next, hdr)]);
+            s.m.set_phi(acc_phi, vec![(zero_f, entry), (acc_next, hdr)]);
+
+            let out_i = s.m.cast(exit, Cast::Bitcast, acc_next, i32t);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(
+                exit,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, zero, undef, out_i, undef, undef, undef, mask, align],
+            );
+            s.m.terminate(exit, Term::Ret);
+            (s, entry, hdr)
+        };
+
+        let before = deriv_lanes_count();
+        let (mut s_on, entry_on, hdr_on) = make_loop();
+        with_opt_switches(true, false, || s_on.m.optimise(LICM));
+        assert!(deriv_lanes_count() > before, "expected deriv_lanes counter to increment");
+        let has_op = |s: &Shader, blk: usize, code: i64| {
+            s.m.blocks[blk].body.iter().any(|&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().and_then(|&v| s.m.int_value(v)) == Some(code))
+            })
+        };
+        assert!(has_op(&s_on, entry_on, 6), "pure FAbs (6) should hoist to preheader");
+        assert!(has_op(&s_on, hdr_on, 85), "DerivFineX (85) must stay inside loop when XIAOHU_DERIV_LANES=1");
+        assert!(!has_op(&s_on, entry_on, 85), "DerivFineX (85) must not hoist to preheader");
+
+        // 2. CSE across discard: DerivCoarseX (83) before & after discard must NOT merge when ON.
+        let make_discard = || {
+            let mut s = Shader::new(true);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let zero = s.m.i32(0);
+            let h_uav = s.root_uav_handle(0);
+            let load = s.raw_buffer_load_i32(b, h_uav, zero, 1, 4, true);
+            let x_i = s.m.extract(b, load, 0);
+            let x_f = s.m.cast(b, Cast::Bitcast, x_i, f32t);
+            let d1 = s.op(b, "unary.f32", Attr::ReadNone, f32t, 83, &[x_f]);
+            let a1 = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[x_f]);
+            let kill = s.m.cmp(b, pred::EQ, x_i, zero);
+            s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[kill]);
+            let d2 = s.op(b, "unary.f32", Attr::ReadNone, f32t, 83, &[x_f]);
+            let a2 = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[x_f]);
+            let s1 = s.m.bin(b, Bin::Add, d1, d2);
+            let s2 = s.m.bin(b, Bin::Add, a1, a2);
+            let tot = s.m.bin(b, Bin::Add, s1, s2);
+            let out_i = s.m.cast(b, Cast::Bitcast, tot, i32t);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, zero, undef, out_i, undef, undef, undef, mask, align],
+            );
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+        let count_op = |s: &Shader, code: i64| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&id| {
+                    matches!(&s.m.insts[id as usize].op, Op::Call(f, args)
+                        if s.m.funcs[*f as usize].name == "dx.op.unary.f32"
+                        && args.first().and_then(|&v| s.m.int_value(v)) == Some(code))
+                })
+                .count()
+        };
+        let mut d_on = make_discard();
+        with_opt_switches(true, false, || d_on.m.optimise(REUSE | DEAD));
+        assert_eq!(count_op(&d_on, 83), 2, "DerivCoarseX must not CSE across discard when ON");
+        assert_eq!(count_op(&d_on, 6), 1, "pure FAbs still CSEs across discard");
+
+        let mut d_off = make_discard();
+        with_opt_switches(false, false, || d_off.m.optimise(REUSE | DEAD));
+        assert_eq!(count_op(&d_off, 83), 1, "default OFF keeps baseline CSE behavior");
+    }
+
+    #[test]
+    fn road_sample_grad_rewrites_four_conditional_normal_reads_only_for_road_hash_when_on() {
+        let make_road = || {
+            let mut s = Shader::new(true);
+            let entry = s.entry;
+            let p1 = s.m.new_block();
+            let p2 = s.m.new_block();
+            let join = s.m.new_block();
+            let b_layer = [
+                s.m.new_block(),
+                s.m.new_block(),
+                s.m.new_block(),
+                s.m.new_block(),
+            ];
+            let exit = s.m.new_block();
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let no = s.m.bool(false);
+            let h_uav = s.root_uav_handle(0);
+            let raw = s.raw_buffer_load_i32(entry, h_uav, zero, 4, 4, true);
+            let w0 = s.m.extract(entry, raw, 0);
+            let w1 = s.m.extract(entry, raw, 1);
+            let f0 = s.m.cast(entry, Cast::Bitcast, w0, f32t);
+            let f1 = s.m.cast(entry, Cast::Bitcast, w1, f32t);
+            let f_one = s.m.f32(1.0f32.to_bits());
+            let f_two = s.m.f32(2.0f32.to_bits());
+            let yes = s.m.bool(true);
+            let f2 = s.m.bin(entry, Bin::Add, f0, f_one);
+            let f3 = s.m.bin(entry, Bin::Add, f1, f_two);
+            let br_p = s.m.cmp(entry, pred::EQ, w0, zero);
+            let sel_cond = s.m.cmp(entry, pred::NE, w1, zero);
+            let tex_h = s.op(entry, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[zero, no, no]);
+            let smp_h = s.op(entry, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[one, yes, no]);
+            s.m.terminate(entry, Term::CondBr(br_p, p1, p2));
+
+            s.m.terminate(p1, Term::Br(join));
+            s.m.terminate(p2, Term::Br(join));
+
+            let u = s.m.phi(join, f32t);
+            let v = s.m.phi(join, f32t);
+            let su = s.m.phi(join, f32t);
+            let sv = s.m.phi(join, f32t);
+            s.m.set_phi(u, vec![(f0, p1), (f1, p2)]);
+            s.m.set_phi(v, vec![(f1, p1), (f0, p2)]);
+            s.m.set_phi(su, vec![(f2, p1), (f3, p2)]);
+            s.m.set_phi(sv, vec![(f3, p1), (f2, p2)]);
+            s.m.terminate(join, Term::Br(b_layer[0]));
+
+            let res_ret = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let undef_f = s.m.undef(f32t);
+            let undef_i = s.m.undef(i32t);
+            let mut acc = s.m.f32(0);
+            for idx in 0..4 {
+                let blk = b_layer[idx];
+                let cu = s.m.select(blk, sel_cond, u, su);
+                let cv = s.m.select(blk, sel_cond, v, sv);
+                let smp = s.op(
+                    blk,
+                    "sample.f32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    60,
+                    &[tex_h, smp_h, cu, cv, undef_f, undef_f, undef_i, undef_i, undef_i, undef_f],
+                );
+                let rx = s.m.extract(blk, smp, 0);
+                let ry = s.m.extract(blk, smp, 1);
+                let sum = s.m.bin(blk, Bin::Add, rx, ry);
+                acc = s.m.bin(blk, Bin::Add, acc, sum);
+                let next = if idx < 3 { b_layer[idx + 1] } else { exit };
+                s.m.terminate(blk, Term::Br(next));
+            }
+
+            let out_i = s.m.cast(exit, Cast::Bitcast, acc, i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(
+                exit,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, zero, undef_i, out_i, undef_i, undef_i, undef_i, mask, align],
+            );
+            s.m.terminate(exit, Term::Ret);
+            (s, join)
+        };
+
+        let count_fn = |s: &Shader, name: &str| -> usize {
+            s.m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == name))
+                .count()
+        };
+
+        // 1. Default OFF with ROAD_MATERIAL hash: completely untouched.
+        let (mut s_off, _) = make_road();
+        {
+            let _h = crate::emit::by_hash::enter_hash(ROAD_MATERIAL);
+            with_opt_switches(false, false, || s_off.m.optimise_shader_with_dxil(0, 0, true, false, false));
+        }
+        assert_eq!(count_fn(&s_off, "dx.op.sample.f32"), 4);
+        assert_eq!(count_fn(&s_off, "dx.op.sampleGrad.f32"), 0);
+
+        // 2. ON with wrong hash: untouched.
+        let (mut s_other, _) = make_road();
+        {
+            let _h = crate::emit::by_hash::enter_hash(0x1234_5678);
+            with_opt_switches(false, true, || s_other.m.optimise_shader_with_dxil(0, 0, true, false, false));
+        }
+        assert_eq!(count_fn(&s_other, "dx.op.sample.f32"), 4);
+        assert_eq!(count_fn(&s_other, "dx.op.sampleGrad.f32"), 0);
+
+        // 3. ON with ROAD_MATERIAL hash: 8 fine derivs in join block, 4 sampleGrad.f32, 0 sample.f32.
+        let before = road_sample_grad_count();
+        let (mut s_on, join) = make_road();
+        {
+            let _h = crate::emit::by_hash::enter_hash(ROAD_MATERIAL);
+            with_opt_switches(false, true, || s_on.m.optimise_shader_with_dxil(0, 0, true, false, false));
+        }
+        assert!(road_sample_grad_count() > before, "expected road_sample_grad counter to increment");
+        assert_eq!(count_fn(&s_on, "dx.op.sample.f32"), 0);
+        assert_eq!(count_fn(&s_on, "dx.op.sampleGrad.f32"), 4);
+        assert!(
+            !s_on.m.func_ids.contains_key("dx.op.sample.f32"),
+            "unused dx.op.sample.f32 declaration must be dropped"
+        );
+        let join_derivs = s_on.m.blocks[join]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&s_on.m.insts[id as usize].op, Op::Call(f, args)
+                    if s_on.m.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && matches!(args.first().and_then(|&v| s_on.m.int_value(v)), Some(85 | 86)))
+            })
+            .count();
+        assert_eq!(join_derivs, 8, "join block must emit 4 ddx_fine + 4 ddy_fine");
     }
 }

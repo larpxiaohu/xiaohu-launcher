@@ -972,6 +972,18 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
                 return None;
             }
         };
+        if xiaohu_shader::emit::quad_mask_zero() {
+            let count = xiaohu_shader::emit::quad_mask_zero_count();
+            if count > 0 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::info!(
+                        count,
+                        "XIAOHU_QUAD_MASK_ZERO=1: built generated quad-mask pixel shader with dynamic USER_ZERO row"
+                    );
+                });
+            }
+        }
         let translated = OnceLock::new();
         let _ = translated.set(Some(Translated {
             code: Code::take(&mut host),
@@ -1963,6 +1975,7 @@ pub fn save_pipeline_cache() {
     crate::mips::tex_ahead_summary_line(true);
     crate::alloc_bg::tex_obj_ahead_status_line(true);
     crate::texevents::refill_dedup_summary_line(true);
+    crate::texevents::defer_blocked_summary_line(true);
     crate::descriptor::stage::epoch_narrow_summary_line();
     make::stop_carry_verify();
     blobs::end();

@@ -224,6 +224,14 @@ impl AtClose {
         self.fills.is_empty()
     }
 
+    /// Title-memory `(from, to)` source ranges of fills still pending until submission.
+    pub(crate) fn pending_reads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.fills
+            .iter()
+            .filter(|&&(_, _, len)| len > 0)
+            .map(|&(_, src, len)| (src, src.saturating_add(len)))
+    }
+
     /// At the list's reset.
     pub(crate) fn reuse(&mut self) {
         use crate::host::Reuse;

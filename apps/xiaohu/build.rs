@@ -46,8 +46,18 @@ mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
 use shader_sources::source_files;
+#[path = "build_support/pgo.rs"]
+mod pgo;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(xiaohu_pgo_generate)");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").ok();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").ok();
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    if pgo::training_hook(target_os.as_deref(), target_env.as_deref(), flags.as_deref()) {
+        println!("cargo:rustc-cfg=xiaohu_pgo_generate");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -298,23 +308,30 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+#[path = "build_support/dxc_jobs.rs"]
+mod dxc_jobs;
+
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
-/// near 260 MB on the largest (3 MiB) source and near 110 MB on
-/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
-/// driver's compiler at runtime, not dxc.)
+/// near 260 MB on the largest (3 MiB) source, so the default four workers
+/// stay near 1 GB. Cargo's budget can lower that limit, including -j1.
 fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("XIAOHU_DXC_JOBS").or_else(|_| std::env::var("VICTORY_DXC_JOBS"))
-        && let Ok(n) = val.trim().parse::<usize>()
-    {
-        return n.clamp(1, 16);
-    }
-    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let cargo_jobs = std::env::var("NUM_JOBS").ok();
+    let override_jobs = std::env::var("XIAOHU_DXC_JOBS")
+        .or_else(|_| std::env::var("VICTORY_DXC_JOBS"))
+        .ok();
+    dxc_jobs::count(cores, cargo_jobs.as_deref(), override_jobs.as_deref())
 }
 
 /// The define of a replacement's committed-hit guarded build (`intel/`),
 /// loaded on native Windows Intel and AMD GPUs (and whenever
 /// `XIAOHU_COMMITTED_GUARD=1`).
 const INTEL_DEFINE: &str = "XIAOHU_COMMITTED_GUARD";
+
+/// Opt-in sidecar defines compiled into their own subfolders so default
+/// replacement DXIL stays byte-identical when their switches are off.
+const LOCAL_SHADOW_AVG_DEFINE: &str = "XIAOHU_LOCAL_SHADOW_AVG";
+const ROAD_SAMPLE_GRAD_DEFINE: &str = "XIAOHU_ROAD_SAMPLE_GRAD";
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -330,6 +347,8 @@ fn replacements() {
     let nvidia_small_out = out.join("nvidia-small");
     let nvidia_structured_out = out.join("nvidia-structured");
     let rt_counters_out = out.join("rt-counters");
+    let local_shadow_avg_out = out.join("local-shadow-avg");
+    let road_sample_grad_out = out.join("road-sample-grad");
     let intel_out = out.join("intel");
     let wide_intel_out = intel_out.join("heap-2097152");
     let wide_out = out.join("heap-2097152");
@@ -337,6 +356,8 @@ fn replacements() {
     let wide_nvidia_small_out = wide_out.join("nvidia-small");
     let wide_nvidia_structured_out = wide_out.join("nvidia-structured");
     let wide_rt_counters_out = wide_out.join("rt-counters");
+    let wide_local_shadow_avg_out = wide_out.join("local-shadow-avg");
+    let wide_road_sample_grad_out = wide_out.join("road-sample-grad");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", candidate_sources.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
@@ -348,6 +369,8 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_structured_out.display());
     println!("cargo:rerun-if-changed={}", rt_counters_out.display());
+    println!("cargo:rerun-if-changed={}", local_shadow_avg_out.display());
+    println!("cargo:rerun-if-changed={}", road_sample_grad_out.display());
     println!("cargo:rerun-if-changed={}", intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
@@ -355,9 +378,12 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", wide_nvidia_small_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_structured_out.display());
     println!("cargo:rerun-if-changed={}", wide_rt_counters_out.display());
+    println!("cargo:rerun-if-changed={}", wide_local_shadow_avg_out.display());
+    println!("cargo:rerun-if-changed={}", wide_road_sample_grad_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=XIAOHU_DXC_JOBS");
     println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=NUM_JOBS");
     // The compiler is an input too: a newer dxc can emit different DXIL, and
     // an output kept from the old one would never be rebuilt. The compiler's
     // file is watched (`dxc` finds the one a bare name has on the path, and
@@ -456,6 +482,8 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let has_rt_counters = source.contains("XIAOHU_RT_COUNTERS");
+        let has_local_shadow_avg = source.contains(LOCAL_SHADOW_AVG_DEFINE);
+        let has_road_sample_grad = source.contains(ROAD_SAMPLE_GRAD_DEFINE);
         let needs_intel = source.contains(INTEL_DEFINE)
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
@@ -468,6 +496,24 @@ fn replacements() {
         if has_rt_counters {
             variants.push((rt_counters_out.clone(), "-O3", uses_layout.then_some(1_000_000), true, None));
         }
+        if has_local_shadow_avg {
+            variants.push((
+                local_shadow_avg_out.clone(),
+                "-O3",
+                uses_layout.then_some(1_000_000),
+                false,
+                Some(LOCAL_SHADOW_AVG_DEFINE),
+            ));
+        }
+        if has_road_sample_grad {
+            variants.push((
+                road_sample_grad_out.clone(),
+                "-O3",
+                uses_layout.then_some(1_000_000),
+                false,
+                Some(ROAD_SAMPLE_GRAD_DEFINE),
+            ));
+        }
         if needs_intel {
             variants.push((intel_out.clone(), "-O3", uses_layout.then_some(1_000_000), false, Some(INTEL_DEFINE)));
         }
@@ -478,6 +524,24 @@ fn replacements() {
             }
             if has_rt_counters {
                 variants.push((wide_rt_counters_out.clone(), "-O3", Some(2_097_152), true, None));
+            }
+            if has_local_shadow_avg {
+                variants.push((
+                    wide_local_shadow_avg_out.clone(),
+                    "-O3",
+                    Some(2_097_152),
+                    false,
+                    Some(LOCAL_SHADOW_AVG_DEFINE),
+                ));
+            }
+            if has_road_sample_grad {
+                variants.push((
+                    wide_road_sample_grad_out.clone(),
+                    "-O3",
+                    Some(2_097_152),
+                    false,
+                    Some(ROAD_SAMPLE_GRAD_DEFINE),
+                ));
             }
             if needs_intel {
                 variants.push((wide_intel_out.clone(), "-O3", Some(2_097_152), false, Some(INTEL_DEFINE)));

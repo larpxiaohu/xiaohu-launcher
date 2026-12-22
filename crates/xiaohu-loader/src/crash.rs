@@ -111,15 +111,19 @@ fn in_flight_block(faulting_thread: Option<u32>) -> String {
     out
 }
 
+fn write_log_record(writer: &mut impl std::io::Write, now: u64, pid: u32, text: &str) {
+    let record = format!("unix time {now}, process {pid}\n{text}\n");
+    let _ = writer.write_all(record.as_bytes());
+}
+
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        write_log_record(&mut f, now, std::process::id(), text);
     }
 }
 
@@ -416,6 +420,64 @@ pub(crate) fn sse4a_with_standin(
     Some(insn.len)
 }
 
+/// Lock-free per-address rate limiter for repeated handled first-chance access
+/// violations (e.g. SEH memory probes), keeping VEH overhead bounded without
+/// taking any mutex inside the exception handler.
+const FIRST_CHANCE_AV_SLOTS: usize = 8;
+const FIRST_CHANCE_AV_LIMIT: u64 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstChanceAction {
+    Report,
+    SuppressNotice,
+    Suppress,
+}
+
+struct AvRateLimiter {
+    addrs: [std::sync::atomic::AtomicU64; FIRST_CHANCE_AV_SLOTS],
+    counts: [std::sync::atomic::AtomicU64; FIRST_CHANCE_AV_SLOTS],
+}
+
+impl AvRateLimiter {
+    const fn new() -> Self {
+        Self {
+            addrs: [const { std::sync::atomic::AtomicU64::new(0) }; FIRST_CHANCE_AV_SLOTS],
+            counts: [const { std::sync::atomic::AtomicU64::new(0) }; FIRST_CHANCE_AV_SLOTS],
+        }
+    }
+
+    fn classify(&self, rip: u64) -> FirstChanceAction {
+        use std::sync::atomic::Ordering;
+        let key = if rip == 0 { u64::MAX } else { rip };
+        for i in 0..FIRST_CHANCE_AV_SLOTS {
+            let cur = self.addrs[i].load(Ordering::Acquire);
+            let matched = if cur == key {
+                true
+            } else if cur == 0 {
+                match self.addrs[i].compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => true,
+                    Err(existing) => existing == key,
+                }
+            } else {
+                false
+            };
+            if matched {
+                let seen = self.counts[i].fetch_add(1, Ordering::Relaxed) + 1;
+                return if seen <= FIRST_CHANCE_AV_LIMIT {
+                    FirstChanceAction::Report
+                } else if seen == FIRST_CHANCE_AV_LIMIT + 1 {
+                    FirstChanceAction::SuppressNotice
+                } else {
+                    FirstChanceAction::Suppress
+                };
+            }
+        }
+        FirstChanceAction::Report
+    }
+}
+
+static FIRST_CHANCE_AV_LIMITER: AvRateLimiter = AvRateLimiter::new();
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -440,11 +502,29 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
-        // SAFETY: as above.
-        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if FATAL.contains(&record.ExceptionCode) {
+        let is_kill_write = writes_zero(record);
+        let action = if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && !is_kill_write {
+            FIRST_CHANCE_AV_LIMITER.classify(record.ExceptionAddress as usize as u64)
+        } else {
+            FirstChanceAction::Report
+        };
+        match action {
+            FirstChanceAction::Report => {
+                // SAFETY: as above.
+                unsafe { report("first-chance exception", info, false) };
+            }
+            FirstChanceAction::SuppressNotice => {
+                let at = record.ExceptionAddress as usize;
+                write_stderr_best_effort(&format!(
+                    "xiaohu: suppressing repeated first-chance access violations at {}\n",
+                    locate(at)
+                ));
+            }
+            FirstChanceAction::Suppress => {}
+        }
+        if is_kill_write && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
     }
@@ -474,12 +554,29 @@ fn stacks_at_kill() -> bool {
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether [`report_unhandled`] ran in this process.
+static UNHANDLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an unhandled exception was reported in this process: by the
+/// filter installed here ([`report_crashes`]) or by the one that stands in
+/// front of the title's own, as both report through [`report_unhandled`].
+/// Never reset: a run that went on after such a report still counts as one
+/// that crashed.
+pub fn unhandled_reported() -> bool {
+    UNHANDLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
+/// to end the process, and appends it to the crash log. From then on
+/// [`unhandled_reported`] is true.
 ///
 /// # Safety
-/// `info` comes from the system, for an exception being dispatched.
+/// `info` is null or comes from the system, for an exception being
+/// dispatched on this thread. Null still marks the process as having
+/// reported one; the report then says the pointers were null, and a dump,
+/// if one is set up, is written without the exception's details.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    UNHANDLED.store(true, std::sync::atomic::Ordering::Release);
     xiaohu_core::logging::flush_on_termination();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
@@ -1802,5 +1899,43 @@ mod stderr_tests {
         }));
         assert!(result.is_ok(), "a failed stderr write must not panic");
         assert!(writer.attempted, "the failing writer must be exercised");
+    }
+
+    #[test]
+    fn crash_log_record_is_emitted_in_single_write_call() {
+        struct CountingWriter {
+            writes: usize,
+            buf: Vec<u8>,
+        }
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = CountingWriter { writes: 0, buf: Vec::new() };
+        super::write_log_record(&mut w, 1700000000, 4242, "boom\nline2");
+        assert_eq!(w.writes, 1, "entire crash record must be written in one syscall");
+        assert_eq!(
+            String::from_utf8(w.buf).unwrap(),
+            "unix time 1700000000, process 4242\nboom\nline2\n"
+        );
+    }
+
+    #[test]
+    fn first_chance_av_rate_limiter_reports_burst_then_suppresses_per_rip() {
+        use super::{AvRateLimiter, FIRST_CHANCE_AV_LIMIT, FirstChanceAction};
+        let limiter = AvRateLimiter::new();
+        for _ in 0..FIRST_CHANCE_AV_LIMIT {
+            assert_eq!(limiter.classify(0x1400_1234), FirstChanceAction::Report);
+        }
+        assert_eq!(limiter.classify(0x1400_1234), FirstChanceAction::SuppressNotice);
+        assert_eq!(limiter.classify(0x1400_1234), FirstChanceAction::Suppress);
+        // Different RIP gets its own budget.
+        assert_eq!(limiter.classify(0x1400_5678), FirstChanceAction::Report);
     }
 }

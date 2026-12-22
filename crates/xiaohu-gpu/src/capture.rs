@@ -554,8 +554,13 @@ impl Drop for WriterPermit<'_> {
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
 static WRITER_BUDGET: WriterBudget =
     WriterBudget::new(MAX_IN_FLIGHT_CAPTURES, MAX_IN_FLIGHT_RAW_BYTES);
+/// Diagnostics: eight listed frames in a row at full size, none left out.
+#[cfg(feature = "diagnostics")]
+static WRITER_BUDGET: WriterBudget =
+    WriterBudget::new(2 * MAX_IN_FLIGHT_CAPTURES, 4 * MAX_IN_FLIGHT_RAW_BYTES);
 
 /// Whether `XIAOHU_CAPTURE_FULL` (alias `VICTORY_CAPTURE_FULL`) is on:
 /// pictures at full size. Half size keeps every other pixel of every other

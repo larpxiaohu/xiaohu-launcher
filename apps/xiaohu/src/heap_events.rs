@@ -385,11 +385,36 @@ impl Marks {
     }
 }
 
+/// `XIAOHU_SKIP_TITLE_CLWB` (alias `VICTORY_SKIP_TITLE_CLWB`, default OFF):
+/// while the graphics heap is fed, skip running the title's `clwb` cache-line
+/// write-back loop in `xmem_cache_writeback_range` after recording the range.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_SKIP_TITLE_CLWB", "VICTORY_SKIP_TITLE_CLWB")
+            .unwrap_or(false)
+    })
+}
+
+static CLWB_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static CLWB_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Return value left in `rax` by retail `xmem_cache_writeback_range(address, len)`:
+/// its opening `lea rax, [rdx + rcx - 1]` computes the address of the final byte,
+/// wrapping identically to x64 `lea`.
+#[inline]
+const fn writeback_return_value(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
-extern "system" fn written_back<const FAST_UNBATCHED: bool>(address: usize, len: usize) -> u64 {
+/// mark. Then the function, unless `SKIP_CLWB` is active while the heap is fed.
+extern "system" fn written_back<const FAST_UNBATCHED: bool, const SKIP_CLWB: bool>(
+    address: usize,
+    len: usize,
+) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
@@ -420,6 +445,18 @@ extern "system" fn written_back<const FAST_UNBATCHED: bool>(address: usize, len:
                     MARKS.job_wrote(i, base, address + len);
                 }
             }
+        }
+        if SKIP_CLWB && heapfeed::on() {
+            let skipped = CLWB_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = CLWB_SKIPPED_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+            if skipped == 1 || (skipped >= 4096 && skipped.is_power_of_two()) {
+                tracing::info!(
+                    skipped,
+                    bytes,
+                    "heap_events: skipped title clwb write-back loop while heap is fed (XIAOHU_SKIP_TITLE_CLWB)"
+                );
+            }
+            return writeback_return_value(address, len);
         }
     }
     original(address, len)
@@ -1948,14 +1985,17 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         WRITEBACK_BASE_ADDRS[i].store(base + fh.base + size_of::<u64>() * heap, Ordering::Relaxed);
     }
     WRITEBACK_BASE_COUNT.store(wb_count, Ordering::Release);
-    // Both options are fixed for the process. Select the common handler once
-    // so a writeback need not read either cached option on each call.
-    let writeback: extern "system" fn(usize, usize) -> u64 =
-        if heapfeed::specialize_writeback_hook() && heap_events_fast() && !drawpacket_batch_on() {
-            written_back::<true>
-        } else {
-            written_back::<false>
-        };
+    // Options are fixed for the process. Select the specialized handler once
+    // so a writeback need not check cached flags on each call.
+    let fast_unbatched =
+        heapfeed::specialize_writeback_hook() && heap_events_fast() && !drawpacket_batch_on();
+    let skip_clwb = skip_title_clwb();
+    let writeback: extern "system" fn(usize, usize) -> u64 = match (fast_unbatched, skip_clwb) {
+        (true, false) => written_back::<true, false>,
+        (false, false) => written_back::<false, false>,
+        (true, true) => written_back::<true, true>,
+        (false, true) => written_back::<false, true>,
+    };
     let e = &events;
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
@@ -2029,12 +2069,26 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    if skip_clwb {
+        tracing::info!(
+            "hook: xmem_cache_writeback_range: skipping title clwb loop while graphics heap is fed (XIAOHU_SKIP_TITLE_CLWB)"
+        );
+    }
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writeback_return_value_matches_x64_lea_wrapping() {
+        assert_eq!(writeback_return_value(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_return_value(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_return_value(0x2_4000_0040, 0), 0x2_4000_003f);
+        assert_eq!(writeback_return_value(0, 0), u64::MAX);
+        assert_eq!(writeback_return_value(usize::MAX, 2), 0);
+    }
 
     #[test]
     fn drawpacket_batch_buffers_and_flushes_on_nested_and_overflow() {

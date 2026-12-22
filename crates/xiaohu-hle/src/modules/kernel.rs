@@ -293,10 +293,27 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, runs the orderly-shutdown hooks, then exits on
+/// the host.
+///
+/// The title ending itself is a clean end, whatever its code, as `run`
+/// returning is: the host's exit never returns to `run`, so the hooks run
+/// here, before the host's exit ends the other threads. After an unhandled
+/// exception was reported, a run may still end through here (the title's
+/// own filter, or the handler around its entry point): that run crashed, so
+/// the hooks are left out. The report is the loader's
+/// (`xiaohu_loader::unhandled_reported`), which both unhandled filters
+/// reach.
 pub extern "C" fn exit(code: i32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // Caught: a panic must not unwind out of this `extern "C"` function,
+    // and the title still exits with its own code.
+    if !host::unhandled_reported()
+        && std::panic::catch_unwind(super::lifecycle::run_orderly_shutdown_hooks).is_err()
+    {
+        tracing::warn!("title exit: an orderly-shutdown step panicked; the title still exits");
+    }
     crate::playtime::checkpoint();
     xiaohu_core::logging::flush_on_termination();
     crate::achievements::finish();
@@ -1051,6 +1068,10 @@ mod host {
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
         unsafe { xiaohu_loader::report_unhandled(info.cast()) };
+    }
+
+    pub(super) fn unhandled_reported() -> bool {
+        xiaohu_loader::unhandled_reported()
     }
 
     pub(super) fn note_title_output(line: &str) {

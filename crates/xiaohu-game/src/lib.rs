@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod manifest;
 pub mod mips;
 pub mod prompts;
 pub mod rt_local_shadows;
@@ -28,6 +29,9 @@ pub struct KnownBuild {
     pub label: &'static str,
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    /// Xbox Title ID (`MicrosoftGame.config` `Game/TitleId`) used as fallback
+    /// when the manifest is missing or lacks a valid `TitleId`.
+    pub title_id: u32,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
     /// Checked shadow-mask denoiser bypass patches applied only when
@@ -118,6 +122,7 @@ pub fn reflection_full_grid_patches(mask: u8) -> Vec<CodePatch> {
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Xbox Series master",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    title_id: 0x7952_987A,
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),

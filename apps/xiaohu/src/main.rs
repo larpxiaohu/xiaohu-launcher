@@ -1324,7 +1324,15 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_block_layout_compare();
     xiaohu_gpu::init_mips_wave_barriers();
     xiaohu_gpu::init_stream_fast();
+    xiaohu_gpu::init_desc_read_yield();
+    xiaohu_gpu::init_stand_prefetch();
+    xiaohu_gpu::init_thin_early_large();
+    xiaohu_gpu::init_thin_tail_boost();
     xiaohu_gpu::init_pager_slot_protect();
+    xiaohu_gpu::init_texevents_defer_blocked();
+    xiaohu_gpu::init_dstorage_barrier_prio();
+    xiaohu_gpu::init_dstorage_land_protect();
+    xiaohu_gpu::init_dstorage_zlib_lru();
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
     xiaohu_gpu::init_alias_share_strict();
@@ -1390,6 +1398,13 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_scratch_on_card();
     xiaohu_gpu::init_tex_worker_pools();
     xiaohu_gpu::init_discard_zero();
+    xiaohu_gpu::init_vsync_divisor_hold();
+    xiaohu_gpu::init_fsr_kept_timer();
+    xiaohu_gpu::init_defer_empty_drops();
+    xiaohu_gpu::init_upload_heap_keep();
+    xiaohu_gpu::init_test_free_ram();
+    xiaohu_gpu::init_alias_hdr_isolate();
+    xiaohu_gpu::init_reflex_feed();
     xiaohu_hle::modules::dstorage::init_staging_warm();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
@@ -1593,6 +1608,18 @@ fn run_cli() -> Result<()> {
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
+            }));
+            #[cfg(xiaohu_pgo_generate)]
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+                unsafe extern "C" {
+                    fn __llvm_profile_write_file() -> i32;
+                }
+                // SAFETY: build.rs emits this cfg only if Cargo passes
+                // -Cprofile-generate, which links this LLVM runtime symbol.
+                let status = unsafe { __llvm_profile_write_file() };
+                if status != 0 {
+                    tracing::warn!(status, "PGO: could not write the training profile");
+                }
             }));
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
@@ -1817,7 +1844,8 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
     let title_paths = cfg
         .game_dir
         .as_deref()
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .and_then(xiaohu_game::manifest::find_title_manifest)
+        .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
     if let Some((title_id, profile, saves, storage)) = title_paths {
         println!("title_id    : {title_id:08X}");
@@ -1853,7 +1881,8 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
         .map(PathBuf::from)
         .or_else(|| {
             let game = cfg.game_dir.as_deref()?;
-            let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+            let manifest_path = xiaohu_game::manifest::find_title_manifest(game)?;
+            let manifest = std::fs::read_to_string(manifest_path).ok()?;
             let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
             Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
         });

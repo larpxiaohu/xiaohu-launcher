@@ -705,14 +705,17 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 
 /// Include queue compatibility even for subresources that need no transition.
 pub(crate) fn bracket_for_queue(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>, bool) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    let mut layouts = texture.layouts();
     let mut compute = true;
-    for (sub, layout) in texture.layouts() {
+    // Readable ranges still constrain the queue. Filter the snapshot in
+    // place so both outputs have an exact size without repeating holds.
+    layouts.retain(|&(_, layout)| {
         compute &= is_native_compute_layout(layout);
-        if holds(layout, access) {
-            continue;
-        }
+        !holds(layout, access)
+    });
+    let mut there = Vec::with_capacity(layouts.len());
+    let mut back = Vec::with_capacity(layouts.len());
+    for (sub, layout) in layouts {
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);
@@ -971,7 +974,8 @@ pub(crate) fn record_discard_init(list: &ID3D12GraphicsCommandList, barriers: &[
 
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
+/// [`ACCESS_UNORDERED_ACCESS`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     around_raw(texture.as_raw(), sub, layout, access, crate::perf_flags::scoped_barriers())
@@ -987,6 +991,7 @@ fn around_raw(
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ACCESS_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     // (UNDEFINED holds no access, and is left and entered with no sync.)
@@ -1023,6 +1028,25 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// The read is named by its sync alone in the first: D3D12 takes no access
+/// but any after any.
+pub(crate) fn global_compute_read() -> [Global; 2] {
+    [
+        Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+        Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_SHADER_RESOURCE, ACCESS_COMMON] },
+    ]
+}
+
+/// One `Barrier` call of the global barrier `global` (none for a pass that
+/// reads no texture of the title's) and the texture barriers `textures` (none
+/// is fine) into `list`.
+pub(crate) fn record_global(list: &HostList, global: Option<&Global>, textures: &[Texture]) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    other_barrier(list);
+    record(&list.list7, global.map_or(&[], std::slice::from_ref), textures);
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -1681,7 +1705,7 @@ impl Global {
 
     /// Whether `self` enforces every synchronization and cache-visibility edge
     /// that `other` enforces when both appear in the same `Barrier` call (after
-    /// [`Read::host_access`] has normalized access pairs).
+    /// [`Read::normalize_globals`] has normalized access pairs).
     fn subsumes(self, other: Global) -> bool {
         let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
         let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
@@ -1828,9 +1852,11 @@ pub(crate) struct Read {
     /// before execute-indirect ([`Global::orders_indirect`] and
     /// [`Global::from_buffer_write`]).
     pub(crate) orders_indirect_write: bool,
-    /// Kept entries given the clamp's read ([`Read::widen`]).
+    /// Kept entries given the clamp's read ([`Read::normalize_globals`]).
+    #[cfg(feature = "diagnostics")]
     widened: u32,
-    /// Kept entries given any access ([`Read::host_access`]).
+    /// Kept entries given any access ([`Read::normalize_globals`]).
+    #[cfg(feature = "diagnostics")]
     any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
@@ -1907,8 +1933,6 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.orders_indirect_write = false;
-    read.widened = 0;
-    read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
     read.repairs.clear();
@@ -1921,6 +1945,8 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
     read.poisoned.clear();
     #[cfg(feature = "diagnostics")]
     {
+        read.widened = 0;
+        read.any_access = 0;
         read.told.clear();
         read.ranged_named.clear();
         read.rar = 0;
@@ -2150,8 +2176,9 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
-    fn widen(&mut self) {
+    fn normalize_globals(&mut self) {
         for g in &mut self.kept {
+            #[cfg(feature = "diagnostics")]
             let before = *g;
             if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
@@ -2162,19 +2189,18 @@ impl Read {
             {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
-            self.widened += u32::from(*g != before);
-        }
-    }
-
-    /// The kept entries whose access pair D3D12 refuses in a global barrier
-    /// ([`Global::global_takes`]: the title states them of one buffer)
-    /// keep their syncs, which order, and name any access before and
-    /// after.
-    fn host_access(&mut self) {
-        for g in &mut self.kept {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.widened += u32::from(*g != before);
+            }
+            // Widen first: the new SRV access participates in the host's
+            // layout check. Unsupported pairs keep their sync ordering.
             if !g.global_takes() {
-                g.access = [ACCESS_COMMON, ACCESS_COMMON];
-                self.any_access += 1;
+                g.access = [ACCESS_COMMON; 2];
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.any_access += 1;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -2186,7 +2212,7 @@ impl Read {
     ///
     /// Title `GROUP_BUFFER` batches commonly carry many per-buffer barriers with
     /// identical `(sync, access)` masks, all of which map to global barriers on
-    /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
+    /// the host. Coalescing them after [`Self::normalize_globals`]
     /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
     #[cfg(test)]
     fn coalesce_globals(&mut self) {
@@ -2243,6 +2269,7 @@ impl Read {
             self.refused += 1;
             return;
         };
+        copy.note_drawn();
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
@@ -2485,6 +2512,7 @@ impl Read {
         if from_buffer && orders && g.from_buffer_write() {
             self.orders_indirect_write = true;
         }
+        #[cfg(feature = "diagnostics")]
         let before = g;
         if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
             g.sync[1] |= SYNC_COMPUTE_SHADING;
@@ -2495,10 +2523,16 @@ impl Read {
         {
             g.access[1] |= ACCESS_SHADER_RESOURCE;
         }
-        self.widened += u32::from(g != before);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.widened += u32::from(g != before);
+        }
         if !g.global_takes() {
             g.access = [ACCESS_COMMON, ACCESS_COMMON];
-            self.any_access += 1;
+            #[cfg(feature = "diagnostics")]
+            {
+                self.any_access += 1;
+            }
         }
         self.kept.push(g);
     }
@@ -2565,6 +2599,7 @@ impl Read {
             self.refused += 1;
             return;
         };
+        copy.note_drawn();
         if copy.rest().is_some() {
             return;
         }
@@ -2997,6 +3032,10 @@ pub(crate) enum Wait {
     ClampAfter,
     /// The window visibility list and draw arguments must be visible to later work on this queue.
     WindowVisibility,
+    /// Opt-in (`XIAOHU_WINDOW_FENCE=1`): before an indirect draw of
+    /// `PS_DistantWindowEmissivesDeferred` (`a09dcf112c9345a7`), ordering
+    /// compute UAV writes before indirect argument fetch and all shader reads.
+    WindowMask,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -3043,6 +3082,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -3064,6 +3107,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::WindowVisibility => "after the window visibility dispatch",
+            Wait::WindowMask => "before a distant window draw",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -3078,6 +3122,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -3874,7 +3919,7 @@ fn after_full_state(
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
-/// [`Read::widen`]) and its texture entries as texture barriers (nothing
+/// [`Read::normalize_globals`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
@@ -3902,8 +3947,6 @@ fn read_fused_with(
     }
     read.orders_indirect = false;
     read.orders_indirect_write = false;
-    read.widened = 0;
-    read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
     read.repairs.clear();
@@ -3916,6 +3959,8 @@ fn read_fused_with(
     read.poisoned.clear();
     #[cfg(feature = "diagnostics")]
     {
+        read.widened = 0;
+        read.any_access = 0;
         read.told.clear();
         read.ranged_named.clear();
     }
@@ -4100,16 +4145,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         match mode {
             SwitchMode::Off => {
                 self::read_with(count, groups, read, after_full, keep_cp_reads);
-                read.widen();
-                read.host_access();
+                read.normalize_globals();
             }
             SwitchMode::On => {
                 read_fused_with(count, groups, read, linear, after_full, keep_cp_reads);
             }
             SwitchMode::Verify => {
                 self::read_with(count, groups, read, after_full, keep_cp_reads);
-                read.widen();
-                read.host_access();
+                read.normalize_globals();
                 READ_VERIFY.with_borrow_mut(|fast| {
                     fast.direct = read.direct;
                     fast.narrow_indirect_clamp = read.narrow_indirect_clamp;
@@ -5579,8 +5622,7 @@ mod coalesce_tests {
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
         };
         let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
-        read.widen();
-        read.host_access();
+        read.normalize_globals();
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
     }
@@ -5635,7 +5677,8 @@ pub(crate) mod stats {
     pub(crate) const SITE_RT_AFTER: usize = 38;
     const READS_ELIDED: usize = 39;
     const SPLIT_BEGINS_KEPT: usize = 40;
-    const COUNTERS: usize = 41;
+    pub(crate) const SITE_WINDOW_MASK: usize = 41;
+    const COUNTERS: usize = 42;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -5875,7 +5918,7 @@ pub(crate) mod stats {
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
              before and {:.1} after ray-tracing batches, {:.1} before the dump's copies, {:.1} for pipeline syncs, \
-             {:.1} after a clamp, {:.1} after window visibility; {:.1} of these between \
+             {:.1} after a clamp, {:.1} after window visibility, {:.1} before distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -5890,6 +5933,7 @@ pub(crate) mod stats {
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_VISIBILITY],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -6303,8 +6347,7 @@ mod tests {
             let mut old = Read::default();
             let mut fast = Read::default();
             read_with(1, std::ptr::from_ref(&group).cast(), &mut old, true, true);
-            old.widen();
-            old.host_access();
+            old.normalize_globals();
             read_fused_with(1, std::ptr::from_ref(&group).cast(), &mut fast, false, true, true);
             assert_eq!(old.kept.len(), 1, "read_with(keep=true) dropped {g:?}");
             assert_eq!(fast.kept, old.kept, "read_fused_with diverged from read_with for {g:?}");
@@ -6367,8 +6410,7 @@ mod tests {
         let mut old = Read::default();
         let mut fast = Read::default();
         read_with(2, groups.as_ptr().cast(), &mut old, true, false);
-        old.widen();
-        old.host_access();
+        old.normalize_globals();
         read_fused_with(2, groups.as_ptr().cast(), &mut fast, false, true, false);
         assert_eq!(old.kept.len(), 1, "mixed batch must not elide buffer reads after FULL");
         assert_eq!(fast.kept, old.kept, "read_fused must match read on mixed batches");
@@ -6878,7 +6920,7 @@ mod tests {
 
             let mut r = Read::default();
             r.take(g);
-            r.host_access();
+            r.normalize_globals();
             assert_eq!(r.kept.len(), 1);
             assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         }
@@ -6894,7 +6936,7 @@ mod tests {
             sync: [SYNC_DEPTH_STENCIL | SYNC_ALL, SYNC_NONE],
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS],
         });
-        r.host_access();
+        r.normalize_globals();
         assert_eq!(r.kept.len(), 1);
         assert_eq!(r.kept[0].sync, [SYNC_ALL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
@@ -6982,8 +7024,7 @@ mod tests {
                         let g = Global { sync: [s0, s1], access: [a0, a1] };
                         let mut old = Read::default();
                         old.take(g);
-                        old.widen();
-                        old.host_access();
+                        old.normalize_globals();
 
                         let mut fast = Read::default();
                         fast.take_fused(g);
@@ -6991,8 +7032,11 @@ mod tests {
                         assert_eq!(old.kept, fast.kept, "mismatch for {g:?}");
                         assert_eq!(old.orders_indirect, fast.orders_indirect, "indirect mismatch for {g:?}");
                         assert_eq!(old.dropped, fast.dropped, "dropped mismatch for {g:?}");
-                        assert_eq!(old.widened, fast.widened, "widened mismatch for {g:?}");
-                        assert_eq!(old.any_access, fast.any_access, "any_access mismatch for {g:?}");
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            assert_eq!(old.widened, fast.widened, "widened mismatch for {g:?}");
+                            assert_eq!(old.any_access, fast.any_access, "any_access mismatch for {g:?}");
+                        }
                     }
                 }
             }
@@ -7019,16 +7063,34 @@ mod tests {
     }
 
     #[test]
+    fn normalize_globals_checks_the_widened_access_pair() {
+        let mut read = Read::default();
+        for access in [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_WRITE] {
+            read.kept.push(Global {
+                sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT],
+                access: [access, ACCESS_INDIRECT_ARGUMENT],
+            });
+        }
+        read.normalize_globals();
+        assert!(read.kept.iter().all(|g| g.sync == [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]));
+        assert_eq!(read.kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
+        assert_eq!(read.kept[1].access, [ACCESS_COMMON; 2]);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!((read.widened, read.any_access), (2, 1));
+    }
+
+    #[test]
     fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
         let mut r = Read::default();
         r.take(Global {
             sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
         });
-        r.host_access();
+        r.normalize_globals();
         assert_eq!(r.kept.len(), 1);
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(r.any_access, 1);
     }
 
@@ -7769,8 +7831,7 @@ mod tests {
             let mut old = Read::default();
             let mut fast = Read::default();
             read(1, std::ptr::from_ref(&group).cast(), &mut old, false);
-            old.widen();
-            old.host_access();
+            old.normalize_globals();
             read_fused(1, std::ptr::from_ref(&group).cast(), &mut fast, false, false);
             assert_eq!(old.orders_indirect, fast.orders_indirect);
             assert_eq!(old.orders_indirect_write, fast.orders_indirect_write);
@@ -8047,6 +8108,20 @@ mod scoped_barrier_tests {
         assert_eq!(scoped_back.sync, [SYNC_COPY, SYNC_RENDER_TARGET]);
         assert_eq!(scoped_back.access, [ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET]);
         assert_eq!(scoped_back.layout, [LAYOUT_COPY_SOURCE, LAYOUT_RENDER_TARGET]);
+    }
+
+    #[test]
+    fn around_unordered_access_goes_through_common() {
+        let [to, back] = around_raw(std::ptr::null_mut(), WHOLE, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, false);
+        assert_eq!(to.layout, [0, 3], "COMMON to UNORDERED_ACCESS");
+        assert_eq!(to.sync, [0x1, 0x80], "ALL, then COMPUTE_SHADING");
+        assert_eq!(to.access, [0, 0x10], "COMMON, then UNORDERED_ACCESS");
+        assert_eq!(back.layout, [3, 0], "UNORDERED_ACCESS back to COMMON");
+        assert_eq!(back.sync, [0x80, 0x1], "COMPUTE_SHADING, then ALL");
+        assert_eq!(back.access, [0x10, 0], "UNORDERED_ACCESS, then COMMON");
+        assert_eq!((to.sub, back.sub), (WHOLE, WHOLE));
+        let [copy, _] = around_raw(std::ptr::null_mut(), WHOLE, LAYOUT_COMMON, ACCESS_COPY_SOURCE, false);
+        assert_eq!((copy.layout, copy.sync), ([0, 7], [0x1, 0x200]));
     }
 
     #[test]
@@ -8484,8 +8559,7 @@ mod scoped_barrier_tests {
         // Default OFF: unchanged SYNC_ALL / ACCESS_COMMON.
         let mut off_old = Read { direct: true, narrow_indirect_clamp: false, ..Default::default() };
         read(1, std::ptr::from_ref(&group).cast(), &mut off_old, false);
-        off_old.widen();
-        off_old.host_access();
+        off_old.normalize_globals();
         let mut off_fast = Read { direct: true, narrow_indirect_clamp: false, verify_shadow: true, ..Default::default() };
         read_fused(1, std::ptr::from_ref(&group).cast(), &mut off_fast, false, false);
         assert_eq!(off_old.kept, off_fast.kept);
@@ -8495,8 +8569,7 @@ mod scoped_barrier_tests {
         // Enabled ON: narrowed identically across both unfused and fused paths.
         let mut on_old = Read { direct: true, narrow_indirect_clamp: true, ..Default::default() };
         read(1, std::ptr::from_ref(&group).cast(), &mut on_old, false);
-        on_old.widen();
-        on_old.host_access();
+        on_old.normalize_globals();
         let mut on_fast = Read { direct: true, narrow_indirect_clamp: true, verify_shadow: true, ..Default::default() };
         read_fused(1, std::ptr::from_ref(&group).cast(), &mut on_fast, false, false);
         assert_eq!(on_old.kept, on_fast.kept);
@@ -8517,8 +8590,7 @@ mod scoped_barrier_tests {
         rec.access = [ACCESS_COMMON, ACCESS_COMMON];
         let mut twin_r = Read { direct: true, narrow_indirect_clamp: true, verify_shadow: true, ..Default::default() };
         twin_r.keep_from(Global { sync: rec.sync, access: rec.access }, false);
-        twin_r.widen();
-        twin_r.host_access();
+        twin_r.normalize_globals();
         assert_eq!(twin_r.kept[0].sync, [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
         assert_eq!(twin_r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
     }
@@ -8713,8 +8785,7 @@ mod scoped_barrier_tests {
         // Default OFF: unchanged legacy promotions.
         let mut off_old = Read { direct: true, narrow_buffers: false, ..Default::default() };
         read(1, std::ptr::from_ref(&group).cast(), &mut off_old, false);
-        off_old.widen();
-        off_old.host_access();
+        off_old.normalize_globals();
         let mut off_fast = Read { direct: true, narrow_buffers: false, verify_shadow: true, ..Default::default() };
         read_fused(1, std::ptr::from_ref(&group).cast(), &mut off_fast, false, false);
         assert_eq!(off_old.kept, off_fast.kept);
@@ -8731,8 +8802,7 @@ mod scoped_barrier_tests {
                 ..Default::default()
             };
             read(1, std::ptr::from_ref(&group).cast(), &mut on_old, false);
-            on_old.widen();
-            on_old.host_access();
+            on_old.normalize_globals();
             let mut on_fast = Read {
                 direct: true,
                 narrow_indirect_clamp: clamp_narrow,
@@ -8758,8 +8828,7 @@ mod scoped_barrier_tests {
             Global { sync: [SYNC_NONE, SYNC_ALL_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] },
             false,
         );
-        twin_r.widen();
-        twin_r.host_access();
+        twin_r.normalize_globals();
         assert_eq!(
             twin_r.kept[0],
             Global { sync: [SYNC_ALL, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }
@@ -8835,5 +8904,22 @@ mod scoped_barrier_tests {
         assert!(terminal);
         assert!(!narrowed);
         assert_eq!(native, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+    }
+
+    #[test]
+    fn window_mask_barrier_orders_compute_uav_to_indirect_and_shading() {
+        let g = Wait::WindowMask.global();
+        assert_eq!(
+            g.sync,
+            [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING]
+        );
+        assert_eq!(
+            g.access,
+            [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]
+        );
+        assert!(g.orders_indirect());
+        assert!(g.global_takes());
+        assert!(dirty_stages::valid_sync_access(g.sync[0], g.access[0]));
+        assert!(dirty_stages::valid_sync_access(g.sync[1], g.access[1]));
     }
 }

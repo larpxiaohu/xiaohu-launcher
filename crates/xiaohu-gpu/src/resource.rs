@@ -1632,6 +1632,12 @@ struct Resource {
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
 /// may release a resource whose commands it recorded but not yet submitted
+mod idle;
+
+pub(crate) fn idle_residency_tick(frame: u64) {
+    idle::tick(frame);
+}
+
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
@@ -1701,6 +1707,10 @@ pub(crate) struct HostTexture {
     promoted_rt: bool,
     /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
     pooled: bool,
+    /// Last frame this texture was drawn/used (for opt-in `XIAOHU_RESIDENCY_IDLE_LOW`).
+    last_drawn: std::sync::atomic::AtomicU64,
+    /// Whether this texture was demoted to `D3D12_RESIDENCY_PRIORITY_LOW`.
+    residency_low: std::sync::atomic::AtomicBool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2338,6 +2348,7 @@ fn hosted_with(this: This, make: bool, track_wait: bool) -> (Option<Made>, bool)
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
+        idle::register(&host);
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
         // submission, and fed from then on. Publish only after the
@@ -3032,7 +3043,16 @@ impl HostTexture {
             pool_span: None,
             pool_addr: 0,
             promoted_rt: false,
+            last_drawn: std::sync::atomic::AtomicU64::new(idle::current_frame()),
+            residency_low: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Notes that this texture was drawn or referenced in a command list
+    /// (opt-in `XIAOHU_RESIDENCY_IDLE_LOW`).
+    #[inline]
+    pub(crate) fn note_drawn(&self) {
+        idle::note_drawn(self);
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -3917,6 +3937,7 @@ impl Drop for Resource {
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         // A submission that already took the first copy owns its source.
         // A later submission must not start another copy as the host retires.
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -3955,15 +3976,22 @@ impl Drop for Resource {
         } else if let Some(twin) = lazy_twin {
             twin.retire();
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+        }
+        // After the tables above: this release may bring a look at the slots
+        // of a replaced pool layout, on any thread, and that look asks the
+        // shadow table whether a slot still shows this buffer's copy
+        // (`crate::descriptor`'s `still_shows`). Told first, the look could
+        // find the buffer still registered, keep the slot and hand the heap
+        // to eviction. A texture left its table at its last release
+        // ([`unlist`]), before this drop.
+        if let Backing::Address(at) = self.backing {
+            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         // The title's last Release of an object at a loaded handle: the
         // object names the handle no longer (its host copy, the handle's
@@ -4266,6 +4294,7 @@ fn at_handle(
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
+    idle::register(&host);
     resource.host.made = std::sync::OnceLock::from(Some((host, None)));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
@@ -5138,6 +5167,8 @@ pub(crate) mod copyback_tests {
             pool_span: None,
             pool_addr: 0,
             promoted_rt: false,
+            last_drawn: std::sync::atomic::AtomicU64::new(0),
+            residency_low: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -5163,7 +5194,69 @@ pub(crate) mod copyback_tests {
             pool_span: None,
             pool_addr: 0,
             promoted_rt: false,
+            last_drawn: std::sync::atomic::AtomicU64::new(0),
+            residency_low: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[test]
+    fn bracket_snapshot_preserves_queue_and_pairs() {
+        use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        texture.shape = [4, 1, 1];
+        texture.stated(WHOLE, 19);
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(!compute);
+        assert_eq!((to.capacity(), back.capacity()), (0, 0));
+
+        for i in [3, 1] {
+            texture.stated([i, 0, 0, 0, 0, 0], 8);
+        }
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(!compute, "readable direct ranges still constrain the queue");
+        assert_eq!((to.len(), back.len()), (2, 2));
+        for (i, (a, b)) in [1, 3].into_iter().zip(to.iter().zip(&back)) {
+            assert_eq!(a.sub, [i, 0, 0, 0, 0, 0]);
+            assert_eq!(a.sub, b.sub);
+            assert_eq!((a.layout, b.layout), ([8, 7], [7, 8]));
+        }
+        assert_eq!((to.capacity(), back.capacity()), (2, 2));
+
+        texture.stated(WHOLE, 8);
+        let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+        assert!(compute);
+        assert_eq!((to.len(), back.len()), (1, 1));
+        assert_eq!((to[0].sub, back[0].sub), (WHOLE, WHOLE));
+        assert_eq!((to[0].layout, back[0].layout), ([8, 7], [7, 8]));
+    }
+
+    /// cargo test -p xiaohu-gpu --lib bracket_snapshot_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic texture barrier benchmark"]
+    fn bracket_snapshot_cost() {
+        use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        texture.shape = [1, 32, 1];
+        for n in [0, 1, 16, 32] {
+            texture.stated(WHOLE, 7);
+            // Keep distinct layouts even at both extremes to prevent
+            // collapsing the fixture to a single whole-texture range.
+            for i in 0..n {
+                texture.stated([i, 0, 0, 0, 0, 0], if i == 0 { 6 } else { 8 });
+            }
+            if n == 0 {
+                texture.stated([0; 6], 19);
+            }
+            assert_eq!(texture.layouts().len(), 32);
+            let run = || bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
+            let (to, back, compute) = run();
+            assert_eq!((to.len(), back.len(), compute), (n as usize, n as usize, n != 0));
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                std::hint::black_box(run());
+            }
+            eprintln!("{n} transitions, 1000 brackets in {:?}", start.elapsed());
+        }
     }
 
     #[test]
@@ -5230,6 +5323,39 @@ pub(crate) mod copyback_tests {
         })));
         drop(released);
         assert!(BEFORE_TEXTURE_RETIRE.take().is_none(), "texture retirement was never reached");
+    }
+
+    /// A look at the slots of a replaced pool layout asks the shadow table
+    /// whether a slot still shows a buffer's copy, and the release of the
+    /// layout's last title object brings such a look on any thread: the
+    /// buffer has left that table by the time the pool hears of its release.
+    #[test]
+    fn a_released_buffer_leaves_the_shadow_table_before_the_pool_hears_of_it() {
+        const LEN: usize = 4096;
+        let at = Box::leak(vec![0u8; LEN].into_boxed_slice()).as_mut_ptr();
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 1, 1, 1, 1);
+        desc.dimension = BUFFER;
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let buffer = new_resource(desc, heap, 0, Backing::Address(at), 0, std::ptr::null(), &[]);
+        let object = std::ptr::from_ref(&*buffer) as usize;
+        crate::shadow::register(object, at as u64, LEN as u64);
+        // Control: while it lives the table answers for its range.
+        assert!(crate::shadow::meets_registered(at as usize, LEN));
+        let heard = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let count = heard.clone();
+        crate::poolheap::ON_GONE.set(Some(Box::new(move |gone, address| {
+            if (gone, address) != (object, at as usize) {
+                return;
+            }
+            assert!(
+                !crate::shadow::meets_registered(at as usize, LEN),
+                "the pool heard of the release while the shadow table still had the buffer"
+            );
+            count.set(count.get() + 1);
+        })));
+        drop(buffer);
+        crate::poolheap::ON_GONE.set(None);
+        assert_eq!(heard.get(), 1, "the pool hears of the release once");
     }
 }
 

@@ -5757,6 +5757,14 @@ PsOutput main(PsInput inp)
         v7399 = v320;
         v7400 = v322;
     }
+#ifdef XIAOHU_ROAD_SAMPLE_GRAD
+    float2 road_uv_a = float2(asfloat(v7397), asfloat(v7398));
+    float2 road_uv_b = float2(asfloat(v7399), asfloat(v7400));
+    float2 road_ddx_a = ddx_fine(road_uv_a);
+    float2 road_ddy_a = ddy_fine(road_uv_a);
+    float2 road_ddx_b = ddx_fine(road_uv_b);
+    float2 road_ddy_b = ddy_fine(road_uv_b);
+#endif
     bool v7401 = (v343 <= 1.0f);
     if (v7401)
     {
@@ -6276,7 +6284,11 @@ PsOutput main(PsInput inp)
         float v8208 = mad(v8207, v8206, v8205);
         float v8216 = max(asfloat(0x38d1b717u), v8208);
         float v8217 = sqrt(v8216);
+#ifdef XIAOHU_ROAD_SAMPLE_GRAD
+        float4 v8221 = rtex_46.SampleGrad(smp_75, float2(v7630, v7631), select(v6567, road_ddx_a, road_ddx_b), select(v6567, road_ddy_a, road_ddy_b));
+#else
         float4 v8221 = rtex_46.Sample(smp_75, float2(v7630, v7631));
+#endif
         float v8222 = v8221.x;
         float v8223 = v8221.y;
         float v8224 = ((-1.0f) + v8217);
@@ -6751,7 +6763,11 @@ PsOutput main(PsInput inp)
         float v9077 = mad(v9076, v9075, v9074);
         float v9085 = max(asfloat(0x38d1b717u), v9077);
         float v9086 = sqrt(v9085);
+#ifdef XIAOHU_ROAD_SAMPLE_GRAD
+        float4 v9090 = rtex_48.SampleGrad(smp_75, float2(v8496, v8497), select(v6568, road_ddx_a, road_ddx_b), select(v6568, road_ddy_a, road_ddy_b));
+#else
         float4 v9090 = rtex_48.Sample(smp_75, float2(v8496, v8497));
+#endif
         float v9091 = v9090.x;
         float v9092 = v9090.y;
         float v9093 = ((-1.0f) + v9086);
@@ -7236,7 +7252,11 @@ PsOutput main(PsInput inp)
         float v9907 = mad(v9906, v9905, v9904);
         float v9915 = max(asfloat(0x38d1b717u), v9907);
         float v9916 = sqrt(v9915);
+#ifdef XIAOHU_ROAD_SAMPLE_GRAD
+        float4 v9920 = rtex_50.SampleGrad(smp_75, float2(v9329, v9330), select(v6569, road_ddx_a, road_ddx_b), select(v6569, road_ddy_a, road_ddy_b));
+#else
         float4 v9920 = rtex_50.Sample(smp_75, float2(v9329, v9330));
+#endif
         float v9921 = v9920.x;
         float v9922 = v9920.y;
         float v9923 = ((-1.0f) + v9916);
@@ -7720,7 +7740,11 @@ PsOutput main(PsInput inp)
         float v10737 = mad(v10736, v10735, v10734);
         float v10745 = max(asfloat(0x38d1b717u), v10737);
         float v10746 = sqrt(v10745);
+#ifdef XIAOHU_ROAD_SAMPLE_GRAD
+        float4 v10750 = rtex_52.SampleGrad(smp_75, float2(v10164, v10165), select(v6570, road_ddx_a, road_ddx_b), select(v6570, road_ddy_a, road_ddy_b));
+#else
         float4 v10750 = rtex_52.Sample(smp_75, float2(v10164, v10165));
+#endif
         float v10751 = v10750.x;
         float v10752 = v10750.y;
         float v10753 = ((-1.0f) + v10746);

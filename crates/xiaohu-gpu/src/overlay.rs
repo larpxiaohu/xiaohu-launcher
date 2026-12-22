@@ -209,6 +209,10 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+pub(crate) fn middle_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
 /// A cell of the grid before scaling: 12 x 18 logical pixels.
 const CELL_W: u32 = 12;
 const GLYPH_H: u32 = 18;

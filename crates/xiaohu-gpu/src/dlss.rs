@@ -249,6 +249,12 @@ fn asked_upscaler() -> u32 {
     chosen
 }
 
+/// Whether the next frame reset is configured to use an external temporal
+/// upscaler (DLSS, FSR, or XeSS) rather than the title's own TAA2.
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
@@ -4011,6 +4017,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         EVALUATED.fetch_add(1, Relaxed);
                         RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                         code = FFX_OK;
+                        crate::stabilise::skipped();
                         crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
                         crate::dlssfg::dispatched(
                             list,
@@ -4207,7 +4214,40 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            let hdr = ctx.flags & FFX_HDR != 0;
+            if crate::refl_record::wants() {
+                crate::refl_record::upscaled(
+                    list,
+                    state,
+                    &crate::refl_record::Upscaled {
+                        input: color,
+                        output: out,
+                        exposure: exposure_raw,
+                        render,
+                        jitter: safe_jitter,
+                        vectors_scale: mv_scale,
+                        pre_exposure: pre_exp,
+                        frame_ms: dt_ms,
+                        reset,
+                    },
+                );
+            }
+            crate::stabilise::record(
+                list,
+                state,
+                &crate::stabilise::Frame {
+                    output: out,
+                    vectors,
+                    render,
+                    upscale,
+                    vectors_scale: mv_scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    hdr,
+                    reset,
+                },
+            );
+            crate::sharpen::record(list, state, out, hdr);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

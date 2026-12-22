@@ -1101,7 +1101,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let (structure, scratch) = if intel {
+    let scratch_len = info.ScratchDataSizeInBytes.max(256);
+    let (structure, scratch, scratch_committed) = if intel {
         (
             committed_buffer(
                 info.ResultDataMaxSizeInBytes,
@@ -1109,15 +1110,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
                 "ray tracing structure",
             )?,
             committed_buffer(
-                info.ScratchDataSizeInBytes.max(256),
+                scratch_len,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 "ray tracing scratch",
             )?,
+            true,
         )
     } else {
         let structure = buffer(info.ResultDataMaxSizeInBytes, BufferUse::Structure("ray tracing structure"))?;
-        let scratch = buffer(info.ScratchDataSizeInBytes.max(256), BufferUse::Scratch)?;
-        (structure, scratch)
+        let (scratch, committed) = buffer_tagged(scratch_len, BufferUse::Scratch)?;
+        (structure, scratch, committed)
     };
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
@@ -1136,7 +1138,11 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             list.list.ResourceBarrier(&[uav_barrier()]);
         }
     }
-    list.keep(&scratch);
+    if scratch_committed {
+        list.keep_rt_committed(&scratch, scratch_len);
+    } else {
+        list.keep(&scratch);
+    }
     if intel {
         list.keep(&structure);
     }
@@ -1200,6 +1206,13 @@ mod card_split_tests {
 /// A device-local RT buffer, committed if placement fails or it exceeds the piece limit.
 #[track_caller]
 fn buffer(size: u64, usage: BufferUse) -> Option<ID3D12Resource> {
+    buffer_tagged(size, usage).map(|(resource, _)| resource)
+}
+
+/// As [`buffer`], also reporting whether the allocation is a standalone
+/// committed buffer (`true`) rather than a placed `heaps` piece (`false`).
+#[track_caller]
+fn buffer_tagged(size: u64, usage: BufferUse) -> Option<(ID3D12Resource, bool)> {
     let host = host()?;
     let kind = usage.kind(crate::heaps::card_split());
     let what = usage.name();
@@ -1220,9 +1233,9 @@ fn buffer(size: u64, usage: BufferUse) -> Option<ID3D12Resource> {
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
         crate::host::note_buffer(what, &made, size);
-        return Some(made);
+        return Some((made, false));
     }
-    committed_buffer(size, state, what)
+    committed_buffer(size, state, what).map(|made| (made, true))
 }
 
 /// A committed device-local buffer for ray tracing (`crate::hostmem::Pool::RayTracing`).
@@ -3395,6 +3408,19 @@ fn recording_job(job: &Job, clear: impl FnOnce(u64)) -> bool {
     !job.refused
 }
 
+const BUILD_SCRATCH_INLINE: usize = 16;
+type BuildScratches = smallvec::SmallVec<[u64; BUILD_SCRATCH_INLINE]>;
+
+fn collect_build_scratches(addresses: impl ExactSizeIterator<Item = u64>) -> BuildScratches {
+    if addresses.len() <= BUILD_SCRATCH_INLINE {
+        addresses.collect()
+    } else {
+        // Preserve the Vec collection path for large batches; the SmallVec
+        // takes over its allocation rather than growing an inline list.
+        BuildScratches::from_vec(addresses.collect())
+    }
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -3407,9 +3433,9 @@ fn read_build_batch_with(
     base: u64,
     count: usize,
     read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
-) -> (Vec<u64>, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
+) -> (BuildScratches, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
     if count == 0 || base == 0 {
-        return (Vec::new(), Vec::new());
+        return (BuildScratches::new(), Vec::new());
     }
     // Batch-read all 80-byte build descriptions in one call when contiguous and readable;
     // fall back to per-entry reads if the batch spans an unreadable boundary.
@@ -3421,17 +3447,16 @@ fn read_build_batch_with(
             let mut raw = vec![RawBuildDesc::default(); count];
             read_slice_with(base, &mut raw, read_bytes).then_some(raw)
         });
-    let scratches: Vec<u64> = match &batch {
-        Some(raw) => raw.iter().map(|r| r.prefix.scratch).collect(),
-        None => (0..count as u64)
-            .map(|i| {
-                i.checked_mul(80)
-                    .and_then(|off| base.checked_add(off))
-                    .and_then(|d| d.checked_add(0x28))
-                    .and_then(|a| read_with::<u64>(a, read_bytes))
-                    .unwrap_or(0)
-            })
-            .collect(),
+    let scratches = match &batch {
+        Some(raw) => collect_build_scratches(raw.iter().map(|r| r.prefix.scratch)),
+        None => collect_build_scratches((0..count).map(|i| {
+            (i as u64)
+                .checked_mul(80)
+                .and_then(|off| base.checked_add(off))
+                .and_then(|d| d.checked_add(0x28))
+                .and_then(|a| read_with::<u64>(a, read_bytes))
+                .unwrap_or(0)
+        })),
     };
     let mut entries = Vec::with_capacity(count);
     for i in 0..count {
@@ -6193,11 +6218,20 @@ fn record_jobs(
     }
     // Disjoint layer scratch for rehydrates or missing bottom levels.
     // Count only successfully allocated bytes toward SCRATCH_MOST.
-    let scratch = if pending.pending_puts.is_empty() {
-        None
+    let (scratch, scratch_committed) = if pending.pending_puts.is_empty() {
+        (None, false)
     } else {
+        let mut committed = false;
         let (scratch, failed) = pending.allocate(
-            || (scratch_len != 0).then(|| buffer(scratch_len, BufferUse::Scratch)).flatten(),
+            || {
+                (scratch_len != 0)
+                    .then(|| buffer_tagged(scratch_len, BufferUse::Scratch))
+                    .flatten()
+                    .map(|(buf, is_committed)| {
+                        committed = is_committed;
+                        buf
+                    })
+            },
             |entries, allocated| {
                 let mut replaced = Vec::new();
                 {
@@ -6223,7 +6257,7 @@ fn record_jobs(
                 return passes;
             }
         }
-        scratch
+        (scratch, committed)
     };
     for (desc, k, _) in &descs {
         let job = &mut jobs[*k];
@@ -6301,11 +6335,32 @@ fn record_jobs(
         [rt_interval(desc.ScratchAccelerationStructureData, need), rt_interval(desc.DestAccelerationStructureData, size)]
     });
     let positions = writes.iter().map(|(_, r)| pool_interval(&ready.copies, r));
+    let staged_post: Option<(ID3D12Resource, u64)> = if rt_stage_post_build_enabled()
+        && let Some(p) = post.as_ref()
+        && let Some(max_slot) = descs.iter().filter_map(|(_, _, slot)| *slot).max()
+    {
+        let bytes = (u64::from(max_slot) + 1) * 8;
+        post_build_staging_buffer(bytes).map(|buf| {
+            // SAFETY: open command list; `p.resource` and `buf` both start in `COMMON`.
+            // `CopyBufferRegion` implicitly promotes `p.resource` -> `COPY_SOURCE` and `buf` -> `COPY_DEST`,
+            // zeroing the staging prefix (and carrying any CPU-filled size slots).
+            unsafe {
+                l.list.CopyBufferRegion(&buf, 0, &p.resource, 0, bytes);
+                l.list.ResourceBarrier(&[
+                    transition(&buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&p.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+            }
+            (buf, bytes)
+        })
+    } else {
+        None
+    };
     let pending_blas_to_tlas = rt_mode == RtBarrierMode::Fast && std::mem::take(&mut handoff.pending_blas_to_tlas);
     record_build_pre_barriers_with_mode(
         rt_mode,
         l,
-        post.as_ref().map(|p| &p.resource),
+        if staged_post.is_some() { None } else { post.as_ref().map(|p| &p.resource) },
         !tops.is_empty(),
         ranges.chain(positions),
         pass_wait.recorded,
@@ -6318,26 +6373,65 @@ fn record_jobs(
     if !writes.is_empty() {
         write_copies(&ready.copies, l, jobs, &writes);
         passes = true;
+        if rt_order_position_copies_enabled() {
+            record_build_overlap_barrier_with_mode(rt_mode, l);
+            let ordered = RT_ORDER_POS_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if !RT_ORDER_POS_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    ordered_batches = ordered,
+                    writes = writes.len(),
+                    "rt: ordered position copies ahead of AS builds"
+                );
+            }
+        }
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     let defer_blas_post = rt_mode == RtBarrierMode::Fast && tops.is_empty() && next_is_top && post.is_none();
     let has_compute_writes = !writes.is_empty() || std::mem::take(&mut handoff.pending_compute_writes);
+    let batch_limit = effective_rt_batch_limit(rt_serial_builds_enabled(), rt_max_batch());
+    let mut extra_barriers = 0u32;
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        let post_gpu = if let Some((buf, _)) = &staged_post {
+            buf.GetGPUVirtualAddress()
+        } else {
+            post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress())
+        };
         // Track scratch and destination intervals written since the last barrier in this
         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
         // target overlapping destinations), insert a barrier so back-to-back AS builds do not
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let mut run_len = 0usize;
         for ((desc, _, slot), &(_, need, dest_size)) in descs.iter().zip(&scratch_at) {
             let scratch = build_batch_range(rt_mode, desc.ScratchAccelerationStructureData, need);
             let dest = build_batch_range(rt_mode, desc.DestAccelerationStructureData, dest_size);
-            if batch_needs_barrier(rt_mode, &mut active_scratch, &mut active_dest, scratch, dest) {
+            let limit_hit = batch_limit.is_some_and(|limit| run_len >= limit);
+            if limit_hit || batch_needs_barrier(rt_mode, &mut active_scratch, &mut active_dest, scratch, dest) {
                 record_build_overlap_barrier_with_mode(rt_mode, l);
+                extra_barriers += 1;
+                if limit_hit {
+                    active_scratch.clear();
+                    active_dest.clear();
+                    if scratch.0 < scratch.1 {
+                        active_scratch.push(scratch);
+                    }
+                    if dest.0 < dest.1 {
+                        active_dest.push(dest);
+                    }
+                    let count = RT_BATCH_CAP_BARRIERS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !RT_BATCH_CAP_LOGGED.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            barriers = count,
+                            limit = batch_limit.unwrap_or(0),
+                            "rt: inserted AS build batch-limit barrier"
+                        );
+                    }
+                }
+                run_len = 0;
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -6345,8 +6439,48 @@ fn record_jobs(
             });
             l.note_own("layer: ray-tracing structure build (the builder's build call)");
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            run_len += 1;
         }
         record_build_post_barrier_with_mode(rt_mode, l, has_compute_writes, defer_blas_post);
+        if let Some((buf, bytes)) = &staged_post
+            && let Some(p) = post.as_ref()
+        {
+            l.list.ResourceBarrier(&[transition(
+                buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.list.CopyBufferRegion(&p.resource, 0, buf, 0, *bytes);
+            l.list.ResourceBarrier(&[transition(
+                &p.resource,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            l.keep(buf);
+            let staged_n = RT_STAGE_POST_BUILD_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if !RT_STAGE_POST_BUILD_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    staged_batches = staged_n,
+                    bytes = *bytes,
+                    "rt: copied VRAM-staged post-build sizes to mapped readback buffer"
+                );
+            }
+        }
+    }
+    if rt_build_log_enabled() {
+        let batch_n = RT_BUILD_LOG_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+        if batch_n <= 16 || batch_n.is_power_of_two() {
+            tracing::info!(
+                batch = batch_n,
+                builds = descs.len(),
+                tlas = tops.len(),
+                pos_writes = writes.len(),
+                staged_post = staged_post.is_some(),
+                batch_limit = ?batch_limit,
+                extra_barriers,
+                "rt: recorded AS build batch"
+            );
+        }
     }
     if rt_mode == RtBarrierMode::Fast {
         handoff.prior_pre_valid = true;
@@ -6365,7 +6499,11 @@ fn record_jobs(
         });
     }
     if let Some(scratch) = &scratch {
-        l.keep(scratch);
+        if scratch_committed {
+            l.keep_rt_committed(scratch, scratch_len);
+        } else {
+            l.keep(scratch);
+        }
     }
     passes
 }
@@ -6485,6 +6623,115 @@ fn drop_unallocated_scratch<T, W>(
     descs.retain(|(_, k, _)| failed.binary_search(k).is_err());
     writes.retain(|(k, _)| failed.binary_search(k).is_err());
     cpu_sizes.retain(|(k, _, _)| failed.binary_search(k).is_err());
+}
+
+/// Opt-in RT build diagnostics and stability controls (all default OFF, with
+/// `VICTORY_*` aliases).
+static RT_SERIAL_BUILDS: OnceLock<bool> = OnceLock::new();
+static RT_BUILD_LOG: OnceLock<bool> = OnceLock::new();
+static RT_MAX_BATCH: OnceLock<Option<usize>> = OnceLock::new();
+static RT_ORDER_POSITION_COPIES: OnceLock<bool> = OnceLock::new();
+static RT_STAGE_POST_BUILD: OnceLock<bool> = OnceLock::new();
+static RT_BUILD_LOG_BATCHES: AtomicU64 = AtomicU64::new(0);
+static RT_STAGE_POST_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+static RT_STAGE_POST_BUILD_LOGGED: AtomicBool = AtomicBool::new(false);
+static RT_ORDER_POS_COUNT: AtomicU64 = AtomicU64::new(0);
+static RT_ORDER_POS_LOGGED: AtomicBool = AtomicBool::new(false);
+static RT_BATCH_CAP_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static RT_BATCH_CAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn rt_serial_builds_enabled() -> bool {
+    *RT_SERIAL_BUILDS.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_RT_SERIAL_BUILDS", "VICTORY_RT_SERIAL_BUILDS");
+        if on {
+            tracing::info!("rt: serialized AS builds enabled (XIAOHU_RT_SERIAL_BUILDS=1)");
+        }
+        on
+    })
+}
+
+fn rt_build_log_enabled() -> bool {
+    *RT_BUILD_LOG.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_RT_BUILD_LOG", "VICTORY_RT_BUILD_LOG");
+        if on {
+            tracing::info!("rt: build batch logging enabled (XIAOHU_RT_BUILD_LOG=1)");
+        }
+        on
+    })
+}
+
+fn parse_rt_max_batch(raw: Option<&str>) -> Option<usize> {
+    let text = raw?.trim();
+    if text.is_empty() || text == "0" {
+        return None;
+    }
+    text.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn rt_max_batch() -> Option<usize> {
+    *RT_MAX_BATCH.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_RT_MAX_BATCH")
+            .or_else(|_| std::env::var("VICTORY_RT_MAX_BATCH"))
+            .ok();
+        let cap = parse_rt_max_batch(raw.as_deref());
+        if let Some(n) = cap {
+            tracing::info!(max_batch = n, "rt: concurrent AS build batch cap enabled (XIAOHU_RT_MAX_BATCH)");
+        }
+        cap
+    })
+}
+
+fn effective_rt_batch_limit(serial: bool, max_batch: Option<usize>) -> Option<usize> {
+    if serial {
+        Some(1)
+    } else {
+        max_batch.filter(|&n| n >= 1)
+    }
+}
+
+fn rt_order_position_copies_enabled() -> bool {
+    *RT_ORDER_POSITION_COPIES.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_RT_ORDER_POSITION_COPIES",
+            "VICTORY_RT_ORDER_POSITION_COPIES",
+        );
+        if on {
+            tracing::info!("rt: ordering position copies before AS builds enabled (XIAOHU_RT_ORDER_POSITION_COPIES=1)");
+        }
+        on
+    })
+}
+
+fn rt_stage_post_build_enabled() -> bool {
+    *RT_STAGE_POST_BUILD.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_RT_STAGE_POST_BUILD",
+            "VICTORY_RT_STAGE_POST_BUILD",
+        );
+        if on {
+            tracing::info!("rt: VRAM-staged zeroed post-build queries enabled (XIAOHU_RT_STAGE_POST_BUILD=1)");
+        }
+        on
+    })
+}
+
+/// Allocates a default-heap VRAM UAV buffer in `COMMON` state for opt-in
+/// `XIAOHU_RT_STAGE_POST_BUILD` staging.
+fn post_build_staging_buffer(bytes: u64) -> Option<ID3D12Resource> {
+    let host = host()?;
+    let alloc_bytes = bytes.max(256).next_multiple_of(256);
+    if let Some(buf) = crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::RayTracing,
+        alloc_bytes,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    ) {
+        crate::host::name(&buf, || "host ray tracing: staged post-build sizes".into());
+        return Some(buf);
+    }
+    None
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -12003,6 +12250,17 @@ mod batched_read_tests {
         post_asks_from_with, read_build_batch_with, read_rehydrate_batch_with,
     };
 
+    #[test]
+    fn short_build_batches_keep_order_and_unreadable_scratch_slots_inline() {
+        for count in [0, 1, 16, 17, 64] {
+            let input = |i| if i % 3 == 0 { 0 } else { 0x1000 * (i as u64 + 1) };
+            let scratches = super::collect_build_scratches((0..count).map(input));
+            let expected: Vec<_> = (0..count).map(input).collect();
+            assert_eq!(scratches.as_slice(), expected.as_slice());
+            assert_eq!(scratches.spilled(), count > 16);
+        }
+    }
+
     fn bounded_reader<'a>(base: u64, backing: &'a [u8]) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
         move |at, dst| {
             let Some(off) = at.checked_sub(base) else { return false };
@@ -12399,7 +12657,7 @@ mod batched_read_tests {
                 || bounded_reader(POST_BASE, &pb_backing)(at, dst)
         };
         let (scratches, entries) = read_build_batch_with(BASE, 2, &mut combined_reader);
-        assert_eq!(scratches, vec![0xA000, 0xB000]);
+        assert_eq!(scratches.as_slice(), [0xA000, 0xB000]);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, 0);
         assert_eq!(entries[0].1, 0x1111_0000);
@@ -12413,7 +12671,7 @@ mod batched_read_tests {
         // Case B: 32-byte partial prefix (dest + 24-byte inputs readable, post/scratch unreadable).
         let (scratches_short, entries_short) =
             read_build_batch_with(BASE, 1, &mut bounded_reader(BASE, &e0[..32]));
-        assert_eq!(scratches_short, vec![0]);
+        assert_eq!(scratches_short.as_slice(), [0]);
         assert_eq!(entries_short.len(), 1);
         assert_eq!(entries_short[0].1, 0x1111_0000);
         assert_eq!(entries_short[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
@@ -12928,5 +13186,19 @@ mod prebuilt_compaction_tests {
         assert!(line.contains("1200 compacted, 400.0 MB -> 180.0 MB (saved 220.0 MB, 55.0%)"), "{line}");
         assert!(line.contains("slabs 196.0 MB (compacted 190.0 MB, staging 6.0 MB, peak 260.0 MB; 96 slabs, 4 own; leased 182.0 MB, title_spill 6.0 MB)"), "{line}");
         assert!(line.contains("spill_queries 12, pending 3, dismissed 7, abandoned 1"), "{line}");
+    }
+
+    #[test]
+    fn rt_batch_limit_and_parse_respect_serial_precedence() {
+        assert_eq!(parse_rt_max_batch(None), None);
+        assert_eq!(parse_rt_max_batch(Some("")), None);
+        assert_eq!(parse_rt_max_batch(Some("0")), None);
+        assert_eq!(parse_rt_max_batch(Some("abc")), None);
+        assert_eq!(parse_rt_max_batch(Some(" 4 ")), Some(4));
+
+        assert_eq!(effective_rt_batch_limit(false, None), None);
+        assert_eq!(effective_rt_batch_limit(false, Some(4)), Some(4));
+        assert_eq!(effective_rt_batch_limit(true, None), Some(1));
+        assert_eq!(effective_rt_batch_limit(true, Some(8)), Some(1));
     }
 }

@@ -159,6 +159,12 @@ struct File {
     structured: Option<Box<File>>,
     /// Optional diagnostic sidecar with `rt_count` atomics enabled in `rt-counters/<file>`.
     rt_counters: Option<Box<File>>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_LOCAL_SHADOW_AVG=1` in
+    /// `local-shadow-avg/<file>` (`XIAOHU_LOCAL_SHADOW_AVG=1`, default OFF).
+    local_shadow_avg: Option<Box<File>>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_ROAD_SAMPLE_GRAD=1` in
+    /// `road-sample-grad/<file>` (`XIAOHU_ROAD_SAMPLE_GRAD=1`, default OFF).
+    road_sample_grad: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
@@ -203,6 +209,12 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off()), u8::from(replace_candidates_enabled())]);
+    if local_shadow_avg_enabled() {
+        hash.update(b"local-shadow-avg=1");
+    }
+    if xiaohu_shader::emit::road_sample_grad() {
+        hash.update(b"road-sample-grad=1");
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -247,6 +259,14 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
     if include_candidates {
         subdirs.push("candidates");
         subdirs.push("candidates/heap-2097152");
+    }
+    if local_shadow_avg_enabled() {
+        subdirs.push(LOCAL_SHADOW_AVG_SUBDIR);
+        subdirs.push("heap-2097152/local-shadow-avg");
+    }
+    if xiaohu_shader::emit::road_sample_grad() {
+        subdirs.push(ROAD_SAMPLE_GRAD_SUBDIR);
+        subdirs.push("heap-2097152/road-sample-grad");
     }
     for sub in subdirs {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
@@ -364,6 +384,12 @@ const NVIDIA_STRUCTURED_SUBDIR: &str = "nvidia-structured";
 /// Subfolder under `shader-replace/` holding the diagnostic RT-counters sidecar DXIL.
 const RT_COUNTERS_SUBDIR: &str = "rt-counters";
 
+/// Subfolder under `shader-replace/` holding the opt-in local-shadow `/9.0f` average sidecar DXIL.
+const LOCAL_SHADOW_AVG_SUBDIR: &str = "local-shadow-avg";
+
+/// Subfolder under `shader-replace/` holding the opt-in road `SampleGrad` sidecar DXIL.
+const ROAD_SAMPLE_GRAD_SUBDIR: &str = "road-sample-grad";
+
 /// Subfolder under `shader-replace/` holding opt-in candidate replacements
 /// compiled from `shaders/replace-candidates/` (`XIAOHU_REPLACE_CANDIDATES=1`, default off).
 const CANDIDATES_SUBDIR: &str = "candidates";
@@ -417,6 +443,24 @@ pub fn rt_counters_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let raw = ["XIAOHU_RT_COUNTERS", "VICTORY_RT_COUNTERS"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        parse_rt_counters_switch(raw.as_deref())
+    })
+}
+
+/// Whether the opt-in local-shadow 9-sample visibility average replacement
+/// sidecars (`b1eb5db361c10621`, `c07823591d4c66c0`) are selected
+/// (`XIAOHU_LOCAL_SHADOW_AVG`, alias `VICTORY_LOCAL_SHADOW_AVG`). Default OFF.
+pub fn local_shadow_avg_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = ["XIAOHU_LOCAL_SHADOW_AVG", "VICTORY_LOCAL_SHADOW_AVG"]
             .into_iter()
             .find_map(|k| {
                 std::env::var(k)
@@ -869,6 +913,42 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
         && let Some(diag) = base.rt_counters.as_deref()
     {
         return Some(diag);
+    }
+    if local_shadow_avg_enabled()
+        && let Some(avg) = base.local_shadow_avg.as_deref()
+    {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Relaxed) + 1;
+        if log_decision {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    hash,
+                    stage,
+                    selected = n,
+                    "XIAOHU_LOCAL_SHADOW_AVG=1: selected local-shadow /9 average replacement sidecar"
+                );
+            }
+        }
+        return Some(avg);
+    }
+    if xiaohu_shader::emit::road_sample_grad()
+        && let Some(road) = base.road_sample_grad.as_deref()
+    {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Relaxed) + 1;
+        if log_decision {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    hash,
+                    stage,
+                    selected = n,
+                    "XIAOHU_ROAD_SAMPLE_GRAD=1: selected road SampleGrad replacement sidecar"
+                );
+            }
+        }
+        return Some(road);
     }
     if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
         return Some(base);
@@ -1399,6 +1479,62 @@ fn read_with_candidates(
             }
         }
     }
+    // Attach optional opt-in local-shadow `/9.0f` average sidecars from `local-shadow-avg/<file>`.
+    let local_shadow_avg_dir = dir.join(LOCAL_SHADOW_AVG_SUBDIR);
+    if local_shadow_avg_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let avg_path = local_shadow_avg_dir.join(fname);
+            if !avg_path.is_file() {
+                continue;
+            }
+            match load(&avg_path, bundled) {
+                Ok((_, mut avg_file)) => {
+                    avg_file.views.clone_from(&base.views);
+                    avg_file.interface.clone_from(&base.interface);
+                    avg_file.heap = base.heap;
+                    base.local_shadow_avg = Some(Box::new(avg_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %avg_path.display(),
+                        "local-shadow-avg shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
+    // Attach optional opt-in road `SampleGrad` sidecars from `road-sample-grad/<file>`.
+    let road_sample_grad_dir = dir.join(ROAD_SAMPLE_GRAD_SUBDIR);
+    if road_sample_grad_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let road_path = road_sample_grad_dir.join(fname);
+            if !road_path.is_file() {
+                continue;
+            }
+            match load(&road_path, bundled) {
+                Ok((_, mut road_file)) => {
+                    road_file.views.clone_from(&base.views);
+                    road_file.interface.clone_from(&base.interface);
+                    road_file.heap = base.heap;
+                    base.road_sample_grad = Some(Box::new(road_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %road_path.display(),
+                        "road-sample-grad shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
     // If matching wide `-Od`, `-O3` small, structured `-O3`, or `rt-counters` sidecars exist under
@@ -1409,6 +1545,8 @@ fn read_with_candidates(
     let wide_small_dir = wide_dir.join(NVIDIA_SMALL_SUBDIR);
     let wide_structured_dir = wide_dir.join(NVIDIA_STRUCTURED_SUBDIR);
     let wide_rt_counters_dir = wide_dir.join(RT_COUNTERS_SUBDIR);
+    let wide_local_shadow_avg_dir = wide_dir.join(LOCAL_SHADOW_AVG_SUBDIR);
+    let wide_road_sample_grad_dir = wide_dir.join(ROAD_SAMPLE_GRAD_SUBDIR);
     for file in files.values_mut() {
         let fname = file.path.file_name().expect("loaded from the folder");
         let path = wide_dir.join(fname);
@@ -1493,6 +1631,46 @@ fn read_with_candidates(
                                     tracing::warn!(
                                         file = %wide_counters_path.display(),
                                         "wide rt-counters shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if wide_local_shadow_avg_dir.is_dir() {
+                        let wide_avg_path = wide_local_shadow_avg_dir.join(fname);
+                        if wide_avg_path.is_file() {
+                            match load(&wide_avg_path, bundled) {
+                                Ok((_, mut avg_file)) => {
+                                    avg_file.views.clone_from(&file.views);
+                                    avg_file.interface.clone_from(&file.interface);
+                                    avg_file.heap = file.heap;
+                                    wide.local_shadow_avg = Some(Box::new(avg_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_avg_path.display(),
+                                        "wide local-shadow-avg shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if wide_road_sample_grad_dir.is_dir() {
+                        let wide_road_path = wide_road_sample_grad_dir.join(fname);
+                        if wide_road_path.is_file() {
+                            match load(&wide_road_path, bundled) {
+                                Ok((_, mut road_file)) => {
+                                    road_file.views.clone_from(&file.views);
+                                    road_file.interface.clone_from(&file.interface);
+                                    road_file.heap = file.heap;
+                                    wide.road_sample_grad = Some(Box::new(road_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_road_path.display(),
+                                        "wide road-sample-grad shader replacement refused: {why}"
                                     );
                                 }
                             }
@@ -1850,6 +2028,8 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         small: None,
         structured: None,
         rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
         wide: None,
         intel: None,
     };
@@ -2793,6 +2973,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3012,6 +3194,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3027,6 +3211,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3042,6 +3228,8 @@ mod tests {
             small: Some(Box::new(small)),
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3089,6 +3277,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3118,6 +3308,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3133,6 +3325,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3148,6 +3342,8 @@ mod tests {
             small: Some(Box::new(wide_small)),
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: None,
             intel: None,
         };
@@ -3171,6 +3367,8 @@ mod tests {
             small: None,
             structured: None,
             rt_counters: None,
+        local_shadow_avg: None,
+        road_sample_grad: None,
             wide: Some(Box::new(wide)),
             intel: None,
         };
@@ -3534,5 +3732,65 @@ mod env_tests {
             assert!(!f.is_rt());
             assert!(f.wide.is_some(), "{hash}.mesh must have 2M-heap wide variant");
         }
+    }
+
+    #[test]
+    fn local_shadow_avg_and_road_sample_grad_sources_and_default_off_identity() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for name in ["b1eb5db361c10621.compute.hlsl", "c07823591d4c66c0.compute.hlsl"] {
+            let src = std::fs::read_to_string(dir.join(name)).expect(name);
+            assert!(
+                src.contains("#ifdef XIAOHU_LOCAL_SHADOW_AVG"),
+                "{name} must guard /9.0f average behind XIAOHU_LOCAL_SHADOW_AVG"
+            );
+            assert!(src.contains("1.0f / 9.0f"), "{name} must divide 9-sample sum by 9");
+        }
+        let road = std::fs::read_to_string(dir.join("d4f7cbbbf181e452.pixel.hlsl"))
+            .expect("d4f7cbbbf181e452.pixel.hlsl");
+        assert!(
+            road.contains("#ifdef XIAOHU_ROAD_SAMPLE_GRAD"),
+            "d4f7cbbbf181e452.pixel.hlsl must guard SampleGrad behind XIAOHU_ROAD_SAMPLE_GRAD"
+        );
+        assert!(
+            road.matches("SampleGrad(").count() == 4,
+            "expected 4 SampleGrad calls for the 4 road normal layers"
+        );
+
+        // Sidecar subfolders must NOT alter folder_identity_with when both switches are OFF (default).
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "xiaohu-shader-v9-sidecars-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(tmp.clone());
+
+        let base_id = super::folder_identity_with(&tmp, false);
+        std::fs::create_dir_all(tmp.join(super::LOCAL_SHADOW_AVG_SUBDIR)).unwrap();
+        std::fs::create_dir_all(tmp.join(super::ROAD_SAMPLE_GRAD_SUBDIR)).unwrap();
+        std::fs::write(
+            tmp.join(super::LOCAL_SHADOW_AVG_SUBDIR).join("b1eb5db361c10621.compute.dxil"),
+            b"fake-dxil-shadow",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join(super::ROAD_SAMPLE_GRAD_SUBDIR).join("d4f7cbbbf181e452.pixel.dxil"),
+            b"fake-dxil-road",
+        )
+        .unwrap();
+        assert_eq!(
+            super::folder_identity_with(&tmp, false),
+            base_id,
+            "sidecar folders must not change folder identity when their switches are OFF"
+        );
     }
 }

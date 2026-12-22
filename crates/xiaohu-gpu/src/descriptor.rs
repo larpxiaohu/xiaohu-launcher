@@ -80,8 +80,44 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
-    pending: std::sync::Mutex<Vec<u32>>,
+    host: std::sync::OnceLock<std::sync::Arc<host::HostHeap>>,
+    pending: std::sync::Mutex<PendingSlots>,
+}
+
+/// Slots written into a shader-visible heap before its host heap was made.
+/// After a failed creation, `retry` deduplicates further queued writes and
+/// limits retries to one immediate attempt followed by a 1-second cooldown.
+#[derive(Default)]
+struct PendingSlots {
+    slots: Vec<u32>,
+    retry: Option<Box<HeapRetry>>,
+}
+
+struct HeapRetry {
+    seen: std::collections::HashSet<u32>,
+    next: std::time::Instant,
+}
+
+impl PendingSlots {
+    fn queue(&mut self, index: u32) {
+        if let Some(retry) = &mut self.retry {
+            if retry.seen.insert(index) {
+                self.slots.push(index);
+            }
+        } else {
+            self.slots.push(index);
+        }
+    }
+
+    fn note_failure(&mut self, now: std::time::Instant) {
+        if let Some(retry) = &mut self.retry {
+            retry.next = now + std::time::Duration::from_secs(1);
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            self.slots.retain(|&i| seen.insert(i));
+            self.retry = Some(Box::new(HeapRetry { seen, next: now }));
+        }
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -99,37 +135,52 @@ impl Heap {
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_with(std::time::Instant::now, host::HostHeap::new)
+    }
+
+    /// Returns the host heap if published, waiting for an in-progress replay
+    /// to finish so slot frees/returns cannot miss a just-replayed record.
+    /// Never starts a new heap allocation.
+    fn host_after_replay(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_deref();
+            return Some(h);
+        }
+        let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.host.get().map(std::sync::Arc::as_ref)
+    }
+
+    fn host_with(
+        &self,
+        now: impl Fn() -> std::time::Instant,
+        make: impl FnOnce(bool, u32) -> Option<host::HostHeap>,
+    ) -> Option<&host::HostHeap> {
+        if let Some(h) = self.host.get() {
+            return Some(h);
         }
         if !self.desc.shader_visible() {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
         let step = u64::from(increment(self.desc.kind)?);
-        let mut created = false;
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        let host = self
-            .host
-            .get_or_init(|| {
-                created = true;
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(std::sync::Arc::new(h))
-            })
-            .as_deref();
+        if pending.retry.as_ref().is_some_and(|r| now() < r.next) {
+            return None;
+        }
+        let Some(h) = make(self.samplers(), self.desc.count) else {
+            pending.note_failure(now());
+            return None;
+        };
+        for i in std::mem::take(&mut *pending).slots {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        let host = self.host.get_or_init(|| std::sync::Arc::new(h));
         drop(pending);
-        if created
-            && !self.samplers()
-            && crate::perf_flags::heap_pass_preresolve()
-            && let Some(host) = host
-        {
+        if !self.samplers() && crate::perf_flags::heap_pass_preresolve() {
             crate::draw::register_heap_for_preresolve(host, (self.start, step, self.desc.count));
         }
-        host
+        Some(host)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -607,19 +658,15 @@ fn mirror(handle: u64, by: host::By) {
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            host.mirror_by_discard(index, handle, by);
-        }
+        host.mirror_by_discard(index, handle, by);
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.queue(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                host.mirror_by_discard(index, handle, by);
-            }
+            host.mirror_by_discard(index, handle, by);
         }
     }
 }
@@ -660,7 +707,7 @@ fn make_ahead(handle: u64) -> bool {
             let Some((heap, index)) = shader_slot(handle) else {
                 return false;
             };
-            let Some(Some(host)) = heap.host.get() else {
+            let Some(host) = heap.host.get() else {
                 return false;
             };
             host.begin_make_ahead(index, handle)
@@ -685,7 +732,7 @@ pub(crate) fn clear_returning_slot_alive(handle: u64, had_freed_hold: bool) {
             let Some((heap, index)) = shader_slot(handle) else {
                 return;
             };
-            let Some(Some(host)) = heap.host.get() else {
+            let Some(host) = heap.host.get() else {
                 return;
             };
             host.buffer_slot_returning(index);
@@ -996,7 +1043,7 @@ pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
     if crate::slotfree::active()
         && let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host_after_replay()
     {
         host.buffer_slot_freeing(index);
     }
@@ -1014,7 +1061,7 @@ pub fn view_slot_freeing(handle: u64) {
 /// held back from the pool ([`view_slot_freeing`]), when it goes back.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host_after_replay()
     {
         host.buffer_slot_freed(index);
     }
@@ -1037,7 +1084,7 @@ pub fn view_slot_freed(handle: u64) {
 /// by index finds the slot changed.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host_after_replay()
     {
         host.buffer_slot_returning(index);
         if host.keeps(index) {
@@ -1064,19 +1111,15 @@ fn remake_now(handle: u64, by: host::By) {
         return;
     };
     if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            host.remake(index, handle, by);
-        }
+        host.remake(index, handle, by);
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.queue(index),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                host.remake(index, handle, by);
-            }
+            host.remake(index, handle, by);
         }
     }
 }
@@ -1088,7 +1131,7 @@ pub(crate) fn rebind_pending(fresh: &mut host::Refreshes) {
     for &(_, _, at) in live.iter() {
         // SAFETY: dropping a registered heap must first take the write lock.
         let heap = unsafe { &*(at as *const Heap) };
-        if let Some(Some(host)) = heap.host.get() {
+        if let Some(host) = heap.host.get() {
             host.rebind_pending(heap, fresh);
         }
     }
@@ -1107,7 +1150,7 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
         // SAFETY: registered heaps are live (removed when dropped, which
         // waits for the lock held here).
         let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+        if let (Some(host), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
             let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
             slots.extend(there.into_iter().map(|index| (at, index)));
         }
@@ -1131,7 +1174,7 @@ pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize], fresh: &
         }
         // SAFETY: as in `slots_placed_in`.
         let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
+        if let (Some(host), Some(handle)) = (heap.host.get(), heap.handle(index))
             && let Some(which) = host.remake_placed_in(index, handle, heaps, fresh)
         {
             let_go[which] += 1;
@@ -1166,8 +1209,8 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
         return false;
     };
     match heap.host.get() {
-        Some(Some(host)) => host.unmake_shown(index, handle, texture),
-        _ => false,
+        Some(host) => host.unmake_shown(index, handle, texture),
+        None => false,
     }
 }
 
@@ -1177,7 +1220,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -1195,7 +1238,7 @@ pub(crate) fn release_dynamic_batch_opt(entries: &[(usize, u32, u32)], drain_kep
     if entries.iter().all(|&(h, _, _)| h == first_heap) {
         if heaps.iter().any(|&(_, _, h)| h == first_heap)
             // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
-            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+            && let Some(host) = unsafe { &*(first_heap as *const Heap) }.host.get()
         {
             host.release_batch_opt(entries.iter().map(|&(_, first, n)| (first, n)), drain_kept);
         }
@@ -1210,7 +1253,7 @@ pub(crate) fn release_dynamic_batch_opt(entries: &[(usize, u32, u32)], drain_kep
     for target in distinct {
         if heaps.iter().any(|&(_, _, h)| h == target)
             // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
-            && let Some(Some(host)) = unsafe { &*(target as *const Heap) }.host.get()
+            && let Some(host) = unsafe { &*(target as *const Heap) }.host.get()
         {
             host.release_batch_opt(
                 entries
@@ -1242,7 +1285,7 @@ pub(crate) fn retire_pool_slots(retired: &[u64]) -> (usize, usize) {
         let Some((start, step, _)) = heap.layout() else {
             continue;
         };
-        if let Some(Some(host)) = heap.host.get() {
+        if let Some(host) = heap.host.get() {
             let (n, r) = host.retire_pool_slots(retired, start, step);
             nulled += n;
             remade += r;
@@ -1262,7 +1305,7 @@ pub(crate) fn count_retired_pool_slots(active: &[u64]) -> usize {
         if heap.samplers() {
             continue;
         }
-        if let Some(Some(host)) = heap.host.get() {
+        if let Some(host) = heap.host.get() {
             total += host.count_retired_pool_slots(active);
         }
     }
@@ -1281,7 +1324,7 @@ impl Drop for Heap {
         }
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
-        if let Some(Some(host)) = self.host.get() {
+        if let Some(host) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
@@ -1290,7 +1333,7 @@ impl Drop for Heap {
         // (`crate::host::retire`). On every other host it goes with this heap's
         // fields, as before.
         if crate::host::is_intel()
-            && let Some(Some(host)) = self.host.take()
+            && let Some(host) = self.host.take()
         {
             crate::host::retire(host);
         }
@@ -2378,7 +2421,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -2511,19 +2554,29 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// Checkpoints inside the second half of [`READ_SPINS`] where a contended
+/// reader yields briefly (`XIAOHU_DESC_READ_YIELD=1`) before falling back to
+/// a 1 ms sleep: four evenly spaced chances for a preempted writer to finish
+/// its stripe write without extending the spin budget.
+#[inline]
+fn should_yield_read_retry(spins_left: u32) -> bool {
+    matches!(spins_left, 1024 | 768 | 512 | 256) && crate::perf_flags::desc_read_yield()
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop, yield_now};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::{hint::spin_loop, thread::{sleep, yield_now}};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
-    #[cfg(feature = "diagnostics")]
-    let mut again = false;
+    let mut retried = false;
+    let mut yielded = false;
+    let mut slept = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before.is_multiple_of(STRIPE_DONE) {
@@ -2531,23 +2584,33 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
-                #[cfg(feature = "diagnostics")]
-                if again {
+                if retried {
+                    #[cfg(feature = "diagnostics")]
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if crate::perf_flags::desc_read_yield() {
+                        crate::perf_flags::note_desc_read_retry_done(yielded, slept);
+                    }
                 }
                 return words;
             }
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            again = true;
-        }
+        retried = true;
         // A preempted lower-priority writer needs a runnable CPU to finish.
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
-            spin_loop();
+            if should_yield_read_retry(spins_left) {
+                yielded = true;
+                crate::perf_flags::note_desc_read_yield();
+                yield_now();
+            } else {
+                spin_loop();
+            }
         } else {
+            slept = true;
+            if crate::perf_flags::desc_read_yield() {
+                crate::perf_flags::note_desc_read_sleep();
+            }
             sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -3059,6 +3122,7 @@ pub(crate) extern "system" fn create_placed_srv(
                         };
                         let norm_desc = normalize_placed_desc(false, &raw_desc);
                         let view = View::Placed(false, res_key, norm_desc);
+                        #[cfg(feature = "diagnostics")]
                         crate::texevents::left(&view);
                         placed_record(handle, view);
                         let actual = read_record::<8>(handle);
@@ -3109,6 +3173,7 @@ pub(crate) extern "system" fn create_placed_srv(
         }
         return;
     }
+    #[cfg(feature = "diagnostics")]
     crate::texevents::left(&view);
     placed_record(handle, view);
 }
@@ -3155,7 +3220,7 @@ fn event_record(handle: u64, view: View) {
     crate::texevents::slot_written(handle);
     // Only with a host heap there: before it nothing can be made ahead, and no
     // worker is started for it.
-    if shader_slot(handle).is_some_and(|(heap, _)| matches!(heap.host.get(), Some(Some(_)))) {
+    if shader_slot(handle).is_some_and(|(heap, _)| heap.host.get().is_some()) {
         upkeep::written(handle);
     }
 }
@@ -3171,18 +3236,15 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
         return f();
     };
     if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
+        return host.apart(index, f);
     }
     let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        Some(Some(host)) => {
+        Some(host) => {
             drop(pending);
             host.apart(index, f)
         }
-        _ => f(),
+        None => f(),
     }
 }
 
@@ -3255,7 +3317,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             let back = dst > src && dst < src + len;
             let mut any_changed = false;
             let fast_host = dst_range.and_then(|(heap, base_idx)| {
-                heap.host.get().and_then(|h| h.as_ref()).map(|h| (h, base_idx))
+                heap.host.get().map(|h| (h, base_idx))
             });
             for k in 0..u64::from(count) {
                 let slot_idx = if back { u64::from(count) - 1 - k } else { k };
@@ -3313,7 +3375,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             let src_words = unsafe { (src as *const [u32; 8]).read_unaligned() };
             let dst_before = unsafe { (dst as *const [u32; 8]).read_unaligned() };
             let fast_host = dst_range.and_then(|(heap, base_idx)| {
-                heap.host.get().and_then(|h| h.as_ref()).map(|h| (h, base_idx))
+                heap.host.get().map(|h| (h, base_idx))
             });
             let predicted_skip = src_words == dst_before
                 && match fast_host {
@@ -4308,5 +4370,57 @@ mod tests {
         // must return the new raw words and their matching decoded kind.
         assert_eq!(read_across_writes(rec_a, &[rec_b, rec_a, rec_b], read_slot), expected_b);
         assert_eq!(read_across_writes(rec_b, &[rec_a], read_slot), expected_a);
+    }
+
+    #[test]
+    fn host_heap_failure_retries_once_then_backs_off_and_deduplicates_pending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let heap = super::test_view_heap();
+        {
+            let mut p = heap.pending.lock().unwrap();
+            p.queue(4);
+            p.queue(4);
+            p.queue(7);
+        }
+        let t0 = Instant::now();
+        let attempts = AtomicUsize::new(0);
+
+        // First failure deduplicates pending and arms an immediate second try.
+        assert!(heap.host_with(|| t0, |_, _| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None
+        }).is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        {
+            let mut p = heap.pending.lock().unwrap();
+            assert_eq!(p.slots, vec![4, 7]);
+            p.queue(4);
+            p.queue(9);
+            p.queue(7);
+            assert_eq!(p.slots, vec![4, 7, 9]);
+        }
+
+        // Immediate retry runs, fails again, and enforces a 1s cooldown.
+        assert!(heap.host_with(|| t0, |_, _| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None
+        }).is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        // During cooldown, creation is not attempted again.
+        assert!(heap.host_with(|| t0 + Duration::from_millis(500), |_, _| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None
+        }).is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        // Once cooldown expires, creation is attempted again.
+        assert!(heap.host_with(|| t0 + Duration::from_secs(1), |_, _| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None
+        }).is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
     }
 }

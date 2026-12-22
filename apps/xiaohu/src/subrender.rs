@@ -45,11 +45,149 @@
 //! Even with five threads, constructors and sized frees use the patched sizes.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use xiaohu_game::subrender::{Act, Built, By, Fill, Site, Subrender, Table};
 
 mod schedule;
+
+pub(crate) use schedule::{active as split_recording, bind_in_order, view_table_written};
+
+/// Retail image BLAKE3 hash verified before arming retail-only code checks.
+const RETAIL_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const EXEC_CALL_SITE: usize = 0x043C_430F;
+const EXEC_TARGET: usize = 0x043C_4370;
+/// Return address after `0x986afe: call 0x11fa20` (which tail-jumps to `Sleep(0)`).
+const TASK_YIELD_RETURN: usize = 0x0098_6B03;
+
+struct YieldByteCheck {
+    name: &'static str,
+    rva: usize,
+    expected: &'static [u8],
+}
+
+const TASK_YIELD_CHECKS: [YieldByteCheck; 3] = [
+    // 0x986af0: push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx; mov ecx, 1;
+    // call 0x11fa20; mov edx, [rsi + 8]; mov rcx, rsi; mov r8b, 1
+    YieldByteCheck {
+        name: "recording task yield caller",
+        rva: 0x0098_6AF0,
+        expected: &[
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xB9, 0x01, 0x00, 0x00, 0x00,
+            0xE8, 0x1D, 0x8F, 0x79, 0xFF, 0x8B, 0x56, 0x08, 0x48, 0x89, 0xF1, 0x41, 0xB0, 0x01,
+        ],
+    },
+    // 0x11fa29 (after 9-byte TLS slot load): flag claim via lock cmpxchg -> je 0x4fb0e90; ret
+    YieldByteCheck {
+        name: "recording task yield flag claim",
+        rva: 0x0011_FA29,
+        expected: &[
+            0x48, 0x8D, 0x15, 0xEC, 0xA6, 0x87, 0x09, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0x00, 0x89,
+            0x88, 0xF0, 0x0F, 0x00, 0x00, 0x89, 0xC9, 0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB0, 0x04,
+            0x11, 0x0F, 0x84, 0x44, 0x14, 0xE9, 0x04, 0xC3,
+        ],
+    },
+    // 0x4fb0e90: xor ecx, ecx; jmp [rip + 0x17e2cff] (`Sleep` import slot 0x6793b98)
+    YieldByteCheck {
+        name: "recording task yield sleep tail",
+        rva: 0x04FB_0E90,
+        expected: &[0x31, 0xC9, 0x48, 0xFF, 0x25, 0xFF, 0x2C, 0x7E, 0x01],
+    },
+];
+
+static SKIP_YIELD_ARMED: AtomicBool = AtomicBool::new(false);
+static SKIP_YIELD_IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn skip_yield_armed() -> bool {
+    SKIP_YIELD_ARMED.load(Ordering::Acquire)
+}
+
+/// `XIAOHU_SUBRENDER_SKIP_YIELD` (alias `VICTORY_SUBRENDER_SKIP_YIELD`, default
+/// OFF): return immediately from the retail `Sleep(0)` at `title+0x986b03` when
+/// invoked inside a subrender recording task.
+fn subrender_skip_yield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either(
+            "XIAOHU_SUBRENDER_SKIP_YIELD",
+            "VICTORY_SUBRENDER_SKIP_YIELD",
+        )
+        .unwrap_or(false)
+    })
+}
+
+fn verify_yield_checks<'a>(
+    checks: &[YieldByteCheck],
+    mut read: impl FnMut(usize, usize) -> &'a [u8],
+) -> Result<(), &'static str> {
+    for c in checks {
+        if read(c.rva, c.expected.len()) != c.expected {
+            return Err(c.name);
+        }
+    }
+    Ok(())
+}
+
+/// Standalone exec call-site wrapper used when `XIAOHU_SUBRENDER_SKIP_YIELD=1`
+/// is enabled without `XIAOHU_REA_SCHED=1`.
+extern "system" fn exec_task_skip_yield(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+    let base = SKIP_YIELD_IMAGE.load(Ordering::Acquire);
+    // SAFETY: verified retail call target (`EXEC_TARGET`).
+    let exec: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(base + EXEC_TARGET) };
+    let _recording_task = xiaohu_hle::modules::waits::RecordingTask::enter();
+    exec(task, ctx, async_ctx)
+}
+
+fn arm_task_yield_skip(blake3_hex: &str, base: usize, scheduled: bool) {
+    if !subrender_skip_yield_enabled() {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_HASH) {
+        tracing::warn!(
+            "subrender yield skip: unsupported image hash; keeping title Sleep(0)"
+        );
+        return;
+    }
+    if let Err(name) = verify_yield_checks(&TASK_YIELD_CHECKS, |rva, len| {
+        // SAFETY: mapped hash-verified retail image before title threads start.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
+    }) {
+        tracing::warn!(
+            site = name,
+            "subrender yield skip: retail bytes did not match; keeping title Sleep(0)"
+        );
+        return;
+    }
+    if !scheduled {
+        let rel = (EXEC_TARGET as i64 - EXEC_CALL_SITE as i64 - 5) as i32;
+        let mut expected_call = [0xE8u8; 5];
+        expected_call[1..].copy_from_slice(&rel.to_le_bytes());
+        SKIP_YIELD_IMAGE.store(base, Ordering::Release);
+        // SAFETY: verified retail direct call site before title threads start.
+        if let Err(err) = unsafe {
+            xiaohu_loader::call_site(
+                base + EXEC_CALL_SITE,
+                &expected_call,
+                exec_task_skip_yield as *const () as usize,
+            )
+        } {
+            tracing::warn!(
+                error = %err,
+                "subrender yield skip: exec call site patch failed; keeping title Sleep(0)"
+            );
+            return;
+        }
+    }
+    xiaohu_hle::modules::waits::skip_task_yield_at(TASK_YIELD_RETURN);
+    SKIP_YIELD_ARMED.store(true, Ordering::Release);
+    tracing::info!(
+        scheduled,
+        site = format_args!("title+{TASK_YIELD_RETURN:#x}"),
+        "subrender yield skip: armed for recording-task Sleep(0) (XIAOHU_SUBRENDER_SKIP_YIELD)"
+    );
+}
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -986,6 +1124,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         if scheduled {
             schedule::activate(base, threads);
         }
+        arm_task_yield_skip(blake3_hex, base, scheduled);
         tracing::info!("recording threads: {threads}; async compute {}", if plan.disable_async { "off" } else { "unchanged" });
         return Ok(());
     }
@@ -1066,6 +1205,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
     if scheduled {
         schedule::activate(base, threads);
     }
+    arm_task_yield_skip(blake3_hex, base, scheduled);
     if async_compute == Some(true) && !async_on {
         static WARN: std::sync::Once = std::sync::Once::new();
         WARN.call_once(|| tracing::warn!(
@@ -1542,5 +1682,36 @@ mod tests {
         }
         assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
         assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    #[test]
+    fn task_yield_byte_checks_decode_retail_targets_and_reject_mismatches() {
+        let [caller, claim, tail] = &TASK_YIELD_CHECKS;
+        let rel32 = |check: &YieldByteCheck, at: usize| {
+            let rel = i32::from_le_bytes(check.expected[at..at + 4].try_into().unwrap());
+            (check.rva + at + 4).wrapping_add_signed(rel as isize)
+        };
+        let call_off = TASK_YIELD_RETURN - 5 - caller.rva;
+        assert_eq!(caller.expected[call_off], 0xE8);
+        let callee = rel32(caller, call_off + 1);
+        assert_eq!(callee, 0x0011_FA20);
+        assert_eq!(claim.rva, callee + 9);
+        let n = claim.expected.len();
+        assert_eq!(claim.expected[n - 7..n - 5], [0x0F, 0x84]);
+        assert_eq!(rel32(claim, n - 5), tail.rva);
+        assert_eq!(claim.expected[n - 1], 0xC3);
+        assert_eq!(tail.expected[..5], [0x31, 0xC9, 0x48, 0xFF, 0x25]);
+        assert_eq!(rel32(tail, 5), 0x0679_3B98);
+
+        for check in &TASK_YIELD_CHECKS {
+            let mut buf = check.expected.to_vec();
+            let local = [YieldByteCheck { rva: 0, ..*check }];
+            assert!(verify_yield_checks(&local, |rva, len| &buf[rva..rva + len]).is_ok());
+            buf[0] ^= 1;
+            assert_eq!(
+                verify_yield_checks(&local, |rva, len| &buf[rva..rva + len]),
+                Err(check.name)
+            );
+        }
     }
 }

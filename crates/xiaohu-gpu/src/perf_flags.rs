@@ -163,6 +163,95 @@ pub fn stream_fast() -> bool {
     STREAM_FAST.get().copied().unwrap_or(false)
 }
 
+static TEXEVENTS_DEFER_BLOCKED: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_TEXEVENTS_DEFER_BLOCKED` (alias
+/// `VICTORY_TEXEVENTS_DEFER_BLOCKED`) on the startup thread (default OFF).
+///
+/// When enabled, routes texture-event uploads through per-address reader shards
+/// and parks only blocked addresses instead of stalling the whole shard while
+/// waiting for a drain or release to settle the head event.
+pub fn init_texevents_defer_blocked() {
+    env_bool_default_off_with_alias(
+        &TEXEVENTS_DEFER_BLOCKED,
+        "XIAOHU_TEXEVENTS_DEFER_BLOCKED",
+        "VICTORY_TEXEVENTS_DEFER_BLOCKED",
+        "per-address texture read deferral so blocked addresses do not stall shards",
+    );
+}
+
+#[inline]
+pub fn texevents_defer_blocked() -> bool {
+    TEXEVENTS_DEFER_BLOCKED.get().copied().unwrap_or(false)
+}
+
+static DSTORAGE_BARRIER_PRIO: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_DSTORAGE_BARRIER_PRIO` (alias
+/// `VICTORY_DSTORAGE_BARRIER_PRIO`) on the startup thread (default OFF).
+///
+/// When enabled, timestamps the first pending poll of each DirectStorage status
+/// entry and lets realtime lanes within the final 32 reads of a barrier polled
+/// for at least 50 ms preempt other realtime lanes (yielding back at least
+/// every fourth turn).
+pub fn init_dstorage_barrier_prio() {
+    env_bool_default_off_with_alias(
+        &DSTORAGE_BARRIER_PRIO,
+        "XIAOHU_DSTORAGE_BARRIER_PRIO",
+        "VICTORY_DSTORAGE_BARRIER_PRIO",
+        "DirectStorage realtime priority for polled barrier tails",
+    );
+}
+
+#[inline]
+pub fn dstorage_barrier_prio() -> bool {
+    DSTORAGE_BARRIER_PRIO.get().copied().unwrap_or(false)
+}
+
+static DSTORAGE_LAND_PROTECT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_DSTORAGE_LAND_PROTECT` (alias
+/// `VICTORY_DSTORAGE_LAND_PROTECT`) on the startup thread (default OFF).
+///
+/// When enabled, protects aged mip landings on the primary DirectStorage worker
+/// by temporarily raising its thread priority to normal across synchronous
+/// `mips::landed` (restoring base priority before taking any scheduler lock).
+pub fn init_dstorage_land_protect() {
+    env_bool_default_off_with_alias(
+        &DSTORAGE_LAND_PROTECT,
+        "XIAOHU_DSTORAGE_LAND_PROTECT",
+        "VICTORY_DSTORAGE_LAND_PROTECT",
+        "DirectStorage aged primary priority protection across mip landings",
+    );
+}
+
+#[inline]
+pub fn dstorage_land_protect() -> bool {
+    DSTORAGE_LAND_PROTECT.get().copied().unwrap_or(false)
+}
+
+static DSTORAGE_ZLIB_LRU: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_DSTORAGE_ZLIB_LRU` (alias `VICTORY_DSTORAGE_ZLIB_LRU`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, caches decoded plain-zlib DirectStorage reads in numbered
+/// 256 MiB LRU segment pairs separate from the BCPack cache, rotating out the
+/// least recently used closed segment instead of flushing the whole cache.
+pub fn init_dstorage_zlib_lru() {
+    env_bool_default_off_with_alias(
+        &DSTORAGE_ZLIB_LRU,
+        "XIAOHU_DSTORAGE_ZLIB_LRU",
+        "VICTORY_DSTORAGE_ZLIB_LRU",
+        "DirectStorage segmented LRU plain-zlib cache",
+    );
+}
+
+#[inline]
+pub fn dstorage_zlib_lru() -> bool {
+    DSTORAGE_ZLIB_LRU.get().copied().unwrap_or(false)
+}
+
 static PAGER_SLOT_PROTECT: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_PAGER_SLOT_PROTECT` (alias `VICTORY_PAGER_SLOT_PROTECT`)
@@ -184,6 +273,240 @@ pub fn init_pager_slot_protect() {
 #[inline]
 pub fn pager_slot_protect() -> bool {
     PAGER_SLOT_PROTECT.get().copied().unwrap_or(true)
+}
+
+static DESC_READ_YIELD: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_DESC_READ_YIELD` (alias `VICTORY_DESC_READ_YIELD`) on the
+/// startup thread (default OFF).
+///
+/// When enabled, a contended descriptor seqlock reader (`descriptor::read_record`)
+/// issues up to four bounded `thread::yield_now()` calls in the second half of
+/// its spin budget before falling back to a 1 ms sleep, giving a preempted
+/// writer a chance to finish its stripe write without a scheduler sleep hit.
+pub fn init_desc_read_yield() {
+    env_bool_default_off_with_alias(
+        &DESC_READ_YIELD,
+        "XIAOHU_DESC_READ_YIELD",
+        "VICTORY_DESC_READ_YIELD",
+        "yield briefly before parking contended descriptor readers",
+    );
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DESC_READ_YIELD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_desc_read_yield_for_test(value: Option<bool>) -> Option<bool> {
+    TEST_DESC_READ_YIELD.with(|c| c.replace(value))
+}
+
+#[inline]
+pub(crate) fn desc_read_yield() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_DESC_READ_YIELD.with(|c| c.get()) {
+        return v;
+    }
+    DESC_READ_YIELD.get().copied().unwrap_or(false)
+}
+
+mod desc_read_yield_counters {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    pub(super) static RETRIES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static YIELDS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static YIELD_SAVED_SLEEP: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SLEEPS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TICKS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static INFO_SAID: AtomicBool = AtomicBool::new(false);
+}
+
+#[inline]
+pub(crate) fn note_desc_read_yield() {
+    desc_read_yield_counters::YIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_desc_read_sleep() {
+    desc_read_yield_counters::SLEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_desc_read_retry_done(yielded: bool, slept: bool) {
+    desc_read_yield_counters::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if yielded && !slept {
+        desc_read_yield_counters::YIELD_SAVED_SLEEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Emits one INFO summary line per run when `XIAOHU_DESC_READ_YIELD=1` has
+/// handled contended reads (or once after the first 5 s window if none
+/// occurred), and DEBUG totals on later 5 s windows.
+pub(crate) fn maybe_log_desc_read_yield_summary() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !desc_read_yield() {
+        return;
+    }
+    let ticks = desc_read_yield_counters::TICKS.fetch_add(1, Relaxed) + 1;
+    let retries = desc_read_yield_counters::RETRIES.load(Relaxed);
+    let yields = desc_read_yield_counters::YIELDS.load(Relaxed);
+    let saved = desc_read_yield_counters::YIELD_SAVED_SLEEP.load(Relaxed);
+    let sleeps = desc_read_yield_counters::SLEEPS.load(Relaxed);
+    if retries == 0 && yields == 0 && sleeps == 0 && ticks < 2 {
+        return;
+    }
+    if !desc_read_yield_counters::INFO_SAID.swap(true, Relaxed) {
+        tracing::info!(
+            retries,
+            yields,
+            yield_saved_sleep = saved,
+            sleeps,
+            "desc_read_yield: contended descriptor reader yield active (XIAOHU_DESC_READ_YIELD=1)"
+        );
+    } else if retries > 0 || yields > 0 || sleeps > 0 {
+        tracing::debug!(
+            retries,
+            yields,
+            yield_saved_sleep = saved,
+            sleeps,
+            "desc_read_yield: contended descriptor reader totals"
+        );
+    }
+}
+
+static STAND_PREFETCH: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_STAND_PREFETCH` (alias `VICTORY_STAND_PREFETCH`) on the
+/// startup thread (default OFF).
+///
+/// When enabled on x86-64, table builds in `draw::State::stand` prefetch title
+/// descriptor slots, published staging entries (`TABLE` / `PLACED_TABLE`), and
+/// `PlacedCache` slots three entries ahead.
+pub fn init_stand_prefetch() {
+    env_bool_default_off_with_alias(
+        &STAND_PREFETCH,
+        "XIAOHU_STAND_PREFETCH",
+        "VICTORY_STAND_PREFETCH",
+        "prefetch descriptor slots and staged entries ahead in table builds",
+    );
+}
+
+#[inline]
+pub(crate) fn stand_prefetch() -> bool {
+    STAND_PREFETCH.get().copied().unwrap_or(false)
+}
+
+mod stand_prefetch_counters {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    pub(super) static BUILDS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static RING_BUILDS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ENTRY_HINTS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SLOT_HINTS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static PLACED_HINTS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static INFO_SAID: AtomicBool = AtomicBool::new(false);
+}
+
+#[inline]
+pub(crate) fn note_stand_prefetch_build(ring: bool, entry_hints: u64, slot_hints: u64, placed_hints: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    stand_prefetch_counters::BUILDS.fetch_add(1, Relaxed);
+    if ring {
+        stand_prefetch_counters::RING_BUILDS.fetch_add(1, Relaxed);
+    }
+    if entry_hints != 0 {
+        stand_prefetch_counters::ENTRY_HINTS.fetch_add(entry_hints, Relaxed);
+    }
+    if slot_hints != 0 {
+        stand_prefetch_counters::SLOT_HINTS.fetch_add(slot_hints, Relaxed);
+    }
+    if placed_hints != 0 {
+        stand_prefetch_counters::PLACED_HINTS.fetch_add(placed_hints, Relaxed);
+    }
+}
+
+/// Emits one INFO summary line per run once `XIAOHU_STAND_PREFETCH=1` has
+/// prefetched table builds (and DEBUG on later 5 s ticks).
+pub(crate) fn maybe_log_stand_prefetch_summary() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stand_prefetch() {
+        return;
+    }
+    let builds = stand_prefetch_counters::BUILDS.load(Relaxed);
+    if builds == 0 {
+        return;
+    }
+    let ring_builds = stand_prefetch_counters::RING_BUILDS.load(Relaxed);
+    let entry_hints = stand_prefetch_counters::ENTRY_HINTS.load(Relaxed);
+    let slot_hints = stand_prefetch_counters::SLOT_HINTS.load(Relaxed);
+    let placed_hints = stand_prefetch_counters::PLACED_HINTS.load(Relaxed);
+    if !stand_prefetch_counters::INFO_SAID.swap(true, Relaxed) {
+        tracing::info!(
+            builds,
+            ring_builds,
+            entry_hints,
+            slot_hints,
+            placed_hints,
+            "stand_prefetch: table build lookahead prefetch active (XIAOHU_STAND_PREFETCH=1)"
+        );
+    } else {
+        tracing::debug!(
+            builds,
+            ring_builds,
+            entry_hints,
+            slot_hints,
+            placed_hints,
+            "stand_prefetch: table build lookahead prefetch totals"
+        );
+    }
+}
+
+static THIN_EARLY_LARGE: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_THIN_EARLY_LARGE` (alias `VICTORY_THIN_EARLY_LARGE`) on the
+/// startup thread (default OFF).
+///
+/// When enabled alongside `XIAOHU_THIN_LISTS=1`, thin translator workers use a
+/// bounded alternating lookahead (up to 8 speculative entries) to pick large
+/// queued recordings (`>= 1536` remaining words and `>= 2x` front) early while
+/// preserving FIFO fairness and never jumping ahead of demanded lists.
+pub fn init_thin_early_large() {
+    env_bool_default_off_with_alias(
+        &THIN_EARLY_LARGE,
+        "XIAOHU_THIN_EARLY_LARGE",
+        "VICTORY_THIN_EARLY_LARGE",
+        "bounded early pick of large speculative thin lists",
+    );
+}
+
+#[inline]
+pub(crate) fn thin_early_large() -> bool {
+    THIN_EARLY_LARGE.get().copied().unwrap_or(false)
+}
+
+static THIN_TAIL_BOOST: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_THIN_TAIL_BOOST` (alias `VICTORY_THIN_TAIL_BOOST`) on the
+/// startup thread (default OFF).
+///
+/// When enabled alongside `XIAOHU_THIN_LISTS=1`, temporarily raises the OS
+/// priority of a single thin translator worker by one step after the submitting
+/// thread stalls >= 5 ms waiting on that same worker/recording, restoring it
+/// before the worker leaves the recording.
+pub fn init_thin_tail_boost() {
+    env_bool_default_off_with_alias(
+        &THIN_TAIL_BOOST,
+        "XIAOHU_THIN_TAIL_BOOST",
+        "VICTORY_THIN_TAIL_BOOST",
+        "temporarily boost one stalled thin translator worker after a 5 ms submit wait",
+    );
+}
+
+#[inline]
+pub(crate) fn thin_tail_boost() -> bool {
+    THIN_TAIL_BOOST.get().copied().unwrap_or(false)
 }
 
 mod stream_fast_counters {
@@ -1526,6 +1849,42 @@ fn reuse_copy_bounce_startup_thread() {
         "XIAOHU_REUSE_COPY_BOUNCE",
         init_reuse_copy_bounce,
         reuse_copy_bounce,
+    );
+}
+
+#[test]
+fn desc_read_yield_startup_thread() {
+    startup_test::check(
+        "XIAOHU_DESC_READ_YIELD",
+        init_desc_read_yield,
+        desc_read_yield,
+    );
+}
+
+#[test]
+fn stand_prefetch_startup_thread() {
+    startup_test::check(
+        "XIAOHU_STAND_PREFETCH",
+        init_stand_prefetch,
+        stand_prefetch,
+    );
+}
+
+#[test]
+fn thin_early_large_startup_thread() {
+    startup_test::check(
+        "XIAOHU_THIN_EARLY_LARGE",
+        init_thin_early_large,
+        thin_early_large,
+    );
+}
+
+#[test]
+fn thin_tail_boost_startup_thread() {
+    startup_test::check(
+        "XIAOHU_THIN_TAIL_BOOST",
+        init_thin_tail_boost,
+        thin_tail_boost,
     );
 }
 
@@ -4234,6 +4593,52 @@ pub(crate) fn bind_byte_view_cache() -> bool {
     )
 }
 
+/// Opt-in (`XIAOHU_WINDOW_FENCE=1`, alias `VICTORY_WINDOW_FENCE`, default OFF):
+/// inserts a compute->indirect+shader global barrier (`Wait::WindowMask`) ahead
+/// of every indirect draw using `PS_DistantWindowEmissivesDeferred`
+/// (`a09dcf112c9345a7`) to prevent flashing/white distant windows at night.
+#[inline]
+pub(crate) fn window_fence() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_WINDOW_FENCE",
+        "VICTORY_WINDOW_FENCE",
+        "pre-indirect barrier for distant night windows",
+    )
+}
+
+/// Opt-in (`XIAOHU_HAIR_TABLE_SNAPSHOT=1`, alias `VICTORY_HAIR_TABLE_SNAPSHOT`,
+/// default OFF): snapshots CPU footprint uploads into the two hair colour lookup
+/// table textures on the recording thread (direct and thin lists) so 30 FPS
+/// source-row reuse cannot flash hair grey.
+#[inline]
+pub(crate) fn hair_table_snapshot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_HAIR_TABLE_SNAPSHOT",
+        "VICTORY_HAIR_TABLE_SNAPSHOT",
+        "recording-time snapshot of hair colour lookup table uploads",
+    )
+}
+
+/// Opt-in (`XIAOHU_FED_SRV_SLOT_MAP=1`, alias `VICTORY_FED_SRV_SLOT_MAP`,
+/// default OFF): keeps a per-list backing map of dynamic raw-SRV slots per
+/// `(heap, address, len, kind)` for fed-heap views (immune to `buffer_seq`
+/// invalidation) and lifts the admission cap on `raw_const_views` so busy lists
+/// cannot exhaust dynamic descriptor slots over long sessions.
+#[inline]
+pub(crate) fn fed_srv_slot_map() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_FED_SRV_SLOT_MAP",
+        "VICTORY_FED_SRV_SLOT_MAP",
+        "per-list backing map preventing fed raw-SRV dynamic slot leaks",
+    )
+}
+
 /// O(1) `u64` bitmask pre-check in `inspect_built_for_stage` to skip scanning
 /// `built.bytes` when no byte-view slot overlaps `TablePlan`'s slot-view mask.
 /// Pure waste removal with identical output; default ON.
@@ -5773,6 +6178,76 @@ pub(crate) fn reflex_cpu_pause() -> bool {
         if let Some(raw) = bad {
             tracing::warn!(
                 var = "XIAOHU_REFLEX_CPU_PAUSE",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
+static REFLEX_FEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn resolve_reflex_feed(
+    primary: Option<&str>,
+    alias: Option<&str>,
+    cpu_pause: bool,
+) -> bool {
+    let asked = xiaohu_core::switch::asked_either_in(
+        "XIAOHU_REFLEX_FEED",
+        primary.map(std::ffi::OsStr::new),
+        "VICTORY_REFLEX_FEED",
+        alias.map(std::ffi::OsStr::new),
+    ) == Some(true);
+    asked && !cpu_pause
+}
+
+/// Resolve `XIAOHU_REFLEX_FEED` (alias `VICTORY_REFLEX_FEED`) once on the
+/// startup thread (default OFF). Mutually exclusive with
+/// `XIAOHU_REFLEX_CPU_PAUSE=1`.
+pub fn init_reflex_feed() {
+    let cpu_pause = reflex_cpu_pause();
+    let primary = std::env::var("XIAOHU_REFLEX_FEED").ok();
+    let alias = std::env::var("VICTORY_REFLEX_FEED").ok();
+    let asked = resolve_reflex_feed(primary.as_deref(), alias.as_deref(), false);
+    let on = asked && !cpu_pause;
+    if on {
+        tracing::info!(
+            var = "XIAOHU_REFLEX_FEED",
+            "perf: bounded pre-tick Reflex pacing enabled"
+        );
+    } else if asked {
+        tracing::info!(
+            var = "XIAOHU_REFLEX_FEED",
+            "perf: XIAOHU_REFLEX_FEED ignored because XIAOHU_REFLEX_CPU_PAUSE is enabled"
+        );
+    }
+    REFLEX_FEED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn reflex_feed() -> bool {
+    REFLEX_FEED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hardened NVIDIA Reflex timing and CPU-bound pause heuristics
+/// (`XIAOHU_REFLEX_HARDEN` / `VICTORY_REFLEX_HARDEN`, default OFF):
+/// ends simulation at the first frame-heap flip (instead of waiting for tick
+/// return across render-thread stalls), and when paired with
+/// `XIAOHU_REFLEX_CPU_PAUSE=1` evaluates GPU-busy share over a sustained
+/// 16-frame window, requires 4 consecutive >=96% readings to exit a pause,
+/// raises initial calm frames to 32 with backoff capped at 128 and eased over
+/// quiet stretches, and filters/attributes foreign overlay latency markers.
+#[inline]
+pub(crate) fn reflex_harden() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_REFLEX_HARDEN").ok();
+        let v = std::env::var("VICTORY_REFLEX_HARDEN").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_REFLEX_HARDEN",
                 value = raw,
                 "unrecognized switch value; leaving off"
             );
@@ -8935,5 +9410,165 @@ fn sweep_budget_defaults_off_and_parses_bool_and_microseconds() {
     assert_eq!(
         resolve_sweep_budget(Some("bogus"), Some("500")),
         (0, Some("bogus"))
+    );
+}
+
+static VSYNC_DIVISOR_HOLD: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_VSYNC_DIVISOR_HOLD` (alias `VICTORY_VSYNC_DIVISOR_HOLD`) on
+/// the startup thread (default OFF).
+///
+/// When enabled and native VSync is active without tearing, frame generation,
+/// or Frame Warp, holds exact integer refresh-rate divisors (`2..=4`, within
+/// `0.5%` of the monitor's rational refresh rate) via `Present(k, 0)`,
+/// slightly leading flip-event pacing, and bounded flip draining.
+pub fn init_vsync_divisor_hold() {
+    env_bool_default_off_with_alias(
+        &VSYNC_DIVISOR_HOLD,
+        "XIAOHU_VSYNC_DIVISOR_HOLD",
+        "VICTORY_VSYNC_DIVISOR_HOLD",
+        "native VSync exact refresh-divisor hold",
+    );
+}
+
+#[inline]
+pub fn vsync_divisor_hold() -> bool {
+    VSYNC_DIVISOR_HOLD.get().copied().unwrap_or(false)
+}
+
+static FSR_KEPT_TIMER: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_FSR_KEPT_TIMER` (alias `VICTORY_FSR_KEPT_TIMER`) on the
+/// startup thread (default OFF).
+///
+/// When enabled during FSR frame generation, schedules kept-frame deadlines
+/// with bounded phase locking and paces waits with an interruptible
+/// high-resolution waitable timer + bounded spin tail (`XIAOHU_FSR_KEPT_SPIN_US`)
+/// and condition-variable fallback.
+pub fn init_fsr_kept_timer() {
+    env_bool_default_off_with_alias(
+        &FSR_KEPT_TIMER,
+        "XIAOHU_FSR_KEPT_TIMER",
+        "VICTORY_FSR_KEPT_TIMER",
+        "FSR kept-frame phase-locked interruptible high-res timer",
+    );
+}
+
+#[inline]
+pub fn fsr_kept_timer() -> bool {
+    FSR_KEPT_TIMER.get().copied().unwrap_or(false)
+}
+
+static DEFER_EMPTY_DROPS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_DEFER_EMPTY_DROPS` (alias `VICTORY_DEFER_EMPTY_DROPS`) on
+/// the startup thread (default OFF).
+///
+/// When enabled, routes empty D3D12 heaps, idle upload staging arenas, and
+/// completed committed RT temporary buffers through the bounded background
+/// reaper queue, keeping refused overflow drops outside submission and list
+/// recording locks via a thread-local release scope.
+pub fn init_defer_empty_drops() {
+    env_bool_default_off_with_alias(
+        &DEFER_EMPTY_DROPS,
+        "XIAOHU_DEFER_EMPTY_DROPS",
+        "VICTORY_DEFER_EMPTY_DROPS",
+        "deferred empty heap, upload arena, and RT buffer drops",
+    );
+}
+
+#[inline]
+pub fn defer_empty_drops() -> bool {
+    DEFER_EMPTY_DROPS.get().copied().unwrap_or(false)
+}
+
+static UPLOAD_HEAP_KEEP: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_UPLOAD_HEAP_KEEP` (alias `VICTORY_UPLOAD_HEAP_KEEP`) on the
+/// startup thread (default OFF until a run shows it helps).
+///
+/// Below `alloc_bg::RAM_PREALLOC_RESERVE` (4 GiB free RAM), keeps at most two
+/// empty upload heaps until 15 s idle (then 1/s off-thread), or releases all
+/// after 1 s idle under 1 GiB free (`crate::upload_keep`). Above 4 GiB free
+/// RAM, behaviour is unchanged.
+pub fn init_upload_heap_keep() {
+    let on = env_bool_default_off_with_alias(
+        &UPLOAD_HEAP_KEEP,
+        "XIAOHU_UPLOAD_HEAP_KEEP",
+        "VICTORY_UPLOAD_HEAP_KEEP",
+        "keep empty upload heaps while PC memory is low",
+    );
+    tracing::info!(
+        on,
+        floor_mb = crate::upload_keep::FLOOR >> 20,
+        idle_s = crate::upload_keep::IDLE.as_secs(),
+        "perf: keep empty upload heaps that were needed lately (XIAOHU_UPLOAD_HEAP_KEEP)"
+    );
+}
+
+#[inline]
+pub fn upload_heap_keep() -> bool {
+    UPLOAD_HEAP_KEEP.get().copied().unwrap_or(false)
+}
+
+static ALIAS_HDR_ISOLATE: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_HDR_ISOLATE` (alias `VICTORY_ALIAS_HDR_ISOLATE`) on
+/// the startup thread (default OFF).
+///
+/// When enabled during alias-pool layout, isolates cross-format 2D HDR
+/// floating-point RT/UAV texture pairs with mismatched or partial guest
+/// footprints without cascading detachments onto compatible smaller neighbors.
+pub fn init_alias_hdr_isolate() {
+    env_bool_default_off_with_alias(
+        &ALIAS_HDR_ISOLATE,
+        "XIAOHU_ALIAS_HDR_ISOLATE",
+        "VICTORY_ALIAS_HDR_ISOLATE",
+        "non-cascading cross-format HDR alias pair isolation",
+    );
+}
+
+#[inline]
+pub fn alias_hdr_isolate() -> bool {
+    ALIAS_HDR_ISOLATE.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn p9_switches_default_off_and_init_on_startup() {
+    startup_test::check(
+        "XIAOHU_VSYNC_DIVISOR_HOLD",
+        init_vsync_divisor_hold,
+        vsync_divisor_hold,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn fsr_kept_timer_switch_defaults_off_and_inits_on_startup() {
+    startup_test::check(
+        "XIAOHU_FSR_KEPT_TIMER",
+        init_fsr_kept_timer,
+        fsr_kept_timer,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn defer_empty_drops_switch_defaults_off_and_inits_on_startup() {
+    startup_test::check(
+        "XIAOHU_DEFER_EMPTY_DROPS",
+        init_defer_empty_drops,
+        defer_empty_drops,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn alias_hdr_isolate_switch_defaults_off_and_inits_on_startup() {
+    startup_test::check(
+        "XIAOHU_ALIAS_HDR_ISOLATE",
+        init_alias_hdr_isolate,
+        alias_hdr_isolate,
     );
 }

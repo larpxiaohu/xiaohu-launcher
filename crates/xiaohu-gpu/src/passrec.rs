@@ -1144,6 +1144,12 @@ pub fn key() {
     TOGGLE_ASKED.store(true, Relaxed);
 }
 
+/// Continuous recording on or off from the next present on
+/// (`crate::frameplan`).
+pub(crate) fn ask(on: bool) {
+    TOGGLE_ASKED.store(on != TOGGLE.load(Relaxed), Relaxed);
+}
+
 struct Saves {
     written: u32,
     armed_at: u64,

@@ -11,6 +11,7 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+mod pcm;
 mod tables;
 
 use std::sync::OnceLock;
@@ -1537,9 +1538,18 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        let half = FRAME_SAMPLES / 2;
+        if xma_decode_fast() {
+            pcm::append(
+                &self.ch[0].out[..half],
+                (self.channels == 2).then_some(&self.ch[1].out[..half]),
+                out,
+            );
+        } else {
+            for i in 0..half {
+                for c in 0..self.channels {
+                    out.push(to_i16(self.ch[c].out[i]));
+                }
             }
         }
         self.reset();
@@ -2292,148 +2302,13 @@ fn to_i16(v: f32) -> i16 {
 /// significand bits, so `xd + copysign(0.5, xd)` has zero rounding error for
 /// every `f32` in `[-32768.0, 32767.0]` (including `0.5 - ulp`).
 #[inline(always)]
-fn to_i16_fast_scalar(v: f32) -> i16 {
-    let x = v * 32768.0;
-    if !x.is_nan() {
-        let clamped = x.clamp(-32768.0, 32767.0) as f64;
-        (clamped + 0.5_f64.copysign(clamped)) as i16
-    } else {
-        0
-    }
-}
-
-/// Converts 4 `f32` samples to 4 `i32` samples (in `[-32768, 32767]`),
-/// bit-identical to `to_i16` for every `f32` bit pattern including NaN and ±Inf.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx")]
-#[inline]
-fn to_i32x4_avx(
-    v: std::arch::x86_64::__m128,
-    scale: std::arch::x86_64::__m128,
-    min_f32: std::arch::x86_64::__m128,
-    max_f32: std::arch::x86_64::__m128,
-    sign_pd: std::arch::x86_64::__m256d,
-    half_pd: std::arch::x86_64::__m256d,
-) -> std::arch::x86_64::__m128i {
-    use std::arch::x86_64::*;
-    let x = _mm_mul_ps(v, scale);
-    // Zero NaN lanes so min/max cannot replace NaN with a bound.
-    let not_nan = _mm_cmpord_ps(x, x);
-    let x = _mm_and_ps(x, not_nan);
-    let x = _mm_min_ps(_mm_max_ps(x, min_f32), max_f32);
-    let xd = _mm256_cvtps_pd(x);
-    let half = _mm256_or_pd(_mm256_and_pd(xd, sign_pd), half_pd);
-    _mm256_cvttpd_epi32(_mm256_add_pd(xd, half))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx")]
-unsafe fn append_i16_mono_avx(src: &[f32], dst: *mut i16) {
-    use std::arch::x86_64::*;
-    let n = src.len();
-    let src_ptr = src.as_ptr();
-    unsafe {
-        let scale = _mm_set1_ps(32768.0);
-        let min_f32 = _mm_set1_ps(-32768.0);
-        let max_f32 = _mm_set1_ps(32767.0);
-        let sign_pd = _mm256_set1_pd(-0.0);
-        let half_pd = _mm256_set1_pd(0.5);
-        let mut i = 0;
-        while i + 8 <= n {
-            let v0 = _mm_loadu_ps(src_ptr.add(i));
-            let v1 = _mm_loadu_ps(src_ptr.add(i + 4));
-            let q0 = to_i32x4_avx(v0, scale, min_f32, max_f32, sign_pd, half_pd);
-            let q1 = to_i32x4_avx(v1, scale, min_f32, max_f32, sign_pd, half_pd);
-            let packed = _mm_packs_epi32(q0, q1);
-            _mm_storeu_si128(dst.add(i).cast(), packed);
-            i += 8;
-        }
-        while i < n {
-            dst.add(i).write(to_i16_fast_scalar(*src_ptr.add(i)));
-            i += 1;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx")]
-unsafe fn append_i16_stereo_avx(left: &[f32], right: &[f32], dst: *mut i16) {
-    use std::arch::x86_64::*;
-    let n = left.len().min(right.len());
-    let l_ptr = left.as_ptr();
-    let r_ptr = right.as_ptr();
-    unsafe {
-        let scale = _mm_set1_ps(32768.0);
-        let min_f32 = _mm_set1_ps(-32768.0);
-        let max_f32 = _mm_set1_ps(32767.0);
-        let sign_pd = _mm256_set1_pd(-0.0);
-        let half_pd = _mm256_set1_pd(0.5);
-        let mut i = 0;
-        while i + 4 <= n {
-            let vl = _mm_loadu_ps(l_ptr.add(i));
-            let vr = _mm_loadu_ps(r_ptr.add(i));
-            let ql = to_i32x4_avx(vl, scale, min_f32, max_f32, sign_pd, half_pd);
-            let qr = to_i32x4_avx(vr, scale, min_f32, max_f32, sign_pd, half_pd);
-            // [L0, L1, L2, L3, R0, R1, R2, R3] -> interleave -> [L0, R0, L1, R1, L2, R2, L3, R3]
-            let lr = _mm_packs_epi32(ql, qr);
-            let interleaved = _mm_unpacklo_epi16(lr, _mm_srli_si128(lr, 8));
-            _mm_storeu_si128(dst.add(i * 2).cast(), interleaved);
-            i += 4;
-        }
-        while i < n {
-            dst.add(i * 2).write(to_i16_fast_scalar(*l_ptr.add(i)));
-            dst.add(i * 2 + 1).write(to_i16_fast_scalar(*r_ptr.add(i)));
-            i += 1;
-        }
-    }
-}
-
 fn append_i16_mono(src: &[f32], out: &mut Vec<i16>) {
-    let n = src.len();
-    out.reserve(n);
-    let old = out.len();
-    let dst = out.spare_capacity_mut()[..n].as_mut_ptr().cast::<i16>();
-    #[cfg(target_arch = "x86_64")]
-    if have_avx() {
-        // SAFETY: `dst` has room for `n` `i16` elements (reserved above); AVX is available.
-        unsafe {
-            append_i16_mono_avx(src, dst);
-            out.set_len(old + n);
-        }
-        return;
-    }
-    for (i, &s) in src.iter().enumerate() {
-        // SAFETY: `i < n` within reserved spare capacity.
-        unsafe { dst.add(i).write(to_i16_fast_scalar(s)) };
-    }
-    // SAFETY: all `n` elements were written above.
-    unsafe { out.set_len(old + n) };
+    pcm::append(src, None, out);
 }
 
 fn append_i16_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
     let n = left.len().min(right.len());
-    let total = n * 2;
-    out.reserve(total);
-    let old = out.len();
-    let dst = out.spare_capacity_mut()[..total].as_mut_ptr().cast::<i16>();
-    #[cfg(target_arch = "x86_64")]
-    if have_avx() {
-        // SAFETY: `dst` has room for `total` `i16` elements (reserved above); AVX is available.
-        unsafe {
-            append_i16_stereo_avx(&left[..n], &right[..n], dst);
-            out.set_len(old + total);
-        }
-        return;
-    }
-    for (i, (&l, &r)) in left[..n].iter().zip(&right[..n]).enumerate() {
-        // SAFETY: `i * 2 + 1 < total` within reserved spare capacity.
-        unsafe {
-            dst.add(i * 2).write(to_i16_fast_scalar(l));
-            dst.add(i * 2 + 1).write(to_i16_fast_scalar(r));
-        }
-    }
-    // SAFETY: all `total` elements were written above.
-    unsafe { out.set_len(old + total) };
+    pcm::append(&left[..n], Some(&right[..n]), out);
 }
 
 #[cfg(test)]

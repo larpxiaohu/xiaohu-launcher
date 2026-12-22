@@ -10,6 +10,7 @@ enum Step {
 
 thread_local! {
     static SPINS: Cell<u32> = const { Cell::new(0) };
+    static YIELDS: Cell<u32> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Sender<(Step, Sender<()>)>>> = const { RefCell::new(None) };
 }
 
@@ -28,6 +29,11 @@ fn pause_at(step: Step) {
 pub(super) fn spin_loop() {
     std::hint::spin_loop();
     SPINS.set(SPINS.get().saturating_add(1));
+}
+
+pub(super) fn yield_now() {
+    std::thread::yield_now();
+    YIELDS.set(YIELDS.get().saturating_add(1));
 }
 
 pub(super) fn sleep(duration: Duration) {
@@ -50,6 +56,48 @@ fn contended_reader_retries_until_the_record_is_published() {
     let last = [2; 8];
     let got = read_across_writes(first, &[last], super::read_record::<8>);
     assert_eq!(got, last);
+}
+
+#[test]
+fn desc_read_yield_bounds_yields_to_four_within_spin_budget() {
+    #[repr(align(32))]
+    struct Slot([u32; 8]);
+    let mut slot = Slot([7; 8]);
+    let record = &raw mut slot.0;
+    let handle = record as u64;
+
+    std::thread::scope(|scope| {
+        let (steps, events) = channel();
+        let writer = super::writing(handle);
+        let reader = scope.spawn(move || {
+            let prev = crate::perf_flags::set_desc_read_yield_for_test(Some(true));
+            YIELDS.set(0);
+            STEPS.set(Some(steps));
+            let got = super::read_record::<8>(handle);
+            let yields = YIELDS.replace(0);
+            crate::perf_flags::set_desc_read_yield_for_test(prev);
+            (got, yields)
+        });
+
+        let (step, resume) = events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reader did not reach sleep checkpoint");
+        assert_eq!(
+            step,
+            Step::Slept {
+                spins: super::READ_SPINS - 4,
+                duration: Duration::from_millis(1)
+            }
+        );
+        // SAFETY: aligned slot outlives the scoped reader.
+        unsafe { record.write([9; 8]) };
+        drop(writer);
+        drop(events);
+        resume.send(()).expect("reader waiting at checkpoint");
+        let (got, yields) = reader.join().expect("reader completed");
+        assert_eq!(got, [9; 8]);
+        assert_eq!(yields, 4);
+    });
 }
 
 /// Start with a partial record, then replace each copied snapshot before validation.

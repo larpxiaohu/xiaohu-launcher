@@ -301,6 +301,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Bytes free to us on the volume of `dir` (which need not exist yet).
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    query_volume_free_bytes(dir)
+}
+
 fn query_volume_free_bytes(dir: &Path) -> Option<u64> {
     let probe_path = dir
         .ancestors()

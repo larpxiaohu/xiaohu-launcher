@@ -1731,6 +1731,20 @@ struct Detiled {
     hashes: Vec<((u32, u32), u64)>,
 }
 
+type DetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64);
+
+/// Reserve the result vectors from the exact parts that survived layout checks.
+fn reserve_detile_outputs(d: &mut Detiled, parts: &[DetilePart], hashes: bool, cpu: bool) {
+    d.done.reserve(parts.len());
+    if hashes {
+        d.hashes.reserve(parts.len());
+    }
+    if cpu {
+        d.cpu
+            .reserve(parts.iter().filter(|part| part.0 == 0).count());
+    }
+}
+
 /// A hash of a piece detiled into upload memory at `data` (its footprint's
 /// offset from there): the bytes of its rows, not the rows' padding.
 ///
@@ -1954,7 +1968,13 @@ fn detile(
     let slices = if three_d { 0..1 } else if whole { 0..layout.slices } else { read_slices(layout, offset, end) };
     let levels = new.0.max(shift)..new.1.min(layout.desc.mips + shift);
     // Keep each slice contiguous, in the same order as the upload copies.
-    let mut parts = Vec::new();
+    // Whole reads visit every slice/mip pair, so size this list once. Partial
+    // reads can cover only a small subset and keep the incremental path.
+    let mut parts: Vec<DetilePart> = if whole {
+        Vec::with_capacity(slices.len().saturating_mul(levels.len()))
+    } else {
+        Vec::new()
+    };
     let mut total = 0u64;
     for slice in slices {
         for level in levels.clone() {
@@ -1989,6 +2009,7 @@ fn detile(
         add(NO_UPLOAD, 1);
         return d;
     };
+    reserve_detile_outputs(&mut d, &parts, hashes, cpu);
     let mut copies = Vec::with_capacity(parts.len());
     let mut detile_parts = Vec::with_capacity(levels.len());
     for these in parts.chunk_by(|a, b| a.1 == b.1) {
@@ -2471,7 +2492,7 @@ impl Store {
         }
         self.looked = Some((frame, room_look));
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = figures else {
+        let Some(f) = usable_card_figures(figures) else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to XIAOHU_KEPT_CAP_MB if set"
                     .into()
@@ -2730,6 +2751,13 @@ fn resolve_kept_bytes_cap(env_val: Option<&str>, total_phys: u64) -> (u64, bool)
         };
     }
     (kept_bytes_cap_for(total_phys), false)
+}
+
+/// Treats a DXGI sample reporting a zero budget as missing, matching
+/// `cardmem::pressure_floor` and `cardmem::target_for`.
+#[inline]
+fn usable_card_figures(figures: Option<crate::cardmem::Figures>) -> Option<crate::cardmem::Figures> {
+    figures.filter(|f| f.budget > 0)
 }
 
 /// Resolves the kept-texture limit for [`Store::trim`] given whether the host
@@ -3018,6 +3046,7 @@ fn trim_store_inner(submission: Option<&AtomicU64>) {
     }
     let _zone = xiaohu_tracy::zone!("mips: Store::trim");
     let (figures, room_look) = crate::cardmem::figures_with_room_look();
+    let figures = usable_card_figures(figures);
     // D3D12MA GetBudget may refresh DXGI under allocation churn. The
     // allocator's free bytes only affect evictions when a deficit exists.
     let sampled_deficit = figures.filter(|_| crate::perf_flags::trim_budget_on_demand()).map(trim_deficit);
@@ -4248,7 +4277,148 @@ mod upload_row_tests {
 
 #[cfg(test)]
 mod upload_image_tests {
+    /// Run with `cargo test -p xiaohu-gpu --lib detile_output_vector_growth_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual allocation microbenchmark"]
+    fn detile_output_vector_growth_benchmark() {
+        fn growth<T>(v: &mut Vec<T>, n: usize, mut item: impl FnMut(usize) -> T) -> usize {
+            let mut count = 0;
+            let mut cap = v.capacity();
+            for i in 0..n {
+                v.push(item(i));
+                if v.capacity() != cap {
+                    count += 1;
+                    cap = v.capacity();
+                }
+            }
+            count
+        }
+
+        fn part(i: usize) -> super::DetilePart {
+            (
+                if i < 3 { 0 } else { 1 },
+                i as u32,
+                0,
+                super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                1,
+                0,
+            )
+        }
+
+        let mut baseline = [0usize; 4];
+        let mut reserved_initial = [0usize; 4];
+        let mut reserved_followup = [0usize; 4];
+        for _ in 0..10_000 {
+            let mut parts = Vec::new();
+            baseline[0] += growth(&mut parts, 36, part);
+            let mut d = super::Detiled {
+                upload: None,
+                base: std::ptr::null(),
+                done: Vec::new(),
+                misplaced: false,
+                cpu: Vec::new(),
+                hashes: Vec::new(),
+            };
+            baseline[1] += growth(&mut d.done, 36, |i| (i as u32, 0));
+            baseline[2] += growth(&mut d.hashes, 36, |i| ((i as u32, 0), 0));
+            baseline[3] += growth(&mut d.cpu, 3, |i| (i as u32, Vec::new()));
+            std::hint::black_box((parts, d));
+
+            let mut parts = Vec::new();
+            let before = parts.capacity();
+            parts.reserve(36);
+            reserved_initial[0] += usize::from(parts.capacity() != before);
+            reserved_followup[0] += growth(&mut parts, 36, part);
+
+            let mut d = super::Detiled {
+                upload: None,
+                base: std::ptr::null(),
+                done: Vec::new(),
+                misplaced: false,
+                cpu: Vec::new(),
+                hashes: Vec::new(),
+            };
+            let before_done = d.done.capacity();
+            let before_hashes = d.hashes.capacity();
+            let before_cpu = d.cpu.capacity();
+            super::reserve_detile_outputs(&mut d, &parts, true, true);
+            reserved_initial[1] += usize::from(d.done.capacity() != before_done);
+            reserved_initial[2] += usize::from(d.hashes.capacity() != before_hashes);
+            reserved_initial[3] += usize::from(d.cpu.capacity() != before_cpu);
+
+            reserved_followup[1] += growth(&mut d.done, 36, |i| (i as u32, 0));
+            reserved_followup[2] += growth(&mut d.hashes, 36, |i| ((i as u32, 0), 0));
+            reserved_followup[3] += growth(&mut d.cpu, 3, |i| (i as u32, Vec::new()));
+            std::hint::black_box((parts, d));
+        }
+
+        assert!(
+            baseline
+                .iter()
+                .zip(reserved_initial)
+                .all(|(before, initial)| *before >= initial),
+            "initial reservations must not create more capacity changes than incremental growth"
+        );
+        assert_eq!(
+            reserved_followup, [0; 4],
+            "no populated vector may grow after reservation"
+        );
+        eprintln!(
+            "36-part whole read, 10,000 iterations: baseline growths {baseline:?}; \
+             observed initial capacity changes {reserved_initial:?}; \
+             post-reservation growths {reserved_followup:?}"
+        );
+    }
     use super::*;
+
+    #[test]
+    fn detile_output_reservation_skips_disabled_and_absent_outputs() {
+        fn part(i: usize) -> super::DetilePart {
+            (
+                if i < 3 { 0 } else { 1 },
+                i as u32,
+                0,
+                super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                1,
+                0,
+            )
+        }
+
+        let parts: Vec<_> = (0..36).map(part).collect();
+        let mut disabled = super::Detiled {
+            upload: None,
+            base: std::ptr::null(),
+            done: Vec::new(),
+            misplaced: false,
+            cpu: Vec::new(),
+            hashes: Vec::new(),
+        };
+        super::reserve_detile_outputs(&mut disabled, &parts, false, false);
+        assert!(disabled.done.capacity() >= parts.len());
+        assert_eq!(disabled.hashes.capacity(), 0);
+        assert_eq!(disabled.cpu.capacity(), 0);
+
+        let shifted: Vec<_> = (0..36)
+            .map(|i| {
+                let mut part = part(i);
+                part.0 += 1;
+                part
+            })
+            .collect();
+        let mut no_level_zero = super::Detiled {
+            upload: None,
+            base: std::ptr::null(),
+            done: Vec::new(),
+            misplaced: false,
+            cpu: Vec::new(),
+            hashes: Vec::new(),
+        };
+        super::reserve_detile_outputs(&mut no_level_zero, &shifted, true, true);
+        assert!(no_level_zero.done.capacity() >= shifted.len());
+        assert!(no_level_zero.hashes.capacity() >= shifted.len());
+        assert_eq!(no_level_zero.cpu.capacity(), 0);
+    }
+
 
     #[test]
     #[ignore = "requires a D3D12 host"]
@@ -4797,14 +4967,19 @@ mod upload_image_tests {
 /// handle lives and when it lies inside one of the chunks and the arena;
 /// the thread's notes go here whatever they were.
 pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const SMALL: usize = 4096;
     let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
-    let mut ranges = Vec::with_capacity(notes.len());
-    for (&(_, at, len), live) in notes.iter().zip(live) {
+    // Consume each handle into its liveness snapshot in the same-sized
+    // note buffer. Keep arena and chunk checks outside the handles lock.
+    let checked: Vec<_> = with_mips(|m| {
+        notes.into_iter().map(|(h, at, len)| {
+            (record(m, h).is_ok_and(|r| r.loaded.is_some()), at, len)
+        }).collect()
+    });
+    let mut ranges = Vec::with_capacity(checked.len());
+    for (live, at, len) in checked {
         if !crate::pager::in_arena(at, len.max(1)) {
             add(OUTSIDE_ARENA, 1);
             add(OUTSIDE_BYTES, len as u64);
@@ -4816,25 +4991,76 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         ranges.push((at, at + len));
     }
+    add(SHARED_BYTES, whole_placed_pages(&mut ranges) as u64);
+    ranges
+}
+
+/// Join before rounding so adjacent textures can cover a page together.
+/// Return the bytes left on shared pages, counting overlaps only once.
+fn whole_placed_pages(ranges: &mut Vec<(usize, usize)>) -> usize {
+    const SMALL: usize = 4096;
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    let mut shared = 0;
+    ranges.retain_mut(|(a, b)| {
+        let noted = *b - *a;
+        let Some(start) = a.checked_next_multiple_of(SMALL) else {
+            shared += noted;
+            return false;
+        };
+        *a = start;
+        *b = *b / SMALL * SMALL;
+        shared += noted - b.saturating_sub(*a);
+        *a < *b
+    });
+    shared
+}
+
+#[cfg(test)]
+mod placed_page_tests {
+    use super::whole_placed_pages;
+
+    #[test]
+    fn adjacent_textures_cover_whole_pages_but_a_one_byte_gap_keeps_a_page_live() {
+        let mut spans = vec![
+            (8194, 12288), (3000, 8193), (0, 100), (16384, 20480),
+            (100, 3000), (500, 550), (3000, 8193), (20480, 20480),
+        ];
+        let original = spans.as_ptr();
+        assert_eq!(whole_placed_pages(&mut spans), 4095);
+        assert_eq!(spans, [(0, 8192), (16384, 20480)]);
+        assert_eq!(spans.as_ptr(), original);
+    }
+
+    #[test]
+    fn partial_tail_cannot_round_past_the_address_space() {
+        let mut spans = vec![(usize::MAX - 2, usize::MAX), (1, 4096)];
+        assert_eq!(whole_placed_pages(&mut spans), 4097);
+        assert!(spans.is_empty());
+        assert_eq!(whole_placed_pages(&mut spans), 0);
+    }
+
+    /// cargo test -p xiaohu-gpu --lib placed_page_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn placed_page_cost() {
+        for stride in [2048, 8192] {
+            let input: Vec<_> = (0..2048).rev().map(|i| (i * stride, i * stride + 4096)).collect();
+            let mut cases = vec![input; 128];
+            let start = std::time::Instant::now();
+            for spans in &mut cases {
+                std::hint::black_box(whole_placed_pages(spans));
+            }
+            eprintln!("128 batches stride={stride} {:?}", start.elapsed());
+            std::hint::black_box(cases);
         }
     }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    add(SHARED_BYTES, (noted - given) as u64);
-    pages
 }
 
 /// Bytes of loaded textures' pages given up since the start ([`given_up`]),
@@ -5306,6 +5532,12 @@ mod tests {
         let (unlim_cap, unlim_override) = resolve_kept_bytes_cap(Some("0"), 32 * GIB);
         assert_eq!(kept_limit_for_budget(true, unlim_cap, unlim_override), u64::MAX);
         assert_eq!(kept_limit_for_budget(false, unlim_cap, unlim_override), 0);
+
+        let zero_budget = crate::cardmem::Figures { budget: 0, system: 0, used: 4 * GIB };
+        let valid_budget = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 4 * GIB };
+        assert!(usable_card_figures(None).is_none());
+        assert!(usable_card_figures(Some(zero_budget)).is_none());
+        assert_eq!(usable_card_figures(Some(valid_budget)).map(|f| f.budget), Some(8 * GIB));
     }
 
     #[test]

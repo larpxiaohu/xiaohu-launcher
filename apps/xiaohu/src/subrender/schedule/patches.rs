@@ -21,6 +21,10 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+const SHADOW_CONSTANTS: usize = 0x035D_89F0;
+const SHADOW_DENOISE: usize = 0x0142_80C0;
+const WATER_LIST_READ: usize = 0x0337_2E10;
+const WATER_LIST_DRAW: usize = 0x0327_7050;
 const MIRROR_SITE: usize = 0x025E_852E;
 const MIRROR_UPLOAD: usize = 0x04E3_D460;
 const NOTIFY: usize = 0x04DA_8E20;
@@ -98,12 +102,16 @@ fn calls(
         (0x015B_5120, DEPTH, xiaohu_light_depth as *const ()),
         (MIRROR_SITE, MIRROR_UPLOAD, mirror_upload as *const ()),
         (0x015B_5787, LOCK_RT, first_rt as *const ()),
+        (0x015B_57F2, SHADOW_CONSTANTS, shadow_constants as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, xiaohu_light_49 as *const ()),
         (0x015B_6207, HISTORY, history as *const ()),
         (0x015B_63B4, LOCK_RT, xiaohu_light_lock as *const ()),
+        (0x015B_64FF, SHADOW_DENOISE, shadow_denoise as *const ()),
         (0x0125_8B62, MARKER, xiaohu_water_begin as *const ()),
+        (0x0125_8C47, WATER_LIST_READ, water_list_read as *const ()),
         (0x0125_90BA, MARKER, xiaohu_water_6d as *const ()),
+        (0x0125_9141, WATER_LIST_DRAW, water_list_draw as *const ()),
     ] {
         if site == MIRROR_SITE && !install_mirror {
             continue;
@@ -115,6 +123,21 @@ fn calls(
         patch(site, &bytes, hook as usize)?;
     }
     Ok(())
+}
+
+/// The first replaced call whose bytes are not the retail ones, if any. Checked
+/// before anything is written, because a partial installation cannot be undone.
+pub(super) fn foreign_call(install_mirror: bool, read: impl Fn(usize) -> [u8; 5]) -> Option<usize> {
+    let mut foreign = None;
+    let _ = calls(install_mirror, |site, bytes, _| {
+        if read(site) == *bytes {
+            Ok(())
+        } else {
+            foreign = Some(site);
+            Err(String::new())
+        }
+    });
+    foreign
 }
 
 /// Place the entire scheduler before the thread count becomes visible.
@@ -352,6 +375,58 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
     marker(ctx, id)
 }
 
+/// The last of A2's calls that own the ray-traced local shadow state: 0x015B_57E3
+/// stores this frame's light count (+0x0876_9DC4) and table size (+0x0876_9D2C),
+/// and this one reads the denoiser's pass and frame counters (+0x08D4_22A0,
+/// +0x08D4_22B0) into the constants every shadow pass shares.
+extern "C" fn shadow_constants() {
+    // SAFETY: place verified this call target, a zero-argument, void routine.
+    let original: extern "C" fn() = unsafe { std::mem::transmute(image() + SHADOW_CONSTANTS) };
+    original();
+    let active = ACTIVE.get();
+    if active.part == Part::A2 {
+        active.publish(|f| f.shadow_lights_set = true);
+    }
+}
+
+/// C's denoiser of the same shadows. It returns at once when the light count is
+/// zero, sizes its tables from A2's values and advances both counters, so it
+/// follows A2's calls as it does in the unsplit phase. Nothing is held here:
+/// the call stands between two passes of the phase body.
+extern "C" fn shadow_denoise() {
+    let active = ACTIVE.get();
+    if active.part == Part::C {
+        active.wait(Gate::ShadowMask, |f| f.shadow_lights_set || f.a2_done);
+    }
+    // SAFETY: place verified this call target, a zero-argument, void routine.
+    let original: extern "C" fn() = unsafe { std::mem::transmute(image() + SHADOW_DENOISE) };
+    original();
+}
+
+/// Water A's pass that runs only when the frame's list (+0x0842_0E30, count at
+/// +0x410 of the frame's half) is not empty.
+extern "C" fn water_list_read() {
+    // SAFETY: place verified this call target, a zero-argument, void routine.
+    let original: extern "C" fn() = unsafe { std::mem::transmute(image() + WATER_LIST_READ) };
+    original();
+    let active = ACTIVE.get();
+    if active.part == Part::WaterA {
+        active.publish(|f| f.water_list_read = true);
+    }
+}
+
+/// Water B draws the same list and sets its count to zero. Nothing is held at
+/// this call, which stands between two passes of the phase body.
+extern "C" fn water_list_draw() {
+    let active = ACTIVE.get();
+    if active.part == Part::WaterB {
+        active.wait(Gate::WaterList, |f| f.water_list_read || f.water_a_done);
+    }
+    // SAFETY: place verified this call target, a zero-argument, void routine.
+    let original: extern "C" fn() = unsafe { std::mem::transmute(image() + WATER_LIST_DRAW) };
+    original();
+}
+
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
     if let Some(weights) = MirrorWeights::take(ACTIVE.get())
         && let Some(block) = xiaohu_loader::title_tls_block()
@@ -446,9 +521,10 @@ extern "C" fn route(site: usize, object: usize, saved_rdi: &mut usize) -> usize 
         // Without a valid A2 predicate, retire via the same
         // epilogue as A1, leaving C as the sole remaining RT1 user.
         let Some(rdi) = light_rdi(active, *saved_rdi) else {
+            TELEMETRY.record_lighting_a2_skip();
             if !WARNED_MISSING_DIL.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
-                    "lighting: predicate was not published before A2, skipping A2 for this frame. Report repeated lighting issues (said once)"
+                    "lighting: the first part ended without readying RT1 or the predicate, so the second part is left out of this frame; every skip is counted as lighting_a2_skips on the subrender schedule stats line. Report repeated lighting issues (said once)"
                 );
             }
             return base + LIGHT_END;
@@ -536,8 +612,8 @@ unsafe fn with_ring<T>(entries: usize, counters: usize, f: impl FnOnce(&mut Ring
 /// Insert adjacent parts before the original runner starts consuming the list.
 pub(in crate::subrender) extern "system" fn run(list: usize, b: usize, c: usize, d: usize) -> u64 {
     let base = image();
-    let frame = if list == 0 {
-        Frame::default()
+    let (frame, room) = if list == 0 {
+        (Frame::default(), false)
     } else {
         // SAFETY: only the render thread runs this entry. No worker has
         // access yet, and the previous call joined all users of EXTRA.
@@ -548,15 +624,17 @@ pub(in crate::subrender) extern "system" fn run(list: usize, b: usize, c: usize,
             EXTRA_ADDRESSES
                 .get_or_init(|| extra.each_ref().map(|p| std::ptr::from_ref(p) as usize));
             with_ring(list + 0x50, list + 0x450, |ring| {
-                ring.split(
+                let frame = ring.split(
                     base,
                     &mut extra,
                     |p| (p as *const Phase).read(),
                     |id| flags != 0 && (flags as *const u32).add(id as usize).read() != 0x8000_0000,
-                )
+                );
+                (frame, ring.valid() && ring.count <= MAX_DEFERRED)
             })
         }
     };
+    DEFER.set(room);
     reset_frame(frame, false);
     let result = super::super::run_phases(list, b, c, d);
     reset_frame(Frame::default(), true);
@@ -572,6 +650,8 @@ struct Wakes {
 
 thread_local! {
     static WAKES: Cell<Wakes> = const { Cell::new(Wakes{events:[0;8],len:0}) };
+    // Whether this frame's jobs and stop marks fit the worker queue at once.
+    static DEFER: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wake(event: usize) -> usize {
@@ -581,6 +661,9 @@ fn wake(event: usize) -> usize {
 }
 
 extern "system" fn defer_wake(event: usize) -> usize {
+    if !DEFER.get() {
+        return wake(event);
+    }
     let mut pending = WAKES.get();
     let Some(slot) = pending.events.get_mut(pending.len) else {
         return wake(event);
@@ -739,7 +822,11 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(base + EXEC) };
     let start = std::time::Instant::now();
-    let result = exec(task, ctx, async_ctx);
+    let result = {
+        let _recording_task = super::super::skip_yield_armed()
+            .then(xiaohu_hle::modules::waits::RecordingTask::enter);
+        exec(task, ctx, async_ctx)
+    };
     let elapsed = start.elapsed().as_micros();
     drop(exit);
     let (promoted, gen_id) = PROMOTED.replace((false, 0));
@@ -869,12 +956,16 @@ mod tests {
             (0x015B_5120, 0x03B1_7A4B),
             (0x025E_852E, 0x0285_4F2D),
             (0x015B_5787, 0x03D1_CB54),
+            (0x015B_57F2, 0x0202_31F9),
             (0x015B_58AE, 0xFEDB_419D),
             (0x015B_5C66, 0xFEDB_3DE5),
             (0x015B_6207, 0x01CE_2304),
             (0x015B_63B4, 0x03D1_BF27),
+            (0x015B_64FF, 0xFFE7_1BBC),
             (0x0125_8B62, 0xFF11_0EE9),
+            (0x0125_8C47, 0x0211_A1C4),
             (0x0125_90BA, 0xFF11_0991),
+            (0x0125_9141, 0x0201_DF0A),
         ];
         for fail in 0..=expected.len() {
             let mut placed = 0;
@@ -891,6 +982,27 @@ mod tests {
             });
             assert_eq!(placed, fail);
             assert_eq!(result.is_ok(), fail == expected.len());
+        }
+    }
+
+    #[test]
+    fn a_changed_call_is_found_before_anything_is_written() {
+        let mut retail = std::collections::HashMap::new();
+        calls(true, |site, bytes, _| {
+            assert!(retail.insert(site, *bytes).is_none(), "{site:#x} listed twice");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(foreign_call(true, |site| retail[&site]), None);
+        for &changed in retail.keys() {
+            let read = |site| {
+                let mut bytes: [u8; 5] = retail[&site];
+                bytes[4] ^= u8::from(site == changed);
+                bytes
+            };
+            assert_eq!(foreign_call(true, read), Some(changed));
+            let expected = (changed != MIRROR_SITE).then_some(changed);
+            assert_eq!(foreign_call(false, read), expected);
         }
     }
 
@@ -1108,5 +1220,47 @@ mod tests {
         assert!(!parse_mirror_handoff(Some(OsStr::new("")), Some(OsStr::new("off"))));
         assert!(parse_mirror_handoff(Some(OsStr::new("1")), Some(OsStr::new("0"))));
         assert!(parse_mirror_handoff(Some(OsStr::new("")), Some(OsStr::new("on"))));
+    }
+
+    #[test]
+    fn every_skipped_a2_is_counted_and_a_depth_redirect_is_not() {
+        let _serial = super::super::tests::LIGHT_TEST.lock().unwrap();
+        let skips = || TELEMETRY.lighting_a2_skips.load(Ordering::Relaxed);
+        let before = skips();
+        // Control: a Depth redirect in A1 returns LIGHT_END too and is not counted.
+        reset_frame(Frame::default(), false);
+        {
+            let generation = state().generation;
+            let _exit = Active {
+                part: Part::A1,
+                generation,
+                dil: None,
+            }
+            .enter();
+            assert_eq!(route(1, 0xab01, &mut 0), image() + LIGHT_END);
+        }
+        assert_eq!(skips(), before);
+        // A1 ended without readying RT1, in two frames in a row: the
+        // warning is said once, but each frame's skip is counted.
+        for frame in 1..=2 {
+            reset_frame(
+                Frame {
+                    a1_done: true,
+                    dil: Some(1),
+                    ..Frame::default()
+                },
+                false,
+            );
+            let generation = state().generation;
+            let _exit = Active {
+                part: Part::A2,
+                generation,
+                dil: None,
+            }
+            .enter();
+            assert_eq!(route(0, 0, &mut 0xab01), image() + LIGHT_END);
+            assert_eq!(skips(), before + frame, "skips after frame {frame}");
+        }
+        reset_frame(Frame::default(), false);
     }
 }

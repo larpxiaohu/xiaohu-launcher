@@ -525,3 +525,75 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         assert!(!neither.words && !neither.lists, "{stage:?}");
     }
 }
+
+#[test]
+fn first_bind_lock_switch_defaults_off_and_honors_opt_in() {
+    use super::parse_first_bind_lock;
+    for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("FALSE"), Some("No"), Some("\"0\"")] {
+        assert!(!parse_first_bind_lock(off, None), "primary={off:?}");
+        assert!(!parse_first_bind_lock(None, off), "alias={off:?}");
+    }
+    for on in [Some("1"), Some("on"), Some("TRUE"), Some("Yes"), Some("\"1\"")] {
+        assert!(parse_first_bind_lock(on, None), "primary={on:?}");
+        assert!(parse_first_bind_lock(None, on), "alias={on:?}");
+    }
+    // Primary XIAOHU_ overrides VICTORY_ alias.
+    assert!(parse_first_bind_lock(Some("1"), Some("0")));
+    assert!(!parse_first_bind_lock(Some("0"), Some("1")));
+}
+
+#[test]
+fn first_bind_stripes_spread_aligned_pointers() {
+    use super::{FIRST_BIND_STRIPES, first_bind_stripe};
+    let used: std::collections::HashSet<usize> = (0..256usize)
+        .map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100))
+        .collect();
+    assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+    assert!(used.len() > FIRST_BIND_STRIPES / 2, "only {} stripes used", used.len());
+}
+
+#[test]
+fn first_bind_serializes_once_then_runs_lockless() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use super::{FIRST_BIND_LOCKS, FirstBind, first_bind_stripe};
+
+    let gate = FirstBind::default();
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let stripe_free_after_first = AtomicBool::new(false);
+    let key = 0x7ff0_1234_5670;
+    let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                gate.run_when_enabled(key, || {
+                    if !gate.done() {
+                        let cur = active.fetch_add(1, SeqCst) + 1;
+                        peak.fetch_max(cur, SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        active.fetch_sub(1, SeqCst);
+                    } else if stripe.try_lock().is_ok() {
+                        stripe_free_after_first.store(true, SeqCst);
+                    }
+                });
+            });
+        }
+    });
+    assert!(gate.done());
+    assert_eq!(peak.load(SeqCst), 1, "first binds must not overlap");
+    assert!(
+        stripe_free_after_first.load(SeqCst),
+        "already-initialized waiter must release stripe lock before calling bind"
+    );
+    // Once completed, binds must not touch the stripe lock even if it is held.
+    let _held = stripe.lock().unwrap();
+    assert_eq!(gate.run_when_enabled(key, || 42), 42);
+}
+
+#[test]
+fn first_bind_lock_switch_does_not_affect_warm_manifest() {
+    assert!(!super::super::blobs::affects_warm_manifest("XIAOHU_PSO_FIRST_BIND_LOCK"));
+    assert!(!super::super::blobs::affects_warm_manifest("VICTORY_PSO_FIRST_BIND_LOCK"));
+}

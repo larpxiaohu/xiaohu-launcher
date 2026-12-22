@@ -104,7 +104,9 @@ impl Title {
                 .strip_prefix("0x")
                 .or_else(|| digits.strip_prefix("0X"))
                 .unwrap_or(&digits);
-            u32::from_str_radix(digits, 16).ok()
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u32::from_str_radix(digits, 16).ok())
+                .flatten()
         });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
@@ -478,5 +480,12 @@ mod tests {
         assert_ne!(clear(), 0);
         use_console_timers();
         assert_eq!(clear(), ES_CONTINUOUS, "timer setup left a sleep inhibitor active");
+    }
+
+    #[test]
+    fn manifest_title_id_rejects_signed_hex_values() {
+        assert_eq!(Title::from_manifest("<Game><TitleId>0x1234abcd</TitleId></Game>").id, 0x1234_abcd);
+        assert_eq!(Title::from_manifest("<Game><TitleId>+1234</TitleId></Game>").id, 0);
+        assert_eq!(Title::from_manifest("<Game><TitleId>0x+1234</TitleId></Game>").id, 0);
     }
 }

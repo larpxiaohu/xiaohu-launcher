@@ -17,7 +17,12 @@ fn thin_flags_default_off_and_prefer_xiaohu_over_victory() {
 fn submit_order_promotes_only_queued_recordings_in_batch_order() {
     let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
     let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
-    let mut ready = Ready { lists: recs[..4].iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    let mut ready = Ready {
+        lists: recs[..4].iter().cloned().collect(),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Off,
+    };
     // Recording 4 has left the queue. Repeating 3 must not displace another recording.
     ready.prioritize(&[(recs[3].clone(), 1), (recs[4].clone(), 1), (recs[3].clone(), 1), (recs[1].clone(), 1)]);
     assert_eq!(ready.lists.len(), 4);
@@ -30,7 +35,12 @@ fn submit_order_promotes_only_queued_recordings_in_batch_order() {
 fn submit_order_budget_applies_to_the_whole_batch() {
     let lists = (0..16).map(|_| thin_list()).collect::<Vec<_>>();
     let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
-    let mut ready = Ready { lists: recs.iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    let mut ready = Ready {
+        lists: recs.iter().cloned().collect(),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Off,
+    };
     let mut pending = recs.iter().rev().map(|r| (r.clone(), 1)).collect::<Vec<_>>();
     pending.push((recs[0].clone(), 1));
     ready.prioritize(&pending);
@@ -58,6 +68,7 @@ fn submit_order_distinguishes_recordings_of_a_reused_list() {
         lists: VecDeque::from([old.clone(), unrelated.clone(), current.clone()]),
         has_reserve: false,
         waiting_regular: 0,
+        early_large: EarlyLarge::Off,
     };
     ready.prioritize(&[(current.clone(), 1)]);
     for expected in [current, old, unrelated] {
@@ -70,7 +81,12 @@ fn submit_order_distinguishes_recordings_of_a_reused_list() {
 fn submit_order_reprioritizes_remaining_work_after_a_worker_dequeues() {
     let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
     let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
-    let mut ready = Ready { lists: recs.iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    let mut ready = Ready {
+        lists: recs.iter().cloned().collect(),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Off,
+    };
     ready.prioritize(&[(recs[3].clone(), 1), (recs[2].clone(), 1)]);
     assert!(Arc::ptr_eq(&ready.lists.pop_front().unwrap(), &recs[3]));
 
@@ -315,7 +331,7 @@ fn with_threads() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     // Exercise one regular and one reserve in the concurrent submit tests.
     STARTED.call_once(|| {
-        assert_eq!(start(2, false, true, false).map(|n| n.get()), Some(2));
+        assert_eq!(start(2, false, true, false, false).map(|n| n.get()), Some(2));
     });
 }
 
@@ -345,7 +361,12 @@ fn worker_start_partial_pool_counts_successes_and_fills_regular_slots_first() {
 #[test]
 fn load_reserves_only_take_backlogged_work() {
     let list = thin_list();
-    let mut ready = Ready { lists: VecDeque::new(), has_reserve: true, waiting_regular: 1 };
+    let mut ready = Ready {
+        lists: VecDeque::new(),
+        has_reserve: true,
+        waiting_regular: 1,
+        early_large: EarlyLarge::Off,
+    };
     assert!(!ready.can_take(false));
     assert!(!ready.can_take(true));
     ready.lists.push_back(front(&list).rec().clone());
@@ -362,7 +383,12 @@ fn load_reserves_only_take_backlogged_work() {
 fn thin_load_reserves_leave_one_recording_per_waiting_regular() {
     let list = thin_list();
     let rec = front(&list).rec().clone();
-    let mut ready = Ready { lists: VecDeque::from(vec![rec; 3]), has_reserve: true, waiting_regular: 2 };
+    let mut ready = Ready {
+        lists: VecDeque::from(vec![rec; 3]),
+        has_reserve: true,
+        waiting_regular: 2,
+        early_large: EarlyLarge::Off,
+    };
     assert!(ready.can_take(true));
     ready.lists.pop_front();
     assert!(!ready.can_take(true));
@@ -1007,6 +1033,8 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         state: AtomicU8::new(IDLE),
         reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
         done: AtomicBool::new(false),
+        demanded: AtomicBool::new(false),
+        owner: AtomicU64::new(0),
         late_at_submit: AtomicBool::new(false),
         tables: [AtomicU64::new(0), AtomicU64::new(0)],
         registered: AtomicBool::new(false),
@@ -1049,6 +1077,8 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         state: AtomicU8::new(IDLE),
         reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
         done: AtomicBool::new(false),
+        demanded: AtomicBool::new(false),
+        owner: AtomicU64::new(0),
         late_at_submit: AtomicBool::new(false),
         tables: [AtomicU64::new(0), AtomicU64::new(0)],
         registered: AtomicBool::new(false),
@@ -1266,4 +1296,115 @@ fn legacy_validates_every_raw_state_before_layout_conversion() {
         assert_eq!(compute_legacy(bad), Err(Detail::Payload));
     }
     assert_eq!(classify_slice(&[u64::from(BARRIER) | (2 << 16), 0, 1, u64::from(DRAW), u64::from(CLOSE)]), Route::GraphicsCmd);
+}
+
+#[test]
+fn early_large_alternates_large_speculative_picks_and_respects_demanded_lists() {
+    let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
+    let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
+    recs[0].published.store(200, Ordering::Release);
+    recs[1].published.store(400, Ordering::Release);
+    recs[2].published.store(2_048, Ordering::Release);
+    recs[3].published.store(4_096, Ordering::Release);
+    recs[4].published.store(3_000, Ordering::Release);
+
+    // Off stays pure FIFO.
+    let mut off = Ready {
+        lists: recs.iter().cloned().collect(),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Off,
+    };
+    assert!(Arc::ptr_eq(&off.take().unwrap(), &recs[0]));
+
+    // Scan picks the largest eligible entry (recs[3]: 4096 >= 1536 and >= 2 * 200),
+    // then forces the very next pick to FIFO front (recs[0]), then scans again (recs[4]).
+    let mut ready = Ready {
+        lists: recs.iter().cloned().collect(),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Scan,
+    };
+    assert!(Arc::ptr_eq(&ready.take().unwrap(), &recs[3]));
+    assert!(Arc::ptr_eq(&ready.take().unwrap(), &recs[0]));
+    assert!(Arc::ptr_eq(&ready.take().unwrap(), &recs[4]));
+
+    // A demanded list within the lookahead window suppresses speculative jumping.
+    recs[2].demanded.store(true, Ordering::Release);
+    let mut demanded_q = Ready {
+        lists: VecDeque::from([recs[1].clone(), recs[2].clone(), recs[3].clone()]),
+        has_reserve: false,
+        waiting_regular: 0,
+        early_large: EarlyLarge::Scan,
+    };
+    assert!(Arc::ptr_eq(&demanded_q.take().unwrap(), &recs[1]));
+}
+
+#[test]
+fn tail_boost_is_exclusive_rejects_stale_epoch_and_restores_cleanly() {
+    let list_a = thin_list();
+    let list_b = thin_list();
+    let rec_a = front(&list_a).rec().clone();
+    let rec_b = front(&list_b).rec().clone();
+    let slots = [WorkerSlot::new(), WorkerSlot::new()];
+    slots[0].register(100, 0);
+    slots[1].register(101, 1);
+
+    let tail = TailBoost::new();
+    let epoch_a = slots[0].begin_recording();
+    let tok_a = pack_owner(0, epoch_a);
+    rec_a.owner.store(tok_a, Ordering::Release);
+
+    let epoch_b = slots[1].begin_recording();
+    let tok_b = pack_owner(1, epoch_b);
+    rec_b.owner.store(tok_b, Ordering::Release);
+
+    // First stalled worker wins the single exclusive slot.
+    let mut raised = Vec::new();
+    assert!(tail.try_boost_with(&rec_a, tok_a, &slots, |h, is_self, lvl| {
+        assert!(!is_self);
+        raised.push((h, lvl));
+        true
+    }));
+    assert_eq!(raised, vec![(100, boost_priority_level(0))]);
+    assert_eq!(tail.grants.load(Ordering::Relaxed), 1);
+
+    // Second worker cannot claim while first is boosted.
+    assert!(!tail.try_boost_with(&rec_b, tok_b, &slots, |_, _, _| unreachable!()));
+
+    // Finishing worker 0 restores base priority and frees the slot.
+    let mut restored = Vec::new();
+    rec_a.owner.store(0, Ordering::Release);
+    tail.finish_with(0, tok_a, &slots, |h, is_self, lvl| {
+        assert!(is_self);
+        restored.push((h, lvl));
+        true
+    });
+    assert_eq!(restored, vec![(100, 0)]);
+    assert_eq!(tail.restores.load(Ordering::Relaxed), 1);
+    assert_eq!(tail.owner.load(Ordering::Acquire), 0);
+
+    // Stale token on worker 0 is rejected.
+    assert!(!tail.try_boost_with(&rec_a, tok_a, &slots, |_, _, _| unreachable!()));
+
+    // Failed OS boost does not leak the exclusive owner slot.
+    assert!(!tail.try_boost_with(&rec_b, tok_b, &slots, |_, _, _| false));
+    assert_eq!(tail.failures.load(Ordering::Relaxed), 1);
+    assert_eq!(tail.owner.load(Ordering::Acquire), 0);
+
+    // Now worker 1 can be boosted (ABOVE_NORMAL -> HIGHEST) and restored.
+    assert!(tail.try_boost_with(&rec_b, tok_b, &slots, |h, _, lvl| {
+        assert_eq!(h, 101);
+        assert_eq!(lvl, boost_priority_level(1));
+        true
+    }));
+    rec_b.owner.store(0, Ordering::Release);
+    tail.finish_with(1, tok_b, &slots, |_, is_self, lvl| {
+        assert!(is_self);
+        assert_eq!(lvl, 1);
+        true
+    });
+    assert_eq!(tail.owner.load(Ordering::Acquire), 0);
+    assert_eq!(tail.grants.load(Ordering::Relaxed), 2);
+    assert_eq!(tail.restores.load(Ordering::Relaxed), 2);
 }

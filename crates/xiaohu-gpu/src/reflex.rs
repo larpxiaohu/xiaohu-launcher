@@ -77,6 +77,8 @@ use std::time::Instant;
 
 use windows::core::Interface;
 
+pub(crate) mod feed;
+
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
@@ -359,6 +361,13 @@ fn apply_mode() {
     }
     if GIVEN.load(Relaxed) != wanted || GIVEN_INTERVAL_US.load(Relaxed) != interval_us {
         give();
+    } else if PAUSE_SYNC.paused_live.load(Relaxed)
+        && PAUSE_SYNC.resume_retry_ready(crate::host::now_us())
+        && (PAUSE_SYNC.restore_pending.load(Relaxed)
+            || PAUSE_SYNC.generation.load(Relaxed) == 0
+            || pause_held(wanted, interval_us))
+    {
+        retry_pending_restore();
     }
 }
 
@@ -430,10 +439,9 @@ fn give() {
         frames.mode_generation = frames.mode_generation.wrapping_add(1).max(1);
         frames.mode_since_frame = last;
         frames.cpu_paused = false;
+        frames.restore_pending = false;
     }
-    CPU_PAUSED_LIVE.store(false, Relaxed);
-    CPU_PAUSE_GENERATION.store(0, Relaxed);
-    CPU_PAUSE_REFUSED_GEN.store(0, Relaxed);
+    PAUSE_SYNC.clear_for_mode_change();
     GIVEN.store(wanted, Relaxed);
     GIVEN_INTERVAL_US.store(interval_us, Relaxed);
 }
@@ -557,6 +565,9 @@ struct Submitting {
     /// True while `XIAOHU_REFLEX_CPU_PAUSE` has paused the driver's low-latency
     /// sleep mode (`low_latency=0, boost=0`, keeping `use_markers=1`).
     cpu_paused: bool,
+    /// True while a restore to native low-latency mode was deferred (token
+    /// held) or refused and must be retried at the next safe point.
+    restore_pending: bool,
     /// True while `sync_cpu_pause` is calling `NvAPI_D3D_SetSleepMode`; keeps
     /// `Token::tick` / `Token::acquire` out of `Sleep` and `Present` until done.
     syncing_pause: bool,
@@ -702,7 +713,14 @@ impl<'a> Token<'a> {
 
 impl Drop for Token<'_> {
     fn drop(&mut self) {
-        self.state.lock().users -= 1;
+        let retry = {
+            let mut frames = self.state.lock();
+            frames.users -= 1;
+            frames.users == 0 && !frames.syncing_pause && frames.restore_pending
+        };
+        if retry && std::ptr::eq(self.state, &*SUBMITTING) {
+            retry_pending_restore();
+        }
     }
 }
 
@@ -772,12 +790,26 @@ fn sleep_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum TickPacing {
+    Native,
+    CpuPause,
+    Feed(Option<feed::Plan>),
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     crate::hitch_more::title_thread(crate::hitch_more::Role::Update);
     apply_mode();
-    if crate::perf_flags::reflex_cpu_pause()
+    let pacing = if feed::enabled() {
+        TickPacing::Feed(feed::prepare())
+    } else if crate::perf_flags::reflex_cpu_pause() {
+        TickPacing::CpuPause
+    } else {
+        TickPacing::Native
+    };
+    if !matches!(pacing, TickPacing::Native)
         && cpu_pause_needs_sync()
         && let Some(Ok(api)) = API.get()
         && !api.streamline
@@ -785,15 +817,15 @@ pub fn tick_begin() {
         let _ = sync_cpu_pause(api);
     }
     // (The token holds the mode until the marker is out.)
-    let Some(token) = Token::tick(&SUBMITTING, driver_sleep) else { return };
+    let Some(token) = Token::tick(&SUBMITTING, |frame| driver_sleep(frame, pacing)) else { return };
     mark(token.frame, Kind::SimulationStart);
 }
 
 /// The driver's sleep, unless it is turned off; `frame`: the tick's number,
 /// which Streamline's takes.
-fn driver_sleep(frame: u64) {
+fn driver_sleep(frame: u64, pacing: TickPacing) {
     if sleep_enabled() && let Some(Ok(api)) = API.get() {
-        if crate::perf_flags::reflex_cpu_pause() && !api.streamline && CPU_PAUSED_LIVE.load(Relaxed) {
+        if matches!(pacing, TickPacing::CpuPause) && !api.streamline && PAUSE_SYNC.paused_live.load(Relaxed) {
             CPU_PAUSE_UNSLEPT.fetch_add(1, Relaxed);
             return;
         }
@@ -808,6 +840,9 @@ fn driver_sleep(frame: u64) {
         };
         if refused {
             REFUSED.fetch_add(1, Relaxed);
+        }
+        if let TickPacing::Feed(plan) = pacing && !api.streamline {
+            feed::finish(plan, before, refused);
         }
         slept(before.elapsed().as_micros() as u64);
     }
@@ -825,6 +860,9 @@ pub fn tick_end() {
     apply_mode();
     let frame = std::mem::take(&mut submitting().tick);
     if frame != 0 {
+        if crate::perf_flags::reflex_harden() {
+            HARDEN_SIM_END_RETURN.fetch_add(1, Relaxed);
+        }
         mark(frame, Kind::SimulationEnd);
     }
 }
@@ -834,14 +872,27 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     crate::framewarp::on_frame_built();
-    let mut frames = submitting();
-    let frame = frames.tick;
-    if frame == 0 || frames.flipped == frame {
-        return;
-    }
-    frames.flipped = frame;
-    if std::mem::replace(&mut frames.built, frame) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    let harden = crate::perf_flags::reflex_harden();
+    let end_sim = {
+        let mut frames = submitting();
+        let frame = frames.tick;
+        if frame == 0 || frames.flipped == frame {
+            return;
+        }
+        frames.flipped = frame;
+        if std::mem::replace(&mut frames.built, frame) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
+        if harden {
+            frames.tick = 0;
+            Some(frame)
+        } else {
+            None
+        }
+    };
+    if let Some(frame) = end_sim {
+        HARDEN_SIM_END_FLIP.fetch_add(1, Relaxed);
+        mark(frame, Kind::SimulationEnd);
     }
 }
 
@@ -1355,6 +1406,9 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
+    if feed::enabled() {
+        feed::line(slept, sleeps);
+    }
     if !submitting().active {
         return;
     }
@@ -1370,6 +1424,7 @@ pub(crate) fn line() {
         tracing::info!("  Reflex latency: {stats}");
     }
     cpu_pause_line();
+    reflex_harden_line();
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
@@ -1389,6 +1444,20 @@ pub(crate) fn line() {
 
 /// Rolling frame count for GPU-busy reads and `Present` mean duration.
 const CPU_PAUSE_WINDOW: usize = 4;
+/// Sustained GPU-busy window under `XIAOHU_REFLEX_HARDEN=1`.
+const CPU_PAUSE_SHARE_FRAMES: usize = 16;
+/// Consecutive `>=96%` readings required to exit a pause under `XIAOHU_REFLEX_HARDEN=1`.
+const CPU_PAUSE_HARDEN_BUSY_STREAK: u32 = 4;
+/// Initial calm frames required under `XIAOHU_REFLEX_HARDEN=1` (> `SHARE_FRAMES`).
+const CPU_PAUSE_HARDEN_CALM_INITIAL: u32 = 32;
+/// Backoff ceiling under `XIAOHU_REFLEX_HARDEN=1`.
+const CPU_PAUSE_HARDEN_CALM_MAX: u32 = 128;
+/// Net calm-minus-busy frames while sleeping that halve backoff under `XIAOHU_REFLEX_HARDEN=1`.
+const CPU_PAUSE_HARDEN_EASE_FRAMES: u32 = 128;
+/// GPU-busy reading that counts against backoff easing while sleeping.
+const CPU_PAUSE_HARDEN_EASE_BUSY_PCT: u64 = 90;
+/// Maximum frame lag allowed under `XIAOHU_REFLEX_HARDEN=1`.
+const CPU_PAUSE_HARDEN_MAX_LAG: u64 = 32;
 /// Consecutive calm CPU-bound frames required to enter a pause initially.
 const CPU_PAUSE_CALM_INITIAL: u32 = 16;
 /// Maximum calm-frame backoff after repeated short GPU-terminated stretches.
@@ -1418,12 +1487,16 @@ struct BusySample {
 }
 
 impl BusySample {
-    fn check_fresh(self, presented: u64) -> Result<Self, UnreadReason> {
-        if presented.saturating_sub(self.newest_frame) > CPU_PAUSE_MAX_LAG {
+    fn check_fresh_with_lag(self, presented: u64, max_lag: u64) -> Result<Self, UnreadReason> {
+        if presented.saturating_sub(self.newest_frame) > max_lag {
             Err(UnreadReason::Stale)
         } else {
             Ok(self)
         }
+    }
+
+    fn check_fresh(self, presented: u64) -> Result<Self, UnreadReason> {
+        self.check_fresh_with_lag(presented, CPU_PAUSE_MAX_LAG)
     }
 }
 
@@ -1434,6 +1507,7 @@ enum UnreadReason {
     Refused(i32),
     TooFew,
     Disordered,
+    Foreign,
     Untimed,
     Stale,
     Frozen,
@@ -1467,6 +1541,11 @@ struct ModeStamp {
     generation: u64,
     since_frame: u64,
     presented_frame: u64,
+    last_issued: u64,
+}
+
+fn report_has_gpu_times(r: &NvFrameReport) -> bool {
+    r.timing.gpu[0] != 0 && r.timing.gpu[1] > r.timing.gpu[0] && r.gpu_active_render_time_us != 0
 }
 
 /// Evaluates the newest `CPU_PAUSE_WINDOW` entries of `NvLatencyResult` into a
@@ -1485,12 +1564,7 @@ fn compute_gpu_busy(
     {
         return Err(UnreadReason::Disordered);
     }
-    let untimed = |r: &NvFrameReport| {
-        r.timing.gpu[0] == 0
-            || r.timing.gpu[1] <= r.timing.gpu[0]
-            || r.gpu_active_render_time_us == 0
-            || r.gpu_frame_time_us == 0
-    };
+    let untimed = |r: &NvFrameReport| !report_has_gpu_times(r) || r.gpu_frame_time_us == 0;
     if newest.iter().any(untimed) {
         return Err(UnreadReason::Untimed);
     }
@@ -1501,6 +1575,99 @@ fn compute_gpu_busy(
     BusySample { busy_pct, newest_frame }.check_fresh(presented_frame)
 }
 
+/// Hardened GPU-busy estimator (`XIAOHU_REFLEX_HARDEN=1`): averages over up to
+/// [`CPU_PAUSE_SHARE_FRAMES`] (16) contiguous good reports and filters/credits
+/// foreign overlay latency markers (`frame_id > last_issued`, e.g. RTSS).
+fn compute_gpu_busy_hardened(
+    reports: &[NvFrameReport; crate::slfg::abi::REFLEX_FRAME_REPORT_COUNT],
+    since_frame: u64,
+    presented_frame: u64,
+    last_issued: u64,
+) -> Result<BusySample, UnreadReason> {
+    let issued_bound = last_issued.max(presented_frame);
+    let mut own: Vec<&NvFrameReport> = Vec::with_capacity(reports.len());
+    let mut foreign: Vec<&NvFrameReport> = Vec::new();
+    for r in reports {
+        if r.timing.frame_id > issued_bound {
+            foreign.push(r);
+        } else if r.timing.frame_id > since_frame && r.timing.frame_id <= presented_frame {
+            own.push(r);
+        }
+    }
+    let mixed = !foreign.is_empty();
+    if mixed {
+        HARDEN_FOREIGN_POLLS.fetch_add(1, Relaxed);
+        static LOGGED_FOREIGN: std::sync::Once = std::sync::Once::new();
+        LOGGED_FOREIGN.call_once(|| {
+            let sample = foreign.last().map_or(0, |r| r.timing.frame_id);
+            let timed_own = own.iter().filter(|r| report_has_gpu_times(r)).count();
+            tracing::info!(
+                foreign = foreign.len(),
+                sample = %format_args!("{sample:#018x}"),
+                own = own.len(),
+                timed_own,
+                "Reflex (XIAOHU_REFLEX_HARDEN): foreign overlay latency markers detected in driver reports"
+            );
+        });
+    }
+    if own.len() < CPU_PAUSE_WINDOW {
+        return Err(if mixed { UnreadReason::Foreign } else { UnreadReason::TooFew });
+    }
+    let mut from = own.len() - CPU_PAUSE_WINDOW;
+    let newest = &own[from..];
+    if newest.windows(2).any(|w| w[0].timing.frame_id >= w[1].timing.frame_id) {
+        return Err(UnreadReason::Disordered);
+    }
+    let timed = |r: &NvFrameReport| report_has_gpu_times(r) && (mixed || r.gpu_frame_time_us != 0);
+    if newest.iter().any(|r| !timed(r))
+        || (mixed && newest.windows(2).any(|w| w[0].timing.gpu[1] >= w[1].timing.gpu[1]))
+    {
+        return Err(if mixed { UnreadReason::Foreign } else { UnreadReason::Untimed });
+    }
+    let limit = CPU_PAUSE_SHARE_FRAMES + usize::from(mixed);
+    while from > 0 && own.len() - from < limit {
+        let older = own[from - 1];
+        if older.timing.frame_id >= own[from].timing.frame_id
+            || !timed(older)
+            || (mixed && older.timing.gpu[1] >= own[from].timing.gpu[1])
+        {
+            break;
+        }
+        from -= 1;
+    }
+    let last = own[own.len() - 1];
+    let counted = if mixed { &own[from + 1..] } else { &own[from..] };
+    let span: u64 = if mixed {
+        last.timing.gpu[1].saturating_sub(own[from].timing.gpu[1])
+    } else {
+        counted.iter().map(|r| u64::from(r.gpu_frame_time_us)).sum()
+    };
+    if span == 0 {
+        return Err(if mixed { UnreadReason::Foreign } else { UnreadReason::Untimed });
+    }
+    let mut active_sum: u64 = counted.iter().map(|r| u64::from(r.gpu_active_render_time_us)).sum();
+    if mixed {
+        let anchor_end = own[from].timing.gpu[1];
+        let last_end = last.timing.gpu[1];
+        for r in &foreign {
+            let end = r.timing.gpu[1];
+            if report_has_gpu_times(r)
+                && end > anchor_end
+                && end <= last_end
+                && counted.binary_search_by_key(&end, |g| g.timing.gpu[1]).is_err()
+            {
+                active_sum = active_sum.saturating_add(u64::from(r.gpu_active_render_time_us));
+            }
+        }
+    }
+    let busy_pct = (active_sum.saturating_mul(100) / span).min(100);
+    BusySample {
+        busy_pct,
+        newest_frame: last.timing.frame_id,
+    }
+    .check_fresh_with_lag(presented_frame, CPU_PAUSE_HARDEN_MAX_LAG)
+}
+
 /// Hysteresis state machine deciding when to pause and resume driver Reflex
 /// low-latency sleep mode during CPU-bound stretches.
 struct CpuPauseDetector {
@@ -1508,19 +1675,49 @@ struct CpuPauseDetector {
     cursor: usize,
     calm: u32,
     need: u32,
+    busy_streak: u32,
+    eased: u32,
+    hardened: bool,
     paused_frames: Option<u32>,
     kept: [u64; 6],
 }
 
 impl CpuPauseDetector {
     const fn new() -> Self {
+        Self::new_for(false)
+    }
+
+    const fn new_for(hardened: bool) -> Self {
         Self {
             presents: [0; CPU_PAUSE_WINDOW],
             cursor: 0,
             calm: 0,
-            need: CPU_PAUSE_CALM_INITIAL,
+            need: if hardened {
+                CPU_PAUSE_HARDEN_CALM_INITIAL
+            } else {
+                CPU_PAUSE_CALM_INITIAL
+            },
+            busy_streak: 0,
+            eased: 0,
+            hardened,
             paused_frames: None,
             kept: [0; 6],
+        }
+    }
+
+    const fn calm_initial(&self) -> u32 {
+        if self.hardened {
+            CPU_PAUSE_HARDEN_CALM_INITIAL
+        } else {
+            CPU_PAUSE_CALM_INITIAL
+        }
+    }
+
+    const fn calm_max(&self) -> u32 {
+        if self.hardened {
+            CPU_PAUSE_HARDEN_CALM_MAX
+        } else {
+            CPU_PAUSE_CALM_MAX
         }
     }
 
@@ -1557,31 +1754,57 @@ impl CpuPauseDetector {
             self.kept[why as usize] += 1;
         }
         let Some(frames) = self.paused_frames else {
+            self.busy_streak = 0;
             if reason.is_none() {
+                if self.hardened && self.need > self.calm_initial() {
+                    self.eased = self.eased.saturating_add(1);
+                    if self.eased >= CPU_PAUSE_HARDEN_EASE_FRAMES {
+                        self.need = (self.need / 2).max(self.calm_initial());
+                        self.eased = 0;
+                    }
+                }
                 self.calm += 1;
                 if self.calm >= self.need {
                     self.calm = 0;
+                    self.eased = 0;
                     self.paused_frames = Some(0);
                     return Some(PauseTransition::Pause);
                 }
             } else {
                 self.calm = 0;
+                if self.hardened
+                    && busy_pct.is_some_and(|b| b >= CPU_PAUSE_HARDEN_EASE_BUSY_PCT)
+                {
+                    self.eased = self.eased.saturating_sub(1);
+                }
             }
             return None;
         };
+        if self.hardened && reason == Some(KeepReason::GpuBusy) {
+            self.busy_streak = self.busy_streak.saturating_add(1);
+            if self.busy_streak < CPU_PAUSE_HARDEN_BUSY_STREAK {
+                let next = frames.saturating_add(1);
+                self.paused_frames = Some(next);
+                return None;
+            }
+        } else {
+            self.busy_streak = 0;
+        }
         match reason {
             None => {
                 let next = frames.saturating_add(1);
                 self.paused_frames = Some(next);
                 if next >= CPU_PAUSE_SHORT_STRETCH {
-                    self.need = CPU_PAUSE_CALM_INITIAL;
+                    self.need = self.calm_initial();
                 }
                 None
             }
             Some(why) => {
                 if why.is_card_related() && frames < CPU_PAUSE_SHORT_STRETCH {
-                    self.need = (self.need * 2).min(CPU_PAUSE_CALM_MAX);
+                    self.need = (self.need * 2).min(self.calm_max());
+                    self.eased = 0;
                 }
+                self.busy_streak = 0;
                 self.paused_frames = None;
                 Some(PauseTransition::Resume(why))
             }
@@ -1621,13 +1844,13 @@ impl CpuPauseWatch {
     fn reset(&mut self, generation: u64, since_frame: u64) {
         self.generation = generation;
         self.since_frame = self.since_frame.max(since_frame);
-        self.detector = CpuPauseDetector::new();
+        self.detector = CpuPauseDetector::new_for(crate::perf_flags::reflex_harden());
         self.sample = Err(UnreadReason::NotPolled);
         self.last_seen_frame = 0;
         self.countdown = 0;
     }
 
-    fn poll_nvapi(&mut self, api: &Api, presented_frame: u64) {
+    fn poll_nvapi(&mut self, api: &Api, presented_frame: u64, last_issued: u64) {
         let Some(get_latency) = api.get_latency else {
             self.sample = Err(UnreadReason::NoFunction);
             return;
@@ -1639,8 +1862,14 @@ impl CpuPauseWatch {
         // SAFETY: process-lifetime device and exclusive v1 output storage.
         let status = unsafe { get_latency(api.device as *mut c_void, &mut **buf) };
         self.readings += 1;
+        let hardened = self.detector.hardened;
         let next = if status == 0 {
-            compute_gpu_busy(&buf.frame_report, self.since_frame, presented_frame)
+            if hardened {
+                HARDEN_SUSTAINED_READS.fetch_add(1, Relaxed);
+                compute_gpu_busy_hardened(&buf.frame_report, self.since_frame, presented_frame, last_issued)
+            } else {
+                compute_gpu_busy(&buf.frame_report, self.since_frame, presented_frame)
+            }
         } else {
             Err(UnreadReason::Refused(status))
         };
@@ -1677,28 +1906,82 @@ impl CpuPauseWatch {
         let due = self.countdown == 0;
         self.countdown = if due { CPU_PAUSE_WINDOW - 1 } else { self.countdown - 1 };
         if due {
-            self.poll_nvapi(api, now.presented_frame);
+            self.poll_nvapi(api, now.presented_frame, now.last_issued);
             let after = stamp_fn();
             if !after.active || self.generation != after.generation {
                 self.reset(if after.active { after.generation } else { 0 }, after.since_frame);
                 return None;
             }
         }
-        self.sample = self.sample.and_then(|s| s.check_fresh(now.presented_frame));
+        let max_lag = if self.detector.hardened {
+            CPU_PAUSE_HARDEN_MAX_LAG
+        } else {
+            CPU_PAUSE_MAX_LAG
+        };
+        self.sample = self.sample.and_then(|s| s.check_fresh_with_lag(now.presented_frame, max_lag));
         self.detector.step(load, self.sample.ok().map(|s| s.busy_pct), held)
     }
 }
 
+const RESUME_BACKOFF_BASE_US: u64 = 250_000;
+const RESUME_BACKOFF_MAX_SHIFT: u32 = 5;
+
+struct PauseSync {
+    generation: AtomicU64,
+    refused_gen: AtomicU64,
+    paused_live: AtomicBool,
+    restore_pending: AtomicBool,
+    deferred: AtomicU64,
+    resume_failed: AtomicU64,
+    resume_failures: AtomicU32,
+    resume_retry_at_us: AtomicU64,
+    entered: AtomicU64,
+    resumed: AtomicU64,
+}
+
+impl PauseSync {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            refused_gen: AtomicU64::new(0),
+            paused_live: AtomicBool::new(false),
+            restore_pending: AtomicBool::new(false),
+            deferred: AtomicU64::new(0),
+            resume_failed: AtomicU64::new(0),
+            resume_failures: AtomicU32::new(0),
+            resume_retry_at_us: AtomicU64::new(0),
+            entered: AtomicU64::new(0),
+            resumed: AtomicU64::new(0),
+        }
+    }
+
+    fn clear_for_mode_change(&self) {
+        self.paused_live.store(false, Relaxed);
+        self.generation.store(0, Relaxed);
+        self.refused_gen.store(0, Relaxed);
+        self.restore_pending.store(false, Relaxed);
+        self.resume_failures.store(0, Relaxed);
+        self.resume_retry_at_us.store(0, Relaxed);
+    }
+
+    #[inline]
+    fn resume_retry_ready(&self, now_us: u64) -> bool {
+        let retry_at = self.resume_retry_at_us.load(Relaxed);
+        retry_at == 0 || now_us >= retry_at
+    }
+}
+
 static CPU_PAUSE_WATCH: Mutex<CpuPauseWatch> = Mutex::new(CpuPauseWatch::new());
-static CPU_PAUSE_GENERATION: AtomicU64 = AtomicU64::new(0);
-static CPU_PAUSE_REFUSED_GEN: AtomicU64 = AtomicU64::new(0);
-static CPU_PAUSED_LIVE: AtomicBool = AtomicBool::new(false);
+static PAUSE_SYNC: PauseSync = PauseSync::new();
 static FRAME_GPU_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static FRAME_PACED_US: AtomicU64 = AtomicU64::new(0);
-static CPU_PAUSE_ENTERED: AtomicU64 = AtomicU64::new(0);
-static CPU_PAUSE_RESUMED: AtomicU64 = AtomicU64::new(0);
 static CPU_PAUSE_UNSLEPT: AtomicU64 = AtomicU64::new(0);
 static CPU_PAUSE_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+static HARDEN_SIM_END_FLIP: AtomicU64 = AtomicU64::new(0);
+static HARDEN_SIM_END_RETURN: AtomicU64 = AtomicU64::new(0);
+static HARDEN_SUSTAINED_READS: AtomicU64 = AtomicU64::new(0);
+static HARDEN_FOREIGN_POLLS: AtomicU64 = AtomicU64::new(0);
+static HARDEN_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// Accumulates synchronous GPU wait microseconds for the current frame
 /// (no-op unless `XIAOHU_REFLEX_CPU_PAUSE=1`).
@@ -1723,6 +2006,7 @@ fn current_mode_stamp() -> ModeStamp {
         generation: frames.mode_generation,
         since_frame: frames.mode_since_frame,
         presented_frame: frames.last_presented_frame,
+        last_issued: frames.last,
     }
 }
 
@@ -1796,22 +2080,166 @@ fn cpu_pause_needs_sync_for(live: bool, verdict: u64, refused_gen: u64, held: bo
     want != live
 }
 
+fn pause_held(wanted: u8, interval_us: u32) -> bool {
+    cpu_pause_held(wanted, interval_us) || (feed::enabled() && feed::external_hold())
+}
+
 /// Lock-free pre-check for `tick_begin`: avoids taking `GIVING` and
 /// `SUBMITTING` on steady frames when no pause/resume transition is pending.
 #[inline]
 fn cpu_pause_needs_sync() -> bool {
-    let live = CPU_PAUSED_LIVE.load(Relaxed);
-    let verdict = CPU_PAUSE_GENERATION.load(Relaxed);
-    if !live && verdict == 0 {
+    let live = PAUSE_SYNC.paused_live.load(Relaxed);
+    let verdict = PAUSE_SYNC.generation.load(Relaxed);
+    let restore = PAUSE_SYNC.restore_pending.load(Relaxed);
+    if !live && verdict == 0 && !restore {
+        return false;
+    }
+    if live && !PAUSE_SYNC.resume_retry_ready(crate::host::now_us()) {
         return false;
     }
     let (wanted, interval_us) = wanted_effective();
-    cpu_pause_needs_sync_for(
-        live,
-        verdict,
-        CPU_PAUSE_REFUSED_GEN.load(Relaxed),
-        cpu_pause_held(wanted, interval_us),
-    )
+    restore
+        || cpu_pause_needs_sync_for(
+            live,
+            verdict,
+            PAUSE_SYNC.refused_gen.load(Relaxed),
+            pause_held(wanted, interval_us),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_pause_with(
+    sync: &PauseSync,
+    state: &State,
+    giving: &Mutex<u64>,
+    wanted: u8,
+    interval_us: u32,
+    held: bool,
+    keep_boost: bool,
+    min_queue: bool,
+    now_us: u64,
+    set_mode: impl FnOnce(&mut SleepMode) -> i32,
+) -> SyncOutcome {
+    // Lock order matches `give()`: giving -> state (never hold state across
+    // the NVAPI driver call, and never wait for `users == 0` while holding
+    // the mode lock).
+    let _giving = giving.lock().unwrap_or_else(PoisonError::into_inner);
+    let (want_paused, currently_paused, generation, verdict, _sync_guard) = {
+        let mut frames = state.lock();
+        if !frames.active {
+            frames.cpu_paused = false;
+            frames.restore_pending = false;
+            sync.paused_live.store(false, Relaxed);
+            sync.restore_pending.store(false, Relaxed);
+            sync.resume_failures.store(0, Relaxed);
+            sync.resume_retry_at_us.store(0, Relaxed);
+            return SyncOutcome::Applied(true);
+        }
+        let currently_paused = frames.cpu_paused;
+        let generation = frames.mode_generation;
+        let verdict = sync.generation.load(Relaxed);
+        if verdict != 0 && verdict != generation {
+            let _ = sync.generation.compare_exchange(verdict, 0, Relaxed, Relaxed);
+        }
+        let refused_gen = sync.refused_gen.load(Relaxed);
+        let want_paused = !held && generation != 0 && verdict == generation && refused_gen != generation;
+        if want_paused == currently_paused {
+            if !currently_paused {
+                frames.restore_pending = false;
+                sync.restore_pending.store(false, Relaxed);
+                sync.resume_failures.store(0, Relaxed);
+                sync.resume_retry_at_us.store(0, Relaxed);
+            }
+            sync.paused_live.store(currently_paused, Relaxed);
+            return SyncOutcome::Applied(!currently_paused);
+        }
+        if !want_paused && currently_paused && !sync.resume_retry_ready(now_us) {
+            frames.restore_pending = true;
+            sync.restore_pending.store(true, Relaxed);
+            sync.paused_live.store(true, Relaxed);
+            return SyncOutcome::Deferred(false);
+        }
+        if frames.users != 0 || frames.syncing_pause {
+            sync.deferred.fetch_add(1, Relaxed);
+            if !want_paused && currently_paused {
+                frames.restore_pending = true;
+                sync.restore_pending.store(true, Relaxed);
+            }
+            sync.paused_live.store(currently_paused, Relaxed);
+            return SyncOutcome::Deferred(!currently_paused);
+        }
+        frames.syncing_pause = true;
+        (want_paused, currently_paused, generation, verdict, PauseSyncGuard { state })
+    };
+    let mut mode = if want_paused {
+        let mut mode = paused_sleep_mode();
+        if keep_boost {
+            mode.boost = u8::from(wanted == Mode::Boost as u8);
+        }
+        mode
+    } else {
+        sleep_mode(wanted, false, interval_us, min_queue)
+    };
+    let status = set_mode(&mut mode);
+    if status != 0 {
+        REFUSED.fetch_add(1, Relaxed);
+        if want_paused {
+            // Driver refused markers-only pause (e.g. status -3): stop retrying
+            // for this mode generation instead of hammering SetSleepMode every tick.
+            sync.refused_gen.store(generation, Relaxed);
+            let _ = sync.generation.compare_exchange(verdict, 0, Relaxed, Relaxed);
+        } else if currently_paused {
+            // Driver refused native restore: block re-pausing for this mode
+            // generation, keep restore pending, surface the failure and back
+            // off retries exponentially instead of hammering SetSleepMode.
+            sync.refused_gen.store(generation, Relaxed);
+            let _ = sync.generation.compare_exchange(verdict, 0, Relaxed, Relaxed);
+            sync.resume_failed.fetch_add(1, Relaxed);
+            let failures = sync.resume_failures.fetch_add(1, Relaxed).saturating_add(1);
+            let shift = failures.saturating_sub(1).min(RESUME_BACKOFF_MAX_SHIFT);
+            let delay = RESUME_BACKOFF_BASE_US << shift;
+            sync.resume_retry_at_us.store(now_us.saturating_add(delay), Relaxed);
+            if failures.is_power_of_two() {
+                tracing::warn!(
+                    status,
+                    generation,
+                    failures,
+                    retry_ms = delay / 1_000,
+                    "Reflex: NvAPI_D3D_SetSleepMode refused native low-latency restore"
+                );
+            }
+            let mut frames = state.lock();
+            if frames.active && frames.mode_generation == generation && frames.cpu_paused {
+                frames.restore_pending = true;
+                sync.restore_pending.store(true, Relaxed);
+            }
+        }
+        sync.paused_live.store(currently_paused, Relaxed);
+        return SyncOutcome::Refused(!currently_paused);
+    }
+    let mut frames = state.lock();
+    let applied_sleeps = if frames.active && frames.mode_generation == generation {
+        frames.cpu_paused = want_paused;
+        frames.restore_pending = false;
+        sync.restore_pending.store(false, Relaxed);
+        sync.paused_live.store(want_paused, Relaxed);
+        if want_paused {
+            sync.entered.fetch_add(1, Relaxed);
+        } else {
+            sync.resume_failures.store(0, Relaxed);
+            sync.resume_retry_at_us.store(0, Relaxed);
+            sync.resumed.fetch_add(1, Relaxed);
+        }
+        !want_paused
+    } else {
+        let paused = frames.cpu_paused;
+        sync.paused_live.store(paused, Relaxed);
+        sync.restore_pending.store(frames.restore_pending, Relaxed);
+        !paused
+    };
+    frames.syncing_pause = false;
+    state.start_done.notify_all();
+    SyncOutcome::Applied(applied_sleeps)
 }
 
 /// Synchronizes the NVIDIA driver's `SetSleepMode` with the current CPU-bound
@@ -1819,76 +2247,71 @@ fn cpu_pause_needs_sync() -> bool {
 /// excluding concurrent `NvAPI_D3D_Sleep` and DXGI `Present` calls.
 fn sync_cpu_pause(api: &Api) -> SyncOutcome {
     if api.streamline {
-        CPU_PAUSED_LIVE.store(false, Relaxed);
+        PAUSE_SYNC.paused_live.store(false, Relaxed);
+        PAUSE_SYNC.restore_pending.store(false, Relaxed);
         return SyncOutcome::Applied(true);
     }
-    // Lock order matches `give()`: GIVING -> SUBMITTING (never hold SUBMITTING
-    // across the NVAPI driver call).
-    let _giving = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let (wanted, interval_us) = wanted_effective();
-    let held = cpu_pause_held(wanted, interval_us);
-    let (want_paused, currently_paused, generation, verdict, _sync_guard) = {
-        let mut frames = submitting();
-        if !frames.active {
-            CPU_PAUSED_LIVE.store(false, Relaxed);
-            return SyncOutcome::Applied(true);
-        }
-        let currently_paused = frames.cpu_paused;
-        let generation = frames.mode_generation;
-        let verdict = CPU_PAUSE_GENERATION.load(Relaxed);
-        if verdict != 0 && verdict != generation {
-            let _ = CPU_PAUSE_GENERATION.compare_exchange(verdict, 0, Relaxed, Relaxed);
-        }
-        let refused_gen = CPU_PAUSE_REFUSED_GEN.load(Relaxed);
-        let want_paused = !held && generation != 0 && verdict == generation && refused_gen != generation;
-        if want_paused == currently_paused {
-            CPU_PAUSED_LIVE.store(currently_paused, Relaxed);
-            return SyncOutcome::Applied(!currently_paused);
-        }
-        if frames.users != 0 || frames.syncing_pause {
-            CPU_PAUSED_LIVE.store(currently_paused, Relaxed);
-            return SyncOutcome::Deferred(!currently_paused);
-        }
-        frames.syncing_pause = true;
-        (want_paused, currently_paused, generation, verdict, PauseSyncGuard { state: &SUBMITTING })
-    };
-    let mut mode = if want_paused {
-        paused_sleep_mode()
-    } else {
-        sleep_mode(wanted, false, interval_us, min_queue_enabled())
-    };
-    // SAFETY: process-lifetime device and v1 `SleepMode` structure; `syncing_pause`
-    // guarantees `users == 0` and blocks `Token::tick` / `Token::acquire` until drop.
-    let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
-    if status != 0 {
-        REFUSED.fetch_add(1, Relaxed);
-        if want_paused {
-            // Driver refused markers-only pause (e.g. status -3): stop retrying
-            // for this mode generation instead of hammering SetSleepMode every tick.
-            CPU_PAUSE_REFUSED_GEN.store(generation, Relaxed);
-            let _ = CPU_PAUSE_GENERATION.compare_exchange(verdict, 0, Relaxed, Relaxed);
-        }
-        CPU_PAUSED_LIVE.store(currently_paused, Relaxed);
-        return SyncOutcome::Refused(!currently_paused);
+    let held = pause_held(wanted, interval_us);
+    sync_pause_with(
+        &PAUSE_SYNC,
+        &SUBMITTING,
+        &GIVING,
+        wanted,
+        interval_us,
+        held,
+        feed::enabled(),
+        min_queue_enabled(),
+        crate::host::now_us(),
+        |mode| {
+            // SAFETY: process-lifetime device and v1 `SleepMode` structure;
+            // `syncing_pause` guarantees `users == 0` and blocks `Token::tick` /
+            // `Token::acquire` until drop.
+            unsafe { (api.set_sleep_mode)(api.device as *mut c_void, mode) }
+        },
+    )
+}
+
+/// Retries a deferred or failed native low-latency restore at a safe point
+/// (outside any `SUBMITTING` or `GIVING` lock, e.g. after `Token` release or
+/// inside `apply_mode`).
+fn retry_pending_restore() {
+    if !PAUSE_SYNC.paused_live.load(Relaxed) && !PAUSE_SYNC.restore_pending.load(Relaxed) {
+        return;
     }
-    let mut frames = submitting();
-    let applied_sleeps = if frames.active && frames.mode_generation == generation {
-        frames.cpu_paused = want_paused;
-        CPU_PAUSED_LIVE.store(want_paused, Relaxed);
-        if want_paused {
-            CPU_PAUSE_ENTERED.fetch_add(1, Relaxed);
-        } else {
-            CPU_PAUSE_RESUMED.fetch_add(1, Relaxed);
-        }
-        !want_paused
-    } else {
-        let paused = frames.cpu_paused;
-        CPU_PAUSED_LIVE.store(paused, Relaxed);
-        !paused
+    if let Some(Ok(api)) = API.get()
+        && !api.streamline
+    {
+        let _ = sync_cpu_pause(api);
+    }
+}
+
+fn ensure_native_low_latency_with(
+    sync: &PauseSync,
+    try_sync: impl FnOnce() -> SyncOutcome,
+) -> bool {
+    if !sync.paused_live.load(Relaxed) {
+        return true;
+    }
+    sync.generation.store(0, Relaxed);
+    matches!(try_sync(), SyncOutcome::Applied(true)) || !sync.paused_live.load(Relaxed)
+}
+
+/// Ensures native Reflex low-latency sleep mode has been restored before
+/// activating frame generation. Returns `true` when low latency is active (or
+/// not paused), and `false` if restoration was deferred or refused so the
+/// caller waits before switching frame generation on.
+pub(crate) fn ensure_native_low_latency() -> bool {
+    if !PAUSE_SYNC.paused_live.load(Relaxed) {
+        return true;
+    }
+    let Some(Ok(api)) = API.get() else {
+        return !PAUSE_SYNC.paused_live.load(Relaxed);
     };
-    frames.syncing_pause = false;
-    SUBMITTING.start_done.notify_all();
-    SyncOutcome::Applied(applied_sleeps)
+    if api.streamline {
+        return true;
+    }
+    ensure_native_low_latency_with(&PAUSE_SYNC, || sync_cpu_pause(api))
 }
 
 fn on_frame_presented(present_us: u64) {
@@ -1901,12 +2324,13 @@ fn on_frame_presented(present_us: u64) {
         return;
     };
     if api.streamline {
-        CPU_PAUSE_GENERATION.store(0, Relaxed);
-        CPU_PAUSED_LIVE.store(false, Relaxed);
+        PAUSE_SYNC.generation.store(0, Relaxed);
+        PAUSE_SYNC.paused_live.store(false, Relaxed);
+        PAUSE_SYNC.restore_pending.store(false, Relaxed);
         return;
     }
     let (wanted, interval_us) = wanted_effective();
-    let held = cpu_pause_held(wanted, interval_us);
+    let held = pause_held(wanted, interval_us);
     let (transition, generation, sample, mean_present_us, need) = {
         let mut watch = CPU_PAUSE_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
         let transition = watch.on_frame(api, load, held, current_mode_stamp);
@@ -1921,10 +2345,10 @@ fn on_frame_presented(present_us: u64) {
     let Some(transition) = transition else {
         return;
     };
-    if transition == PauseTransition::Pause && CPU_PAUSE_REFUSED_GEN.load(Relaxed) == generation {
+    if transition == PauseTransition::Pause && PAUSE_SYNC.refused_gen.load(Relaxed) == generation {
         return;
     }
-    CPU_PAUSE_GENERATION.store(
+    PAUSE_SYNC.generation.store(
         if transition == PauseTransition::Pause { generation } else { 0 },
         Relaxed,
     );
@@ -1982,10 +2406,10 @@ fn cpu_pause_line() {
         let usable = std::mem::take(&mut watch.usable);
         let avg_busy = std::mem::take(&mut watch.busy_sum) / usable.max(1);
         let kept = std::mem::take(&mut watch.detector.kept);
-        (readings, usable, avg_busy, kept, CPU_PAUSED_LIVE.load(Relaxed), watch.detector.need)
+        (readings, usable, avg_busy, kept, PAUSE_SYNC.paused_live.load(Relaxed), watch.detector.need)
     };
-    let pauses = CPU_PAUSE_ENTERED.load(Relaxed);
-    let resumes = CPU_PAUSE_RESUMED.load(Relaxed);
+    let pauses = PAUSE_SYNC.entered.load(Relaxed);
+    let resumes = PAUSE_SYNC.resumed.load(Relaxed);
     let unslept = CPU_PAUSE_UNSLEPT.load(Relaxed);
     if !CPU_PAUSE_LOGGED_ONCE.swap(true, Relaxed) {
         tracing::info!(
@@ -2018,6 +2442,20 @@ fn cpu_pause_line() {
             "Reflex (XIAOHU_REFLEX_CPU_PAUSE): interval summary"
         );
     }
+}
+
+fn reflex_harden_line() {
+    if !crate::perf_flags::reflex_harden() || HARDEN_LOGGED_ONCE.swap(true, Relaxed) {
+        return;
+    }
+    tracing::info!(
+        sim_end_at_flip = HARDEN_SIM_END_FLIP.load(Relaxed),
+        sim_end_at_tick_return = HARDEN_SIM_END_RETURN.load(Relaxed),
+        sustained_reads = HARDEN_SUSTAINED_READS.load(Relaxed),
+        foreign_polls = HARDEN_FOREIGN_POLLS.load(Relaxed),
+        cpu_pause_on = crate::perf_flags::reflex_cpu_pause(),
+        "Reflex (XIAOHU_REFLEX_HARDEN): hardened sim-end and 16-frame GPU-share heuristics active"
+    );
 }
 /// For tests of [`line`] through the frame meter (`crate::host`'s
 /// `meter_tests`, under their lock: the mode and the counts are
@@ -3385,5 +3823,282 @@ mod tests {
             h.join().unwrap();
         });
         assert!(entered.load(Relaxed));
+    }
+
+    #[test]
+    fn hardened_detector_requires_32_calm_4_busy_exit_and_eases_backoff() {
+        let free = FrameLoad { gpu_wait_us: 0, present_us: 500, paced_us: 0 };
+        let mut det = CpuPauseDetector::new_for(true);
+        assert_eq!(det.need, CPU_PAUSE_HARDEN_CALM_INITIAL);
+
+        // 31 calm frames do not pause; 32nd enters pause.
+        for _ in 0..CPU_PAUSE_HARDEN_CALM_INITIAL - 1 {
+            assert_eq!(det.step(free, Some(75), false), None);
+        }
+        assert_eq!(det.step(free, Some(75), false), Some(PauseTransition::Pause));
+
+        // 3 consecutive >=96% readings do NOT exit; a calm reading resets the streak.
+        for _ in 0..CPU_PAUSE_HARDEN_BUSY_STREAK - 1 {
+            assert_eq!(det.step(free, Some(97), false), None);
+        }
+        assert_eq!(det.step(free, Some(80), false), None);
+        // 4 consecutive >=96% readings resume sleep and double backoff (32 -> 64).
+        for _ in 0..CPU_PAUSE_HARDEN_BUSY_STREAK - 1 {
+            assert_eq!(det.step(free, Some(97), false), None);
+        }
+        assert_eq!(det.step(free, Some(97), false), Some(PauseTransition::Resume(KeepReason::GpuBusy)));
+        assert_eq!(det.need, 64);
+
+        // Backoff caps at 128 under repeated short GPU-terminated stretches.
+        for _ in 0..4_000 {
+            let busy = if det.paused_frames.is_some() { 97 } else { 70 };
+            let _ = det.step(free, Some(busy), false);
+        }
+        assert_eq!(det.need, CPU_PAUSE_HARDEN_CALM_MAX);
+
+        // Immediate resume on non-GpuBusy reasons (e.g., GpuWait) still triggers on frame 1.
+        let mut det2 = CpuPauseDetector::new_for(true);
+        for _ in 0..CPU_PAUSE_HARDEN_CALM_INITIAL {
+            let _ = det2.step(free, Some(70), false);
+        }
+        assert!(det2.paused_frames.is_some());
+        let wait = FrameLoad { gpu_wait_us: 3_000, present_us: 500, paced_us: 0 };
+        assert_eq!(det2.step(wait, Some(70), false), Some(PauseTransition::Resume(KeepReason::GpuWait)));
+    }
+
+    #[test]
+    fn hardened_gpu_busy_uses_16_frame_window_and_handles_foreign_overlay_markers() {
+        let mut result = NvLatencyResult::new();
+        let n = result.frame_report.len();
+        // Fill 16 frames: first 12 at 70% busy, last 4 at 98% busy -> 16-frame mean is 77%.
+        for i in 0..CPU_PAUSE_SHARE_FRAMES {
+            let r = &mut result.frame_report[n - CPU_PAUSE_SHARE_FRAMES + i];
+            r.timing.frame_id = 101 + i as u64;
+            let start = 10_000 + (i as u64) * 10_000;
+            r.timing.gpu = [start, start + 8_000];
+            r.gpu_active_render_time_us = if i < 12 { 7_000 } else { 9_800 };
+            r.gpu_frame_time_us = 10_000;
+        }
+        let sample = compute_gpu_busy_hardened(&result.frame_report, 100, 116, 118).expect("16-frame reading");
+        assert_eq!(sample.busy_pct, 77);
+        assert_eq!(sample.newest_frame, 116);
+
+        // Mix foreign RTSS-style markers (high upper 32 bits) into the ring:
+        // 5 own reports (1 anchor + 4 counted) + 1 foreign report with extra GPU active work.
+        let mut mixed = NvLatencyResult::new();
+        let m = mixed.frame_report.len();
+        for i in 0..5usize {
+            let r = &mut mixed.frame_report[m - 6 + i];
+            r.timing.frame_id = 201 + i as u64;
+            let end = 100_000 + (i as u64) * 10_000;
+            r.timing.gpu = [end - 6_000, end];
+            r.gpu_active_render_time_us = 6_000;
+            r.gpu_frame_time_us = 0; // distorted by overlay
+        }
+        let foreign = &mut mixed.frame_report[m - 1];
+        foreign.timing.frame_id = 0x5254_5353_0000_0001; // > last_issued
+        foreign.timing.gpu = [114_000, 116_000]; // inside (100_000, 140_000], distinct end
+        foreign.gpu_active_render_time_us = 2_000;
+        // Counted 4 own frames = 24_000 us + foreign 2_000 us = 26_000 us over 40_000 us span = 65%.
+        let s = compute_gpu_busy_hardened(&mixed.frame_report, 200, 205, 206).expect("mixed reading");
+        assert_eq!(s.busy_pct, 65);
+        assert_eq!(s.newest_frame, 205);
+    }
+
+    #[test]
+    fn reflex_feed_pending_restore_across_held_present_on_fg_and_cap_toggles() {
+        for toggle in ["fg", "fps_cap"] {
+            let state = State::new(Submitting {
+                active: true,
+                mode_generation: 3,
+                last: 10,
+                ..Submitting::default()
+            });
+            let giving = Mutex::new(0u64);
+            let sync = PauseSync::new();
+            sync.generation.store(3, Relaxed);
+
+            // Enter feed-paused Boost mode (low_latency=0, boost=1).
+            let mut applied = Vec::new();
+            let enter = sync_pause_with(
+                &sync,
+                &state,
+                &giving,
+                Mode::Boost as u8,
+                0,
+                false,
+                true,
+                false,
+                1_000_000,
+                |m| {
+                    applied.push((m.low_latency, m.boost, m.minimum_interval_us));
+                    0
+                },
+            );
+            assert_eq!(enter, SyncOutcome::Applied(false), "{toggle}");
+            assert!(sync.paused_live.load(Relaxed), "{toggle}");
+            assert_eq!(applied, [(0, 1, 0)], "{toggle}");
+
+            // Hold a real Present token across the toggle.
+            {
+                let mut frames = state.lock();
+                frames.current = Some((11, true));
+            }
+            let noop_mark = |_: u64, _: Kind| {};
+            let mut pres = Presentation::begin(&state, &noop_mark);
+            assert_eq!(pres.pin(), 11, "{toggle}");
+            assert_eq!(state.lock().users, 1, "{toggle}");
+
+            // Toggle FG (held=true) or software FPS cap (verdict cleared + held=true)
+            // while requested mode/interval stay Boost/0.
+            if toggle == "fps_cap" {
+                sync.generation.store(0, Relaxed);
+            }
+            let mut driver_calls = 0usize;
+            let deferred = sync_pause_with(
+                &sync,
+                &state,
+                &giving,
+                Mode::Boost as u8,
+                0,
+                true,
+                true,
+                false,
+                1_020_000,
+                |_| {
+                    driver_calls += 1;
+                    0
+                },
+            );
+            assert_eq!(deferred, SyncOutcome::Deferred(false), "{toggle}");
+            assert_eq!(driver_calls, 0, "must not call driver while Present holds token ({toggle})");
+            assert!(giving.try_lock().is_ok(), "must never hold mode lock waiting for token ({toggle})");
+            assert!(sync.paused_live.load(Relaxed), "{toggle}");
+            assert!(sync.restore_pending.load(Relaxed), "{toggle}");
+            assert!(state.lock().restore_pending, "{toggle}");
+            assert_eq!(sync.deferred.load(Relaxed), 1, "{toggle}");
+
+            // FG activation gate must stay closed until native low latency is restored.
+            let fg_ready = ensure_native_low_latency_with(&sync, || {
+                sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, true, true, false, 1_020_500, |_| 0)
+            });
+            assert!(!fg_ready, "FG must not activate while Present holds token ({toggle})");
+
+            // Present finishes and drops its Token; safe-point retry now restores native Boost.
+            pres.clear();
+            assert_eq!(state.lock().users, 0, "{toggle}");
+            assert!(state.lock().restore_pending, "{toggle}");
+
+            let fg_ready_after = ensure_native_low_latency_with(&sync, || {
+                sync_pause_with(
+                    &sync,
+                    &state,
+                    &giving,
+                    Mode::Boost as u8,
+                    0,
+                    true,
+                    true,
+                    false,
+                    1_021_000,
+                    |m| {
+                        applied.push((m.low_latency, m.boost, m.minimum_interval_us));
+                        0
+                    },
+                )
+            });
+            assert!(fg_ready_after, "{toggle}");
+            assert!(!sync.paused_live.load(Relaxed), "{toggle}");
+            assert!(!sync.restore_pending.load(Relaxed), "{toggle}");
+            assert!(!state.lock().restore_pending, "{toggle}");
+            assert!(!state.lock().cpu_paused, "{toggle}");
+            assert_eq!(applied, [(0, 1, 0), (1, 1, 0)], "{toggle}");
+        }
+    }
+
+    #[test]
+    fn reflex_feed_rejected_resume_surfaces_failure_and_backs_off() {
+        let state = State::new(Submitting {
+            active: true,
+            mode_generation: 7,
+            last: 20,
+            ..Submitting::default()
+        });
+        let giving = Mutex::new(0u64);
+        let sync = PauseSync::new();
+        sync.generation.store(7, Relaxed);
+
+        // Enter feed pause.
+        assert_eq!(
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, false, true, false, 1_000_000, |_| 0),
+            SyncOutcome::Applied(false)
+        );
+        assert!(sync.paused_live.load(Relaxed));
+
+        // Request resume, but the driver refuses (-3).
+        sync.generation.store(0, Relaxed);
+        assert_eq!(
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, true, true, false, 2_000_000, |_| -3),
+            SyncOutcome::Refused(false)
+        );
+        // Report fields must expose that low latency is still off, restore is
+        // pending, resume failed, and the generation is marked refused.
+        assert!(sync.paused_live.load(Relaxed));
+        assert!(sync.restore_pending.load(Relaxed));
+        assert_eq!(sync.resume_failed.load(Relaxed), 1);
+        assert_eq!(sync.refused_gen.load(Relaxed), 7);
+        assert!(!sync.resume_retry_ready(2_100_000));
+
+        // Immediate retry during backoff must not hammer SetSleepMode, and FG gate stays closed.
+        let mut calls = 0usize;
+        let fg_ready = ensure_native_low_latency_with(&sync, || {
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, true, true, false, 2_100_000, |_| {
+                calls += 1;
+                0
+            })
+        });
+        assert!(!fg_ready);
+        assert_eq!(calls, 0);
+
+        // Second refusal after 250 ms doubles the backoff to 500 ms.
+        assert!(sync.resume_retry_ready(2_250_000));
+        assert_eq!(
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, true, true, false, 2_250_000, |_| {
+                calls += 1;
+                -3
+            }),
+            SyncOutcome::Refused(false)
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(sync.resume_failed.load(Relaxed), 2);
+        assert!(!sync.resume_retry_ready(2_700_000));
+        assert!(sync.resume_retry_ready(2_750_000));
+
+        // Once the driver accepts restore, native low latency is restored,
+        // backoff clears, FG gate opens, and re-pausing in generation 7 stays blocked.
+        let fg_ready = ensure_native_low_latency_with(&sync, || {
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, true, true, false, 2_750_000, |m| {
+                assert_eq!((m.low_latency, m.boost), (1, 1));
+                calls += 1;
+                0
+            })
+        });
+        assert!(fg_ready);
+        assert_eq!(calls, 2);
+        assert!(!sync.paused_live.load(Relaxed));
+        assert!(!sync.restore_pending.load(Relaxed));
+        assert_eq!(sync.resume_failures.load(Relaxed), 0);
+        assert_eq!(sync.refused_gen.load(Relaxed), 7);
+
+        // Attempt to re-pause in the same refused generation is ignored.
+        sync.generation.store(7, Relaxed);
+        assert_eq!(
+            sync_pause_with(&sync, &state, &giving, Mode::Boost as u8, 0, false, true, false, 3_000_000, |_| {
+                calls += 1;
+                0
+            }),
+            SyncOutcome::Applied(true)
+        );
+        assert_eq!(calls, 2);
+        assert!(!sync.paused_live.load(Relaxed));
     }
 }

@@ -138,6 +138,7 @@ pub(super) enum Action {
     ResetDefaults,
     ExportSave,
     ImportSave,
+    RecordReflections,
     Close,
 }
 
@@ -157,6 +158,8 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("upscaler"),
     Page0Item::Opt("upscaler_mode"),
     Page0Item::Extra("dlss_preset"),
+    Page0Item::Opt("upscaler_stabilise"),
+    Page0Item::Opt("reflection_calm"),
     Page0Item::Opt("upscaler_sharpening"),
     Page0Item::Opt("resolution"),
     Page0Item::Extra("ray_tracing"),
@@ -198,6 +201,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Action(Action::ImportSave),
     Page0Item::Action(Action::ResetDefaults),
     Page0Item::Action(Action::PreloadShaders),
+    Page0Item::Action(Action::RecordReflections),
     Page0Item::Action(Action::ExitGame),
 ];
 
@@ -375,6 +379,12 @@ fn find_extra(s: &State, key: &str) -> Option<usize> {
     s.extras.iter().position(|e| e.def.key == key)
 }
 
+/// Whether the menu offers to record the reflections: a tool to find a
+/// flicker with, of several GB, for who has set its folder.
+fn recorder_offered() -> bool {
+    cfg!(feature = "diagnostics") || std::env::var_os("XIAOHU_REFL_RECORD_DIR").is_some_and(|v| !v.is_empty())
+}
+
 /// Builds the flat display list (including section headers) for `page`.
 pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
     match page {
@@ -394,6 +404,7 @@ pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
                         }
                     }
                     Page0Item::Action(Action::RestoreLegacyPreset) if !performance_backup_available(s) => {}
+                    Page0Item::Action(Action::RecordReflections) if !recorder_offered() => {}
                     Page0Item::Action(action) => out.push(Entry::Action(action)),
                 }
             }
@@ -1894,6 +1905,18 @@ fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Entry::Action(Action::RecordReflections) => {
+                s.menu.confirm_action = None;
+                // The camera has to move: the menu goes, notices on the
+                // screen say what to do when.
+                match xiaohu_gpu::refl_record::start() {
+                    Ok(()) => {
+                        close(s);
+                        return;
+                    }
+                    Err(why) => s.menu.note = Some(why),
+                }
+            }
             Entry::Action(Action::ImportSave) => {
                 s.menu.confirm_action = None;
                 let items = save_share::list_imports();
@@ -1950,34 +1973,102 @@ fn performance_backup_key(key: &str) -> String {
     format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
 }
 
+fn saved_performance_pick(s: &State, key: &str) -> Option<(usize, Pick)> {
+    let value = s.file.get(&performance_backup_key(key))?.to_owned();
+    let index = s.opts.iter().position(|o| o.def.key == key)?;
+    Some((index, super::parse(s.opts[index].def, &value)?))
+}
+
 fn performance_backup_available(s: &State) -> bool {
     s.file.get(PERFORMANCE_BACKUP_MARKER) == Some("1")
+        && LEGACY_BACKUP_KEYS
+            .iter()
+            .any(|&key| saved_performance_pick(s, key).is_some())
+}
+
+fn performance_save_failed(s: &mut State, error: std::io::Error) {
+    s.menu.note = Some(xiaohu_core::i18n::format(
+        "look.preset.performance.save_failed",
+        &[&error.to_string()],
+    ));
 }
 
 /// Restore the exact values captured before the first preset application.
+/// Stages all restored values and backup-marker removals into a cloned INI
+/// and writes it before publishing any in-memory changes, so a failed save
+/// leaves the backup intact and retryable.
 fn restore_performance_preset(s: &mut State) {
     if !performance_backup_available(s) {
         s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.no_backup").to_owned());
         return;
     }
 
-    let previous: Vec<(usize, Pick)> = LEGACY_BACKUP_KEYS
+    let mut to_apply: Vec<(usize, Pick)> = LEGACY_BACKUP_KEYS
         .iter()
-        .filter_map(|&key| {
-            let value = s.file.get(&performance_backup_key(key))?.to_owned();
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            Some((index, super::parse(s.opts[index].def, &value)?))
-        })
+        .filter_map(|&key| saved_performance_pick(s, key))
         .collect();
+    // Match `change_opt`: restoring an explicit `upscaler_mode` while
+    // `upscaler = off` also restores `upscaler` to default in the same save.
+    if to_apply
+        .iter()
+        .any(|&(index, value)| s.opts[index].def.key == "upscaler_mode" && value.is_some())
+        && let Some(u_idx) = s.opts.iter().position(|x| x.def.key == "upscaler")
+        && s.opts[u_idx]
+            .wanted
+            .is_some_and(|i| s.opts[u_idx].def.choices[i].text == "off")
+    {
+        to_apply.push((u_idx, None));
+    }
 
-    for (index, value) in previous {
-        change_opt(s, index, value);
+    let mut staged = s.file.clone();
+    for &(index, value) in &to_apply {
+        let def = s.opts[index].def;
+        let text = value.map_or("default", |i| def.choices[i].text);
+        staged.set(def.key, text, def.page);
     }
     for &key in LEGACY_BACKUP_KEYS {
-        s.file.remove(&performance_backup_key(key));
+        staged.remove(&performance_backup_key(key));
     }
-    s.file.remove(PERFORMANCE_BACKUP_MARKER);
-    let _ = save(&s.path, &s.file.text());
+    staged.remove(PERFORMANCE_BACKUP_MARKER);
+
+    if let Err(e) = save(&s.path, &staged.text()) {
+        performance_save_failed(s, e);
+        return;
+    }
+
+    s.file = staged;
+    for (index, value) in to_apply {
+        let opt = &mut s.opts[index];
+        opt.env = None;
+        if opt.wanted == value {
+            continue;
+        }
+        let def = opt.def;
+        opt.wanted = value;
+        opt.source = super::Source::F1Menu;
+        let pick_text = value.map(|i| def.choices[i].text);
+        sync_victory_for_opt(def.key, pick_text);
+        if def.key == "upscaler" && pick_text != Some("off") {
+            let mode_text = s
+                .opts
+                .iter()
+                .find(|x| x.def.key == "upscaler_mode")
+                .and_then(|x| x.wanted.map(|i| x.def.choices[i].text));
+            sync_victory_for_opt("upscaler_mode", mode_text);
+        }
+        let opt = &mut s.opts[index];
+        match opt.when(s.live) {
+            When::Now | When::Reset if !def.target.in_block() => {
+                opt.running = value;
+                super::ours(def.target, value.map(|i| def.choices[i].value));
+            }
+            When::Now | When::Reset => {
+                opt.queued = Some(value);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            When::Start(_) => {}
+        }
+    }
     s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
@@ -2385,6 +2476,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
     match key {
         "upscaler" => MenuIcon::Monitor,
         "upscaler_mode" => MenuIcon::Eye,
+        "upscaler_stabilise" | "reflection_calm" => MenuIcon::Spark,
         "upscaler_sharpening" => MenuIcon::Spark,
         "resolution" => MenuIcon::Monitor,
         "exposure" => MenuIcon::Spark,
@@ -2438,6 +2530,7 @@ fn action_icon(a: Action) -> MenuIcon {
         Action::ResetDefaults => MenuIcon::Reset,
         Action::ExportSave => MenuIcon::Export,
         Action::ImportSave => MenuIcon::Import,
+        Action::RecordReflections => MenuIcon::Eye,
         Action::Close => MenuIcon::Close,
     }
 }
@@ -2459,6 +2552,8 @@ fn action_label(a: Action) -> &'static str {
             .unwrap_or("Export Save"),
         Action::ImportSave => xiaohu_core::i18n::lookup("menu.action.import_save")
             .unwrap_or("Import Save"),
+        Action::RecordReflections => xiaohu_core::i18n::lookup("menu.action.record_reflections")
+            .unwrap_or("Record Reflections"),
         Action::Close => xiaohu_core::i18n::lookup("menu.action.close").unwrap_or("Close Menu"),
     }
 }
@@ -2483,6 +2578,7 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
         Action::ResetDefaults => "Enter Resets",
         Action::ExportSave => "Enter Exports",
         Action::ImportSave => "Enter Opens",
+        Action::RecordReflections => "Enter Records",
         Action::Close => "Enter Closes",
     }
 }
@@ -2500,6 +2596,7 @@ fn action_about(a: Action) -> String {
         ),
         Action::ResetDefaults => "Resets all F1 menu overrides back to Xiaohu defaults and clears victory-settings.txt. Press Enter/A twice.".to_owned(),
         Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).".to_owned(),
+        Action::RecordReflections => "Records what the reflections are made of, to find a flicker: closes the menu, 30 frames while you stand still, then 60 while you turn the camera slowly. Notices say when. Up to 3 GB, into the folder the last notice names.".to_owned(),
         Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.".to_owned(),
         Action::Close => format!("Close the {brand} glass settings overlay and return to the game."),
     }
@@ -5523,5 +5620,76 @@ mod swallow_tests {
         assert!(legacy.starts_with("Start-Sleep -Milliseconds 1500; "));
         assert!(!legacy.contains("Wait-Process"));
         assert!(legacy.contains("$env:VICTORY_PRELOAD='1'; "));
+    }
+
+    #[test]
+    fn restore_performance_preset_keeps_backup_on_save_failure_and_retries_cleanly() {
+        let home = xiaohu_core::test_home::TestHome::new("preset-restore-fail");
+        let ini_path = home.victory_settings().with_file_name("settings.ini");
+        let mut s = State {
+            path: ini_path,
+            file: super::file::File::parse(""),
+            opts: crate::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: crate::settings::EXTRAS
+                .iter()
+                .map(|def| crate::settings::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mode_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let perf_pick = crate::settings::parse(s.opts[mode_idx].def, "performance").unwrap();
+        let qual_pick = crate::settings::parse(s.opts[mode_idx].def, "quality").unwrap();
+        s.opts[mode_idx].wanted = perf_pick;
+        s.file.set("upscaler_mode", "performance", s.opts[mode_idx].def.page);
+        s.file.set(PERFORMANCE_BACKUP_MARKER, "1", Page::Picture);
+        s.file.set(&performance_backup_key("upscaler_mode"), "quality", Page::Picture);
+        let initial_text = s.file.text();
+        std::fs::write(&s.path, &initial_text).unwrap();
+        assert!(performance_backup_available(&s));
+
+        // Replace settings.ini with a directory so save fails deterministically.
+        let saved_copy = s.path.with_extension("saved");
+        std::fs::rename(&s.path, &saved_copy).unwrap();
+        std::fs::create_dir(&s.path).unwrap();
+
+        let success = xiaohu_core::i18n::text("look.preset.performance.restored").to_owned();
+        restore_performance_preset(&mut s);
+        assert!(performance_backup_available(&s), "backup stays available after save failure");
+        assert_eq!(s.opts[mode_idx].wanted, perf_pick, "option unchanged after save failure");
+        assert_eq!(s.file.get(PERFORMANCE_BACKUP_MARKER), Some("1"));
+        assert!(s.menu.note.as_deref().is_some_and(|n| n != success));
+
+        // Restore the regular file and retry: restore now succeeds and clears the backup.
+        std::fs::remove_dir(&s.path).unwrap();
+        std::fs::rename(&saved_copy, &s.path).unwrap();
+        restore_performance_preset(&mut s);
+        assert!(!performance_backup_available(&s), "backup cleared once save succeeds");
+        assert_eq!(s.opts[mode_idx].wanted, qual_pick);
+        assert_eq!(s.menu.note.as_deref(), Some(success.as_str()));
+        let on_disk = std::fs::read_to_string(&s.path).unwrap();
+        assert!(on_disk.contains("upscaler_mode = quality"));
+        assert!(!on_disk.contains(PERFORMANCE_BACKUP_MARKER));
     }
 }

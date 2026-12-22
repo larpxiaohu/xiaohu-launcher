@@ -62,6 +62,10 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         sampler_sec_bias: None,
         user_data_dense: false,
         user_table_words: false,
+        nvidia_promoted_zero: false,
+        quad_mask_zero: false,
+        deriv_lanes: false,
+        road_sample_grad: false,
         extra_switches,
     }
 }
@@ -1138,4 +1142,61 @@ fn amd_scalar_clamp_and_rq_lane_guard_keep_nvidia_cache_key_unchanged() {
     ];
     let got = collect_extra_switches(&names, |_| Some(OsString::from("0")));
     assert!(got.is_empty(), "normalized AMD switches must not leak into extra_switches: {got:?}");
+}
+
+#[test]
+fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
+    let extra = BTreeMap::new();
+    let base = base_settings(&extra);
+    assert!(!base.nvidia_promoted_zero);
+    assert!(!base.quad_mask_zero);
+    assert!(!base.deriv_lanes);
+    assert!(!base.road_sample_grad);
+
+    let sources = [0x55u8; 32];
+    let d_off = settings_digest_from(&base);
+    let b_off = build_digest_from(&BuildKeyInputs {
+        sources_digest: sources,
+        settings: base,
+    });
+
+    let mut variants = Vec::new();
+    for (label, mutate) in [
+        ("nvidia_promoted_zero", (|s: &mut SettingsKeyInputs<'_>| s.nvidia_promoted_zero = true) as fn(&mut SettingsKeyInputs<'_>)),
+        ("quad_mask_zero", |s: &mut SettingsKeyInputs<'_>| s.quad_mask_zero = true),
+        ("deriv_lanes", |s: &mut SettingsKeyInputs<'_>| s.deriv_lanes = true),
+        ("road_sample_grad", |s: &mut SettingsKeyInputs<'_>| s.road_sample_grad = true),
+    ] {
+        let mut s = base;
+        mutate(&mut s);
+        let d = settings_digest_from(&s);
+        let b = build_digest_from(&BuildKeyInputs {
+            sources_digest: sources,
+            settings: s,
+        });
+        assert_ne!(d, d_off, "{label}=true must change settings_digest");
+        assert_ne!(b, b_off, "{label}=true must change build_digest");
+        for &(other_label, other_d) in &variants {
+            assert_ne!(d, other_d, "{label} and {other_label} must produce distinct digests");
+        }
+        variants.push((label, d));
+    }
+
+    let names = [
+        "XIAOHU_NVIDIA_PROMOTED_ZERO",
+        "VICTORY_NVIDIA_PROMOTED_ZERO",
+        "XIAOHU_QUAD_MASK_ZERO",
+        "VICTORY_QUAD_MASK_ZERO",
+        "XIAOHU_DERIV_LANES",
+        "VICTORY_DERIV_LANES",
+        "XIAOHU_ROAD_SAMPLE_GRAD",
+        "VICTORY_ROAD_SAMPLE_GRAD",
+    ];
+    for val in ["0", "1"] {
+        let got = collect_extra_switches(&names, |_| Some(OsString::from(val)));
+        assert!(
+            got.is_empty(),
+            "normalized v9 nvflicker switches ({val}) must not leak into extra_switches: {got:?}"
+        );
+    }
 }

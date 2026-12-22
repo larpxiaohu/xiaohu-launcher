@@ -7527,6 +7527,10 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Keep the render-phase hold and watchdog feeder active across the opt-in
+    // startup NVIDIA DXCache probe / multi-file indirect-clamp warm.
+    feeder();
+    crate::drivercache::warm_at_startup(feeder, || crate::indirect::own_pipeline().is_some());
     AT_PHASES.store(false, Ordering::Release);
     IN_PHASES_CREATE.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Release);
@@ -7703,6 +7707,9 @@ fn progress() {
                 Duration::from_millis(250)
             };
             std::thread::sleep(poll);
+            if crate::perf_flags::upload_heap_keep() {
+                crate::heaps::sweep_kept_uploads(Instant::now());
+            }
             if lru_enabled() && last_lru_sweep.elapsed() >= Duration::from_secs(2) {
                 last_lru_sweep = Instant::now();
                 evict_lru_pass();
@@ -10102,7 +10109,9 @@ fn warm_mesh_hold(host_pso: &HostPipeline) {
                     && warm.list.Reset(&warm.allocator, None).is_ok()
                     && {
                         warm.list.SetGraphicsRootSignature(&host_pso.root);
-                        warm.list.SetPipelineState(&host_pso.pso);
+                        host_pso.first_bind.run(windows::core::Interface::as_raw(&host_pso.pso) as usize, || {
+                            warm.list.SetPipelineState(&host_pso.pso);
+                        });
                         warm.list6.DispatchMesh(1, 1, 1);
                         warm.list.Close().is_ok()
                     }
@@ -10334,7 +10343,10 @@ fn run_early_mesh_warm_at_hold_end() {
                             && list.Reset(&allocator, None).is_ok()
                             && {
                                 list.SetGraphicsRootSignature(&cand.root);
-                                list.SetPipelineState(&cand.pso);
+                                super::host::serialize_pso_bind(
+                                    windows::core::Interface::as_raw(&cand.pso) as usize,
+                                    || list.SetPipelineState(&cand.pso),
+                                );
                                 list6.DispatchMesh(1, 1, 1);
                                 list.Close().is_ok()
                             }
@@ -10424,7 +10436,9 @@ fn warm_mesh(host_pso: &HostPipeline) {
             // submitted to any queue.
             let closed = unsafe {
                 warm.list.SetGraphicsRootSignature(&host_pso.root);
-                warm.list.SetPipelineState(&host_pso.pso);
+                host_pso.first_bind.run(host_pso.pso.as_raw() as usize, || {
+                    warm.list.SetPipelineState(&host_pso.pso);
+                });
                 warm.list6.DispatchMesh(1, 1, 1);
                 warm.list.Close()
             };

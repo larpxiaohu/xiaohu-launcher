@@ -38,6 +38,20 @@ use std::time::{Duration, Instant};
 
 /// Environment variable controlling NVIDIA driver cache working-set trimming.
 const SWITCH: &str = "XIAOHU_DRIVER_CACHE_TRIM";
+/// Environment variable controlling startup NVIDIA DXCache RAM-gated probe &
+/// multi-file indirect-clamp warm (`XIAOHU_DRIVER_CACHE_WARM`, alias
+/// `VICTORY_DRIVER_CACHE_WARM`, default OFF).
+const WARM_SWITCH: &str = "XIAOHU_DRIVER_CACHE_WARM";
+const WARM_SWITCH_ALIAS: &str = "VICTORY_DRIVER_CACHE_WARM";
+/// Physical RAM headroom required above DXCache folder size before probing an
+/// unmapped NVIDIA cache (512 MiB).
+const WARM_RAM_MARGIN: u64 = 512 << 20;
+/// Maximum top-level DXCache entries scanned when estimating folder bytes.
+const WARM_MAX_DIR_ENTRIES: usize = 65_536;
+/// Hard timeout waiting for the startup indirect-clamp probe (15 s).
+const WARM_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Watchdog heartbeat cadence while waiting for the startup probe (1 s).
+const WARM_PROBE_TICK: Duration = Duration::from_secs(1);
 /// Periodic address-space walk interval, in milliseconds.
 const PERIOD_MS: u64 = 60_000;
 /// Quiet time after a burst of newly created pipelines before walking, in ms.
@@ -316,10 +330,346 @@ fn pause_slice(shared: &Arc<(Mutex<Shared>, Condvar)>) -> bool {
 
 /// Whether the background trimmer is active and `SHARED` has been initialized.
 static ON: AtomicBool = AtomicBool::new(false);
+/// True while a startup DXCache probe / indirect-clamp warm is in flight;
+/// excludes the working-set trimmer so it does not contend with the driver's
+/// initial CRC scan of newly mapped cache files.
+static PROBING: AtomicBool = AtomicBool::new(false);
 /// Published before `ON` is set with `Release`; read after `ON` is loaded with `Acquire`.
 static SHARED: OnceLock<Arc<(Mutex<Shared>, Condvar)>> = OnceLock::new();
 /// Owns the running worker thread so [`shutdown`] can stop and join it cleanly.
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+/// Whether a startup NVIDIA DXCache probe is currently active.
+pub(crate) fn is_probing() -> bool {
+    PROBING.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmMode {
+    Off,
+    Auto,
+    Force,
+}
+
+impl WarmMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "on (ram-gated)",
+            Self::Force => "force",
+        }
+    }
+}
+
+/// Parses `XIAOHU_DRIVER_CACHE_WARM` (alias `VICTORY_DRIVER_CACHE_WARM`).
+/// Default OFF; `1`/`on`/`true`/`yes`/`auto` enables the RAM-gated probe;
+/// `force` bypasses the RAM gate.
+fn decide_warm(primary: Option<&OsStr>, alias: Option<&OsStr>) -> WarmMode {
+    let raw = primary
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.filter(|v| !v.is_empty()));
+    let Some(val) = raw else {
+        return WarmMode::Off;
+    };
+    let Some(text) = val.to_str() else {
+        return WarmMode::Off;
+    };
+    let word = xiaohu_core::switch::unquoted(text);
+    if word.is_empty() {
+        return WarmMode::Off;
+    }
+    if xiaohu_core::switch::match_word(word, &["force"]).is_some() {
+        return WarmMode::Force;
+    }
+    if xiaohu_core::switch::match_word(word, &["auto"]).is_some() {
+        return WarmMode::Auto;
+    }
+    match xiaohu_core::switch::asked_in(WARM_SWITCH, Some(val)) {
+        Some(true) => WarmMode::Auto,
+        Some(false) | None => WarmMode::Off,
+    }
+}
+
+fn dxcache_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
+}
+
+/// Sums top-level file sizes in `dir` without opening file contents.
+/// Returns `Some(0)` if `dir` does not exist, and `None` on I/O errors,
+/// overflow, or directories exceeding [`WARM_MAX_DIR_ENTRIES`].
+fn cache_dir_bytes(dir: &std::path::Path) -> Option<u64> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut total = 0u64;
+    for (idx, entry) in entries.enumerate() {
+        if idx >= WARM_MAX_DIR_ENTRIES {
+            return None;
+        }
+        let meta = entry.ok()?.metadata().ok()?;
+        if meta.is_file() {
+            total = total.checked_add(meta.len())?;
+        }
+    }
+    Some(total)
+}
+
+/// Whether `available` physical RAM has at least [`WARM_RAM_MARGIN`] headroom
+/// above `cache` bytes.
+fn fits_in_ram(available: Option<u64>, cache: Option<u64>) -> bool {
+    let needed = cache.and_then(|bytes| bytes.checked_add(WARM_RAM_MARGIN));
+    matches!((available, needed), (Some(avail), Some(req)) if avail >= req)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmOutcome {
+    SkippedOff,
+    SkippedLowRam,
+    Warmed,
+    ClampFailed,
+    TimedOut,
+    SpawnFailed,
+}
+
+impl WarmOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SkippedOff => "off",
+            Self::SkippedLowRam => "skipped_low_ram",
+            Self::Warmed => "warmed",
+            Self::ClampFailed => "clamp_failed",
+            Self::TimedOut => "timed_out",
+            Self::SpawnFailed => "spawn_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WarmReport {
+    mode: WarmMode,
+    outcome: WarmOutcome,
+    before_views: usize,
+    after_views: usize,
+    before_bytes: u64,
+    after_bytes: u64,
+    cache_bytes: Option<u64>,
+    avail_ram: Option<u64>,
+    clamp_ok: bool,
+    watchdog_ticks: u32,
+}
+
+fn sum_view_bytes(list: &[(usize, usize)]) -> u64 {
+    list.iter()
+        .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz as u64))
+}
+
+struct ProbingGuard;
+
+impl Drop for ProbingGuard {
+    fn drop(&mut self) {
+        PROBING.store(false, Ordering::Release);
+    }
+}
+
+fn wait_for_probe(
+    rx: &std::sync::mpsc::Receiver<bool>,
+    tick: Duration,
+    timeout: Duration,
+    mut on_tick: impl FnMut(),
+) -> Result<bool, std::sync::mpsc::RecvTimeoutError> {
+    let start = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return match rx.try_recv() {
+                Ok(v) => Ok(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                }
+            };
+        }
+        let step = if tick.is_zero() { remaining } else { remaining.min(tick) };
+        match rx.recv_timeout(step) {
+            Ok(v) => return Ok(v),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if start.elapsed() >= timeout {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+                }
+                on_tick();
+            }
+        }
+    }
+}
+
+fn warm_startup_with(
+    mode: WarmMode,
+    mut scan_views: impl FnMut() -> Vec<(usize, usize)>,
+    cache_bytes: impl FnOnce() -> Option<u64>,
+    avail_ram: impl FnOnce() -> Option<u64>,
+    mut feed_watchdog: impl FnMut(),
+    warm_clamp: impl FnOnce() -> bool + Send + 'static,
+    tick: Duration,
+    timeout: Duration,
+) -> WarmReport {
+    if mode == WarmMode::Off {
+        return WarmReport {
+            mode,
+            outcome: WarmOutcome::SkippedOff,
+            before_views: 0,
+            after_views: 0,
+            before_bytes: 0,
+            after_bytes: 0,
+            cache_bytes: None,
+            avail_ram: None,
+            clamp_ok: false,
+            watchdog_ticks: 0,
+        };
+    }
+    let before = scan_views();
+    let before_views = before.len();
+    let before_bytes = sum_view_bytes(&before);
+    let cache = cache_bytes();
+    let avail = avail_ram();
+    if before_views == 0 && mode == WarmMode::Auto && !fits_in_ram(avail, cache) {
+        return WarmReport {
+            mode,
+            outcome: WarmOutcome::SkippedLowRam,
+            before_views,
+            after_views: before_views,
+            before_bytes,
+            after_bytes: before_bytes,
+            cache_bytes: cache,
+            avail_ram: avail,
+            clamp_ok: false,
+            watchdog_ticks: 0,
+        };
+    }
+
+    PROBING.store(true, Ordering::Release);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("xiaohu-dxcache-probe".into())
+        .spawn(move || {
+            let _guard = ProbingGuard;
+            let ok = warm_clamp();
+            let _ = tx.send(ok);
+        });
+    let Ok(handle) = spawned else {
+        PROBING.store(false, Ordering::Release);
+        return WarmReport {
+            mode,
+            outcome: WarmOutcome::SpawnFailed,
+            before_views,
+            after_views: before_views,
+            before_bytes,
+            after_bytes: before_bytes,
+            cache_bytes: cache,
+            avail_ram: avail,
+            clamp_ok: false,
+            watchdog_ticks: 0,
+        };
+    };
+
+    let mut ticks = 0u32;
+    let waited = wait_for_probe(&rx, tick, timeout, || {
+        ticks = ticks.saturating_add(1);
+        feed_watchdog();
+    });
+    let (outcome, clamp_ok) = match waited {
+        Ok(true) => {
+            let _ = handle.join();
+            (WarmOutcome::Warmed, true)
+        }
+        Ok(false) => {
+            let _ = handle.join();
+            (WarmOutcome::ClampFailed, false)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            (WarmOutcome::ClampFailed, false)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Leave the worker detached; its `ProbingGuard` keeps `PROBING` set
+            // until the blocked driver compile returns.
+            (WarmOutcome::TimedOut, false)
+        }
+    };
+    let after = scan_views();
+    let after_views = after.len();
+    let after_bytes = sum_view_bytes(&after);
+    WarmReport {
+        mode,
+        outcome,
+        before_views,
+        after_views,
+        before_bytes,
+        after_bytes,
+        cache_bytes: cache,
+        avail_ram: avail,
+        clamp_ok,
+        watchdog_ticks: ticks,
+    }
+}
+
+/// Opt-in startup NVIDIA DXCache probe and multi-file indirect-clamp warm
+/// (`XIAOHU_DRIVER_CACHE_WARM`, alias `VICTORY_DRIVER_CACHE_WARM`, default OFF).
+///
+/// Called inside the bounded render-phase startup hold (`pipeline::make::wait_until_all_made`)
+/// while the title watchdog is fed. Warms the indirect-argument clamp pipeline
+/// on a bounded worker thread so secondary NVIDIA `.nvph` DXCache files map
+/// during startup instead of freezing the first 3D frame, while skipping
+/// unmapped probes when physical RAM headroom is below `DXCache + 512 MiB`.
+pub(crate) fn warm_at_startup(feed_watchdog: fn(), warm_clamp: fn() -> bool) {
+    static RAN: OnceLock<()> = OnceLock::new();
+    RAN.get_or_init(|| {
+        let mode = decide_warm(
+            std::env::var_os(WARM_SWITCH).as_deref(),
+            std::env::var_os(WARM_SWITCH_ALIAS).as_deref(),
+        );
+        let is_nvidia = crate::host::host_vendor() == crate::hwrt_policy::NVIDIA_VENDOR_ID
+            && !crate::host::on_wine();
+        if mode == WarmMode::Off || !is_nvidia {
+            return;
+        }
+        let began = Instant::now();
+        let report = warm_startup_with(
+            mode,
+            views,
+            || dxcache_dir().and_then(|dir| cache_dir_bytes(&dir)),
+            crate::host::available_physical_ram,
+            feed_watchdog,
+            warm_clamp,
+            WARM_PROBE_TICK,
+            WARM_PROBE_TIMEOUT,
+        );
+        if report.after_views > report.before_views || report.after_bytes > report.before_bytes {
+            pipeline_made();
+        }
+        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            mode = report.mode.label(),
+            outcome = report.outcome.label(),
+            before_views = report.before_views,
+            after_views = report.after_views,
+            before_mb = report.before_bytes >> 20,
+            after_mb = report.after_bytes >> 20,
+            cache_mb = report.cache_bytes.map(|b| b >> 20),
+            avail_ram_mb = report.avail_ram.map(|b| b >> 20),
+            clamp_ok = report.clamp_ok,
+            watchdog_ticks = report.watchdog_ticks,
+            ms,
+            "drivercache (XIAOHU_DRIVER_CACHE_WARM): startup NVIDIA DXCache probe complete"
+        );
+    });
+}
 
 /// Decides once at host device creation whether to trim NVIDIA DXCache views
 /// from the working set, and starts the idle-priority worker thread if opted in.
@@ -345,6 +695,13 @@ pub(crate) fn start() {
                 (0u64, Vec::new())
             },
             |(total_trimmed, pages), shared, burst| {
+                if is_probing() {
+                    tracing::debug!(
+                        burst,
+                        "memory: skipping driver shader cache trim pass while startup probe is active"
+                    );
+                    return;
+                }
                 let began = Instant::now();
                 let found = views();
                 let mapped = found
@@ -1020,5 +1377,113 @@ mod tests {
         // Decoy mapped view and private buffer remain untouched and readable.
         assert_eq!(private_decoy[0], 9);
         assert_eq!(decoy_view.touch_all_pages(), 3 * (decoy_len / PAGE) as u64);
+    }
+
+    #[test]
+    fn warm_switch_defaults_off_and_parses_auto_and_force() {
+        assert_eq!(decide_warm(None, None), WarmMode::Off);
+        assert_eq!(decide_warm(Some(OsStr::new("")), None), WarmMode::Off);
+        assert_eq!(decide_warm(Some(OsStr::new("0")), None), WarmMode::Off);
+        assert_eq!(decide_warm(Some(OsStr::new("off")), None), WarmMode::Off);
+        assert_eq!(decide_warm(Some(OsStr::new("1")), None), WarmMode::Auto);
+        assert_eq!(decide_warm(Some(OsStr::new("auto")), None), WarmMode::Auto);
+        assert_eq!(decide_warm(None, Some(OsStr::new("on"))), WarmMode::Auto);
+        assert_eq!(decide_warm(Some(OsStr::new("force")), None), WarmMode::Force);
+        assert_eq!(decide_warm(Some(OsStr::new("0")), Some(OsStr::new("1"))), WarmMode::Off);
+    }
+
+    #[test]
+    fn warm_ram_gate_requires_cache_plus_margin() {
+        let gib = 1u64 << 30;
+        assert!(fits_in_ram(Some(2 * gib), Some(gib)));
+        assert!(fits_in_ram(Some(gib + WARM_RAM_MARGIN), Some(gib)));
+        assert!(!fits_in_ram(Some(gib + WARM_RAM_MARGIN - 1), Some(gib)));
+        assert!(!fits_in_ram(None, Some(gib)));
+        assert!(!fits_in_ram(Some(8 * gib), None));
+        assert!(!fits_in_ram(Some(u64::MAX), Some(u64::MAX)));
+    }
+
+    #[test]
+    fn warm_startup_skips_low_ram_and_warms_when_mapped_or_fits() {
+        static PROBE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = PROBE_TEST_LOCK.lock().unwrap();
+
+        // Off mode never calls scan or clamp.
+        let r_off = warm_startup_with(
+            WarmMode::Off,
+            || panic!("off must not scan"),
+            || panic!("off must not stat"),
+            || panic!("off must not query ram"),
+            || {},
+            || panic!("off must not clamp"),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        assert_eq!(r_off.outcome, WarmOutcome::SkippedOff);
+
+        // Unmapped + low RAM skips clamp in Auto mode.
+        let r_low = warm_startup_with(
+            WarmMode::Auto,
+            Vec::new,
+            || Some(4 << 30),
+            || Some(2 << 30),
+            || {},
+            || panic!("low ram must skip clamp"),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        assert_eq!(r_low.outcome, WarmOutcome::SkippedLowRam);
+        assert!(!is_probing());
+
+        // Already mapped runs clamp on worker (setting PROBING while live) and rescans.
+        let mapped_second = Arc::new(AtomicBool::new(false));
+        let mapped_second_worker = Arc::clone(&mapped_second);
+        let saw_probing = Arc::new(AtomicBool::new(false));
+        let saw_probing_worker = Arc::clone(&saw_probing);
+        let mut scans = 0usize;
+        let r_warm = warm_startup_with(
+            WarmMode::Auto,
+            || {
+                scans += 1;
+                if mapped_second.load(Ordering::Acquire) {
+                    vec![(0x1000, 64 << 20), (0x5000_0000, 128 << 20)]
+                } else {
+                    vec![(0x1000, 64 << 20)]
+                }
+            },
+            || Some(128 << 20),
+            || Some(1 << 20), // low RAM, but already mapped so still warms secondary files
+            || {},
+            move || {
+                saw_probing_worker.store(is_probing(), Ordering::Release);
+                mapped_second_worker.store(true, Ordering::Release);
+                true
+            },
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+        );
+        assert_eq!(r_warm.outcome, WarmOutcome::Warmed);
+        assert!(r_warm.clamp_ok);
+        assert!(saw_probing.load(Ordering::Acquire));
+        assert!(!is_probing());
+        assert_eq!(scans, 2);
+        assert_eq!(r_warm.before_views, 1);
+        assert_eq!(r_warm.after_views, 2);
+        assert_eq!(r_warm.before_bytes, 64 << 20);
+        assert_eq!(r_warm.after_bytes, 192 << 20);
+    }
+
+    #[test]
+    fn wait_for_probe_feeds_watchdog_and_respects_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let mut ticks = 0u32;
+        let res = wait_for_probe(&rx, Duration::from_millis(10), Duration::from_millis(35), || {
+            ticks += 1;
+        });
+        assert_eq!(res, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert!(ticks >= 1, "expected at least one watchdog tick, got {ticks}");
+        drop(tx);
+        let res2 = wait_for_probe(&rx, Duration::from_millis(10), Duration::from_millis(50), || {});
+        assert_eq!(res2, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 }

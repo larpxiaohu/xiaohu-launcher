@@ -22,11 +22,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::hint::spin_loop;
+use std::marker::PhantomData;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -500,8 +501,88 @@ fn capture_rva_if_longest(elapsed: Duration) -> usize {
     }
 }
 
+/// Armed return-address RVA of a `Sleep(0)` inside a subrender recording task
+/// that should return immediately (`XIAOHU_SUBRENDER_SKIP_YIELD`); 0 = off.
+static TASK_YIELD_PLACE: AtomicUsize = AtomicUsize::new(0);
+static TASK_YIELDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// True while the current thread is executing inside a subrender recording task.
+    static IN_RECORDING_TASK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Arms (or disarms when `place == 0`) immediate return for `Sleep(0)` calls
+/// whose return address matches `place` while inside a [`RecordingTask`].
+pub fn skip_task_yield_at(place: usize) {
+    TASK_YIELD_PLACE.store(place, Ordering::Release);
+}
+
+/// Total number of recording-task `Sleep(0)` calls skipped so far.
+pub fn task_yields_skipped() -> u64 {
+    TASK_YIELDS_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// RAII scope marking the current thread as inside a subrender recording task.
+pub struct RecordingTask {
+    prev: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl RecordingTask {
+    #[inline]
+    pub fn enter() -> Self {
+        Self {
+            prev: IN_RECORDING_TASK.replace(true),
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for RecordingTask {
+    #[inline]
+    fn drop(&mut self) {
+        IN_RECORDING_TASK.set(self.prev);
+    }
+}
+
+#[inline]
+fn is_task_yield(ms: u32, place: usize, armed: usize, in_task: bool) -> bool {
+    ms == 0 && armed != 0 && place == armed && in_task
+}
+
+#[inline]
+fn skip_task_yield_at_place(ms: u32, place: usize) -> bool {
+    let armed = TASK_YIELD_PLACE.load(Ordering::Acquire);
+    if !is_task_yield(ms, place, armed, IN_RECORDING_TASK.get()) {
+        return false;
+    }
+    let skipped = TASK_YIELDS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped == 1 || (skipped >= 4096 && skipped.is_power_of_two()) {
+        tracing::info!(
+            place = format_args!("title+{place:#x}"),
+            skipped,
+            "waits: skipped recording-task Sleep(0) yield (XIAOHU_SUBRENDER_SKIP_YIELD)"
+        );
+    }
+    true
+}
+
+#[inline]
+fn maybe_skip_task_yield(ms: u32, caller: usize) -> bool {
+    if ms != 0 {
+        return false;
+    }
+    if TASK_YIELD_PLACE.load(Ordering::Relaxed) == 0 || !IN_RECORDING_TASK.get() {
+        return false;
+    }
+    skip_task_yield_at_place(ms, caller_rva(caller))
+}
+
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
+    if maybe_skip_task_yield(ms, caller) {
+        return;
+    }
     match sleep_fast_mode() {
         SLEEP_MODE_DIRECT => {
             // SAFETY: plain wait; neither `XIAOHU_CARD_TIMES` nor spin backoff is enabled.
@@ -1464,5 +1545,40 @@ mod tests {
         }
         assert_eq!(wins, MAX_PACER_THREADS);
         assert_eq!(concurrent.load(Ordering::Acquire), MAX_PACER_THREADS);
+    }
+
+    #[test]
+    fn recording_task_yield_skip_checks_ms_place_armed_and_thread_scope() {
+        const SITE: usize = 0x0098_6B03;
+        assert!(is_task_yield(0, SITE, SITE, true));
+        assert!(!is_task_yield(1, SITE, SITE, true));
+        assert!(!is_task_yield(u32::MAX, SITE, SITE, true));
+        assert!(!is_task_yield(0, SITE + 1, SITE, true));
+        assert!(!is_task_yield(0, 0, SITE, true));
+        assert!(!is_task_yield(0, SITE, SITE, false));
+        assert!(!is_task_yield(0, SITE, 0, true));
+
+        let before = task_yields_skipped();
+        {
+            let _task = RecordingTask::enter();
+            assert!(!skip_task_yield_at_place(0, SITE));
+        }
+        skip_task_yield_at(SITE);
+        assert!(!skip_task_yield_at_place(0, SITE));
+        {
+            let _outer = RecordingTask::enter();
+            assert!(skip_task_yield_at_place(0, SITE));
+            assert!(!skip_task_yield_at_place(1, SITE));
+            assert!(!skip_task_yield_at_place(0, SITE + 4));
+            {
+                let _inner = RecordingTask::enter();
+                assert!(skip_task_yield_at_place(0, SITE));
+            }
+            assert!(skip_task_yield_at_place(0, SITE));
+            assert!(!std::thread::spawn(|| skip_task_yield_at_place(0, SITE)).join().unwrap());
+        }
+        assert!(!skip_task_yield_at_place(0, SITE));
+        assert_eq!(task_yields_skipped(), before + 3);
+        skip_task_yield_at(0);
     }
 }

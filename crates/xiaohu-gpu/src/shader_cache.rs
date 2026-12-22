@@ -263,6 +263,12 @@ struct SettingsKeyInputs<'a> {
     /// Whether list words go in the user data (`XIAOHU_USER_TABLE_WORDS`): only
     /// with [`SettingsKeyInputs::user_data_dense`].
     user_table_words: bool,
+    /// Opt-in NVIDIA/visual translator switches (each hashed into the cache key
+    /// only when ON so default-OFF keys stay byte-identical).
+    nvidia_promoted_zero: bool,
+    quad_mask_zero: bool,
+    deriv_lanes: bool,
+    road_sample_grad: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -346,6 +352,14 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_AMD_WAVE32_LANE_MASK",
     "XIAOHU_NVIDIA_USER_ZERO",
     "VICTORY_NVIDIA_USER_ZERO",
+    "XIAOHU_NVIDIA_PROMOTED_ZERO",
+    "VICTORY_NVIDIA_PROMOTED_ZERO",
+    "XIAOHU_QUAD_MASK_ZERO",
+    "VICTORY_QUAD_MASK_ZERO",
+    "XIAOHU_DERIV_LANES",
+    "VICTORY_DERIV_LANES",
+    "XIAOHU_ROAD_SAMPLE_GRAD",
+    "VICTORY_ROAD_SAMPLE_GRAD",
     "XIAOHU_PS_KEEP_WATERFALL",
     "VICTORY_PS_KEEP_WATERFALL",
     "XIAOHU_SHADER_CFG_SIMPLIFY",
@@ -508,6 +522,18 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
             hash_tagged(hash, b"opt", b"user_table_words", &[1]);
         }
     }
+    if settings.nvidia_promoted_zero {
+        hash_tagged(hash, b"opt", b"nvidia_promoted_zero", &[1]);
+    }
+    if settings.quad_mask_zero {
+        hash_tagged(hash, b"opt", b"quad_mask_zero", &[1]);
+    }
+    if settings.deriv_lanes {
+        hash_tagged(hash, b"opt", b"deriv_lanes", &[1]);
+    }
+    if settings.road_sample_grad {
+        hash_tagged(hash, b"opt", b"road_sample_grad", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -594,6 +620,10 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         sampler_sec_bias: crate::sampler::sec_bias_mode().cache_key(),
         user_data_dense,
         user_table_words,
+        nvidia_promoted_zero: xiaohu_shader::emit::nvidia_promoted_zero(),
+        quad_mask_zero: xiaohu_shader::emit::quad_mask_zero(),
+        deriv_lanes: xiaohu_shader::emit::deriv_lanes(),
+        road_sample_grad: xiaohu_shader::emit::road_sample_grad(),
         extra_switches: &extra_switches,
     };
     f(&settings)
@@ -657,6 +687,42 @@ fn log_amd_translator_guards_once() {
                     rq_attrs,
                     lds_fences,
                     "XIAOHU_AMD_RQ_LANE_GUARD=1: guarded RayQuery attribute loads and Wave32 cross-lane LDS sync"
+                );
+            });
+        }
+    }
+    if xiaohu_shader::emit::nvidia_promoted_zero() {
+        let sites = xiaohu_shader::emit::nvidia_promoted_zero_count();
+        if sites > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    sites,
+                    "XIAOHU_NVIDIA_PROMOTED_ZERO=1: dynamically indexed promoted graphics CBV rows via USER_ZERO"
+                );
+            });
+        }
+    }
+    if xiaohu_shader::emit::deriv_lanes() {
+        let sites = xiaohu_shader::emit::deriv_lanes_count();
+        if sites > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    sites,
+                    "XIAOHU_DERIV_LANES=1: kept DXIL screen-space derivatives lane-dependent"
+                );
+            });
+        }
+    }
+    if xiaohu_shader::emit::road_sample_grad() {
+        let rewrites = xiaohu_shader::emit::road_sample_grad_count();
+        if rewrites > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    rewrites,
+                    "XIAOHU_ROAD_SAMPLE_GRAD=1: rewrote translated road normal reads to SampleGrad"
                 );
             });
         }

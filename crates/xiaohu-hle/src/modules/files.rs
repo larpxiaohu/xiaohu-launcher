@@ -137,12 +137,13 @@ pub fn mount_at(letter: char, root: &Path) {
     MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
-/// `root` as UTF-16, absolute, without trailing separators (a drive root
-/// keeps its own).
+/// `root` as UTF-16, absolute, without trailing separators (a drive root,
+/// including a verbatim drive root like `\\?\D:\`, keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    let min_len = if wide.starts_with(&VERBATIM) { 7 } else { 3 };
+    while wide.len() > min_len && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
         wide.pop();
     }
     wide
@@ -150,6 +151,11 @@ fn root_wide(root: &Path) -> Vec<u16> {
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+
+/// Bound NUL scans on caller-supplied path pointers to the Windows extended
+/// path ceiling (32,767 units + NUL) so an unterminated buffer cannot walk
+/// indefinitely across memory.
+const PATH_CAP: usize = 32_768;
 
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
@@ -267,11 +273,14 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        std::slice::from_raw_parts(path, len)
-    };
+    // SAFETY: the title passes a NUL-terminated path; stop scanning after
+    // `PATH_CAP` units so an unterminated pointer cannot walk unboundedly.
+    let len = (0..PATH_CAP).take_while(|&i| unsafe { *path.add(i) != 0 }).count();
+    if len == PATH_CAP {
+        return Wide(path, None);
+    }
+    // SAFETY: `len < PATH_CAP` units before the NUL.
+    let path_slice = unsafe { std::slice::from_raw_parts(path, len) };
     let host = translate(path_slice);
     trace(path_slice, host.as_deref());
     Wide(path, host)
@@ -292,8 +301,13 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    // SAFETY: the title passes a NUL-terminated path; bound scan to `PATH_CAP`.
+    let len = (0..PATH_CAP).take_while(|&i| unsafe { *path.add(i) != 0 }).count();
+    if len == PATH_CAP {
+        return None;
+    }
+    // SAFETY: `len < PATH_CAP` bytes before the NUL.
+    let bytes = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
     // The drive part is ASCII in every code page; skip Win32 conversion and
     // allocation unless the drive letter is actually mounted.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
@@ -1580,5 +1594,20 @@ mod tests {
 
         drop(file);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn root_wide_preserves_verbatim_drive_root_and_scans_stop_at_path_cap() {
+        let root = root_wide(Path::new(r"\\?\D:\"));
+        assert_eq!(String::from_utf16_lossy(&root), r"\\?\D:\");
+        let trimmed = root_wide(Path::new(r"\\?\D:\game\\"));
+        assert_eq!(String::from_utf16_lossy(&trimmed), r"\\?\D:\game");
+
+        let unterminated_wide = vec![b'A' as u16; PATH_CAP + 8];
+        let w = wide(unterminated_wide.as_ptr());
+        assert!(w.1.is_none(), "wide scan over PATH_CAP must bail out cleanly");
+
+        let unterminated_narrow = vec![b'A' as c_char; PATH_CAP + 8];
+        assert!(narrow(unterminated_narrow.as_ptr()).is_none());
     }
 }

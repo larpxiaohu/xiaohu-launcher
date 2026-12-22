@@ -477,6 +477,7 @@ mod mock_host {
                 presenter: Mutex::new(PresenterState::default()),
                 pix_queue_events: [Mutex::default(), Mutex::default()],
                 adapter: None,
+                adapter_info: OnceLock::new(),
                 // This fixture does not submit copy work; keep the AMD-sensitive path disabled.
                 copy_enhanced_barrier: false,
                 nvidia_driver: false,

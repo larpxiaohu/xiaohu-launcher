@@ -1669,19 +1669,167 @@ impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
         self.reads.push((self.next, at, end));
-        Span(self.next, false)
+        Span(self.next, false, false)
     }
 }
 
-/// A read's or a change's place in [`SPANS`] (its number, and whether a
-/// change), given up when dropped.
-struct Span(u64, bool);
+/// Opt-in per-thread lock-free read slots for [`title_memory_reading`] /
+/// [`title_memory_reading_now`] (`XIAOHU_WATCH_OWN_SLOTS`, alias
+/// `VICTORY_WATCH_OWN_SLOTS`, default OFF).
+static OWN_SLOTS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static OWN_SLOTS_FAST_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_SLOTS_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_SLOTS_PROOF_LOGGED: AtomicBool = AtomicBool::new(false);
+const OWN_SLOTS_PROOF_TICKS: u64 = 1024;
+
+#[cfg(test)]
+static TEST_OWN_SLOTS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn own_slots_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_OWN_SLOTS_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    *OWN_SLOTS_ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_WATCH_OWN_SLOTS", "VICTORY_WATCH_OWN_SLOTS");
+        if on {
+            tracing::info!("watch: per-thread lock-free read slots enabled (XIAOHU_WATCH_OWN_SLOTS=1)");
+        }
+        on
+    })
+}
+
+/// Number of mapping changes currently registered in [`SPANS`].
+static CHANGE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cache-line isolated per-thread slot for lock-free [`title_memory_reading`].
+/// `end == 0` marks the slot idle; `start` is written before `end` (Release/SeqCst)
+/// and read after `end` (Acquire) so remappers never observe a torn range.
+#[repr(align(64))]
+struct ReadSlot {
+    start: std::sync::atomic::AtomicUsize,
+    end: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadSlot {
+    fn new() -> Self {
+        Self {
+            start: std::sync::atomic::AtomicUsize::new(0),
+            end: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn overlaps(&self, at: usize, end: usize) -> bool {
+        let slot_end = self.end.load(Ordering::SeqCst);
+        if slot_end == 0 {
+            return false;
+        }
+        let slot_start = self.start.load(Ordering::Acquire);
+        meet(slot_start, slot_end, at, end)
+    }
+
+    fn release(&self) {
+        self.end.store(0, Ordering::SeqCst);
+        if CHANGE_ACTIVE.load(Ordering::SeqCst) != 0 {
+            let s = spans();
+            if s.waiting > 0 {
+                SPANS_LEFT.notify_all();
+            }
+        }
+    }
+}
+
+static OWN_SLOTS: RwLock<Vec<std::sync::Arc<ReadSlot>>> = RwLock::new(Vec::new());
+
+struct ThreadSlot {
+    slot: std::sync::Arc<ReadSlot>,
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        self.slot.release();
+        let mut list = OWN_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+        list.retain(|entry| !std::sync::Arc::ptr_eq(entry, &self.slot));
+    }
+}
+
+thread_local! {
+    static THREAD_SLOT: ThreadSlot = {
+        let slot = std::sync::Arc::new(ReadSlot::new());
+        OWN_SLOTS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(std::sync::Arc::clone(&slot));
+        ThreadSlot { slot }
+    };
+}
+
+fn own_slot_overlaps(at: usize, end: usize) -> bool {
+    let list = OWN_SLOTS.read().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|slot| slot.overlaps(at, end))
+}
+
+fn try_own_slot_read(at: usize, end: usize) -> Option<Reading> {
+    if at >= end {
+        return Some(Reading(ReadingKind::Empty));
+    }
+    if CHANGE_ACTIVE.load(Ordering::Acquire) != 0 {
+        OWN_SLOTS_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let acquired = THREAD_SLOT
+        .try_with(|ts| {
+            // Nested read on the same thread falls back to `SPANS`.
+            if ts.slot.end.load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            ts.slot.start.store(at, Ordering::Release);
+            ts.slot.end.store(end, Ordering::SeqCst);
+            if CHANGE_ACTIVE.load(Ordering::SeqCst) != 0 {
+                ts.slot.release();
+                return None;
+            }
+            Some(std::sync::Arc::clone(&ts.slot))
+        })
+        .ok()
+        .flatten();
+    match acquired {
+        Some(slot) => {
+            let n = OWN_SLOTS_FAST_READS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == OWN_SLOTS_PROOF_TICKS && !OWN_SLOTS_PROOF_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    fast_reads = n,
+                    fallbacks = OWN_SLOTS_FALLBACKS.load(Ordering::Relaxed),
+                    "watch: per-thread lock-free read slots active"
+                );
+            }
+            Some(Reading(ReadingKind::Slot(slot)))
+        }
+        None => {
+            OWN_SLOTS_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// A read's or a change's place in [`SPANS`] (its number, whether a change,
+/// and whether it incremented [`CHANGE_ACTIVE`]), given up when dropped.
+struct Span(u64, bool, bool);
 
 impl Drop for Span {
     fn drop(&mut self) {
         let mut s = spans();
         if self.1 {
+            let before = s.changes.len();
             s.changes.retain(|c| c.0 != self.0);
+            if self.2 {
+                let removed = before.saturating_sub(s.changes.len());
+                if removed > 0 {
+                    CHANGE_ACTIVE.fetch_sub(removed, Ordering::SeqCst);
+                }
+            }
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1862,7 +2010,12 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        let own_slots = own_slots_enabled();
+        if own_slots {
+            CHANGE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        }
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+            || (own_slots && own_slot_overlaps(at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -1870,7 +2023,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
         }
-        Span(id, true)
+        Span(id, true, own_slots)
     };
     REMAPS[0].fetch_add(1, Relaxed);
     REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1880,8 +2033,22 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
+enum ReadingKind {
+    Span(#[allow(dead_code)] Span),
+    Slot(std::sync::Arc<ReadSlot>),
+    Empty,
+}
+
+impl Drop for ReadingKind {
+    fn drop(&mut self) {
+        if let ReadingKind::Slot(slot) = self {
+            slot.release();
+        }
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+pub struct Reading(#[allow(dead_code)] ReadingKind);
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -1889,11 +2056,16 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if own_slots_enabled()
+        && let Some(reading) = try_own_slot_read(at, end)
+    {
+        return reading;
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading(ReadingKind::Span(s.read(at, end)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -1901,11 +2073,16 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if own_slots_enabled()
+        && let Some(reading) = try_own_slot_read(at, end)
+    {
+        return Some(reading);
+    }
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(ReadingKind::Span(s.read(at, end))))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3598,5 +3775,62 @@ mod tests {
             Some(expected),
             "fed-heap upload must carry complete written bytes"
         );
+    }
+
+    #[test]
+    fn own_slot_reads_block_overlapping_remapping_and_wake_on_drop() {
+        use std::sync::mpsc;
+        static TEST_GUARD: Mutex<()> = Mutex::new(());
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                TEST_OWN_SLOTS_OVERRIDE.store(0, Ordering::Relaxed);
+            }
+        }
+        TEST_OWN_SLOTS_OVERRIDE.store(1, Ordering::Relaxed);
+        let _reset = ResetOverride;
+
+        const BASE: usize = 0x7000_0000_0000;
+        const LEN: usize = 0x2000;
+        let read = title_memory_reading(BASE, LEN);
+        assert!(matches!(read.0, ReadingKind::Slot(_)));
+        // Nested read on the same thread cleanly falls back to `SPANS`.
+        let nested = title_memory_reading(BASE + 0x100, 0x100);
+        assert!(matches!(nested.0, ReadingKind::Span(_)));
+        drop(nested);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let remapper = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let remap = title_memory_remapping(BASE, LEN);
+            done_tx.send(()).unwrap();
+            drop(remap);
+        });
+        entered_rx.recv_timeout(TEST_WAIT_BOUND).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "remapping must wait while an own-slot reader holds an overlapping range"
+        );
+        drop(read);
+        done_rx
+            .recv_timeout(TEST_WAIT_BOUND)
+            .expect("dropping own-slot read must wake waiting remapper");
+        remapper.join().unwrap();
+
+        // When OFF, remapping must not touch CHANGE_ACTIVE.
+        TEST_OWN_SLOTS_OVERRIDE.store(2, Ordering::Relaxed);
+        let before_off = CHANGE_ACTIVE.load(Ordering::SeqCst);
+        {
+            let _remap_off = title_memory_remapping(BASE + 0x4000, LEN);
+            assert_eq!(
+                CHANGE_ACTIVE.load(Ordering::SeqCst),
+                before_off,
+                "remapping must not bump CHANGE_ACTIVE when XIAOHU_WATCH_OWN_SLOTS is OFF"
+            );
+        }
+        assert_eq!(CHANGE_ACTIVE.load(Ordering::SeqCst), before_off);
     }
 }

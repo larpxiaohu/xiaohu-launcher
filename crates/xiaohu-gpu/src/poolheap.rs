@@ -975,17 +975,31 @@ struct Replaced {
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Heaps,
     /// The view slots that let go of a resource in them, the looks made
-    /// for such slots, and when the next is due (`crate::host::now_ms`).
+    /// for such slots, and when the next is due (`crate::host::now_ms`;
+    /// `u64::MAX`: none).
     slots: usize,
     looks: u64,
     due: u64,
+    eviction: Eviction,
 }
 
-/// An old title object can survive both address reuse and the last look
-/// for stale slots. Its release, not the slot scan, permits eviction.
-struct Waiting {
-    heaps: Heaps,
-    owners: HashSet<usize>,
+/// When a replaced layout's heaps are handed to retirement for eviction
+/// ([`Evicted`]). A view slot goes on showing a resource of the layout
+/// until a look makes the slot again (`crate::host`
+/// `let_replaced_pools_go`), and a look keeps the slot of a title object
+/// that lives: so the heaps of a layout a title object outlived go only
+/// after a look begun after the release of the last of them.
+enum Eviction {
+    /// Handed to retirement.
+    Handed,
+    /// These title objects of the layout live ([`State::objects`]' keys).
+    Owners(HashSet<usize>),
+    /// The last of them was released: the next look begun hands the heaps
+    /// to retirement when it ends.
+    Released,
+    /// A look began after the last release: it hands the heaps to
+    /// retirement when it ends.
+    Looking,
 }
 
 /// A replaced layout's end here ([`State::ended`], [`State::looked`]).
@@ -995,9 +1009,19 @@ struct Ended {
     left: usize,
 }
 
+/// What a look at the slots of replaced layouts ends with
+/// ([`State::looked`]).
+struct Looked {
+    /// The layouts let go of.
+    ended: Vec<Ended>,
+    /// The heaps to hand to retirement for eviction.
+    evict: Vec<Heaps>,
+}
+
 /// The looks made for the slots of a replaced layout, the second this long
 /// after the first and each later one that much longer after the one before:
-/// the last is 45 seconds after the first.
+/// the last is 45 seconds after the first. While a title object of the
+/// layout lives, none is made after the last; its release brings one more.
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
 #[derive(Default)]
@@ -1009,7 +1033,6 @@ struct State {
     objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
-    waiting: Vec<Waiting>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -1020,7 +1043,9 @@ unsafe impl Send for State {}
 impl State {
     /// The layouts of placements before `placement`, and of reservations
     /// not in `live`, are replaced. Returns their pool ids for retired-pool
-    /// cleanup alongside heaps ready for immediate retirement.
+    /// cleanup alongside heaps of layouts no title object outlived, ready for
+    /// immediate retirement: the look due at once makes their slots again
+    /// before the next submission is sent.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> (Vec<u64>, Vec<Heaps>) {
         let mut dropped_ids = Vec::new();
         let mut due = Vec::new();
@@ -1034,63 +1059,103 @@ impl State {
                 })
                 .collect();
             let heaps: Heaps = l.heaps.into();
-            if owners.is_empty() {
+            let eviction = if owners.is_empty() {
                 due.push(heaps.clone());
+                Eviction::Handed
             } else {
-                self.waiting.push(Waiting { heaps: heaps.clone(), owners });
-            }
-            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
+                Eviction::Owners(owners)
+            };
+            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0, eviction });
         }
         (dropped_ids, due)
     }
 
-    fn gone(&mut self, object: usize, address: usize) -> Vec<Heaps> {
+    /// `object` at `address` ended. A layout it was the last live title
+    /// object of is due a look at once; its heaps go after that look
+    /// ([`Eviction::Released`]), not here. Whether a look became due.
+    fn gone(&mut self, object: usize, address: usize) -> bool {
         if self.members.get(&address).is_some_and(|m| m.object == object) {
             self.members.remove(&address);
         }
         if self.objects.remove(&object).is_none() {
-            return Vec::new();
+            return false;
         }
-        self.waiting
-            .extract_if(.., |w| w.owners.remove(&object) && w.owners.is_empty())
-            .map(|w| w.heaps)
-            .collect()
+        let mut due = false;
+        for r in &mut self.replaced {
+            if let Eviction::Owners(owners) = &mut r.eviction
+                && owners.remove(&object)
+                && owners.is_empty()
+            {
+                r.eviction = Eviction::Released;
+                r.due = 0;
+                due = true;
+            }
+        }
+        due
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
-    /// (`left`: how many resources are).
+    /// (`left`: how many resources are). A member need not have made a host
+    /// copy: one that lives does not keep empty heaps.
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
         self.replaced
             .extract_if(.., |r| left(r) == 0)
-            .map(|layout| {
-                // A member need not have made a host copy. Do not retain
-                // empty heaps on its behalf.
-                self.waiting.retain(|w| !Arc::ptr_eq(&w.heaps, &layout.heaps));
-                Ended { layout, left: 0 }
-            })
+            .map(|layout| Ended { layout, left: 0 })
             .collect()
+    }
+
+    /// A look at the slots of the replaced layouts due at time `now` begins:
+    /// their heaps, by address. It follows every release already made
+    /// ([`Eviction::Looking`]).
+    fn due(&mut self, now: u64) -> Vec<usize> {
+        let mut heaps = Vec::new();
+        for r in self.replaced.iter_mut().filter(|r| r.due <= now) {
+            if matches!(r.eviction, Eviction::Released) {
+                r.eviction = Eviction::Looking;
+            }
+            heaps.extend(r.heaps.iter().map(raw));
+        }
+        heaps
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
     /// `slots` of them let go of resources in a layout's heaps (`None`: that
-    /// layout was not looked for). Takes the ones with nothing placed in
-    /// their heaps now, and those looked for [`LOOKS`] times.
+    /// layout was not looked for). Hands the heaps of the layouts whose look
+    /// began after their last title object's release to retirement; takes
+    /// the layouts with nothing placed in their heaps now, and those looked
+    /// for [`LOOKS`] times that no title object of theirs keeps.
     fn looked(
         &mut self,
         now: u64,
         slots: impl Fn(&Replaced) -> Option<usize>,
         left: impl Fn(&Replaced) -> usize,
-    ) -> Vec<Ended> {
+    ) -> Looked {
+        let mut evict = Vec::new();
         for r in &mut self.replaced {
-            if let Some(slots) = slots(r) {
-                r.slots += slots;
-                r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+            let Some(slots) = slots(r) else { continue };
+            r.slots += slots;
+            r.looks += 1;
+            r.due = now + LOOK_AGAIN_MS * r.looks;
+            match r.eviction {
+                Eviction::Looking => {
+                    evict.push(r.heaps.clone());
+                    r.eviction = Eviction::Handed;
+                }
+                // Released while this look went on, which began before it
+                // and kept its slots: the next is due at once.
+                Eviction::Released => r.due = 0,
+                // Looked at again only once the last of them is released.
+                Eviction::Owners(_) if r.looks >= LOOKS => r.due = u64::MAX,
+                Eviction::Owners(_) | Eviction::Handed => {}
             }
         }
         let mut ended = self.ended(&left);
-        ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| Ended { left: left(&layout), layout }));
-        ended
+        ended.extend(
+            self.replaced
+                .extract_if(.., |r| r.looks >= LOOKS && matches!(r.eviction, Eviction::Handed))
+                .map(|layout| Ended { left: left(&layout), layout }),
+        );
+        Looked { ended, evict }
     }
 
     /// Tells [`replaced_due`] what there is to look at.
@@ -1160,13 +1225,29 @@ pub(crate) fn member(
     s.members.insert(address, Member { object, end, desc, casts, initial_layout });
 }
 
-/// `object` at `address` ended.
+#[cfg(test)]
+thread_local! {
+    /// Run with [`gone`]'s arguments as it is entered, before anything can
+    /// return early: tests of when a release reaches the pool.
+    pub(crate) static ON_GONE: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `object` at `address` ended. The heaps of a layout it outlived go after
+/// the next look at the slots ([`replaced_due`]), not here: a slot may
+/// still show it.
 pub(crate) fn gone(object: usize, address: usize) {
+    #[cfg(test)]
+    ON_GONE.with_borrow_mut(|probe| {
+        if let Some(probe) = probe {
+            probe(object, address);
+        }
+    });
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let due = s.gone(object, address);
-    drop(g);
-    retire(due);
+    if s.gone(object, address) {
+        s.publish();
+    }
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -1361,13 +1442,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         let s = g.as_mut()?;
         let (dropped_ids, due) = s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
+        let heaps = s.due(now);
         s.publish();
-        (
-            dropped_ids,
-            due,
-            ended,
-            s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>(),
-        )
+        (dropped_ids, due, ended, heaps)
     };
     for id in dropped_ids {
         enqueue_retire(id);
@@ -1379,20 +1456,24 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 
 /// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
 /// were looked for, and as many as `slots` has for each let go of them. A
-/// layout's heaps are let go here with the last resource in them, or after
-/// [`LOOKS`] looks: what is placed in them then holds them, as before.
+/// layout a title object outlived has its heaps handed to retirement here,
+/// by the first look begun after the release of the last of them, so after
+/// the submission this look is made for. A layout's heaps are let go here
+/// with the last resource in them, or after [`LOOKS`] looks: what is placed
+/// in them then holds them, as before.
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
-    let ended = {
+    let Looked { ended, evict } = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let ended = s.looked(now, of, left);
+        let looked = s.looked(now, of, left);
         s.publish();
-        ended
+        looked
     };
+    retire(evict);
     ended.into_iter().for_each(Ended::say);
 }
 
@@ -1402,8 +1483,22 @@ fn raw(heap: &ID3D12Heap) -> usize {
 
 fn retire(due: Vec<Heaps>) {
     for heaps in due {
+        #[cfg(test)]
+        HANDED.fetch_add(1, Relaxed);
         crate::host::retire(Evicted(heaps));
     }
+}
+
+/// Layouts' heaps handed to retirement for eviction, counted as they are
+/// handed (the driver call comes later, on the worker).
+#[cfg(test)]
+static HANDED: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: the layouts whose heaps were handed to retirement for
+/// eviction, and those the driver evicted.
+#[cfg(test)]
+pub(crate) fn evictions() -> (u64, u64) {
+    (HANDED.load(Relaxed), COUNT[EVICTED].load(Relaxed))
 }
 
 /// Dropped after the last submission that could use these heaps. An idle
@@ -1819,6 +1914,95 @@ mod replaced_tests {
         s
     }
 
+    /// Whether layout `r` waits for the look that follows its last title
+    /// object's release, due at once.
+    fn released(r: &Replaced) -> bool {
+        matches!(r.eviction, Eviction::Released) && r.due == 0
+    }
+
+    /// A submission's look at the slots begins at `now`: the placements of
+    /// the replaced layouts it looks at.
+    fn begin(s: &mut State, now: u64) -> Vec<u64> {
+        let placements = s.replaced.iter().filter(|r| r.due <= now).map(|r| r.placement).collect();
+        s.due(now);
+        placements
+    }
+
+    /// The look `begun` ends at `now`, no slot having let go and `left`
+    /// resources still placed in each layout: the layouts let go, and the
+    /// heaps handed to retirement for eviction.
+    fn end(s: &mut State, now: u64, begun: &[u64], left: usize) -> (Vec<Ended>, Vec<Heaps>) {
+        let Looked { ended, evict } = s.looked(now, |r| begun.contains(&r.placement).then_some(0), |_| left);
+        (ended, evict)
+    }
+
+    /// While a title object of a replaced layout lives, its slot may show it:
+    /// looks keep the heaps. Its release evicts nothing by itself; the next
+    /// look, due at once, lets go of what slots still showed and only then
+    /// hands the heaps to retirement, once.
+    #[test]
+    fn the_last_release_evicts_only_after_the_next_look() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).1.is_empty(), "an owner lives: nothing is evicted at the replacement");
+        let heaps = s.replaced[0].heaps.clone();
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1]);
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "the owner lives");
+
+        assert!(s.gone(10, POOL.0), "the last release makes a look due");
+        assert!(released(&s.replaced[0]), "the release hands nothing over: the next look does");
+        let now = 1;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1], "a look is due at once after the last release");
+        let (ended, evicted) = end(&mut s, now, &begun, 1);
+        assert!(ended.is_empty(), "a resource is still placed in it");
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+
+        let now = s.replaced[0].due;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1]);
+        assert!(end(&mut s, now, &begun, 1).1.is_empty(), "evicted once");
+    }
+
+    /// A look that began while the owner lived kept its slots: a release
+    /// before it ends waits for the next look.
+    #[test]
+    fn a_release_during_a_look_evicts_after_the_next_one() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).1.is_empty());
+        let heaps = s.replaced[0].heaps.clone();
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1]);
+        assert!(s.gone(10, POOL.0), "the last release makes a look due");
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "the look began while the owner lived");
+        assert!(released(&s.replaced[0]), "still waiting for a look begun after the release");
+
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1], "a look is still due at once");
+        let evicted = end(&mut s, 0, &begun, 1).1;
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+    }
+
+    /// A layout no title object outlived is handed to retirement at its
+    /// replacement, and no look hands it again.
+    #[test]
+    fn a_layout_without_owners_is_evicted_once_at_its_replacement() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        let (_, due) = s.replace(2, &[POOL]);
+        assert_eq!(due.len(), 1);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        let mut now = 0;
+        for _ in 0..LOOKS {
+            let begun = begin(&mut s, now);
+            assert_eq!(begun, [1]);
+            assert!(end(&mut s, now, &begun, 1).1.is_empty());
+            now = s.replaced.first().map_or(now, |r| r.due);
+        }
+        assert!(s.replaced.is_empty(), "let go after its last look");
+    }
+
     #[test]
     fn only_freed_and_older_layouts_are_scheduled_once() {
         let mut s = laid_out(&[(POOL, 1), (ELSEWHERE, 2), (POOL, 2), (POOL, 3)]);
@@ -1837,11 +2021,16 @@ mod replaced_tests {
         s.objects.insert(11, (POOL.0, 1));
         s.objects.insert(12, (POOL.0, 2));
         assert!(s.replace(2, &[POOL]).1.is_empty());
-        assert!(s.gone(10, POOL.0).is_empty());
-        let due = s.gone(11, POOL.0);
+        assert!(!s.gone(10, POOL.0), "object 11 of the old placement lives: no look is due");
+        let begun = begin(&mut s, 0);
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "object 11 of the old placement lives");
+        assert!(s.gone(11, POOL.0), "the last of the old placement's objects makes a look due");
+        let begun = begin(&mut s, 0);
+        let due = end(&mut s, 0, &begun, 1).1;
         assert_eq!(due.len(), 1);
         assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
-        assert!(s.gone(12, POOL.0).is_empty());
+        // Object 12 is of the new placement.
+        assert!(!s.gone(12, POOL.0));
         assert_eq!(placements(&s), (vec![2], vec![1]));
     }
 
@@ -1849,22 +2038,38 @@ mod replaced_tests {
     fn a_member_without_a_host_copy_does_not_pin_unused_heaps() {
         let mut s = with_owner();
         assert!(s.replace(2, &[POOL]).1.is_empty());
-        assert_eq!(s.waiting.len(), 1);
+        assert!(matches!(&s.replaced[0].eviction, Eviction::Owners(owners) if owners.contains(&10)));
         assert_eq!(s.ended(|_| 0).len(), 1);
-        assert!(s.waiting.is_empty());
-        assert!(s.gone(10, POOL.0).is_empty());
+        assert!(s.replaced.is_empty());
+        assert!(!s.gone(10, POOL.0), "no look is due for a layout let go of");
     }
 
+    /// After the last of its looks, a layout whose title object still lives
+    /// is no longer looked at, but kept: the release brings one more look,
+    /// and the heaps are evicted after it.
     #[test]
-    fn eviction_still_follows_the_last_release_after_slot_checks_stop() {
+    fn a_release_after_the_last_look_evicts_after_one_more() {
         let mut s = with_owner();
         assert!(s.replace(2, &[POOL]).1.is_empty());
+        let heaps = s.replaced[0].heaps.clone();
+        let mut now = 0;
         for _ in 0..LOOKS {
-            let now = s.replaced[0].due;
-            s.looked(now, |_| Some(0), |_| 1);
+            now = s.replaced[0].due;
+            let begun = begin(&mut s, now);
+            assert!(end(&mut s, now, &begun, 1).1.is_empty(), "the owner lives");
         }
+        assert!(begin(&mut s, u64::MAX - 1).is_empty(), "no look after the last, however late");
+
+        assert!(s.gone(10, POOL.0), "the release makes a look due again");
+        assert!(released(&s.replaced[0]));
+        let now = now + 1;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1], "the release brings a look");
+        let (ended, evicted) = end(&mut s, now, &begun, 1);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+        assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks)).collect::<Vec<_>>(), [(1, LOOKS + 1)]);
         assert!(s.replaced.is_empty());
-        assert_eq!(s.gone(10, POOL.0).len(), 1);
     }
 
     #[test]
@@ -1911,9 +2116,9 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, [1]);
 
         // Its slots let go of two resources; the third is still there.
-        assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
+        assert!(s.looked(500, |_| Some(2), |_| 1).ended.is_empty());
         assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        let ended = s.looked(1500, |_| Some(1), |_| 0).ended;
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -1928,12 +2133,12 @@ mod replaced_tests {
         let of_first = |r: &Replaced| (r.placement == 1).then_some(0);
         let mut now = 0;
         for look in 1..LOOKS {
-            assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
+            assert!(s.looked(now, of_first, |_| 1).ended.is_empty(), "look {look}");
             assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
-        let ended = s.looked(now, of_first, |_| 1);
+        let ended = s.looked(now, of_first, |_| 1).ended;
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
@@ -2194,6 +2399,16 @@ impl ShareBits {
         self.bits[j * self.words_per_row + i / SHARE_WORD_BITS] |= 1u64 << (i % SHARE_WORD_BITS);
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn clear_pair(&mut self, i: usize, j: usize) {
+        if i == j {
+            return;
+        }
+        self.bits[i * self.words_per_row + j / SHARE_WORD_BITS] &= !(1u64 << (j % SHARE_WORD_BITS));
+        self.bits[j * self.words_per_row + i / SHARE_WORD_BITS] &= !(1u64 << (i % SHARE_WORD_BITS));
+    }
+
     #[inline]
     fn row(&self, i: usize) -> &[u64] {
         &self.bits[i * self.words_per_row..(i + 1) * self.words_per_row]
@@ -2440,8 +2655,9 @@ fn lay_out(
             "alias pool: writable textures created with LAYOUT_COMMON initial layout"
         );
     }
+    let hdr_isolate = crate::perf_flags::alias_hdr_isolate();
     let ShareAnalysis { shares, own_pages, common, mut partial, narrow_stats } =
-        compute_share_matrix_with_layouts(&descs, &initial_layouts, &by_page, policy);
+        compute_share_matrix_with_layouts_hdr(&descs, &initial_layouts, &by_page, policy, hdr_isolate);
     if tracing::enabled!(tracing::Level::DEBUG) && !partial.is_empty() {
         partial.sort_by(|a, b| a.0.total_cmp(&b.0));
         let describe = |i: usize| {
@@ -2708,6 +2924,16 @@ fn lay_out(
             "alias pool: 4 KiB small-texture placement summary (XIAOHU_SMALL_TEX_ALIGN)"
         );
     }
+    if hdr_isolate {
+        tracing::info!(
+            pool_id = id,
+            hdr_isolated_pairs = narrow_stats.hdr_isolated_pairs,
+            hdr_preserved_pairs = narrow_stats.hdr_preserved_pairs,
+            shoreline_isolated_pairs = narrow_stats.shoreline_isolated_pairs,
+            heap_mb = held >> 20,
+            "alias pool: non-cascading HDR alias isolation summary (XIAOHU_ALIAS_HDR_ISOLATE)"
+        );
+    }
     Ok(Layout { id, range, placement, heaps, places, excluded: excluded_addrs })
 }
 
@@ -2818,6 +3044,81 @@ fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> 
         && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
 
+/// Returns whether `desc` is a 2D HDR floating-point RT/UAV texture eligible
+/// for cross-format HDR alias conflict isolation (`XIAOHU_ALIAS_HDR_ISOLATE`).
+fn is_hdr_float_rw_2d(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return false;
+    }
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    if desc.Flags.0 & rw == 0 {
+        return false;
+    }
+    matches!(
+        desc.Format,
+        DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+    )
+}
+
+/// Returns whether `(a, b)` is an incompatible cross-format 2D HDR floating-point
+/// RT/UAV pair with mismatched sizes or partial guest-page overlap.
+/// Same-format pairs remain eligible to share when their footprints align.
+fn is_incompatible_hdr_float_pair(
+    a: &D3D12_RESOURCE_DESC,
+    b: &D3D12_RESOURCE_DESC,
+    pages_a: u32,
+    pages_b: u32,
+    common_pages: u32,
+) -> bool {
+    a.Format != b.Format
+        && is_hdr_float_rw_2d(a)
+        && is_hdr_float_rw_2d(b)
+        && (pages_a != pages_b || common_pages < pages_a)
+}
+
+/// Non-cascading conflict resolver for page-backed tiled alias sets: orders
+/// conflicting pairs descending by the smaller member's size so detaching an
+/// intermediate member against a larger partner skips already-detached members
+/// instead of cascading onto compatible smaller textures, and keeps `shares`
+/// symmetric and consistent with `pages_of`.
+#[cfg(test)]
+fn isolate_tiled_hdr_conflicts(
+    sizes: &[u64],
+    conflicts: &mut [(usize, usize)],
+    pages_of: &mut [Vec<[usize; 2]>],
+    shares: &mut ShareBits,
+) -> usize {
+    conflicts.sort_by_key(|&(i, j)| (std::cmp::Reverse(sizes[i].min(sizes[j])), i, j));
+    let mut isolated = 0usize;
+    let count = pages_of.len();
+    for &(i, j) in conflicts.iter() {
+        if pages_of[i].is_empty() || pages_of[j].is_empty() {
+            shares.clear_pair(i, j);
+            continue;
+        }
+        let smaller = if sizes[i] <= sizes[j] { i } else { j };
+        pages_of[smaller].clear();
+        for k in 0..count {
+            shares.clear_pair(smaller, k);
+        }
+        isolated += 1;
+    }
+    isolated
+}
+
 /// Whether `desc` is a large square full-mip-chain colour compositing texture
 /// (e.g. pool #1's ten `2048x2048 mips=12` `RT|UAV` material-compositing
 /// textures, `21.4 MiB` each). Runtime live-overlap tracking proved that these
@@ -2921,6 +3222,8 @@ struct NarrowStats {
     blocked_partial_pairs: usize,
     shared_partial_pairs: usize,
     shoreline_isolated_pairs: usize,
+    hdr_isolated_pairs: usize,
+    hdr_preserved_pairs: usize,
 }
 
 struct ShareAnalysis {
@@ -2960,11 +3263,22 @@ fn collect_page_overlaps(
 
 /// Computes which pairs of alias-pool members may overlap in a host heap under
 /// `policy`, excluding any persistent member (`persistent_exclusion_reason`).
+#[cfg(test)]
 fn compute_share_matrix_with_layouts(
     descs: &[D3D12_RESOURCE_DESC],
     initial_layouts: &[u32],
     by_page: &HashMap<[usize; 2], Vec<usize>>,
     policy: SharePolicy,
+) -> ShareAnalysis {
+    compute_share_matrix_with_layouts_hdr(descs, initial_layouts, by_page, policy, false)
+}
+
+fn compute_share_matrix_with_layouts_hdr(
+    descs: &[D3D12_RESOURCE_DESC],
+    initial_layouts: &[u32],
+    by_page: &HashMap<[usize; 2], Vec<usize>>,
+    policy: SharePolicy,
+    hdr_isolate: bool,
 ) -> ShareAnalysis {
     let excluded: Vec<Option<&'static str>> = descs
         .iter()
@@ -2972,7 +3286,8 @@ fn compute_share_matrix_with_layouts(
         .map(|(d, l)| persistent_exclusion_reason(d, l))
         .collect();
     let (own_pages, common, partial) = collect_page_overlaps(descs.len(), by_page);
-    let (shares, narrow_stats) = build_shares_for_policy(descs, &excluded, &own_pages, &common, policy);
+    let (shares, narrow_stats) =
+        build_shares_for_policy_with(descs, &excluded, &own_pages, &common, policy, hdr_isolate);
     ShareAnalysis { shares, own_pages, common, partial, narrow_stats }
 }
 
@@ -2995,6 +3310,17 @@ fn build_shares_for_policy(
     common: &HashMap<(usize, usize), u32>,
     policy: SharePolicy,
 ) -> (ShareBits, NarrowStats) {
+    build_shares_for_policy_with(descs, excluded, own_pages, common, policy, false)
+}
+
+fn build_shares_for_policy_with(
+    descs: &[D3D12_RESOURCE_DESC],
+    excluded: &[Option<&'static str>],
+    own_pages: &[u32],
+    common: &HashMap<(usize, usize), u32>,
+    policy: SharePolicy,
+    hdr_isolate: bool,
+) -> (ShareBits, NarrowStats) {
     let count = descs.len();
     let mut shares = ShareBits::new(count);
     let mut stats = NarrowStats::default();
@@ -3016,9 +3342,21 @@ fn build_shares_for_policy(
         let is_partial = n < small;
         let allowed = pair_may_overlap(policy, &descs[i], &descs[j], own_pages[i], own_pages[j], n);
         if allowed {
-            shares.set_pair(i, j);
-            if is_partial {
-                stats.shared_partial_pairs += 1;
+            if hdr_isolate
+                && is_incompatible_hdr_float_pair(&descs[i], &descs[j], own_pages[i], own_pages[j], n)
+            {
+                // Pairwise isolation in the placed-heap matrix: clears only
+                // this conflicting cross-format pair without cascading onto
+                // compatible neighbors of either member.
+                stats.hdr_isolated_pairs += 1;
+            } else {
+                shares.set_pair(i, j);
+                if hdr_isolate && is_hdr_float_rw_2d(&descs[i]) && is_hdr_float_rw_2d(&descs[j]) {
+                    stats.hdr_preserved_pairs += 1;
+                }
+                if is_partial {
+                    stats.shared_partial_pairs += 1;
+                }
             }
         } else if is_partial {
             stats.blocked_partial_pairs += 1;
@@ -5451,5 +5789,116 @@ mod page_share_bits_bench {
                 bool_elapsed.as_secs_f64() / bit_elapsed.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn incompatible_hdr_float_pair_isolates_cross_format_mismatches_only() {
+        use super::{D3D12_RESOURCE_DESC, is_incompatible_hdr_float_pair};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        let tex = |format, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: format,
+            Flags: flags,
+            ..Default::default()
+        };
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let hdr16 = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, rt_uav);
+        let hdr11 = tex(DXGI_FORMAT_R11G11B10_FLOAT, rt_uav);
+        let hdr32 = tex(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let unorm = tex(DXGI_FORMAT_R8G8B8A8_UNORM, rt_uav);
+        let ro = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAGS(0));
+
+        assert!(is_incompatible_hdr_float_pair(&hdr16, &hdr11, 8, 4, 4));
+        assert!(is_incompatible_hdr_float_pair(&hdr32, &hdr16, 8, 4, 4));
+        assert!(is_incompatible_hdr_float_pair(&hdr32, &hdr11, 8, 8, 4));
+        // Full identical footprint or same format remains compatible.
+        assert!(!is_incompatible_hdr_float_pair(&hdr16, &hdr11, 8, 8, 8));
+        assert!(!is_incompatible_hdr_float_pair(&hdr16, &hdr16, 8, 4, 4));
+        // Non-HDR or read-only textures are untouched.
+        assert!(!is_incompatible_hdr_float_pair(&hdr16, &unorm, 8, 4, 4));
+        assert!(!is_incompatible_hdr_float_pair(&hdr16, &ro, 8, 4, 4));
+    }
+
+    #[test]
+    fn isolate_tiled_hdr_conflicts_prevents_cascading_detachments_and_clears_shares() {
+        use super::{ShareBits, isolate_tiled_hdr_conflicts};
+        // B (0, 8 MiB) conflicts with C (1, 4 MiB) and with A (2, 16 MiB).
+        // C compatibly shares pages with D (3, 4 MiB).
+        // Descending smaller-size order resolves (0, 2) first, detaching B once
+        // without cascading detachment onto C.
+        let sizes = [8 << 20, 4 << 20, 16 << 20, 4 << 20];
+        let mut conflicts = [(0, 1), (0, 2)];
+        let mut pages_of = vec![
+            vec![[0, 0], [0, 1]],
+            vec![[0, 0]],
+            vec![[0, 0], [0, 1], [0, 2], [0, 3]],
+            vec![[0, 0]],
+        ];
+        let mut shares = ShareBits::new(4);
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                shares.set_pair(i, j);
+            }
+        }
+        let isolated = isolate_tiled_hdr_conflicts(&sizes, &mut conflicts, &mut pages_of, &mut shares);
+        assert_eq!(isolated, 1);
+        assert!(pages_of[0].is_empty(), "intermediate B must be detached");
+        assert!(!pages_of[1].is_empty(), "smaller C must not suffer cascading detachment");
+        assert!(!pages_of[2].is_empty(), "largest A stays shared");
+        assert!(!pages_of[3].is_empty(), "compatible D stays shared");
+        for k in 0..4 {
+            assert!(!shares.get(0, k) && !shares.get(k, 0), "detached B row/col must be cleared");
+        }
+        assert!(shares.get(1, 3) && shares.get(3, 1), "compatible C/D pair remains shared");
+    }
+
+    #[test]
+    fn hdr_isolate_switch_keeps_default_off_and_avoids_cascading_neighbors() {
+        use super::{D3D12_RESOURCE_DESC, HashMap, SharePolicy, compute_share_matrix_with_layouts_hdr};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let tex = |format| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: format,
+            Flags: rt_uav,
+            ..Default::default()
+        };
+        // 0: large RGBA16F (4 pages), 1: small R11G11B10F (2 pages), 2: small R11G11B10F (2 pages)
+        let descs = [
+            tex(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            tex(DXGI_FORMAT_R11G11B10_FLOAT),
+            tex(DXGI_FORMAT_R11G11B10_FLOAT),
+        ];
+        let layouts = [crate::barriers::LAYOUT_UNDEFINED; 3];
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        by_page.insert([0, 0], vec![0, 1, 2]);
+        by_page.insert([0, 1], vec![0, 1, 2]);
+        by_page.insert([0, 2], vec![0]);
+        by_page.insert([0, 3], vec![0]);
+
+        let off = compute_share_matrix_with_layouts_hdr(&descs, &layouts, &by_page, SharePolicy::StrictAll, false);
+        assert!(off.shares.get(0, 1));
+        assert!(off.shares.get(1, 2));
+        assert_eq!(off.narrow_stats.hdr_isolated_pairs, 0);
+
+        let on = compute_share_matrix_with_layouts_hdr(&descs, &layouts, &by_page, SharePolicy::StrictAll, true);
+        assert!(!on.shares.get(0, 1), "cross-format mismatched HDR pair (0,1) must be isolated");
+        assert!(!on.shares.get(0, 2), "cross-format mismatched HDR pair (0,2) must be isolated");
+        assert!(on.shares.get(1, 2), "compatible same-format HDR pair (1,2) must stay shared");
+        assert_eq!(on.narrow_stats.hdr_isolated_pairs, 2);
+        assert_eq!(on.narrow_stats.hdr_preserved_pairs, 1);
     }
 }

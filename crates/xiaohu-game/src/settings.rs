@@ -45,6 +45,13 @@ pub enum Target {
     /// The upscaled picture's sharpening (`xiaohu_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The stabiliser of DLSS super resolution's picture
+    /// (`xiaohu_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
+    /// 3 both, 4 both with looser thresholds.
+    Stabilise,
+    /// Calmer ray-traced reflections (`xiaohu_gpu::refl_calm`): 0 off, 1 on,
+    /// 2 strong.
+    ReflCalm,
     /// Live exposure brightness offset in EV (`xiaohu_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// The pictures frame generation makes to each of the title's frames
@@ -100,6 +107,8 @@ impl Target {
             Target::Upscaler => Some("DLSS / XeSS / FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Stabilise => Some("off"),
+            Target::ReflCalm => Some("strong"),
             Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
@@ -130,6 +139,8 @@ impl Target {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
+            | Target::ReflCalm
             | Target::Exposure
             | Target::FrameGeneration
             | Target::MfgUnlocker
@@ -345,6 +356,66 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
 }
 
+/// The five 16:9 output sizes present in the title's own fixed display-mode list.
+pub const TITLE_SIZES: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1664, 936),
+    (1280, 720),
+];
+
+/// Whether `(width, height)` is one of the title's five built-in 16:9 sizes.
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
+}
+
+/// Display aspect-ratio families used to group offered output resolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aspect {
+    R16_9,
+    R16_10,
+    R21_9,
+    R32_9,
+    R3_2,
+    R4_3,
+}
+
+impl Aspect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R16_9 => "16:9",
+            Self::R16_10 => "16:10",
+            Self::R21_9 => "21:9",
+            Self::R32_9 => "32:9",
+            Self::R3_2 => "3:2",
+            Self::R4_3 => "4:3",
+        }
+    }
+}
+
+/// Classifies `(w, h)` into one of the six display aspect families within a
+/// 3% tolerance in either direction (covering 64:27 through 12:5 under 21:9).
+pub fn aspect_group(w: u32, h: u32) -> Option<Aspect> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    [
+        (Aspect::R16_9, 16u64, 9u64),
+        (Aspect::R16_10, 16, 10),
+        (Aspect::R21_9, 21, 9),
+        (Aspect::R32_9, 32, 9),
+        (Aspect::R3_2, 3, 2),
+        (Aspect::R4_3, 4, 3),
+    ]
+    .into_iter()
+    .find_map(|(group, x, y)| {
+        let a = u64::from(w) * y;
+        let b = u64::from(h) * x;
+        (a.max(b) * 100 <= a.min(b) * 103).then_some(group)
+    })
+}
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -387,13 +458,29 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
-            c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
-            c("3440x1440", size(3440, 1440)),
+            c("3840x2400", size(3840, 2400)),
+            c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
             c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
+            c("3440x1440", size(3440, 1440)),
+            c("2880x1920", size(2880, 1920)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("2160x1440", size(2160, 1440)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x1200", size(1600, 1200)),
+            c("1600x900", size(1600, 900)),
+            c("1440x1080", size(1440, 1080)),
+            c("1440x900", size(1440, 900)),
+            c("1280x960", size(1280, 960)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -457,6 +544,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("XIAOHU_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "upscaler_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser",
+        about: "Takes the fine stipple left by the title's half-size ray-traced reflections and shadows out of DLSS's picture (the title's own TAA2 averages it away; DLSS keeps it as detail): off (the default), notch takes out patterns that alternate every pixel at native render size, temporal blends a reprojected history in where pixels flicker, on does both, strong does both with looser thresholds and on moving pixels too. Not for Ray Reconstruction's frames, FSR or XeSS.",
+        target: Target::Stabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0), c("strong", 4.0)],
+        when: When::Now,
+        env: Some("XIAOHU_DLSS_STABILISE"),
+    },
+    Setting {
+        key: "reflection_calm",
+        page: Page::Picture,
+        label: "Calm reflections",
+        about: "Ray-traced reflections that sparkle or crawl (the glow of windows on a wooden floor, car windows, paint), held steady over the title's own denoiser: off leaves them to the game, on is for a still camera, strong (the default on NVIDIA and AMD cards) keeps rough floors steady while the camera moves too. Applies at once. Needs ray tracing.",
+        target: Target::ReflCalm,
+        choices: &[c("off", 0.0), c("on", 1.0), c("strong", 2.0)],
+        when: When::Now,
+        env: Some("XIAOHU_REFL_CALM"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -912,6 +1019,49 @@ mod renamed_tests {
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
+    }
+
+    #[test]
+    fn resolution_offers_24_aspect_grouped_sizes_in_descending_order() {
+        use super::{Aspect, TITLE_SIZES, aspect_group, size_of, title_lists};
+
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        assert_eq!(sizes.len(), 24);
+        assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]), "not descending: {sizes:?}");
+        for &(w, h) in &TITLE_SIZES {
+            assert!(sizes.contains(&(w, h)), "missing stock size {w}x{h}");
+            assert!(title_lists(w, h));
+        }
+        // Every aspect family (16:9, 16:10, 21:9, 32:9, 3:2, 4:3) is represented.
+        for family in [
+            Aspect::R16_9,
+            Aspect::R16_10,
+            Aspect::R21_9,
+            Aspect::R32_9,
+            Aspect::R3_2,
+            Aspect::R4_3,
+        ] {
+            assert!(
+                sizes.iter().any(|&(w, h)| aspect_group(w, h) == Some(family)),
+                "missing family {}",
+                family.as_str()
+            );
+        }
+        for (w, h, label) in [
+            (1920, 1080, "16:9"),
+            (2880, 1800, "16:10"),
+            (2560, 1080, "21:9"),
+            (3440, 1440, "21:9"),
+            (3840, 1600, "21:9"),
+            (5120, 1440, "32:9"),
+            (2160, 1440, "3:2"),
+            (1440, 1080, "4:3"),
+        ] {
+            assert_eq!(aspect_group(w, h).map(Aspect::as_str), Some(label));
+        }
+        assert_eq!(aspect_group(0, 1080), None);
+        assert_eq!(aspect_group(1920, 1920), None);
     }
 }
 

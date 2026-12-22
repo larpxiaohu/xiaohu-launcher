@@ -73,11 +73,56 @@ pub fn run(
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     xiaohu_gpu::pipeline::set_game_dir(title_dir.to_path_buf());
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
-    let settings = std::env::var_os("XIAOHU_SETTINGS_INI")
+    let (mut title, id_from_config) = load_title(title_dir, build);
+    let mut recovered_now = false;
+    if execute && title.id != 0 && zero_id_save_recovery_enabled() {
+        let stamp = local_backup_stamp();
+        match recover_zero_id_data(&cfg.data_dir, title.id, &stamp) {
+            Ok(ZeroIdRecoveryOutcome::Recovered(report)) => {
+                recovered_now = true;
+                tracing::info!(
+                    from = "00000000",
+                    to = %format!("{:08X}", title.id),
+                    files_copied = report.files_copied,
+                    scid_remapped = report.scid_remapped,
+                    storage_copied = report.storage_copied,
+                    settings_copied = report.settings_copied,
+                    backup = %report.backup_name,
+                    "saves (XIAOHU_ZERO_ID_SAVE_RECOVERY): recovered zero-ID saves non-destructively (source kept intact)"
+                );
+                crate::outln!(
+                    "saves          recovered {} file(s) from 00000000 -> {:08X} (backup {}, source kept)",
+                    report.files_copied,
+                    title.id,
+                    report.backup_name
+                );
+            }
+            Ok(ZeroIdRecoveryOutcome::RealSavesPresent) => {
+                tracing::info!(
+                    from = "00000000",
+                    to = %format!("{:08X}", title.id),
+                    "saves (XIAOHU_ZERO_ID_SAVE_RECOVERY): skipped because real saves already exist"
+                );
+            }
+            Ok(ZeroIdRecoveryOutcome::NoSource) => {}
+            Err(err) => {
+                tracing::warn!(
+                    to = %format!("{:08X}", title.id),
+                    error = %err,
+                    "saves (XIAOHU_ZERO_ID_SAVE_RECOVERY): recovery skipped due to error; source untouched"
+                );
+            }
+        }
+    }
+    if !id_from_config && !recovered_now && plays_on_zero_id(&cfg.data_dir, title.id) {
+        tracing::warn!(
+            title_id = %format!("{:08X}", title.id),
+            "saves: MicrosoftGame.config names no title ID and the current saves are in 00000000; keeping that folder"
+        );
+        crate::outln!("saves          kept in 00000000 (MicrosoftGame.config names no title ID)");
+        title.id = 0;
+    }
+    let settings =std::env::var_os("XIAOHU_SETTINGS_INI")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"));
@@ -400,17 +445,33 @@ pub fn run(
     // too: that is the way back when it stops at start.
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
+        let aspect = xiaohu_game::settings::aspect_group(res.0, res.1)
+            .map_or("custom", xiaohu_game::settings::Aspect::as_str);
         if uses_native_ultrawide(res) {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
             xiaohu_gpu::enable_native_scene_fallback();
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
-            crate::outln!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            tracing::info!(
+                width = res.0,
+                height = res.1,
+                aspect,
+                native_ultrawide = true,
+                "resolution: explicit output size applied via native SDR display profile"
+            );
+            crate::outln!("resolution     native SDR display mode {}x{} ({aspect})", res.0, res.1);
         } else {
             let holds_both = crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
             if interface_plane_at_4k(series_s, res, holds_both) {
                 xiaohu_hle::settings::interface_plane_at_4k();
             }
+            tracing::info!(
+                width = res.0,
+                height = res.1,
+                aspect,
+                native_ultrawide = false,
+                "resolution: explicit stock output size applied"
+            );
         }
     } else if matches!(console, Console::SeriesS) && series_s_output_cap() {
         // Opt-in: without it the display takes the size of the title's largest
@@ -492,6 +553,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::no_letterbox(&hash, image.base(), image.info().size_of_image as usize);
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::screenfx::install(&hash, image.base()) };
@@ -604,27 +666,50 @@ fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
     assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
+/// Any offered output resolution that is not in the title's own five-entry 16:9
+/// display-mode table uses [`crate::hooks::ultrawide_output`] so the title
+/// creates its SDR mode, UI memory pool, and settings copy at that exact size.
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+    if xiaohu_game::settings::title_lists(size.0, size.1) {
+        return false;
+    }
+    xiaohu_game::settings::SETTINGS
+        .iter()
+        .find(|s| s.env == Some("XIAOHU_RESOLUTION"))
+        .is_some_and(|s| {
+            s.choices
+                .iter()
+                .any(|c| xiaohu_game::settings::size_of(c.value) == size)
+        })
 }
 
 #[cfg(test)]
 #[test]
 fn native_ultrawide_modes_are_explicit_startup_choices() {
-    use xiaohu_game::settings::{SETTINGS, When, size_of};
+    use xiaohu_game::settings::{SETTINGS, TITLE_SIZES, When, size_of};
 
     let setting = SETTINGS.iter().find(|s| s.env == Some("XIAOHU_RESOLUTION")).unwrap();
     assert!(matches!(setting.when, When::Start(_)));
+    assert_eq!(setting.choices.len(), 24);
     for (label, size) in [
         ("3840x1200", (3840, 1200)),
         ("3440x1440", (3440, 1440)),
         ("5120x1440", (5120, 1440)),
+        ("3840x2400", (3840, 2400)),
+        ("3840x1600", (3840, 1600)),
+        ("3840x1080", (3840, 1080)),
+        ("2880x1920", (2880, 1920)),
+        ("2560x1600", (2560, 1600)),
+        ("1600x1200", (1600, 1200)),
+        ("1280x800", (1280, 800)),
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
         assert!(uses_native_ultrawide(size), "{label}");
     }
-    assert!(!uses_native_ultrawide((3840, 2160)));
+    for stock in TITLE_SIZES {
+        assert!(!uses_native_ultrawide(stock), "{stock:?}");
+    }
     assert!(!uses_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
@@ -1015,6 +1100,11 @@ fn apply_reflection_full_grid(hash: &str, base: usize, image_size: usize) {
     match unsafe { xiaohu_game::apply_rr_patches(base, image_size, &sites) } {
         xiaohu_game::RrPatchOutcome::Applied(applied) => {
             tracing::info!(mask, applied, "reflections: full render-resolution grid (XIAOHU_REFL_FULL_GRID)");
+            if mask & 1 != 0 {
+                tracing::warn!(
+                    "XIAOHU_REFL_FULL_GRID: entry 0 is the opaque surfaces'; their ray-traced reflections go black, with blue dots on the full grid (22 Dec 2026)"
+                );
+            }
             crate::outln!(
                 "title patch    XIAOHU_REFL_FULL_GRID={mask}: {applied} reflection-grid entries set to the full grid"
             );
@@ -2036,6 +2126,495 @@ where
     Ok(Some(dest))
 }
 
+const ZERO_TITLE_DIR: &str = "00000000";
+/// How the backup folder of a zero-ID recovery begins.
+const ZERO_ID_BACKUP: &str = "zero-id-recovery-";
+const ZERO_SCID_DIR: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Resolves the title manifest (`MicrosoftGame.config` case-insensitively,
+/// falling back to `MicrosoftGame.Config.txt`, and finally to `build.title_id`
+/// if the manifest is missing or lacks a valid `TitleId`). The second value
+/// says whether the ID is the one `MicrosoftGame.config` names: earlier
+/// versions read only that file and ran every other player on ID 0
+/// ([`plays_on_zero_id`]).
+fn load_title(
+    title_dir: &Path,
+    build: Option<&'static xiaohu_game::KnownBuild>,
+) -> (xiaohu_hle::runtime::Title, bool) {
+    let mut from_txt = false;
+    let manifest = xiaohu_game::manifest::find_title_manifest(title_dir)
+        .and_then(|path| match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+                {
+                    from_txt = true;
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    tracing::info!(manifest = %name, "manifest: loaded fallback .txt manifest");
+                    crate::outln!("manifest       {name} (fallback)");
+                }
+                Some(text)
+            }
+            Err(error) => {
+                tracing::warn!(?path, %error, "manifest: could not read title manifest");
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mut title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
+    let from_config = title.id != 0 && !from_txt;
+    if title.id == 0
+        && let Some(known) = build.filter(|b| b.title_id != 0)
+    {
+        title.id = known.title_id;
+        tracing::info!(
+            title_id = %format!("{:08X}", title.id),
+            build = known.label,
+            "manifest: missing or lacked TitleId; using known build fallback"
+        );
+    }
+    (title, from_config)
+}
+
+/// Whether a player whose `MicrosoftGame.config` names no title ID still has
+/// the current saves in `00000000`, where earlier versions put them. Moving
+/// that player to `title_id` without the saves would look like lost progress.
+///
+/// False once a recovery has brought them over: it leaves `00000000` as it
+/// was, and what was played since is in `title_id`. A backup alone does not
+/// prove that (the copy behind it may have failed), saves beside it do.
+fn plays_on_zero_id(data_dir: &Path, title_id: u32) -> bool {
+    if title_id == 0 || !dir_has_any_file(&data_dir.join(ZERO_TITLE_DIR).join("saves")) {
+        return false;
+    }
+    let real_dir = data_dir.join(format!("{title_id:08X}"));
+    let recovered_before = dest_dir_is_occupied(&real_dir.join("saves"))
+        && std::fs::read_dir(real_dir.join("save-backups")).is_ok_and(|entries| {
+            entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with(ZERO_ID_BACKUP))
+        });
+    !recovered_before
+}
+
+fn parse_zero_id_recovery_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+    !raw.is_some_and(|v| {
+        let v = v.trim_matches('"').trim();
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// Strictly non-destructive zero-ID save auto-recovery (`00000000` -> real
+/// title ID). Default ON because it only triggers when the real save folder is
+/// missing/empty, backs up `00000000` first, uses `File::create_new`, and never
+/// deletes anything. Opt out via `XIAOHU_ZERO_ID_SAVE_RECOVERY=0` (alias
+/// `VICTORY_ZERO_ID_SAVE_RECOVERY=0`).
+fn zero_id_save_recovery_enabled() -> bool {
+    let p = std::env::var("XIAOHU_ZERO_ID_SAVE_RECOVERY").ok();
+    let a = std::env::var("VICTORY_ZERO_ID_SAVE_RECOVERY").ok();
+    parse_zero_id_recovery_switch(p.as_deref(), a.as_deref())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ZeroIdRecoveryReport {
+    files_copied: u64,
+    scid_remapped: u64,
+    storage_copied: u64,
+    settings_copied: bool,
+    backup_name: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroIdRecoveryOutcome {
+    NoSource,
+    RealSavesPresent,
+    Recovered(ZeroIdRecoveryReport),
+}
+
+/// Fail-closed check for whether a recovery destination directory (`saves` or
+/// `storage`) already holds any real data, symlink, file, or unreadable entry.
+/// Returns `false` ONLY when `dir` does not exist or is a readable directory
+/// tree containing zero files, zero symlinks, and zero read errors.
+fn dest_dir_is_occupied(dir: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !meta.file_type().is_dir() {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return true;
+        };
+        if !ft.is_dir() || dest_dir_is_occupied(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `a` and `b` both exist and resolve to the same canonical
+/// filesystem path (e.g., a user-created directory junction `00000000 -> ID`).
+fn same_existing_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn copy_file_create_new(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut dst_file = match std::fs::File::create_new(dst) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut src_file = match std::fs::File::open(src) {
+        Ok(f) => f,
+        Err(e) => {
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn copy_tree_create_new_with<F>(
+    from: &Path,
+    to: &Path,
+    remap_scid_to: Option<&str>,
+    files_copied: &mut u64,
+    scid_remapped: &mut u64,
+    created_files: &mut Vec<std::path::PathBuf>,
+    created_dirs: &mut Vec<std::path::PathBuf>,
+    copy_file: &mut F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<bool>,
+{
+    if std::fs::symlink_metadata(to).is_err() {
+        std::fs::create_dir_all(to)?;
+        created_dirs.push(to.to_path_buf());
+    }
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let src = entry.path();
+        let name = entry.file_name();
+        let dst = if ft.is_dir()
+            && let Some(target_scid) = remap_scid_to
+            && name.to_string_lossy().eq_ignore_ascii_case(ZERO_SCID_DIR)
+        {
+            *scid_remapped += 1;
+            to.join(target_scid)
+        } else {
+            to.join(name)
+        };
+        if ft.is_dir() {
+            copy_tree_create_new_with(
+                &src,
+                &dst,
+                remap_scid_to,
+                files_copied,
+                scid_remapped,
+                created_files,
+                created_dirs,
+                copy_file,
+            )?;
+        } else if ft.is_file() && copy_file(&src, &dst)? {
+            created_files.push(dst);
+            *files_copied += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Stages a recovery tree into a sibling `.tmp-*` directory first so any source
+/// read error or disk-full error leaves the real destination completely
+/// untouched. When `to` does not exist yet, publishes via atomic `rename`; when
+/// `to` already exists as an empty directory, copies via `File::create_new` and
+/// rolls back ONLY newly created files/dirs on error (never deleting
+/// pre-existing files or directories).
+#[allow(clippy::too_many_arguments)]
+fn stage_and_publish_tree<F>(
+    from: &Path,
+    to: &Path,
+    stage_parent: &Path,
+    stage_prefix: &str,
+    remap_scid_to: Option<&str>,
+    files_copied: &mut u64,
+    scid_remapped: &mut u64,
+    copy_file: &mut F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<bool>,
+{
+    let stage = stage_parent.join(format!(".tmp-{stage_prefix}-{}", std::process::id()));
+    if stage.exists() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    let mut staged_files = 0u64;
+    let mut staged_scid = 0u64;
+    let mut stage_created_files = Vec::new();
+    let mut stage_created_dirs = Vec::new();
+    let staged_res = copy_tree_create_new_with(
+        from,
+        &stage,
+        remap_scid_to,
+        &mut staged_files,
+        &mut staged_scid,
+        &mut stage_created_files,
+        &mut stage_created_dirs,
+        copy_file,
+    );
+    if let Err(err) = staged_res {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+
+    let dest_missing = match std::fs::symlink_metadata(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    };
+    if dest_missing {
+        if let Err(err) = std::fs::rename(&stage, to) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+        *files_copied += staged_files;
+        *scid_remapped += staged_scid;
+        return Ok(());
+    }
+
+    // `to` already existed as an empty directory: publish with tracked
+    // `File::create_new` and roll back ONLY newly created paths on any error.
+    let mut pub_files = 0u64;
+    let mut pub_scid = 0u64;
+    let mut created_files = Vec::new();
+    let mut created_dirs = Vec::new();
+    let pub_res = copy_tree_create_new_with(
+        &stage,
+        to,
+        None,
+        &mut pub_files,
+        &mut pub_scid,
+        &mut created_files,
+        &mut created_dirs,
+        copy_file,
+    );
+    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(err) = pub_res {
+        for f in created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+        return Err(err);
+    }
+    *files_copied += pub_files;
+    *scid_remapped += staged_scid;
+    Ok(())
+}
+
+/// Non-destructively recovers stranded saves from `<data_dir>/00000000` into
+/// `<data_dir>/<title_id:08X>` ONLY when `<title_id>/saves` is missing or empty.
+/// Backs up `00000000` into `<title_id>/save-backups/zero-id-recovery-<stamp>`
+/// first, remaps the zero-SCID folder to the real title's SCID, stages
+/// atomically with `File::create_new` (rolling back partial copies on error),
+/// and never deletes anything from `00000000`.
+fn recover_zero_id_data(
+    data_dir: &Path,
+    title_id: u32,
+    stamp: &str,
+) -> std::io::Result<ZeroIdRecoveryOutcome> {
+    recover_zero_id_data_with(data_dir, title_id, stamp, copy_file_create_new)
+}
+
+fn recover_zero_id_data_with<F>(
+    data_dir: &Path,
+    title_id: u32,
+    stamp: &str,
+    mut copy_file: F,
+) -> std::io::Result<ZeroIdRecoveryOutcome>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<bool>,
+{
+    if title_id == 0 {
+        return Ok(ZeroIdRecoveryOutcome::NoSource);
+    }
+    let zero_dir = data_dir.join(ZERO_TITLE_DIR);
+    let zero_saves = zero_dir.join("saves");
+    if !zero_saves.is_dir() || !dir_has_any_file(&zero_saves) {
+        return Ok(ZeroIdRecoveryOutcome::NoSource);
+    }
+    let real_dir = data_dir.join(format!("{title_id:08X}"));
+    let real_saves = real_dir.join("saves");
+    if same_existing_path(&zero_dir, &real_dir)
+        || same_existing_path(&zero_saves, &real_saves)
+        || dest_dir_is_occupied(&real_saves)
+    {
+        return Ok(ZeroIdRecoveryOutcome::RealSavesPresent);
+    }
+
+    // 1. Back up `00000000` into `<real_dir>/save-backups/zero-id-recovery-<stamp>`
+    //    before writing anything into `<real_dir>/saves`.
+    let backups_dir = real_dir.join("save-backups");
+    std::fs::create_dir_all(&backups_dir)?;
+    let backup_parts: Vec<&str> = ["saves", "storage"]
+        .into_iter()
+        .filter(|part| {
+            let p = zero_dir.join(part);
+            p.is_dir() && dir_has_any_file(&p)
+        })
+        .collect();
+    let total_bytes: u64 = backup_parts
+        .iter()
+        .map(|p| dir_tree_bytes(&zero_dir.join(p)))
+        .fold(0u64, u64::saturating_add);
+    if let Err(reason) = check_save_backup_budget(
+        total_bytes,
+        disk_free_bytes(&backups_dir),
+        MAX_PRE_START_SAVE_BACKUP_BYTES,
+        MIN_FREE_DISK_HEADROOM_BYTES,
+    ) {
+        return Err(std::io::Error::other(format!(
+            "pre-recovery backup refused: {reason}"
+        )));
+    }
+    let mut backup_name = format!("zero-id-recovery-{stamp}");
+    let mut backup_dest = backups_dir.join(&backup_name);
+    if backup_dest.exists() {
+        let mut found = false;
+        for n in 1u32..1000 {
+            let cand_name = format!("zero-id-recovery-{stamp}-{n}");
+            let cand = backups_dir.join(&cand_name);
+            if !cand.exists() {
+                backup_name = cand_name;
+                backup_dest = cand;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("recovery backup destination already exists for stamp {stamp}"),
+            ));
+        }
+    }
+    let tmp = backups_dir.join(format!(".tmp-{backup_name}-{}", std::process::id()));
+    if tmp.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    let staged = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&tmp)?;
+        for part in &backup_parts {
+            copy_tree_for_backup(&zero_dir.join(part), &tmp.join(part))?;
+        }
+        let zero_ini = zero_dir.join("settings.ini");
+        if zero_ini.is_file() {
+            std::fs::copy(&zero_ini, tmp.join("settings.ini"))?;
+        }
+        std::fs::rename(&tmp, &backup_dest)?;
+        Ok(())
+    })();
+    if let Err(err) = staged {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    // 2. Non-destructively stage & publish saves (remapping zero-SCID folder),
+    //    storage, and settings.ini using `File::create_new`. Never delete `00000000`.
+    let target_scid = format!("00000000-0000-0000-0000-0000{title_id:08x}");
+    let mut files_copied = 0u64;
+    let mut scid_remapped = 0u64;
+    stage_and_publish_tree(
+        &zero_saves,
+        &real_saves,
+        &real_dir,
+        "zero-id-saves",
+        Some(&target_scid),
+        &mut files_copied,
+        &mut scid_remapped,
+        &mut copy_file,
+    )?;
+
+    let mut storage_copied = 0u64;
+    let zero_storage = zero_dir.join("storage");
+    let real_storage = real_dir.join("storage");
+    if zero_storage.is_dir()
+        && dir_has_any_file(&zero_storage)
+        && !same_existing_path(&zero_storage, &real_storage)
+        && !dest_dir_is_occupied(&real_storage)
+    {
+        // The saves are across: from here on a failure must not read as "not
+        // recovered", or the player would go back to `00000000` with them there.
+        let mut unused_scid = 0u64;
+        if let Err(error) = stage_and_publish_tree(
+            &zero_storage,
+            &real_storage,
+            &real_dir,
+            "zero-id-storage",
+            None,
+            &mut storage_copied,
+            &mut unused_scid,
+            &mut copy_file,
+        ) {
+            storage_copied = 0;
+            tracing::warn!(%error, "saves: recovered, but the title's storage folder was not copied from 00000000");
+        }
+        files_copied += storage_copied;
+    }
+
+    let zero_ini = zero_dir.join("settings.ini");
+    let real_ini = real_dir.join("settings.ini");
+    let real_ini_absent = matches!(
+        std::fs::symlink_metadata(&real_ini),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    let settings_copied = if zero_ini.is_file() && real_ini_absent {
+        copy_file(&zero_ini, &real_ini).unwrap_or_else(|error| {
+            tracing::warn!(%error, "saves: recovered, but settings.ini was not copied from 00000000");
+            false
+        })
+    } else {
+        false
+    };
+    if settings_copied {
+        files_copied += 1;
+    }
+
+    Ok(ZeroIdRecoveryOutcome::Recovered(ZeroIdRecoveryReport {
+        files_copied,
+        scid_remapped,
+        storage_copied,
+        settings_copied,
+        backup_name,
+    }))
+}
+
 #[cfg(test)]
 mod save_backup_tests {
     use super::{
@@ -2379,6 +2958,301 @@ mod save_backup_tests {
         assert!(kept_backup.exists());
         assert!(user_dir.exists());
         assert!(unrelated_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_title_tolerates_case_txt_fallback_and_known_build_id() {
+        use super::load_title;
+        let root = std::env::temp_dir().join(format!("xiaohu-load-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let known = xiaohu_game::KNOWN_BUILDS.first();
+        assert_eq!(known.map(|b| b.title_id), Some(0x7952_987A));
+
+        // 1. Missing manifest falls back to known build title_id.
+        let (t_missing, from_config) = load_title(&root, known);
+        assert!(!from_config);
+        assert_eq!(t_missing.id, 0x7952_987A);
+
+        // 2. MicrosoftGame.Config.txt fallback is read when .config is absent.
+        std::fs::write(
+            root.join("MicrosoftGame.Config.txt"),
+            "<Game><TitleId>12345678</TitleId></Game>",
+        )
+        .unwrap();
+        let (t_txt, from_config) = load_title(&root, known);
+        assert!(!from_config, "earlier versions did not read the .txt");
+        assert_eq!(t_txt.id, 0x1234_5678);
+
+        // 3. Case-insensitive MicrosoftGame.config takes precedence over .txt.
+        std::fs::write(
+            root.join("microsoftgame.config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )
+        .unwrap();
+        let (t_cfg, from_config) = load_title(&root, known);
+        assert!(from_config);
+        assert_eq!(t_cfg.id, 0x7952_987A);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The player's folder never changes unless the current saves came along.
+    #[test]
+    fn a_player_without_a_manifest_id_keeps_the_folder_with_the_current_saves() {
+        use super::{ZERO_SCID_DIR, ZeroIdRecoveryOutcome, copy_file_create_new, plays_on_zero_id, recover_zero_id_data_with};
+        const ID: u32 = 0x7952_987A;
+        let root = std::env::temp_dir().join(format!("xiaohu-zero-keep-{}", std::process::id()));
+        let fresh = |zero: bool, real: bool| {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            for (there, folder) in [(zero, "00000000"), (real, "7952987A")] {
+                if there {
+                    let dir = root.join(folder).join("saves/0009000000000001").join(ZERO_SCID_DIR);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("slot0"), folder).unwrap();
+                }
+            }
+        };
+
+        // Nothing in 00000000: the ID is free to change.
+        fresh(false, true);
+        assert!(!plays_on_zero_id(&root, ID));
+
+        // Older saves under the ID, newer play in 00000000: stay there.
+        fresh(true, true);
+        let out = recover_zero_id_data_with(&root, ID, "20261222-010000", copy_file_create_new).unwrap();
+        assert_eq!(out, ZeroIdRecoveryOutcome::RealSavesPresent);
+        assert!(plays_on_zero_id(&root, ID));
+
+        // The copy is refused (disk full, locked file): stay, also with a
+        // backup folder left behind, and the next start tries again.
+        fresh(true, false);
+        let refused = recover_zero_id_data_with(&root, ID, "20261222-010001", |_, _| {
+            Err(std::io::Error::other("simulated lock"))
+        });
+        assert!(refused.is_err());
+        assert!(plays_on_zero_id(&root, ID));
+
+        // Storage and settings fail after the saves are across: recovered.
+        std::fs::create_dir_all(root.join("00000000/storage")).unwrap();
+        std::fs::write(root.join("00000000/storage/cache.dat"), b"storage").unwrap();
+        std::fs::write(root.join("00000000/settings.ini"), "a = 1\n").unwrap();
+        let out = recover_zero_id_data_with(&root, ID, "20261222-010002", |src, dst| {
+            if src.ends_with("slot0") { copy_file_create_new(src, dst) } else { Err(std::io::Error::other("simulated lock")) }
+        })
+        .unwrap();
+        let ZeroIdRecoveryOutcome::Recovered(report) = out else { panic!("expected Recovered, got {out:?}") };
+        assert_eq!((report.files_copied, report.storage_copied, report.settings_copied), (1, 0, false));
+
+        // Every later start: 00000000 is still full, yet the player has moved.
+        assert!(!plays_on_zero_id(&root, ID));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_id_recovery_backs_up_first_remaps_scid_and_never_deletes_source() {
+        use super::{
+            ZERO_SCID_DIR, ZeroIdRecoveryOutcome, parse_zero_id_recovery_switch,
+            recover_zero_id_data,
+        };
+        assert!(parse_zero_id_recovery_switch(None, None));
+        assert!(!parse_zero_id_recovery_switch(Some("0"), None));
+        assert!(!parse_zero_id_recovery_switch(None, Some("off")));
+        assert!(parse_zero_id_recovery_switch(Some("1"), Some("0")));
+
+        let root = std::env::temp_dir().join(format!("xiaohu-zero-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let zero = root.join("00000000");
+        let zero_save = zero
+            .join("saves")
+            .join("0009000000000001")
+            .join(ZERO_SCID_DIR)
+            .join("slot0");
+        std::fs::create_dir_all(zero_save.parent().unwrap()).unwrap();
+        std::fs::write(&zero_save, b"save-data").unwrap();
+        let zero_storage = zero.join("storage").join("cache.dat");
+        std::fs::create_dir_all(zero_storage.parent().unwrap()).unwrap();
+        std::fs::write(&zero_storage, b"storage-data").unwrap();
+        std::fs::write(zero.join("settings.ini"), "resolution = 1920x1080\n").unwrap();
+
+        // Recover into 7952987A (missing real saves folder).
+        let out = recover_zero_id_data(&root, 0x7952_987A, "20261221-150000").unwrap();
+        let ZeroIdRecoveryOutcome::Recovered(rep) = out else {
+            panic!("expected Recovered, got {out:?}");
+        };
+        assert_eq!(rep.scid_remapped, 1);
+        assert_eq!(rep.storage_copied, 1);
+        assert!(rep.settings_copied);
+        assert!(rep.backup_name.starts_with("zero-id-recovery-20261221-150000"));
+
+        // Backup exists under data/7952987A/save-backups/zero-id-recovery-...
+        let backup_file = root
+            .join("7952987A")
+            .join("save-backups")
+            .join(&rep.backup_name)
+            .join("saves")
+            .join("0009000000000001")
+            .join(ZERO_SCID_DIR)
+            .join("slot0");
+        assert_eq!(std::fs::read(&backup_file).unwrap(), b"save-data");
+
+        // Destination has remapped SCID, storage, and settings.ini.
+        let remapped = root
+            .join("7952987A")
+            .join("saves")
+            .join("0009000000000001")
+            .join("00000000-0000-0000-0000-00007952987a")
+            .join("slot0");
+        assert_eq!(std::fs::read(&remapped).unwrap(), b"save-data");
+        assert_eq!(
+            std::fs::read(root.join("7952987A/storage/cache.dat")).unwrap(),
+            b"storage-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("7952987A/settings.ini")).unwrap(),
+            "resolution = 1920x1080\n"
+        );
+
+        // Source 00000000 is completely untouched (non-destructive).
+        assert_eq!(std::fs::read(&zero_save).unwrap(), b"save-data");
+
+        // Running again when real saves exist must skip without modifying anything.
+        let second = recover_zero_id_data(&root, 0x7952_987A, "20261221-150001").unwrap();
+        assert_eq!(second, ZeroIdRecoveryOutcome::RealSavesPresent);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_id_recovery_never_touches_when_both_folders_exist_and_preserves_partial_state() {
+        use super::{ZERO_SCID_DIR, ZeroIdRecoveryOutcome, dest_dir_is_occupied, recover_zero_id_data};
+
+        let root = std::env::temp_dir().join(format!("xiaohu-zero-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Case 1: Both 00000000/saves and 7952987A/saves present at once.
+        let zero_save = root
+            .join("00000000/saves/0009000000000001")
+            .join(ZERO_SCID_DIR)
+            .join("slot0");
+        let real_save = root.join("7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/slot0");
+        std::fs::create_dir_all(zero_save.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(real_save.parent().unwrap()).unwrap();
+        std::fs::write(&zero_save, b"zero-save").unwrap();
+        std::fs::write(&real_save, b"real-save").unwrap();
+        std::fs::write(root.join("00000000/settings.ini"), "resolution = 1280x720\n").unwrap();
+        std::fs::write(root.join("7952987A/settings.ini"), "resolution = 2560x1440\n").unwrap();
+
+        let out = recover_zero_id_data(&root, 0x7952_987A, "20261221-160000").unwrap();
+        assert_eq!(out, ZeroIdRecoveryOutcome::RealSavesPresent);
+        assert_eq!(std::fs::read(&zero_save).unwrap(), b"zero-save");
+        assert_eq!(std::fs::read(&real_save).unwrap(), b"real-save");
+        assert_eq!(
+            std::fs::read_to_string(root.join("7952987A/settings.ini")).unwrap(),
+            "resolution = 2560x1440\n"
+        );
+        assert!(!root.join("7952987A/save-backups").exists());
+
+        // Case 2: real_saves absent, but real storage & settings.ini already exist.
+        std::fs::remove_dir_all(root.join("7952987A/saves")).unwrap();
+        std::fs::create_dir_all(root.join("00000000/storage")).unwrap();
+        std::fs::write(root.join("00000000/storage/cache.dat"), b"zero-storage").unwrap();
+        std::fs::create_dir_all(root.join("7952987A/storage")).unwrap();
+        std::fs::write(root.join("7952987A/storage/real.dat"), b"real-storage").unwrap();
+
+        let out2 = recover_zero_id_data(&root, 0x7952_987A, "20261221-160001").unwrap();
+        let ZeroIdRecoveryOutcome::Recovered(rep) = out2 else {
+            panic!("expected Recovered, got {out2:?}");
+        };
+        assert_eq!(rep.storage_copied, 0);
+        assert!(!rep.settings_copied);
+        assert_eq!(std::fs::read(&real_save).unwrap(), b"zero-save");
+        assert_eq!(std::fs::read(root.join("7952987A/storage/real.dat")).unwrap(), b"real-storage");
+        assert!(!root.join("7952987A/storage/cache.dat").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("7952987A/settings.ini")).unwrap(),
+            "resolution = 2560x1440\n"
+        );
+
+        // Case 3: fail-closed check treats a file at real_saves as occupied.
+        std::fs::remove_dir_all(root.join("7952987A/saves")).unwrap();
+        std::fs::write(root.join("7952987A/saves"), b"not-a-dir").unwrap();
+        assert!(dest_dir_is_occupied(&root.join("7952987A/saves")));
+        let out3 = recover_zero_id_data(&root, 0x7952_987A, "20261221-160002").unwrap();
+        assert_eq!(out3, ZeroIdRecoveryOutcome::RealSavesPresent);
+        assert_eq!(std::fs::read(root.join("7952987A/saves")).unwrap(), b"not-a-dir");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_id_recovery_rolls_back_partial_failure_without_leaving_torn_saves() {
+        use super::{
+            ZERO_SCID_DIR, ZeroIdRecoveryOutcome, copy_file_create_new, dest_dir_is_occupied,
+            recover_zero_id_data, recover_zero_id_data_with,
+        };
+
+        let root = std::env::temp_dir().join(format!("xiaohu-zero-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scid_dir = root.join("00000000/saves/0009000000000001").join(ZERO_SCID_DIR);
+        std::fs::create_dir_all(&scid_dir).unwrap();
+        std::fs::write(scid_dir.join("slot0"), b"save-0").unwrap();
+        std::fs::write(scid_dir.join("slot1"), b"save-1").unwrap();
+
+        // Fail on the 2nd file copy while real_saves does not exist yet:
+        // staging cleans up and real_saves must not exist at all.
+        let mut calls = 0usize;
+        let err = recover_zero_id_data_with(&root, 0x7952_987A, "20261221-170000", |src, dst| {
+            calls += 1;
+            if calls == 2 {
+                return Err(std::io::Error::other("simulated disk full"));
+            }
+            copy_file_create_new(src, dst)
+        });
+        assert!(err.is_err());
+        assert!(!root.join("7952987A/saves").exists(), "partial staging must not create real_saves");
+        assert!(!dest_dir_is_occupied(&root.join("7952987A/saves")));
+        assert_eq!(std::fs::read(scid_dir.join("slot0")).unwrap(), b"save-0");
+        assert_eq!(std::fs::read(scid_dir.join("slot1")).unwrap(), b"save-1");
+
+        // Fail during publish into a pre-existing empty real_saves directory:
+        // rollback removes the 1st published file and leaves real_saves empty.
+        let real_saves = root.join("7952987A/saves");
+        std::fs::create_dir_all(&real_saves).unwrap();
+        let mut calls2 = 0usize;
+        let err2 = recover_zero_id_data_with(&root, 0x7952_987A, "20261221-170001", |src, dst| {
+            calls2 += 1;
+            // Calls 1 & 2 stage both files; call 3 publishes 1st file; call 4 fails 2nd file.
+            if calls2 == 4 {
+                return Err(std::io::Error::other("simulated publish failure"));
+            }
+            copy_file_create_new(src, dst)
+        });
+        assert!(err2.is_err());
+        assert!(real_saves.is_dir(), "pre-existing empty real_saves dir stays intact");
+        assert!(
+            !dest_dir_is_occupied(&real_saves),
+            "rollback must leave zero partial files in real_saves"
+        );
+
+        // Subsequent clean run recovers completely.
+        let ok = recover_zero_id_data(&root, 0x7952_987A, "20261221-170002").unwrap();
+        let ZeroIdRecoveryOutcome::Recovered(rep) = ok else {
+            panic!("expected Recovered, got {ok:?}");
+        };
+        assert_eq!(rep.files_copied, 2);
+        assert_eq!(
+            std::fs::read(real_saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a/slot0")).unwrap(),
+            b"save-0"
+        );
+        assert_eq!(
+            std::fs::read(real_saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a/slot1")).unwrap(),
+            b"save-1"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

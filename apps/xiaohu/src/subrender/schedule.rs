@@ -18,8 +18,201 @@ pub(super) use patches::{place, run};
 const SWITCH: &str = "XIAOHU_REA_SCHED";
 const MIRROR_HANDOFF_SWITCH: &str = "XIAOHU_MIRROR_WEIGHT_HANDOFF";
 const MIRROR_HANDOFF_ALIAS: &str = "VICTORY_MIRROR_WEIGHT_HANDOFF";
+const LIGHTING_A1_SYNC_SWITCH: &str = "XIAOHU_LIGHTING_A1_SYNC";
+const LIGHTING_A1_SYNC_ALIAS: &str = "VICTORY_LIGHTING_A1_SYNC";
 const LIGHT: usize = 0x015B_4AA0;
 const WATER: usize = 0x0125_8AD0;
+
+/// Maximum time Part C waits for a Part A1 that no worker has taken from the ring yet.
+const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Failsafe cap once a worker has taken Part A1 from the ring (`Frame::a1_claimed`),
+/// so Part C can never wait forever if Part A1 stalls or faults without exiting.
+const A1_CLAIMED_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+static A1_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static A1_CLAIMED_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static A1_SYNC_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Failsafe for every other wait between split parts. A part only waits for
+/// one ahead of it in submission order, and the coordinator joins and releases
+/// those first, so a wait ends by itself. If a signal is ever lost, this ends
+/// one bad frame instead of leaving the game frozen.
+const ORDER_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where a split part waits for an earlier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    A2Start,
+    BStart,
+    CStart,
+    ShadowMask,
+    WaterBStart,
+    WaterList,
+    ViewTable,
+}
+
+impl Gate {
+    const COUNT: usize = 7;
+    const ALL: [Self; Self::COUNT] = [
+        Gate::A2Start,
+        Gate::BStart,
+        Gate::CStart,
+        Gate::ShadowMask,
+        Gate::WaterBStart,
+        Gate::WaterList,
+        Gate::ViewTable,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Gate::A2Start => "A2 start",
+            Gate::BStart => "B start",
+            Gate::CStart => "C start",
+            Gate::ShadowMask => "C shadow mask",
+            Gate::WaterBStart => "water B start",
+            Gate::WaterList => "water B list",
+            Gate::ViewTable => "view table",
+        }
+    }
+}
+
+/// Time spent at each gate and caps hit since the last summary.
+struct Waits {
+    total_us: [AtomicU64; Gate::COUNT],
+    longest_us: [AtomicU32; Gate::COUNT],
+    caps: AtomicU64,
+}
+
+impl Waits {
+    const fn new() -> Self {
+        Self {
+            total_us: [const { AtomicU64::new(0) }; Gate::COUNT],
+            longest_us: [const { AtomicU32::new(0) }; Gate::COUNT],
+            caps: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, gate: Gate, waited: std::time::Duration) {
+        let us = waited.as_micros().min(u128::from(u32::MAX)) as u32;
+        self.total_us[gate as usize].fetch_add(u64::from(us), Ordering::Relaxed);
+        self.longest_us[gate as usize].fetch_max(us, Ordering::Relaxed);
+    }
+
+    fn capped(&self, gate: Gate, cap: std::time::Duration) {
+        let n = self.caps.fetch_add(1, Ordering::Relaxed) + 1;
+        static WARNED: AtomicU32 = AtomicU32::new(0);
+        if WARNED.fetch_or(1 << gate as u32, Ordering::Relaxed) & (1 << gate as u32) == 0 {
+            tracing::warn!(
+                gate = gate.name(),
+                cap_ms = cap.as_millis() as u64,
+                caps = n,
+                "split recording: a part went on without the part it waited for. This frame may show a fault (said once per gate, counted in the summary)"
+            );
+        }
+    }
+}
+
+static WAITS: Waits = Waits::new();
+
+const SUMMARY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Frames since the last summary. Only the render thread counts them.
+#[derive(Default)]
+struct Minute {
+    since: Option<std::time::Instant>,
+    frames: u64,
+    lighting: u64,
+    water: u64,
+}
+
+impl Minute {
+    /// Counts one finished frame and returns the summary when a minute is full.
+    fn count(&mut self, frame: &Frame, now: std::time::Instant, waits: &Waits) -> Option<String> {
+        let since = *self.since.get_or_insert(now);
+        self.frames += 1;
+        self.lighting += u64::from(frame.lighting != 0);
+        self.water += u64::from(frame.water != 0);
+        let passed = now.saturating_duration_since(since);
+        if passed < SUMMARY_EVERY {
+            return None;
+        }
+        let full = std::mem::replace(
+            self,
+            Self {
+                since: Some(now),
+                ..Self::default()
+            },
+        );
+        let gates = Gate::ALL.map(|gate| {
+            (
+                gate.name(),
+                waits.total_us[gate as usize].swap(0, Ordering::Relaxed) as f64
+                    / 1_000.0
+                    / full.frames as f64,
+                f64::from(waits.longest_us[gate as usize].swap(0, Ordering::Relaxed)) / 1_000.0,
+            )
+        });
+        let (gate, _, longest) = gates
+            .iter()
+            .copied()
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap_or_default();
+        let mut line = format!(
+            "{} s: {} frames, lighting split in {}, water in {}; longest wait {longest:.1} ms ({gate}); caps hit {}; wait a frame in ms, longest:",
+            passed.as_secs(),
+            full.frames,
+            full.lighting,
+            full.water,
+            waits.caps.swap(0, Ordering::Relaxed),
+        );
+        for (name, mean, longest) in gates {
+            use std::fmt::Write;
+            let _ = write!(line, " {name} {mean:.2}, {longest:.1};");
+        }
+        line.pop();
+        Some(line)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIGHTING_A1_SYNC: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn parse_lighting_a1_sync(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    let non_empty = |v: &&OsStr| v.to_str().is_none_or(|s| !s.trim().is_empty());
+    let (name, value) = if let Some(v) = primary.filter(non_empty) {
+        (LIGHTING_A1_SYNC_SWITCH, Some(v))
+    } else if let Some(v) = alias.filter(non_empty) {
+        (LIGHTING_A1_SYNC_ALIAS, Some(v))
+    } else {
+        return true;
+    };
+    !matches!(
+        xiaohu_core::switch::word_in(
+            name,
+            value,
+            &["1", "true", "on", "yes", "0", "false", "off", "no"]
+        ),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// On with the scheduler (`XIAOHU_LIGHTING_A1_SYNC=0`, alias `VICTORY_LIGHTING_A1_SYNC`,
+/// turns it off for a comparison): holds lighting Part C until Part A1 has exited its epilog (`a1_done`), preventing
+/// Part C's `LockRT(1)` from racing Part A1's depth copy and `UnlockRT`.
+fn lighting_a1_sync_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIGHTING_A1_SYNC.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_lighting_a1_sync(
+            std::env::var_os(LIGHTING_A1_SYNC_SWITCH).as_deref(),
+            std::env::var_os(LIGHTING_A1_SYNC_ALIAS).as_deref(),
+        )
+    })
+}
 
 fn enabled(value: Option<&OsStr>) -> bool {
     xiaohu_core::switch::word_in(SWITCH, value, &["1", "0", "off", "false", "no"]) == Some("1")
@@ -72,6 +265,15 @@ pub(super) fn requested(hash: &str, run: usize, base: usize) -> bool {
         );
         return false;
     }
+    if let Some(site) = patches::foreign_call(mirror_weight_handoff_enabled(), |site| {
+        // SAFETY: as above, a direct call in the code section of the retail image.
+        unsafe { ((base + site) as *const [u8; 5]).read_unaligned() }
+    }) {
+        tracing::warn!(
+            "recording threads: the call at title+{site:#x} was changed by something else, continuing without the scheduler"
+        );
+        return false;
+    }
     true
 }
 
@@ -84,7 +286,15 @@ static WORKERS: AtomicUsize = AtomicUsize::new(super::BUILT);
 pub(super) fn activate(base: usize, workers: usize) {
     WORKERS.store(workers, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
-    tracing::info!("recording threads: dynamic scheduling and lighting/water splits enabled");
+    tracing::info!(
+        a1_sync = lighting_a1_sync_enabled(),
+        "recording threads: dynamic scheduling and lighting/water splits enabled"
+    );
+}
+
+/// Whether the scheduler was installed. Settled before the title starts.
+pub(crate) fn active() -> bool {
+    image() != 0
 }
 
 fn image() -> usize {
@@ -282,6 +492,10 @@ const _: () = {
 
 const CAP: usize = 128;
 const MAX_PHASES: usize = 121;
+/// The most entries of the title's phase list for which starting the workers may
+/// be put off until every job is queued. The worker queue has 128 places, needs
+/// one stop mark for each of up to eight workers, and drops what does not fit.
+const MAX_DEFERRED: usize = CAP - 8;
 const HEAVY_US: u32 = 1_200;
 const LATE_US: u32 = 3_000;
 
@@ -309,18 +523,41 @@ struct Frame {
     dil: Option<u8>,
     rt1_ready: bool,
     rt4_ready: bool,
+    a1_claimed: bool,
     a1_done: bool,
     a2_done: bool,
+    b_done: bool,
+    // A2 has chosen this frame's ray-traced local lights and their constants.
+    shadow_lights_set: bool,
+    // Water A has read the frame's list that water B draws and then empties.
+    water_list_read: bool,
+    water_a_done: bool,
 }
 
 impl Frame {
     fn ready_to_hoist(&self, part: Part) -> bool {
         match part {
             Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
-            Part::C => self.rt1_ready || self.a1_done,
+            Part::C => {
+                if lighting_a1_sync_enabled() {
+                    self.a1_done
+                } else {
+                    self.rt1_ready || self.a1_done
+                }
+            }
             Part::B => (self.rt4_ready && self.past_46) || self.a2_done,
             Part::WaterB => self.water_ready,
             _ => true,
+        }
+    }
+
+    fn done(&self, part: Part) -> bool {
+        match part {
+            Part::A1 => self.a1_done,
+            Part::A2 => self.a2_done,
+            Part::B => self.b_done,
+            Part::WaterA => self.water_a_done,
+            Part::Whole | Part::C | Part::WaterB => true,
         }
     }
 
@@ -491,6 +728,7 @@ struct StatsSnapshot {
     reserved_hoists: u64,
     unreserved_skips: u64,
     headroom_skips: u64,
+    lighting_a2_skips: u64,
     max_in_flight_promoted: usize,
 }
 
@@ -505,6 +743,7 @@ struct Telemetry {
     reserved_hoists: AtomicU64,
     unreserved_skips: AtomicU64,
     headroom_skips: AtomicU64,
+    lighting_a2_skips: AtomicU64,
     max_in_flight_promoted: AtomicUsize,
 }
 
@@ -520,6 +759,7 @@ impl Telemetry {
             reserved_hoists: AtomicU64::new(0),
             unreserved_skips: AtomicU64::new(0),
             headroom_skips: AtomicU64::new(0),
+            lighting_a2_skips: AtomicU64::new(0),
             max_in_flight_promoted: AtomicUsize::new(0),
         }
     }
@@ -563,6 +803,11 @@ impl Telemetry {
         self.headroom_skips.fetch_add(1, Ordering::Relaxed);
     }
 
+    // At most one A2 per frame, so this never runs per draw.
+    fn record_lighting_a2_skip(&self) {
+        self.lighting_a2_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_promoted(&self, promoted: usize) {
         if promoted > self.max_in_flight_promoted.load(Ordering::Relaxed) {
             self.max_in_flight_promoted
@@ -579,6 +824,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         ) = if reset_window {
             (
@@ -589,6 +835,7 @@ impl Telemetry {
                 self.reserved_hoists.swap(0, Ordering::Relaxed),
                 self.unreserved_skips.swap(0, Ordering::Relaxed),
                 self.headroom_skips.swap(0, Ordering::Relaxed),
+                self.lighting_a2_skips.swap(0, Ordering::Relaxed),
                 self.max_in_flight_promoted.swap(0, Ordering::Relaxed),
             )
         } else {
@@ -600,6 +847,7 @@ impl Telemetry {
                 self.reserved_hoists.load(Ordering::Relaxed),
                 self.unreserved_skips.load(Ordering::Relaxed),
                 self.headroom_skips.load(Ordering::Relaxed),
+                self.lighting_a2_skips.load(Ordering::Relaxed),
                 self.max_in_flight_promoted.load(Ordering::Relaxed),
             )
         };
@@ -628,6 +876,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         }
     }
@@ -665,6 +914,7 @@ struct State {
     hoisted: [usize; MAX_HOISTED],
     hoisted_len: usize,
     generation: u64,
+    minute: Minute,
 }
 
 // Lock order is title queue, then STATE. No call into the title holds STATE.
@@ -679,6 +929,7 @@ impl Default for State {
             hoisted: [0; MAX_HOISTED],
             hoisted_len: 0,
             generation: 0,
+            minute: Minute::default(),
         }
     }
 }
@@ -698,13 +949,24 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 fn reset_frame(frame: Frame, report: bool) {
-    {
-        state().reset_frame(frame);
+    let summary = {
+        let mut s = state();
+        let summary = report
+            .then(|| {
+                let s = &mut *s;
+                s.minute.count(&s.frame, std::time::Instant::now(), &WAITS)
+            })
+            .flatten();
+        s.reset_frame(frame);
         READY.notify_all();
+        summary
+    };
+    if let Some(summary) = summary {
+        tracing::info!("split recording, last {summary}");
     }
     if report && let Some(stats) = TELEMETRY.poll_report() {
         tracing::info!(
-            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} max_promoted={}",
+            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} lighting_a2_skips={} max_promoted={}",
             stats.frames,
             stats.min_page_count,
             stats.max_page_count,
@@ -713,6 +975,7 @@ fn reset_frame(frame: Frame, report: bool) {
             stats.reserved_hoists,
             stats.unreserved_skips,
             stats.headroom_skips,
+            stats.lighting_a2_skips,
             stats.max_in_flight_promoted,
         );
     }
@@ -748,25 +1011,123 @@ impl Active {
         }
     }
 
-    fn wait(self, ready: impl Fn(&Frame) -> bool) -> Option<u8> {
-        self.wait_for(ready, |f| if f.rt1_ready { f.dil } else { None })
+    fn wait(self, gate: Gate, ready: impl Fn(&Frame) -> bool) -> Option<u8> {
+        self.wait_for(gate, ORDER_WAIT_CAP, ready, |f| {
+            if f.rt1_ready { f.dil } else { None }
+        })
     }
 
     // Consume a publication under the same generation check as the wait.
     fn wait_for<T>(
         self,
+        gate: Gate,
+        cap: std::time::Duration,
         ready: impl Fn(&Frame) -> bool,
         consume: impl FnOnce(&mut Frame) -> Option<T>,
     ) -> Option<T> {
+        let mut started = None;
+        let mut capped = false;
         let mut s = state();
         while self.generation == s.generation && !ready(&s.frame) {
-            s = READY.wait(s).unwrap_or_else(|e| e.into_inner());
+            let started = *started.get_or_insert_with(std::time::Instant::now);
+            let left = cap.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                capped = true;
+                break;
+            }
+            s = READY
+                .wait_timeout(s, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        if self.generation == s.generation {
+        let out = if self.generation == s.generation {
             consume(&mut s.frame)
         } else {
             None
+        };
+        drop(s);
+        if let Some(started) = started {
+            WAITS.record(gate, started.elapsed());
         }
+        if capped {
+            WAITS.capped(gate, cap);
+        }
+        out
+    }
+
+    /// Holds Part C until Part A1 has exited (`a1_done`), unless `XIAOHU_LIGHTING_A1_SYNC=0`.
+    /// While no worker has taken Part A1 from the ring, `unclaimed_cap` bounds the wait so a
+    /// skipped A1 cannot hang. Once a worker takes Part A1 (`a1_claimed`), waits up to the
+    /// multi-second `claimed_cap` failsafe measured from wait start so Part C never locks
+    /// render targets while Part A1 is running or pending entry, yet can never wait beyond
+    /// `claimed_cap`.
+    fn wait_part_c_a1(
+        self,
+        unclaimed_cap: std::time::Duration,
+        claimed_cap: std::time::Duration,
+    ) -> bool {
+        let count = A1_SYNC_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                waits = count,
+                "lighting split: holding Part C until Part A1 exits (XIAOHU_LIGHTING_A1_SYNC)"
+            );
+        });
+        let mut timed_out_unclaimed = false;
+        let mut timed_out_claimed = false;
+        let mut started = None;
+        let mut s = state();
+        while self.generation == s.generation && !s.frame.a1_done {
+            let now = std::time::Instant::now();
+            let start = *started.get_or_insert(now);
+            let until = start
+                + if s.frame.a1_claimed {
+                    claimed_cap
+                } else {
+                    unclaimed_cap
+                };
+            if now >= until {
+                if s.frame.a1_claimed {
+                    timed_out_claimed = true;
+                } else {
+                    timed_out_unclaimed = true;
+                }
+                break;
+            }
+            s = READY
+                .wait_timeout(s, until - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(s);
+        if let Some(started) = started {
+            WAITS.record(Gate::CStart, started.elapsed());
+        }
+        if timed_out_claimed || timed_out_unclaimed {
+            WAITS.caps.fetch_add(1, Ordering::Relaxed);
+        }
+        if timed_out_claimed {
+            let n = A1_CLAIMED_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+            static CLAIMED_WARNED: std::sync::Once = std::sync::Once::new();
+            CLAIMED_WARNED.call_once(|| {
+                tracing::warn!(
+                    timeouts = n,
+                    cap_ms = claimed_cap.as_millis() as u64,
+                    "lighting split: Part C continued after failsafe cap because claimed Part A1 did not exit"
+                );
+            });
+        } else if timed_out_unclaimed {
+            let n = A1_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || (n >= 64 && n.is_power_of_two()) {
+                tracing::warn!(
+                    timeouts = n,
+                    cap_ms = unclaimed_cap.as_millis() as u64,
+                    "lighting split: Part C continued after cap because no worker took Part A1"
+                );
+            }
+        }
+        !(timed_out_unclaimed || timed_out_claimed)
     }
 
     // split_blocked keeps each producer ahead of its consumers in the queue.
@@ -774,22 +1135,81 @@ impl Active {
     fn enter(mut self) -> Exit {
         match self.part {
             Part::A2 => {
-                self.dil = self.wait(|f| f.a1_done || (f.rt1_ready && f.dil.is_some()));
+                self.dil = self.wait(Gate::A2Start, |f| {
+                    f.a1_done || (f.rt1_ready && f.dil.is_some())
+                });
             }
             Part::C => {
-                self.wait(|f| f.rt1_ready || f.a1_done);
+                if lighting_a1_sync_enabled() {
+                    self.wait_part_c_a1(A1_WAIT_CAP, A1_CLAIMED_WAIT_CAP);
+                } else {
+                    self.wait(Gate::CStart, |f| f.rt1_ready || f.a1_done);
+                }
             }
             Part::B => {
-                self.wait(|f| f.ready_to_hoist(Part::B));
+                self.wait(Gate::BStart, |f| f.ready_to_hoist(Part::B));
             }
             Part::WaterA => self.publish(|f| f.water_ready = true),
             Part::WaterB => {
-                self.wait(|f| f.water_ready);
+                self.wait(Gate::WaterBStart, |f| f.water_ready);
             }
             _ => {}
         }
         Exit(ACTIVE.replace(self))
     }
+}
+
+/// The part that binds shared view table `block` first in the unsplit phase, if
+/// it can still be recording when `part` asks for the table. The first bind of a
+/// frame fills the table from the binding worker's own state and records its
+/// transitions into that worker's list, so a later part must not get there first.
+/// Read from the title's code: each part's binds, less those an earlier part has
+/// finished before `part` starts.
+fn binds_first(part: Part, block: usize) -> Option<Part> {
+    match (part, block) {
+        (Part::B, 0x2B | 0x34) => Some(Part::A2),
+        (Part::C, 0x13..=0x15) => Some(Part::B),
+        (Part::WaterB, 0x00 | 0x01 | 0x0B | 0x34) => Some(Part::WaterA),
+        _ => None,
+    }
+}
+
+/// Shared view tables that a later split part may sleep on at [`Gate::ViewTable`].
+fn waited_view_table(block: usize) -> bool {
+    matches!(block, 0x00 | 0x01 | 0x0B | 0x13..=0x15 | 0x2B | 0x34)
+}
+
+/// Publishes and notifies under [`STATE`] after a path writes shared view table
+/// `block`. Acquiring `STATE` serializes against the sleeper's `written(block)`
+/// check so a wakeup cannot be lost.
+pub(crate) fn view_table_written(block: usize) {
+    if !waited_view_table(block) {
+        return;
+    }
+    let _s = state();
+    READY.notify_all();
+}
+
+/// Runs `bind`, the bind of shared view table `block`, after any earlier part
+/// that would have made the frame's first bind of it. A written table needs no
+/// order. The caller holds no table lock.
+pub(crate) fn bind_in_order(
+    block: usize,
+    written: impl Fn(usize) -> bool,
+    bind: impl FnOnce() -> u64,
+) -> u64 {
+    if written(block) {
+        return bind();
+    }
+    let active = ACTIVE.get();
+    if let Some(first) = binds_first(active.part, block) {
+        active.wait(Gate::ViewTable, |f| written(block) || f.done(first));
+    }
+    let result = bind();
+    // Publish and notify under STATE on every path that may have written the
+    // block, including a phase recorded whole, so a sleeping part wakes at once.
+    view_table_written(block);
+    result
 }
 
 struct Exit(Active);
@@ -803,6 +1223,8 @@ impl Drop for Exit {
                 f.a2_done = true;
                 f.past_46 = true;
             }),
+            Part::B => current.publish(|f| f.b_done = true),
+            Part::WaterA => current.publish(|f| f.water_a_done = true),
             _ => {}
         }
     }
@@ -891,6 +1313,81 @@ impl State {
         }
     }
 
+    fn claim_popped(&mut self, part: Part) {
+        if part == Part::A1 && lighting_a1_sync_enabled() && !self.frame.a1_claimed {
+            self.frame.a1_claimed = true;
+            READY.notify_all();
+        }
+    }
+
+    fn pop_with(
+        &mut self,
+        ring: &mut Ring<'_>,
+        workers: usize,
+        head_task: usize,
+        head_job: Job,
+        max_promoted: usize,
+        lookahead: usize,
+        telemetry: &Telemetry,
+        job: impl Fn(&Self, usize) -> Job,
+    ) -> (Part, bool) {
+        self.pops += 1;
+        if self.take_hoisted(head_task) {
+            self.promoted += 1;
+            telemetry.record_promoted(self.promoted);
+            return (head_job.part, true);
+        }
+        if head_job.go_flag
+            || !(2..=120).contains(&ring.count)
+            || self.pops <= workers
+            || self.promoted + self.hoisted_len >= max_promoted
+        {
+            return (head_job.part, false);
+        }
+        if lookahead == 0 {
+            telemetry.record_headroom_skip();
+            return (head_job.part, false);
+        }
+
+        let scan = ring.count.min(lookahead);
+        let mut jobs = [Job::default(); CAP];
+        let mut len = 0;
+        for (i, dst) in jobs.iter_mut().take(scan).enumerate() {
+            let task = ring.entries[ring.slot(i)];
+            if task == 0 {
+                break;
+            }
+            *dst = if i == 0 { head_job } else { job(self, task) };
+            len += 1;
+        }
+        let jobs = &mut jobs[..len];
+        let late_min = if head_job.ready {
+            LATE_US.max(head_job.us.saturating_add(1))
+        } else {
+            1
+        };
+        let skipped_unres_us = skipped_unreserved(jobs, late_min).max();
+        let picked = pick(jobs, lookahead);
+        if let Some(unres_us) = skipped_unres_us
+            && picked.is_none_or(|p| unres_us > p.us)
+        {
+            telemetry.record_unreserved_skips(1);
+        }
+        let Some(picked) = picked else {
+            return (head_job.part, false);
+        };
+        for (i, job) in jobs.iter().enumerate() {
+            ring.entries[ring.slot(i)] = job.task;
+        }
+        let was_hoisted = self.take_hoisted(picked.task);
+        self.promoted += 1;
+        telemetry.record_promoted(self.promoted);
+        if !was_hoisted {
+            telemetry.record_reserved_hoists(1);
+        }
+        (picked.part, true)
+    }
+
     fn reorder_with(
         &mut self,
         ring: &mut Ring<'_>,
@@ -925,33 +1422,27 @@ impl State {
         let max_promoted = workers.saturating_sub(2);
         let lookahead = headroom.lookahead(workers);
         if !batch {
-            self.pops += 1;
-            if self.take_hoisted(head_task) {
-                self.promoted += 1;
-                telemetry.record_promoted(self.promoted);
-                return (true, self.generation);
-            }
-            if head_job.go_flag
-                || !(2..=120).contains(&ring.count)
-                || self.pops <= workers
-                || self.promoted + self.hoisted_len >= max_promoted
-            {
-                return (false, self.generation);
-            }
-            if lookahead == 0 {
-                telemetry.record_headroom_skip();
-                return (false, self.generation);
-            }
-        } else {
-            if !(2..=120).contains(&ring.count) {
-                return (false, self.generation);
-            }
-            if lookahead == 0 {
-                telemetry.record_headroom_skip();
-                return (false, self.generation);
-            }
+            let (popped, promoted) = self.pop_with(
+                ring,
+                workers,
+                head_task,
+                head_job,
+                max_promoted,
+                lookahead,
+                telemetry,
+                job,
+            );
+            self.claim_popped(popped);
+            return (promoted, self.generation);
         }
 
+        if !(2..=120).contains(&ring.count) {
+            return (false, self.generation);
+        }
+        if lookahead == 0 {
+            telemetry.record_headroom_skip();
+            return (false, self.generation);
+        }
         let scan = ring.count.min(lookahead);
         let mut jobs = [Job::default(); CAP];
         let mut len = 0;
@@ -964,63 +1455,35 @@ impl State {
             len += 1;
         }
         let jobs = &mut jobs[..len];
-        if batch {
-            let available_slots = max_promoted
-                .saturating_sub(self.promoted + self.hoisted_len)
-                .min(MAX_HOISTED.saturating_sub(self.hoisted_len));
-            if available_slots == 0 {
-                return (false, self.generation);
-            }
-            let unreserved_skips = skipped_unreserved(jobs, HEAVY_US).count();
-            if unreserved_skips > 0 {
-                telemetry.record_unreserved_skips(unreserved_skips);
-            }
-            let mut added = [0usize; MAX_HOISTED];
-            let result = prioritize(
-                jobs,
-                available_slots,
-                lookahead,
-                &self.hoisted[..self.hoisted_len],
-                &mut added[..MAX_HOISTED - self.hoisted_len],
-            );
-            if !result.rotated {
-                return (false, self.generation);
-            }
-            let offset = self.hoisted_len;
-            self.hoisted[offset..offset + result.added].copy_from_slice(&added[..result.added]);
-            self.hoisted_len = offset + result.added;
-            telemetry.record_reserved_hoists(result.added);
-            for (i, job) in jobs.iter().enumerate() {
-                ring.entries[ring.slot(i)] = job.task;
-            }
+        let available_slots = max_promoted
+            .saturating_sub(self.promoted + self.hoisted_len)
+            .min(MAX_HOISTED.saturating_sub(self.hoisted_len));
+        if available_slots == 0 {
             return (false, self.generation);
         }
-
-        let late_min = if head_job.ready {
-            LATE_US.max(head_job.us.saturating_add(1))
-        } else {
-            1
-        };
-        let skipped_unres_us = skipped_unreserved(jobs, late_min).max();
-        let picked = pick(jobs, lookahead);
-        if let Some(unres_us) = skipped_unres_us
-            && picked.is_none_or(|p| unres_us > p.us)
-        {
-            telemetry.record_unreserved_skips(1);
+        let unreserved_skips = skipped_unreserved(jobs, HEAVY_US).count();
+        if unreserved_skips > 0 {
+            telemetry.record_unreserved_skips(unreserved_skips);
         }
-        let Some(picked) = picked else {
+        let mut added = [0usize; MAX_HOISTED];
+        let result = prioritize(
+            jobs,
+            available_slots,
+            lookahead,
+            &self.hoisted[..self.hoisted_len],
+            &mut added[..MAX_HOISTED - self.hoisted_len],
+        );
+        if !result.rotated {
             return (false, self.generation);
-        };
+        }
+        let offset = self.hoisted_len;
+        self.hoisted[offset..offset + result.added].copy_from_slice(&added[..result.added]);
+        self.hoisted_len = offset + result.added;
+        telemetry.record_reserved_hoists(result.added);
         for (i, job) in jobs.iter().enumerate() {
             ring.entries[ring.slot(i)] = job.task;
         }
-        let was_hoisted = self.take_hoisted(picked.task);
-        self.promoted += 1;
-        telemetry.record_promoted(self.promoted);
-        if !was_hoisted {
-            telemetry.record_reserved_hoists(1);
-        }
-        (true, self.generation)
+        (false, self.generation)
     }
 
     fn reorder(

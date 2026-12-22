@@ -146,13 +146,17 @@ pub use direct::{
 };
 pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
-pub use bitcode::opt::{fp_class_stats, fp_clean_stats, known_bits_stats, plain_branch_stats};
+pub use bitcode::opt::{
+    deriv_lanes, deriv_lanes_count, fp_class_stats, fp_clean_stats, known_bits_stats,
+    plain_branch_stats, road_sample_grad, road_sample_grad_count,
+};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
     INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
     committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
     host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
-    host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_user_zero,
+    host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_promoted_zero,
+    nvidia_promoted_zero_count, nvidia_user_zero,
     nvidia_user_zero_override, parse_nvidia_user_zero_override, parse_table_atomics_scope,
     ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_f32tof16, set_host_max_wave,
     set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default, set_wave_lane_count_min,
@@ -2167,6 +2171,34 @@ pub fn translate_lean(container: &[u8], quad: bool) -> Result<HostShader, Shader
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_QUAD_MASK_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static QUAD_MASK_ZERO_BUILT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in (`XIAOHU_QUAD_MASK_ZERO=1`, alias `VICTORY_QUAD_MASK_ZERO`, default OFF):
+/// adds the host `USER_ZERO` dword to the generated quad-mask pixel shader's CBV
+/// row load on NVIDIA so the driver cannot fold row 0 at compile time.
+pub fn quad_mask_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_MASK_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_QUAD_MASK_ZERO", "VICTORY_QUAD_MASK_ZERO")
+            .unwrap_or(false)
+    })
+}
+
+/// Number of generated quad-mask pixel shaders built with dynamic `USER_ZERO` row indirection.
+pub fn quad_mask_zero_count() -> u64 {
+    QUAD_MASK_ZERO_BUILT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -2187,16 +2219,27 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
+    let zeroed = quad_mask_zero() && lower::user_zero_wanted(HwStage::Ps);
+    s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if zeroed {
+        QUAD_MASK_ZERO_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let zero = s.m.extract(b, r, 1);
+        let dyn_row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, dyn_row]);
+    }
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    if zeroed {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -5430,6 +5473,96 @@ mod widen_tests {
             DXIL_ALL & !DXIL_WAVE
         );
         assert_eq!(dxil_opt_effective_for(DXIL_ALL, true), DXIL_ALL);
+    }
+
+    #[test]
+    fn quad_mask_ps_user_zero_opt_in_and_default_off_byte_identical() {
+        use super::container::SigElement;
+        use super::lower::TEST_HOST_NVIDIA;
+        use super::{TEST_QUAD_MASK_ZERO, quad_mask_ps, quad_mask_zero_count};
+
+        // Build a minimal VS DXIL container exporting SV_Position.
+        let mut vs = super::shader::Shader::new(false);
+        vs.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        let b = vs.entry;
+        let zero_f = vs.m.f32(0.0f32.to_bits());
+        let id = vs.m.i32(0);
+        let row = vs.m.i32(0);
+        for c in 0..4u8 {
+            let col = vs.m.i8(c);
+            vs.op(
+                b,
+                "storeOutput.f32",
+                super::bitcode::Attr::NoUnwind,
+                vs.t.void,
+                5,
+                &[id, row, col, zero_f],
+            );
+        }
+        vs.m.terminate(b, super::bitcode::Term::Ret);
+        let first = vs.finish();
+
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_NVIDIA.set(self.0);
+                TEST_QUAD_MASK_ZERO.set(self.1);
+            }
+        }
+        let run = |nvidia: bool, qm_zero: bool| {
+            let _r = Reset(
+                TEST_HOST_NVIDIA.replace(Some(nvidia)),
+                TEST_QUAD_MASK_ZERO.replace(Some(qm_zero)),
+            );
+            let out = quad_mask_ps(&first).expect("quad_mask_ps");
+            let listing = super::shader::LISTING.with(|l| l.borrow().clone());
+            (out, listing)
+        };
+
+        let (off, _) = run(true, false);
+        let (off2, _) = run(true, false);
+        assert_eq!(off.dxil, off2.dxil, "default-off quad_mask_ps must be deterministic");
+        assert_eq!(off.user_data.len(), 1);
+        assert_eq!(off.user_data[0].root, RootType::Other(super::USER_QUAD_MASK));
+
+        let before = quad_mask_zero_count();
+        let (on_nv, listing_nv) = run(true, true);
+        let after = quad_mask_zero_count();
+        assert!(after > before, "expected quad_mask_zero counter to increment");
+        assert_ne!(on_nv.dxil, off.dxil);
+        assert_eq!(on_nv.user_data.len(), 2);
+        assert_eq!(on_nv.user_data[1].root, RootType::Other(super::USER_ZERO));
+        assert!(
+            listing_nv.matches("[Int(59),").count() >= 2,
+            "expected dynamic second cbufferLoadLegacy (opcode 59) in quad_mask_ps:\n{listing_nv}"
+        );
+        assert!(
+            listing_nv.contains("Extract(%2, 1)") && listing_nv.contains("[Int(59), %1, %3]"),
+            "second cbufferLoadLegacy must index by extracted USER_ZERO:\n{listing_nv}"
+        );
+
+        let validator_path = super::validator::Validator::default_path();
+        if let Ok(mut validator) = super::validator::Validator::load(validator_path.as_deref()) {
+            let mut copy = on_nv.dxil.clone();
+            validator
+                .validate(&mut copy)
+                .expect("USER_ZERO quad_mask_ps must pass dxil.dll validation");
+        }
+
+        // Non-NVIDIA host: switch ON must match OFF byte-for-byte.
+        let (on_non_nv, _) = run(false, true);
+        assert_eq!(on_non_nv.dxil, off.dxil);
     }
 }
 

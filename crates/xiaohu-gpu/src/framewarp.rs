@@ -1024,6 +1024,49 @@ fn check_ready_ngx() -> Option<&'static Ngx> {
     }
 }
 
+/// Opt-in guard to skip Reflex 2 Frame Warp when the title did not present a
+/// separate UI plane (`XIAOHU_FRAME_WARP_REQUIRE_UI_PLANE`, alias
+/// `VICTORY_FRAME_WARP_REQUIRE_UI_PLANE`, default OFF).
+static REQUIRE_UI_PLANE: OnceLock<bool> = OnceLock::new();
+static MISSING_UI_SKIPS: AtomicU64 = AtomicU64::new(0);
+static MISSING_UI_SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn require_ui_plane_enabled() -> bool {
+    *REQUIRE_UI_PLANE.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_FRAME_WARP_REQUIRE_UI_PLANE",
+            "VICTORY_FRAME_WARP_REQUIRE_UI_PLANE",
+        );
+        if on {
+            tracing::info!(
+                "frame warp: requiring separate UI plane enabled (XIAOHU_FRAME_WARP_REQUIRE_UI_PLANE=1)"
+            );
+        }
+        on
+    })
+}
+
+fn should_skip_missing_ui_plane(require_ui_plane: bool, has_ui_plane: bool) -> bool {
+    require_ui_plane && !has_ui_plane
+}
+
+/// Returns `true` when `XIAOHU_FRAME_WARP_REQUIRE_UI_PLANE` is enabled and the
+/// present has no separate UI plane (so menus/HUDs composited into the scene
+/// plane are not warped).
+pub(crate) fn skip_missing_ui_plane(has_ui_plane: bool) -> bool {
+    let skip = should_skip_missing_ui_plane(require_ui_plane_enabled(), has_ui_plane);
+    if skip {
+        let skips = MISSING_UI_SKIPS.fetch_add(1, Relaxed) + 1;
+        if !MISSING_UI_SKIP_LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                skips,
+                "frame warp: skipped present without a separate UI plane"
+            );
+        }
+    }
+    skip
+}
+
 /// Non-FG present entry point (`crate::host::present`).
 ///
 /// Evaluates Frame Warp reading `shown.texture` (read-only via enhanced barrier
@@ -1733,5 +1776,13 @@ mod tests {
         );
         assert_eq!(uav_output_format(DXGI_FORMAT_UNKNOWN), None);
         assert_eq!(uav_output_format(DXGI_FORMAT(999)), None);
+    }
+
+    #[test]
+    fn require_ui_plane_only_skips_when_enabled_and_ui_plane_missing() {
+        assert!(!should_skip_missing_ui_plane(false, false));
+        assert!(!should_skip_missing_ui_plane(false, true));
+        assert!(should_skip_missing_ui_plane(true, false));
+        assert!(!should_skip_missing_ui_plane(true, true));
     }
 }

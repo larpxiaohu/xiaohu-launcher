@@ -467,7 +467,11 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
-        if crate::perf_flags::effective_sweep_budget_us() > 0 {
+        if crate::perf_flags::defer_empty_drops() {
+            // SAFETY: plain desc queries on live upload arena buffers outside `FEED`.
+            let bytes: u64 = released.iter().map(|arena| unsafe { arena.GetDesc() }.Width).sum();
+            crate::host::release_later(crate::host::DeferredDropKind::UploadArena, released, bytes);
+        } else if crate::perf_flags::effective_sweep_budget_us() > 0 {
             crate::host::drop_later(released);
         }
     }

@@ -204,6 +204,9 @@ struct HudlessState<T> {
     drawn: Option<(T, [u32; 2])>,
     /// Where `drawn` came from (the frame without the interface only).
     kind: Option<Bare>,
+    /// Last logged `Bare` source kind; persists across per-frame `kind` resets so
+    /// steady-state frames do not spam `Streamline: HUD-less source kind`.
+    logged_kind: Option<Bare>,
 }
 
 type Hudless = HudlessState<ID3D12Resource>;
@@ -226,7 +229,24 @@ impl<T: Clone> HudlessState<T> {
             generation: 0,
             drawn: None,
             kind: None,
+            logged_kind: None,
         }
+    }
+
+    /// Clears the current frame's drawable texture and kind while keeping
+    /// `logged_kind` intact so steady-state frames do not re-log.
+    fn clear_frame(&mut self) -> Option<(T, [u32; 2])> {
+        self.kind = None;
+        self.drawn.take()
+    }
+
+    /// Records a newly drawn HUD-less frame, returning whether `bare` changed
+    /// since the last logged kind and any displaced texture to drop off-lock.
+    fn record_drawn(&mut self, bare: Bare, target: T, size: [u32; 2]) -> (bool, Option<(T, [u32; 2])>) {
+        let log = self.logged_kind != Some(bare);
+        self.logged_kind = Some(bare);
+        self.kind = Some(bare);
+        (log, self.drawn.replace((target, size)))
     }
 
     fn check_completed_value(&mut self, val: u64) -> Option<u64> {
@@ -417,8 +437,7 @@ fn query_fence_values(fence: Option<&ID3D12Fence>) -> (u64, Option<u64>) {
 fn clear_and_age_unlocked(mutex: &Mutex<Hudless>) {
     let (old_drawn, fence_snap) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let snap = (!held.device_removed && !held.retired.is_empty()).then(|| held.fence.clone());
         (old_drawn, snap)
     };
@@ -513,8 +532,7 @@ fn acquire_ring_texture(
     let (completed, present_completed) = query_fence_values(Some(&fence));
     let (plan, old_drawn, dropped) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let dropped = held.age_retired_at(completed, present_completed);
         let plan = if held.check_completed_value(completed).is_none() {
             RingPlan::Unavailable
@@ -764,11 +782,11 @@ fn record_hudless(
             held.pending_sources.push(source);
         }
         if drawn {
-            if held.kind != Some(bare) {
+            let (log, prev) = held.record_drawn(bare, target, size);
+            if log {
                 tracing::info!(?bare, ?size, format = out.0, "Streamline: HUD-less source kind");
             }
-            held.kind = Some(bare);
-            held.drawn.replace((target, size))
+            prev
         } else {
             None
         }
@@ -3358,6 +3376,27 @@ enum SettleResult {
     Failed,
 }
 
+/// Opt-in release of Streamline DLSS-G resources when disabling frame
+/// generation (`XIAOHU_SL_RELEASE_ON_OFF`, alias `VICTORY_SL_RELEASE_ON_OFF`,
+/// default OFF).
+static SL_RELEASE_ON_OFF: OnceLock<bool> = OnceLock::new();
+static SL_RELEASE_ON_OFF_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn sl_release_on_off_enabled() -> bool {
+    *SL_RELEASE_ON_OFF.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_SL_RELEASE_ON_OFF",
+            "VICTORY_SL_RELEASE_ON_OFF",
+        );
+        if on {
+            tracing::info!(
+                "Streamline: DLSS-G resource release on disable enabled (XIAOHU_SL_RELEASE_ON_OFF=1)"
+            );
+        }
+        on
+    })
+}
+
 fn switch(
     functions: &Functions,
     state: &mut State,
@@ -3365,6 +3404,29 @@ fn switch(
     wanted: u32,
     size: [u32; 2],
     present_queue: bool,
+    settle: impl FnOnce() -> SettleResult,
+) {
+    switch_with_policy(
+        functions,
+        state,
+        on,
+        wanted,
+        size,
+        present_queue,
+        sl_release_on_off_enabled(),
+        settle,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_with_policy(
+    functions: &Functions,
+    state: &mut State,
+    on: bool,
+    wanted: u32,
+    size: [u32; 2],
+    present_queue: bool,
+    release_on_off: bool,
     settle: impl FnOnce() -> SettleResult,
 ) {
     let Some(set_options) = functions.dlssg_set_options else { return };
@@ -3419,7 +3481,8 @@ fn switch(
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let drained = if was_on && !on && restarting && present_queue {
+    let leaving_fg = release_on_off && was_on && !on && wanted == 0;
+    let drained = if was_on && !on && (restarting || leaving_fg) && present_queue {
         // Earlier presents on the separate queue may still use the resources.
         match settle() {
             SettleResult::Busy => {
@@ -3432,7 +3495,9 @@ fn switch(
             }
             SettleResult::Drained => true,
             SettleResult::Failed => {
-                state.restart_pending = false;
+                if restarting {
+                    state.restart_pending = false;
+                }
                 false
             }
         }
@@ -3444,7 +3509,7 @@ fn switch(
         // keep generation running rather than releasing resources in use.
         return;
     }
-    let release = restarting && drained;
+    let release = (restarting || leaving_fg) && drained;
     let try_set = |enable: bool, gen_count: u32, recompose: bool| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
@@ -3483,6 +3548,13 @@ fn switch(
                     }
                 }
                 if !on {
+                    if leaving_fg && drained {
+                        let releases = SL_RELEASE_ON_OFF_COUNT.fetch_add(1, Relaxed) + 1;
+                        tracing::info!(
+                            releases,
+                            "Streamline: released DLSS-G resources on frame generation disable"
+                        );
+                    }
                     if restarting {
                         state.restart_pending = false;
                         state.restart_rejects = 0;
@@ -4961,6 +5033,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hudless_logged_kind_persists_across_frame_clears() {
+        let mut state: HudlessState<u32> = HudlessState::new();
+        let size = [2560, 1440];
+        let mut logged = Vec::new();
+        for (i, bare) in [Bare::Scene, Bare::Scene, Bare::Whole, Bare::Whole, Bare::Scene]
+            .into_iter()
+            .enumerate()
+        {
+            // Both production frame resets clear `drawn` and `kind` before recording.
+            let _ = state.clear_frame();
+            assert!(state.drawn.is_none());
+            assert_eq!(state.kind, None);
+            let _ = state.clear_frame();
+            let (should_log, displaced) = state.record_drawn(bare, i as u32 + 1, size);
+            assert!(displaced.is_none());
+            assert_eq!(state.kind, Some(bare));
+            logged.push(should_log);
+        }
+        assert_eq!(logged, vec![true, false, true, false, true]);
+
+        // A skipped frame clears drawable state and preserves the previous logged kind.
+        let displaced = state.clear_frame();
+        assert_eq!(displaced, Some((5, size)));
+        assert!(state.drawn.is_none());
+        assert_eq!(state.kind, None);
+        let (should_log, _) = state.record_drawn(Bare::Scene, 6, size);
+        assert!(!should_log);
+    }
+
+    #[test]
     fn fg_compact_shares_title_hudless_and_bounds_overlay_idle_retirement() {
         // Off: never skips overlay copy.
         assert!(!should_skip_overlay_hudless_copy(false, true));
@@ -5232,5 +5334,39 @@ pub(super) mod tests {
         assert_eq!(after_drain(&mut sync, Drained::Reached, 5, 5), vec!["in flight"]);
         assert!(sync.retired.is_empty());
         assert_eq!(sync.stuck_drain, None);
+    }
+
+    #[test]
+    fn opt_in_release_on_off_frees_dlssg_resources_only_after_drain() {
+        use std::cell::RefCell;
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch_with_policy` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+
+        // Drained disable with opt-in release clears flags (releases resources).
+        let mut state = State { on: true, generated: 1, native_most: 1, most: 1, ..State::default() };
+        switch_with_policy(&functions, &mut state, true, 0, [1920, 1080], true, true, || SettleResult::Drained);
+        assert_eq!(CALLS.take(), vec![(abi::DLSSG_OFF, 0)]);
+        assert!(!state.on);
+
+        // Busy present queue falls back to retaining resources rather than freeing in-use buffers.
+        let mut state = State { on: true, generated: 1, native_most: 1, most: 1, ..State::default() };
+        switch_with_policy(&functions, &mut state, true, 0, [1920, 1080], true, true, || SettleResult::Busy);
+        assert_eq!(CALLS.take(), vec![(abi::DLSSG_OFF, KEEP)]);
+        assert!(!state.on);
+
+        // Temporary pause (wanted > 0, tagged == false) still retains resources even with opt-in on.
+        let mut state = State { on: true, generated: 1, native_most: 1, most: 1, ..State::default() };
+        switch_with_policy(&functions, &mut state, false, 1, [1920, 1080], true, true, || SettleResult::Drained);
+        assert_eq!(CALLS.take(), vec![(abi::DLSSG_OFF, KEEP)]);
+        assert!(!state.on);
     }
 }

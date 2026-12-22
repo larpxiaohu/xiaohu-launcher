@@ -75,6 +75,25 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
+/// Shorter idle grace used under severe streaming pressure (`pressure_level() >= 3`)
+/// when opted in via `XIAOHU_SPARSE_PRESSURE_RECLAIM=1`.
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn sparse_pressure_reclaim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SPARSE_PRESSURE_RECLAIM",
+        "VICTORY_SPARSE_PRESSURE_RECLAIM",
+        "reclaim sparse tiles sooner under severe streaming pressure",
+    )
+}
+
+/// Use the shorter grace period only when opted in and streaming pressure is severe.
+fn idle_expired_with(age: u64, idle_timeout: u64, pressure_reclaim: bool, pressure: impl FnOnce() -> u32) -> bool {
+    age >= idle_timeout || (pressure_reclaim && age >= PRESSURE_IDLE_US && pressure() >= 3)
+}
+
 /// Resolves the idle timeout (in microseconds) before unmapping unused sparse
 /// tiles, honoring `VICTORY_SPARSE_IDLE_MS` / `XIAOHU_SPARSE_IDLE_MS` when set
 /// and otherwise scaling with dedicated VRAM (and live DXGI VRAM pressure on
@@ -952,11 +971,18 @@ pub(crate) fn send(host: &crate::host::Host) {
             !maps.is_empty(),
             crate::cardmem::is_over_target_cached() || wm_trim,
         );
+        let pressure_reclaim = sparse_pressure_reclaim_enabled();
+        let mut pressure = None;
         while !defer_idle && idle_unmapped < max_unmaps {
             let Some(&(at, id, c)) = idle.front() else {
                 break;
             };
-            if at.saturating_add(idle_timeout) > now {
+            if !idle_expired_with(
+                now.saturating_sub(at),
+                idle_timeout,
+                pressure_reclaim,
+                || *pressure.get_or_insert_with(crate::cardmem::pressure_level),
+            ) {
                 break;
             }
             idle.pop_front();
@@ -1295,6 +1321,17 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn sparse_idle_grace_shortens_only_at_severe_pressure_when_opted_in() {
+        use super::idle_expired_with;
+        assert!(!idle_expired_with(499_999, 2_000_000, true, || panic!("idle chunk too young to sample pressure")));
+        assert!(!idle_expired_with(500_000, 2_000_000, false, || panic!("opt-in off must not sample pressure")));
+        assert!(!idle_expired_with(500_000, 2_000_000, true, || 2));
+        assert!(idle_expired_with(500_000, 2_000_000, true, || 3));
+        assert!(!idle_expired_with(1_999_999, 2_000_000, true, || 0));
+        assert!(idle_expired_with(2_000_000, 2_000_000, true, || panic!("grace expired regardless of pressure")));
     }
 
     #[test]

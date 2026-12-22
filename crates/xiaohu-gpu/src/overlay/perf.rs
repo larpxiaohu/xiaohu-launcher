@@ -13,6 +13,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// Samples reserved for one minute at up to 500 frames per second. Higher
+/// rates can still grow the deque without shortening the retained window.
+const MINUTE_SAMPLES: usize = 32_768;
+
 /// Toggles of the full stats panel so far, odd while it shows; [`UNREAD`]
 /// until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
@@ -481,6 +485,21 @@ mod sampler {
         vram: VramCache,
     }
 
+    impl Sampler {
+        fn new(toggles: u32, now: Instant) -> Self {
+            Self {
+                toggles,
+                last: now,
+                times: VecDeque::with_capacity(GRAPH + 1),
+                minute: VecDeque::with_capacity(super::MINUTE_SAMPLES),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                vram: VramCache::default(),
+            }
+        }
+    }
+
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
@@ -553,16 +572,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
-            *held = Some(Sampler {
-                toggles: t,
-                last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                vram: VramCache::default(),
-            });
+            *held = Some(Sampler::new(t, now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -633,6 +643,7 @@ mod sampler {
             Pool::Bind => [84, 218, 218],
             Pool::FrameGen => [248, 132, 212],
             Pool::Sharpen => [140, 232, 176],
+            Pool::Stabilise => [255, 236, 200],
             Pool::Upload => [174, 204, 96],
             Pool::ReadBack => [212, 170, 128],
             Pool::Diagnostics => [168, 168, 204],
@@ -1015,6 +1026,17 @@ fn show_physical_memory() -> bool {
         fn memory_usage_text_shows_used_and_total_in_gib() {
             const GIB: u64 = 1 << 30;
             assert_eq!(memory_usage_text(8 * GIB, 32 * GIB), "8.0 / 32.0 GB");
+        }
+
+        #[test]
+        fn sampler_reserves_a_minute_without_growth_at_500_fps() {
+            let mut s = super::Sampler::new(1, std::time::Instant::now());
+            let capacity = s.minute.capacity();
+            assert!(capacity >= super::super::MINUTE_SAMPLES);
+            for _ in 0..super::super::MINUTE_SAMPLES {
+                s.minute.push_back(1.0);
+            }
+            assert_eq!(s.minute.capacity(), capacity);
         }
 
         #[test]

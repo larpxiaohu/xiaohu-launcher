@@ -497,6 +497,21 @@ impl LiveSet {
         }
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            self.deque.is_empty()
+        } else {
+            self.btree.is_empty()
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.deque.clear();
+        self.btree.clear();
+    }
+
     #[cfg(any(feature = "diagnostics", test))]
     #[inline]
     fn len(&self) -> usize {
@@ -525,11 +540,18 @@ impl Order {
     /// stamp is already below every live list's serial.
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
-        for ended in ended {
+        let ended = ended.into_iter().inspect(|ended| {
             count(match ended {
                 Ended::Kept(_) => N::EndedViews,
                 Ended::Set(_) => N::EndedSets,
             });
+        });
+        // Nothing can hold this batch back or precede it. Collecting directly
+        // also lets a sweep hand its Vec through without copying the views.
+        if self.live.is_empty() && self.ended.is_empty() && stamp < u64::MAX {
+            return ended.collect();
+        }
+        for ended in ended {
             self.ended.push_back((stamp, ended));
         }
         self.ready()
@@ -539,13 +561,19 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        if self.ended.front().is_none_or(|(stamp, _)| *stamp >= oldest) {
+            return Vec::new();
         }
-        ready
+        // Stamps are ordered. Drain an exact-sized prefix so even a whole
+        // sweep needs only one allocation while ORDER is held.
+        let n = if self.ended.back().is_some_and(|(stamp, _)| *stamp < oldest) {
+            self.ended.len()
+        } else if self.ended.get(1).is_some_and(|(stamp, _)| *stamp >= oldest) {
+            1
+        } else {
+            self.ended.partition_point(|(stamp, _)| *stamp < oldest)
+        };
+        self.ended.drain(..n).map(|(_, ended)| ended).collect()
     }
 }
 
@@ -1168,6 +1196,28 @@ fn entry(i: u32) -> Option<&'static Entry> {
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
+}
+
+/// Hints the CPU to load the indexed staging [`Entry`] (64 bytes) for `r`
+/// into L1 cache without allocating any page or touching revocable view
+/// pointers. Frame-set records carry no table entry and are skipped.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) -> bool {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: `made()` bounds-checks the index and acquires an already
+        // published, permanently owned page; `_mm_prefetch` is a pure cache
+        // hint addressing the 64-byte `Entry`.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+        return true;
+    }
+    false
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
@@ -4719,6 +4769,83 @@ mod tests {
     }
 
     #[test]
+    fn stage_ready_preserves_fifo_and_waits_at_equal_serial() {
+        let name = "stage_ready_preserves_fifo_and_waits_at_equal_serial";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let mut order = Order {
+                serial: 1,
+                live: LiveSet::new(),
+                ended: VecDeque::with_capacity(4),
+            };
+            let view = |key| Ended::Kept(fake_kept(key, None));
+            let keys = |ready: Vec<Ended>| {
+                ready
+                    .iter()
+                    .map(|e| match e {
+                        Ended::Kept(k) => k.key,
+                        Ended::Set(_) => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(order.retire_batch(vec![view(0)])), [0]);
+            order.live.insert(1);
+            assert!(order.retire_batch([view(1), view(2), view(3)]).is_empty());
+            order.serial = 2;
+            order.live.insert(2);
+            assert!(order.retire_batch([view(4)]).is_empty());
+            order.live.remove(&1);
+            assert_eq!(keys(order.ready()), [1, 2, 3]);
+            assert!(order.retire_batch([view(5)]).is_empty());
+            order.serial = 3;
+            order.live.insert(3);
+            assert!(order.retire_batch([view(6)]).is_empty());
+            order.live.remove(&2);
+            assert_eq!(keys(order.ready()), [4, 5]);
+            order.live.remove(&3);
+            assert_eq!(keys(order.ready()), [6]);
+            assert!(order.ended.is_empty());
+        });
+    }
+
+    /// cargo test --release -p xiaohu-gpu --lib stage_ready_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn stage_ready_cost() {
+        for (n, wait) in [(4096, false), (65537, true)] {
+            let mut samples = Vec::new();
+            for _ in 0..16 {
+                let mut order = Order {
+                    serial: 1,
+                    live: LiveSet::new(),
+                    ended: VecDeque::new(),
+                };
+                let mut batch = (0..n)
+                    .map(|_| Ended::Set(SetInner::default()))
+                    .collect::<Vec<_>>();
+                if wait {
+                    order.live.insert(1);
+                    assert!(order.retire_batch(std::mem::take(&mut batch)).is_empty());
+                    order.live.clear();
+                }
+                let start = std::time::Instant::now();
+                let ready = std::hint::black_box(if wait {
+                    order.ready()
+                } else {
+                    order.retire_batch(batch)
+                });
+                samples.push(start.elapsed());
+                assert_eq!(ready.len(), n);
+            }
+            samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "{n} waiting={wait} min/median/max {:?} {:?} {:?}",
+                samples[0], samples[7], samples[14]
+            );
+        }
+    }
+
+    #[test]
     fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
         let table_a = Table([const { OnceLock::new() }; PAGES]);
         let table_b = Table([const { OnceLock::new() }; PAGES]);
@@ -5799,5 +5926,38 @@ mod tests {
         assert!(line.contains("+5 frame defers"));
         assert!(line.contains("largest backlog 64 (peak 96)"));
         assert!(line.contains("total 80 slices / 18.30 ms"));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefetch_entry_skips_unmade_pages_and_out_of_range_indices() {
+        let last = (PAGE * PAGES - 1) as u32;
+        // Pick an out-of-range index and an unrecognized kind first: neither allocates.
+        let oob = Record { i: last + 1, generation: 5, carried: [0; 5] };
+        assert!(!prefetch_entry(&oob));
+        assert!(!prefetch_entry(&Record { i: u32::MAX, generation: 5, carried: [0; 5] }));
+        let other_kind = Record { i: 0, generation: 3 << KIND_SHIFT, carried: [0; 5] };
+        assert!(!prefetch_entry(&other_kind));
+
+        // Published TABLE page returns true and does not alter the entry's key.
+        let entry = TABLE.entry(last).expect("last table entry in bounds");
+        let before_key = entry.key.load(Relaxed);
+        let valid_table = Record { i: last, generation: 7, carried: [0; 5] };
+        assert!(prefetch_entry(&valid_table));
+        assert_eq!(entry.key.load(Relaxed), before_key);
+
+        // PLACED / MIP records with out-of-range carried indices return false.
+        for kind in [PLACED, MIP] {
+            let mut bad_placed = Record { i: 1, generation: kind << KIND_SHIFT, carried: [0; 5] };
+            bad_placed.carried = entry_words(&bad_placed, u32::MAX, 1);
+            assert!(!prefetch_entry(&bad_placed));
+
+            let placed_entry = PLACED_TABLE.entry(last).expect("last placed entry in bounds");
+            let before_gen = placed_entry.generation.load(Relaxed);
+            let mut good_placed = Record { i: 1, generation: kind << KIND_SHIFT, carried: [0; 5] };
+            good_placed.carried = entry_words(&good_placed, last, 1);
+            assert!(prefetch_entry(&good_placed));
+            assert_eq!(placed_entry.generation.load(Relaxed), before_gen);
+        }
     }
 }

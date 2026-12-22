@@ -2,6 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -42,7 +43,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -221,7 +222,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -358,7 +359,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -381,7 +382,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -414,7 +415,7 @@ impl<T> Batch<T> {
 /// `joins` refuses the submission's lists, or if a wait is not met. `met` is
 /// asked only for a submission `joins` takes.
 fn waits_before_joining(
-    held: &[Held],
+    held: &VecDeque<Held>,
     joins: impl FnOnce(&[crate::list::Detached]) -> bool,
     mut met: impl FnMut(&crate::list::ValueWait) -> bool,
 ) -> Option<usize> {
@@ -422,7 +423,7 @@ fn waits_before_joining(
     let Some(Held::Run(lists, ..)) = held.get(waits) else {
         return None;
     };
-    let ready = joins(lists) && held[..waits].iter().all(|h| matches!(h, Held::Value(wait) if met(wait)));
+    let ready = joins(lists) && held.iter().take(waits).all(|h| matches!(h, Held::Value(wait) if met(wait)));
     ready.then_some(waits)
 }
 
@@ -442,16 +443,108 @@ fn may_join(ahead: &[crate::list::Detached], behind: &[crate::list::Detached]) -
     idle(behind) || idle(ahead)
 }
 
+/// Opt-in coalescing of adjacent ready `Held::Run` submissions in queue drain
+/// (`XIAOHU_QUEUE_COALESCE`, alias `VICTORY_QUEUE_COALESCE`, default OFF).
+const MAX_COALESCE_LISTS: usize = 32;
+const COALESCE_PROOF_TICKS: u64 = 64;
+static QUEUE_COALESCE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static QUEUE_COALESCE_MERGES: AtomicU64 = AtomicU64::new(0);
+static QUEUE_COALESCE_OVERLAP_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static QUEUE_COALESCE_PROOF_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn queue_coalesce_enabled() -> bool {
+    *QUEUE_COALESCE_ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_QUEUE_COALESCE", "VICTORY_QUEUE_COALESCE");
+        if on {
+            tracing::info!(
+                max_lists = MAX_COALESCE_LISTS,
+                "queues: adjacent ready Held::Run coalescing enabled (XIAOHU_QUEUE_COALESCE=1)"
+            );
+        }
+        on
+    })
+}
+
+fn coalesce_fences_ready(ahead_after: [u64; 2], behind_after: [u64; 2], completed: [u64; 2]) -> bool {
+    for q in 0..2 {
+        let need = behind_after[q];
+        if need == 0 || need <= ahead_after[q] {
+            continue;
+        }
+        if completed[q] == u64::MAX || need > completed[q] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Takes the submissions that may join `batch` off the front of `held`, with
 /// the met waits before each. A wait counts as met only when memory holds
 /// its value now: one met by a flight in the air ([`value_met`]) would put
 /// the lists ahead of it behind that flight too, and asking may wait for the
 /// card.
-fn join_ready(held: &mut Vec<Held>, batch: &mut Batch<crate::list::Detached>) {
+fn join_ready(held: &mut VecDeque<Held>, batch: &mut Batch<crate::list::Detached>) {
     while let Some(waits) = waits_before_joining(held, |behind| may_join(&batch.lists, behind), |wait| wait.met()) {
         held.drain(..waits);
-        if let Held::Run(lists, order, after) = held.remove(0) {
+        if let Some(Held::Run(lists, order, after)) = held.pop_front() {
             batch.absorb(Batch { lists, order, after });
+        }
+    }
+}
+
+/// Opt-in extended `join_ready` for `XIAOHU_QUEUE_COALESCE=1`: also merges
+/// adjacent non-empty ready `Held::Run` submissions up to `MAX_COALESCE_LISTS`
+/// when their fence dependencies are already satisfied and no GPU-write/CPU-read
+/// overlap exists between `batch` and the candidate submission.
+fn join_ready_coalesced(
+    held: &mut VecDeque<Held>,
+    batch: &mut Batch<crate::list::Detached>,
+    completed: [u64; 2],
+) {
+    loop {
+        let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+        let Some(Held::Run(lists, order, after)) = held.get(waits) else {
+            break;
+        };
+        let idle_ok = may_join(&batch.lists, lists);
+        if !idle_ok {
+            if batch.lists.len() + lists.len() > MAX_COALESCE_LISTS
+                || batch.order.len() + order.len() > MAX_COALESCE_LISTS
+                || !coalesce_fences_ready(batch.after, *after, completed)
+            {
+                break;
+            }
+            if !held
+                .iter()
+                .take(waits)
+                .all(|h| matches!(h, Held::Value(wait) if wait.met()))
+            {
+                break;
+            }
+            if crate::host::coalesce_blocked(&batch.lists, lists) {
+                QUEUE_COALESCE_OVERLAP_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        } else if !held
+            .iter()
+            .take(waits)
+            .all(|h| matches!(h, Held::Value(wait) if wait.met()))
+        {
+            break;
+        }
+        held.drain(..waits);
+        if let Some(Held::Run(lists, order, after)) = held.pop_front() {
+            batch.absorb(Batch { lists, order, after });
+            if !idle_ok {
+                let merged = QUEUE_COALESCE_MERGES.fetch_add(1, Ordering::Relaxed) + 1;
+                if merged == COALESCE_PROOF_TICKS && !QUEUE_COALESCE_PROOF_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        coalesced_runs = merged,
+                        overlap_blocks = QUEUE_COALESCE_OVERLAP_BLOCKS.load(Ordering::Relaxed),
+                        "queues: adjacent ready Held::Run coalescing active"
+                    );
+                }
+            }
         }
     }
 }
@@ -480,7 +573,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
             loop {
                 let met = {
                     let _zone = xiaohu_tracy::zone_fine!("release_held: whether the next held thing may go");
-                    match held.first() {
+                    match held.front() {
                         None => break,
                         Some(Held::Wait(wait))
                             if !force
@@ -499,7 +592,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                         Some(_) => None,
                     }
                 };
-                match held.remove(0) {
+                match held.pop_front().expect("the front was checked under this queue lock") {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -545,7 +638,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -558,7 +651,15 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
                             let mut batch = Batch { lists, order, after };
-                            join_ready(&mut held, &mut batch);
+                            if queue_coalesce_enabled() {
+                                let completed = [
+                                    host.completed_fence(crate::queues::GRAPHICS),
+                                    host.completed_fence(crate::queues::COMPUTE),
+                                ];
+                                join_ready_coalesced(&mut held, &mut batch, completed);
+                            } else {
+                                join_ready(&mut held, &mut batch);
+                            }
                             host.execute_late(batch.lists, batch.order, crate::queues::for_kind(kind), batch.after);
                         } else {
                             let _ = after;
@@ -694,7 +795,7 @@ fn any_waiting_ready() -> bool {
             // SAFETY: a live queue: one is freed and taken off `WAITING` with
             // `WAITING` locked ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
-            held.try_lock().is_ok_and(|held| match held.first() {
+            held.try_lock().is_ok_and(|held| match held.front() {
                 None => true,
                 Some(Held::Wait(wait)) => wait.met(),
                 Some(Held::Value(wait)) => wait.met(),
@@ -802,7 +903,7 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
             Some(Held::Wait(wait)) => {
                 format!(
@@ -1097,7 +1198,7 @@ fn apply_pix_marker_with(
     let op = pix_op_from(marker);
     let mut held = lock(&q.held);
     if !held.is_empty() {
-        held.push(Held::Pix(op));
+        held.push_back(Held::Pix(op));
         return;
     }
     drop(held);
@@ -1197,7 +1298,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             if (behind || now < value)
                 && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
             {
-                held.push(Held::Wait(wait));
+                held.push_back(Held::Wait(wait));
             }
             (now, !held.is_empty())
         };
@@ -1579,6 +1680,8 @@ extern "system" fn present<const MODS: bool>(
         let _ = shown;
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
+    #[cfg(feature = "diagnostics")]
+    crate::frameplan::presented(frame);
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
     if let Some(hook) = HLE_COUNT_PRESENT.get() {
@@ -2090,18 +2193,34 @@ mod tests {
     #[test]
     fn ready_submissions_join_across_met_waits_for_values() {
         let met = AtomicU64::new(1);
-        let mut held = vec![value(&met), value(&met), run(vec![], [0, 8]), run(vec![], [5, 0]), value(&met)];
+        let mut held = VecDeque::from([value(&met), value(&met), run(vec![], [0, 8]), run(vec![], [5, 0]), value(&met)]);
         let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
         join_ready(&mut held, &mut batch);
         assert_eq!(batch.after, [5, 8], "behind what each of the three goes behind");
         // A wait with no submission behind it stays the queue's.
-        assert!(matches!(held[..], [Held::Value(_)]));
+        assert!(matches!(held.make_contiguous(), [Held::Value(_)]));
+    }
+
+    #[test]
+    fn ready_prefix_wraps_in_storage_without_crossing_an_unmet_wait() {
+        let (met, unmet) = (AtomicU64::new(1), AtomicU64::new(0));
+        let mut held = VecDeque::with_capacity(4);
+        let capacity = held.capacity();
+        held.resize_with(capacity, || value(&met));
+        held.drain(..capacity - 1);
+        held.extend([value(&met), run(vec![], [0, 8]), value(&unmet)]);
+        assert!(!held.as_slices().1.is_empty(), "fixture crosses the ring wrap");
+        let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
+        join_ready(&mut held, &mut batch);
+        assert_eq!(batch.after, [3, 8]);
+        assert_eq!(held.len(), 1);
+        assert!(matches!(held.front(), Some(Held::Value(wait)) if !wait.met()));
     }
 
     #[test]
     fn nothing_joins_past_a_wait_that_is_not_met() {
         let (met, unmet) = (AtomicU64::new(1), AtomicU64::new(0));
-        let mut held = vec![value(&met), value(&unmet), run(vec![], [0, 8])];
+        let mut held = VecDeque::from([value(&met), value(&unmet), run(vec![], [0, 8])]);
         let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
         join_ready(&mut held, &mut batch);
         assert_eq!((held.len(), batch.after), (3, [3, 4]), "the line is left as it was, its met wait too");
@@ -2123,7 +2242,7 @@ mod tests {
         ];
         for make in between {
             for waits in 0..2 {
-                let mut held: Vec<Held> = (0..waits).map(|_| value(&met)).collect();
+                let mut held: VecDeque<Held> = (0..waits).map(|_| value(&met)).collect();
                 held.extend([make(fence), run(vec![], [0, 8])]);
                 let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
                 join_ready(&mut held, &mut batch);
@@ -2150,21 +2269,21 @@ mod tests {
         }
         // A part with work joins the empty one ahead; the next with work does not.
         let met = AtomicU64::new(1);
-        let mut held: Vec<Held> = Vec::new();
+        let mut held: VecDeque<Held> = VecDeque::new();
         for after in [[0, 8], [5, 0]] {
-            held.push(value(&met));
-            held.push(Held::Run(vec![part(true)], vec![0], after));
+            held.push_back(value(&met));
+            held.push_back(Held::Run(vec![part(true)], vec![0], after));
         }
         let mut batch = Batch { lists: vec![part(false)], order: vec![0], after: [0; 2] };
         join_ready(&mut held, &mut batch);
         assert_eq!((batch.lists.len(), batch.order, batch.after), (2, vec![0, 1], [0, 8]));
-        assert!(matches!(held[..], [Held::Value(_), Held::Run(_, _, [5, 0])]));
+        assert!(matches!(held.make_contiguous(), [Held::Value(_), Held::Run(_, _, [5, 0])]));
     }
 
     #[test]
     fn a_submission_that_may_not_join_has_no_wait_asked() {
         let met = AtomicU64::new(1);
-        let held = [value(&met), run(vec![], [0; 2])];
+        let held = VecDeque::from([value(&met), run(vec![], [0; 2])]);
         let asked = std::cell::Cell::new(0);
         let ask = |_: &crate::list::ValueWait| {
             asked.set(asked.get() + 1);
@@ -2508,7 +2627,7 @@ mod tests {
         };
         let queue_value_wait = |q: This, word: &'static AtomicU64| {
             let wait = crate::list::ValueWait::for_test(word.as_ptr() as u64, EQUAL, 1, Some(u32::MAX));
-            lock(&queue(q).held).push(Held::Value(wait));
+            lock(&queue(q).held).push_back(Held::Value(wait));
             let mut waiting = lock(&WAITING);
             if !waiting.contains(&(q as usize)) {
                 waiting.push(q as usize);
@@ -2597,5 +2716,14 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn coalesce_fences_ready_rejects_unreached_or_removed_fences() {
+        assert!(super::coalesce_fences_ready([5, 3], [0, 3], [0, 0]));
+        assert!(super::coalesce_fences_ready([5, 3], [8, 3], [10, 0]));
+        assert!(!super::coalesce_fences_ready([5, 3], [8, 3], [7, 10]));
+        // u64::MAX is the D3D12 device-removal sentinel and must never count as completed.
+        assert!(!super::coalesce_fences_ready([5, 3], [8, 3], [u64::MAX, 10]));
     }
 }

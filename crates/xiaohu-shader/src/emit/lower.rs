@@ -5283,10 +5283,38 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: override for [`nvidia_promoted_zero`].
+    pub(super) static TEST_NVIDIA_PROMOTED_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: whether barycentrics are emulated ([`barycentrics_emulated`]),
     /// whatever [`set_emulate_barycentrics`] said.
     pub(super) static TEST_EMULATE_BARYCENTRICS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+}
+
+static NVIDIA_PROMOTED_ZERO_SITES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in (`XIAOHU_NVIDIA_PROMOTED_ZERO=1`, alias `VICTORY_NVIDIA_PROMOTED_ZERO`, default OFF):
+/// adds the host `USER_ZERO` dword to promoted graphics CBV rows on NVIDIA graphics stages
+/// (where [`user_zero_wanted`] is true) so the driver cannot fold promoted CBV row indices.
+pub fn nvidia_promoted_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NVIDIA_PROMOTED_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either(
+            "XIAOHU_NVIDIA_PROMOTED_ZERO",
+            "VICTORY_NVIDIA_PROMOTED_ZERO",
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// Number of promoted graphics CBV loads dynamically indexed via `USER_ZERO` this run.
+pub fn nvidia_promoted_zero_count() -> u64 {
+    NVIDIA_PROMOTED_ZERO_SITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicBool =
@@ -5412,7 +5440,7 @@ pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA
 /// (or when forced via `XIAOHU_NVIDIA_USER_ZERO=1`), in the stages of a graphics pipeline
 /// (`super::shader::USER_ZERO`); compute programs and other GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -9089,22 +9117,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -9114,6 +9127,34 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Constant-buffer row `row`, plus the host's zero dword where dynamic row
+    /// indirection is active (`USER_ZERO`); unchanged elsewhere and when loading
+    /// the zero dword itself.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// Returns the host zero dword for dynamic CBV row indexing when active for
+    /// this stage, lazily allocating the `USER_ZERO` root constant once.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -14449,6 +14490,7 @@ impl<'a> Lower<'a> {
         // `t<SLOT_TABLES>` -> `ResourceDescriptorHeap`.
         if let Some(reg) = self.promoted_cbv_reg(src) {
             let h = self.s.promoted_cbv_handle(reg);
+            let dynamic_promoted_row = nvidia_promoted_zero();
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
@@ -14458,6 +14500,16 @@ impl<'a> Lower<'a> {
                             Some(&r) => r,
                             None => {
                                 let ri = self.s.m.i32(byte >> 4);
+                                let ri = if dynamic_promoted_row {
+                                    let dynamic = self.unknown_row(c, ri);
+                                    if dynamic != ri {
+                                        NVIDIA_PROMOTED_ZERO_SITES
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    dynamic
+                                } else {
+                                    ri
+                                };
                                 let r = self.s.op(
                                     c,
                                     "cbufferLoadLegacy.i32",
@@ -14475,7 +14527,11 @@ impl<'a> Lower<'a> {
                     None => {
                         let off = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
+                        if dynamic_promoted_row {
+                            self.cbuffer_dword_dynamic_row(h, a)
+                        } else {
+                            self.cbuffer_dword(h, a)
+                        }
                     }
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -14963,6 +15019,38 @@ impl<'a> Lower<'a> {
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
         let r = self.cbuffer_row(h, a);
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let comp = self.s.m.bin(c, Bin::LShr, a, two);
+        let comp = self.s.m.bin(c, Bin::And, comp, three);
+        let mut x = self.s.m.extract(c, r, 0);
+        for j in 1..4 {
+            let e = self.s.m.extract(c, r, j);
+            let jc = self.s.m.i32(j);
+            let is = self.s.m.cmp(c, pred::EQ, comp, jc);
+            x = self.s.m.select(c, is, e, x);
+        }
+        x
+    }
+
+    /// Like [`Self::cbuffer_dword`], adding `USER_ZERO` to the shifted row index
+    /// so the row stays dynamic even if the optimizer simplifies `a` to a constant.
+    fn cbuffer_dword_dynamic_row(&mut self, h: V, a: V) -> V {
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let dyn_ri = self.unknown_row(c, ri);
+        if dyn_ri != ri {
+            NVIDIA_PROMOTED_ZERO_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let r = self.s.op(
+            c,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.s.t.cbuf_ret,
+            59,
+            &[h, dyn_ri],
+        );
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
         let comp = self.s.m.bin(c, Bin::LShr, a, two);
@@ -28086,5 +28174,183 @@ mod rdna4_scalar_clamp_and_rq_guard_tests {
             on.lds_fences, 2,
             "consecutive ds_reads in one block must share one TGSM fence after ds_write"
         );
+    }
+}
+
+#[cfg(test)]
+mod nv_promoted_zero_tests {
+    use super::{
+        Fixed, Parts, TEST_HOST_NVIDIA, TEST_NVIDIA_PROMOTED_ZERO, lower_with,
+        nvidia_promoted_zero_count,
+    };
+    use crate::emit::{DirectBindings, with_direct_bindings};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn with_nv_promoted<T>(nvidia: bool, promoted_zero: bool, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_NVIDIA.set(self.0);
+                TEST_NVIDIA_PROMOTED_ZERO.set(self.1);
+            }
+        }
+        let _r = Reset(
+            TEST_HOST_NVIDIA.replace(Some(nvidia)),
+            TEST_NVIDIA_PROMOTED_ZERO.replace(Some(promoted_zero)),
+        );
+        with_direct_bindings(DirectBindings::PhaseA, f)
+    }
+
+    fn promoted_cbv_program(stage: HwStage) -> NativeProgram {
+        // Table pointer in s0 (RootType::Table, slot 0); root constant dynamic byte offset in s2 (slot 1).
+        // s_mov_b32 s1, 0 (high half of 64-bit table pointer s[0:1])
+        // s_load_dwordx4 s[4:7], s[0:1], 0x0 (table entry 0: CBV)
+        // s_load_dwordx4 s[12:15], s[0:1], 0x20 (table entry 1: UAV)
+        // s_buffer_load_dword s8, s[4:7], 0x10 (constant row 1 load)
+        // s_buffer_load_dword s9, s[4:7], s2 (dynamic offset load)
+        // s_add_u32 s10, s8, s9
+        // v_mov_b32 v1, s10
+        // buffer_store_dword v1, off, s[12:15], 0
+        // s_endpgm
+        let words = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            // s_load_dwordx4 s[4:7], s[0:1], 0 (op 0x02, sdata=4, sbase=0, soffset=NULL=125)
+            (0x3Du32 << 26) | (0x02 << 18) | (4 << 6) | 0,
+            125u32 << 25,
+            // s_load_dwordx4 s[12:15], s[0:1], 32 (table entry 1: UAV)
+            (0x3Du32 << 26) | (0x02 << 18) | (12 << 6) | 0,
+            (125u32 << 25) | 32,
+            // s_buffer_load_dword s8, s[4:7], 0x10 (op 0x08, sdata=8, sbase=4/2=2, soffset=NULL=125, imm=0x10)
+            (0x3Du32 << 26) | (0x08 << 18) | (8 << 6) | 2,
+            (125u32 << 25) | 0x10,
+            // s_buffer_load_dword s9, s[4:7], s2 (op 0x08, sdata=9, sbase=4/2=2, soffset=2)
+            (0x3Du32 << 26) | (0x08 << 18) | (9 << 6) | 2,
+            2u32 << 25,
+            // s_add_u32 s10, s8, s9
+            0x800A_0908,
+            // v_mov_b32 v1, s10
+            0x7E00_0000 | (1u32 << 17) | (0x01 << 9) | 10,
+            // buffer_store_dword v1, s[12:15], 0
+            (0x38u32 << 26) | (0x1C << 18),
+            (0x80u32 << 24) | (((12u32 >> 2) & 0x1F) << 16) | (1u32 << 8),
+            0xBF81_0000, // s_endpgm
+        ];
+        let io = match stage {
+            HwStage::Ps => StageIo::Ps {
+                inputs: Vec::new(),
+                rsrc2: 4 << 1,
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            _ => StageIo::Cs(ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [32, 1, 1],
+            }),
+        };
+        NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+            ],
+            io,
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        }
+    }
+
+    fn lower_prog(native: &NativeProgram) -> super::Lowered {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        lower_with(&parts, &fixed, &fixed.ieee, Default::default()).expect("lower_with")
+    }
+
+    #[test]
+    fn promoted_cbv_user_zero_is_opt_in_graphics_nvidia_only() {
+        let ps = promoted_cbv_program(HwStage::Ps);
+        let off = with_nv_promoted(true, false, || lower_prog(&ps));
+        let off2 = with_nv_promoted(true, false, || lower_prog(&ps));
+        assert_eq!(off.dxil, off2.dxil, "default-off promoted CBV output must be byte-identical");
+        assert!(!off.promoted_cbvs.is_empty(), "fixture must promote its table CBV");
+
+        let before = nvidia_promoted_zero_count();
+        let on_nv = with_nv_promoted(true, true, || lower_prog(&ps));
+        let after = nvidia_promoted_zero_count();
+        assert!(after > before, "expected nvidia_promoted_zero counter to increment on NVIDIA PS");
+        assert_ne!(on_nv.dxil, off.dxil, "NVIDIA PS with switch ON must emit dynamic promoted CBV rows");
+        assert!(
+            on_nv
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(crate::emit::shader::USER_ZERO)),
+            "USER_ZERO root constant must be present"
+        );
+
+        // Non-NVIDIA host: switch ON must leave output byte-identical to OFF.
+        let on_non_nv = with_nv_promoted(false, true, || lower_prog(&ps));
+        let off_non_nv = with_nv_promoted(false, false, || lower_prog(&ps));
+        assert_eq!(on_non_nv.dxil, off_non_nv.dxil, "non-NVIDIA host must not add USER_ZERO");
+
+        // Compute stage on NVIDIA: USER_ZERO is graphics-only, so CS stays byte-identical.
+        let cs = promoted_cbv_program(HwStage::Cs);
+        let cs_off = with_nv_promoted(true, false, || lower_prog(&cs));
+        let cs_on = with_nv_promoted(true, true, || lower_prog(&cs));
+        assert_eq!(cs_on.dxil, cs_off.dxil, "compute stage must remain byte-identical");
     }
 }

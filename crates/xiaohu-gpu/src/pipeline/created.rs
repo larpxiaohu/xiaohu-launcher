@@ -1283,14 +1283,28 @@ fn save_early_mesh_in(dir: &Path) -> std::io::Result<usize> {
     Ok(pending.len())
 }
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+/// Strips at most one UTF-8 byte-order mark at offset zero so text editors that
+/// prepend a BOM never hide the first pipeline history key.
+#[inline]
+fn strip_leading_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
 fn drawn_ordered_from_bytes(bytes: &[u8]) -> Vec<String> {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let tail = &bytes[start..];
+    let tail = if start == 0 {
+        strip_leading_utf8_bom(&bytes[start..])
+    } else {
+        &bytes[start..]
+    };
     let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
     let whole = if partial { start } else { bytes.len() };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for line in bytes[..whole].split(|&b| b == b'\n') {
+    for (idx, raw_line) in bytes[..whole].split(|&b| b == b'\n').enumerate() {
+        let line = if idx == 0 { strip_leading_utf8_bom(raw_line) } else { raw_line };
         let Ok(s) = std::str::from_utf8(line) else {
             continue;
         };
@@ -1339,7 +1353,11 @@ fn dispatched_index(bytes: &[u8]) -> HashSet<String> {
     let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     bytes[..whole]
         .split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let line = if idx == 0 { strip_leading_utf8_bom(line) } else { line };
+            std::str::from_utf8(line).ok()
+        })
         .map(str::trim)
         .filter(|key| is_valid_dispatched_key(key))
         .map(str::to_owned)
@@ -1350,12 +1368,20 @@ fn dispatched_index(bytes: &[u8]) -> HashSet<String> {
 /// Preserve complete keys without LF and leave unfamiliar records intact.
 fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let tail = &bytes[start..];
+    let tail = if start == 0 {
+        strip_leading_utf8_bom(&bytes[start..])
+    } else {
+        &bytes[start..]
+    };
     let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
     let whole = if partial { start } else { bytes.len() };
     let keys = bytes[..whole]
         .split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let line = if idx == 0 { strip_leading_utf8_bom(line) } else { line };
+            std::str::from_utf8(line).ok()
+        })
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
@@ -1366,6 +1392,8 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     listed
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&listed)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -2485,6 +2513,42 @@ mod tests {
         let c = "c".repeat(32);
         let raw = format!("{c}\n{a}\n{c}\n\n{b}\n0123456789ab");
         assert_eq!(drawn_ordered_from_bytes(raw.as_bytes()), vec![c, a, b]);
+    }
+
+    #[test]
+    fn pipeline_history_files_strip_leading_utf8_bom_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+
+        let with_bom = format!("\u{feff}{a}\r\n{b}\r\n");
+        let (drawn, whole) = drawn_index(with_bom.as_bytes());
+        assert_eq!(whole, with_bom.len());
+        assert_eq!(drawn, HashSet::from([a.to_owned(), b.to_owned()]));
+        assert_eq!(dispatched_index(with_bom.as_bytes()), HashSet::from([a.to_owned(), b.to_owned()]));
+        assert_eq!(drawn_ordered_from_bytes(with_bom.as_bytes()), vec![a.to_owned(), b.to_owned()]);
+
+        // Single-line BOM without trailing newline: complete key kept, short torn key dropped.
+        let single_full = format!("\u{feff}{a}");
+        let (drawn_single, whole_single) = drawn_index(single_full.as_bytes());
+        assert_eq!(whole_single, single_full.len());
+        assert_eq!(drawn_single, HashSet::from([a.to_owned()]));
+        assert_eq!(drawn_ordered_from_bytes(single_full.as_bytes()), vec![a.to_owned()]);
+
+        let single_torn = "\u{feff}01234567";
+        let (drawn_torn, whole_torn) = drawn_index(single_torn.as_bytes());
+        assert_eq!(whole_torn, 0);
+        assert!(drawn_torn.is_empty());
+        assert!(drawn_ordered_from_bytes(single_torn.as_bytes()).is_empty());
+
+        // Embedded BOM on a later line is NOT stripped for dispatched hex validation.
+        let embedded = format!("{a}\n\u{feff}{b}\n");
+        assert_eq!(dispatched_index(embedded.as_bytes()), HashSet::from([a.to_owned()]));
+
+        // read_key_file strips leading BOM on quad/drawn text files.
+        let scratch = DrawnTestDir::new();
+        let dir = &scratch.0;
+        std::fs::write(dir.join(QUADS_FILE), with_bom.as_bytes()).unwrap();
+        assert_eq!(read_key_file(dir, QUADS_FILE), HashSet::from([a.to_owned(), b.to_owned()]));
     }
 
     #[test]

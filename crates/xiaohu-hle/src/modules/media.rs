@@ -110,6 +110,7 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         let hex = b
             .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok());
         match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(v)) => {
@@ -532,5 +533,11 @@ mod tests {
                 "expected UNC file: URL to be rejected: {url}"
             );
         }
+    }
+
+    #[test]
+    fn percent_decode_requires_unsigned_ascii_hex_digits() {
+        assert_eq!(super::percent_decode("a%20b%2fC"), "a b/C");
+        assert_eq!(super::percent_decode("%+A%-1%2G"), "%+A%-1%2G");
     }
 }

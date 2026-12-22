@@ -479,7 +479,11 @@ pub(crate) fn release_default_heap_spare() -> u64 {
     };
     match released {
         Some((heap, bytes)) => {
-            drop(heap);
+            if crate::perf_flags::defer_empty_drops() {
+                crate::host::release_later(crate::host::DeferredDropKind::Heap, vec![heap], bytes);
+            } else {
+                drop(heap);
+            }
             bytes
         }
         None => 0,
@@ -581,9 +585,87 @@ pub(crate) fn vram_headroom_allows(extra: u64) -> bool {
     }
 }
 
+/// Minimum accepted value (in MiB) for `XIAOHU_TEST_FREE_RAM_MB` so accidental
+/// boolean values like `1` are ignored with a warning rather than simulating
+/// 1 MiB of free physical RAM.
+pub(crate) const TEST_FREE_RAM_MIN_MB: u64 = 64;
+/// Maximum accepted value (in MiB) for `XIAOHU_TEST_FREE_RAM_MB`.
+pub(crate) const TEST_FREE_RAM_MAX_MB: u64 = 1_048_576;
+
+/// Pure parser for `XIAOHU_TEST_FREE_RAM_MB`.
+///
+/// Unset, empty, `0`, `off`, `false`, `no`, or `default` leaves the test
+/// override off (`(None, None)`). Integers in
+/// `TEST_FREE_RAM_MIN_MB..=TEST_FREE_RAM_MAX_MB` enable the override (returned
+/// in bytes); anything else leaves it off and returns the rejected raw string
+/// for a single startup warning.
+fn parse_test_free_ram_mb(value: Option<&str>) -> (Option<u64>, Option<String>) {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("default")
+    {
+        return (None, None);
+    }
+    match raw.parse::<u64>() {
+        Ok(mb) if (TEST_FREE_RAM_MIN_MB..=TEST_FREE_RAM_MAX_MB).contains(&mb) => {
+            (Some(mb << 20), None)
+        }
+        _ => (None, Some(raw.to_owned())),
+    }
+}
+
+struct TestFreeRamState {
+    bytes: Option<u64>,
+    invalid: Option<String>,
+}
+
+static TEST_FREE_RAM: OnceLock<TestFreeRamState> = OnceLock::new();
+
+fn test_free_ram_state() -> &'static TestFreeRamState {
+    TEST_FREE_RAM.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_TEST_FREE_RAM_MB").ok();
+        let (bytes, invalid) = parse_test_free_ram_mb(raw.as_deref());
+        TestFreeRamState { bytes, invalid }
+    })
+}
+
+/// Resolves `XIAOHU_TEST_FREE_RAM_MB` once at startup and logs a single
+/// warning when active or invalid.
+pub fn init_test_free_ram() {
+    let state = test_free_ram_state();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if let Some(bytes) = state.bytes {
+            tracing::warn!(
+                mb = bytes >> 20,
+                "alloc_bg: test: free memory is taken to be this (XIAOHU_TEST_FREE_RAM_MB)"
+            );
+        } else if let Some(ref bad) = state.invalid {
+            tracing::warn!(
+                value = %bad,
+                min_mb = TEST_FREE_RAM_MIN_MB,
+                max_mb = TEST_FREE_RAM_MAX_MB,
+                "alloc_bg: invalid XIAOHU_TEST_FREE_RAM_MB (expected {TEST_FREE_RAM_MIN_MB}..={TEST_FREE_RAM_MAX_MB} MiB or 0/off): ignored"
+            );
+        }
+    });
+}
+
+/// Free physical RAM as the heap pools and the spares made ahead see it. For
+/// tests on a PC with memory to spare, `XIAOHU_TEST_FREE_RAM_MB` has them see
+/// that much instead; nothing else is told so.
+pub(crate) fn free_ram() -> Option<u64> {
+    test_free_ram_state().bytes.or_else(crate::host::available_physical_ram)
+}
+
 /// Checks whether host physical RAM headroom allows pre-allocating `extra` bytes.
 pub(crate) fn ram_headroom_allows(extra: u64) -> bool {
-    match crate::host::available_physical_ram() {
+    match free_ram() {
         Some(avail) => has_ram_headroom(avail, extra, RAM_PREALLOC_RESERVE),
         None => true,
     }
@@ -1581,6 +1663,23 @@ mod tests {
         assert_eq!(s.install(2, 1 << 20), None);
         assert_eq!(s.release(), Some((2, 1 << 20)));
         assert_eq!(s.release(), None);
+    }
+
+    #[test]
+    fn test_free_ram_parser_treats_zero_and_unset_as_off_and_rejects_below_floor() {
+        for off in [None, Some(""), Some("   "), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("default")] {
+            assert_eq!(parse_test_free_ram_mb(off), (None, None), "expected off for {off:?}");
+        }
+        for bad in ["1", "63", "lots", "-100", "2000000"] {
+            assert_eq!(
+                parse_test_free_ram_mb(Some(bad)),
+                (None, Some(bad.to_owned())),
+                "expected rejected invalid value for {bad:?}"
+            );
+        }
+        assert_eq!(parse_test_free_ram_mb(Some("64")), (Some(64 << 20), None));
+        assert_eq!(parse_test_free_ram_mb(Some(" 1500 ")), (Some(1500 << 20), None));
+        assert_eq!(parse_test_free_ram_mb(Some("1048576")), (Some(1_048_576 << 20), None));
     }
 
     #[test]

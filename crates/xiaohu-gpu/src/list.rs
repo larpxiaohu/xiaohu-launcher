@@ -988,17 +988,156 @@ fn maybe_cut_with(
     }
 }
 
+/// Maximum estimated payload retained by one recycled draw state when
+/// `XIAOHU_SPARE_STATE_BUDGET=1`.
+const SPARE_STATE_PAYLOAD_BYTES_MOST: usize = 256 << 20;
+/// Maximum estimated payload retained by all recycled draw states when
+/// `XIAOHU_SPARE_STATE_BUDGET=1`.
+const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 1 << 30;
+
+fn spare_state_budget_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SPARE_STATE_BUDGET",
+        "VICTORY_SPARE_STATE_BUDGET",
+        "cap retained recycled draw-state memory at 256 MiB/state and 1 GiB total",
+    )
+}
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
+/// recording. At most [`IDLE_MOST`]'s count of them (plus optional byte cap).
+#[derive(Default)]
+struct SpareStates {
+    states: Vec<(Box<crate::draw::State>, usize)>,
+    payload_bytes: usize,
+}
+
+impl SpareStates {
+    fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize, enforce_budget: bool) -> Result<(), Box<crate::draw::State>> {
+        if self.states.len() >= IDLE_MOST.0
+            || (enforce_budget
+                && (bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
+                    || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST))
+        {
+            return Err(state);
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+        self.states.push((state, bytes));
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Box<crate::draw::State>> {
+        let (state, bytes) = self.states.pop()?;
+        self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+        Some(state)
+    }
+
+    fn drain_up_to(&mut self, count: usize, out: &mut Vec<Box<crate::draw::State>>) {
+        let take = count.min(self.states.len());
+        let split = self.states.len() - take;
+        for (state, bytes) in self.states.drain(split..) {
+            self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+            out.push(state);
+        }
+    }
+}
+
+static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
+    states: Vec::new(),
+    payload_bytes: 0,
+});
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {
-    crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES")
-        .pop()
-        .unwrap_or_default()
+    // Drop the pool lock before initializing a state on a cache miss.
+    let spare = crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES")
+        .pop();
+    spare.unwrap_or_default()
+}
+
+/// Keep a batch of cleared draw states, sizing and dropping outside the lock.
+fn keep_spare_states(states: &mut Vec<Box<crate::draw::State>>) {
+    let enforce = spare_state_budget_enabled();
+    let _rejected = keep_spare_states_in(
+        &SPARE_STATES,
+        states,
+        enforce,
+        |s| s.estimated_payload_bytes(),
+    );
+    #[cfg(feature = "diagnostics")]
+    if enforce && _rejected != 0 {
+        crate::copystat::add(
+            crate::copystat::C::SpareStatesOver,
+            u64::try_from(_rejected).unwrap_or(u64::MAX),
+        );
+    }
+}
+
+fn keep_spare_states_in(
+    pool: &std::sync::Mutex<SpareStates>,
+    states: &mut Vec<Box<crate::draw::State>>,
+    enforce_budget: bool,
+    mut estimate: impl FnMut(&crate::draw::State) -> usize,
+) -> usize {
+    if states.is_empty() {
+        return 0;
+    }
+    if !enforce_budget {
+        {
+            let mut spare = crate::lockzone::lock_zone!(pool, "wait: SPARE_STATES", "hold: SPARE_STATES");
+            let take = IDLE_MOST.0.saturating_sub(spare.states.len()).min(states.len());
+            for state in states.drain(..take) {
+                let _ = spare.keep(state, 0, false);
+            }
+        }
+        let dropped = states.len();
+        // Drop any overflow states outside the `SPARE_STATES` lock.
+        states.clear();
+        return dropped;
+    }
+    let room = {
+        let spare = crate::lockzone::lock_zone!(pool, "wait: SPARE_STATES", "hold: SPARE_STATES");
+        IDLE_MOST.0.saturating_sub(spare.states.len())
+    };
+    let over = states.len().saturating_sub(room);
+    states.truncate(room);
+    if states.is_empty() {
+        return over;
+    }
+    let sizes: Vec<usize> = states.iter().map(|s| estimate(s)).collect();
+    let mut rejected = Vec::new();
+    {
+        let mut spare = crate::lockzone::lock_zone!(pool, "wait: SPARE_STATES", "hold: SPARE_STATES");
+        for (state, bytes) in states.drain(..).zip(sizes) {
+            if let Err(state) = spare.keep(state, bytes, true) {
+                rejected.push(state);
+            }
+        }
+    }
+    over + rejected.len()
+}
+
+fn keep_spare_state(state: Box<crate::draw::State>) {
+    let enforce = spare_state_budget_enabled();
+    let bytes = if enforce { state.estimated_payload_bytes() } else { 0 };
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(state) = spare.keep(state, bytes, enforce) {
+        drop(spare);
+        #[cfg(feature = "diagnostics")]
+        if enforce {
+            crate::copystat::add(crate::copystat::C::SpareStatesOver, 1);
+        }
+        drop(state);
+    }
+}
+
+#[cfg(test)]
+fn pop_spare_or_default<T: Default>(states: &std::sync::Mutex<Vec<T>>) -> T {
+    let spare = states.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_default()
 }
 
 /// Whether title list `this` (non-null, one of ours) records into host
@@ -1098,6 +1237,23 @@ fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     }
     let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
     idle.pop(compute)
+}
+
+#[test]
+fn spare_state_default_runs_without_the_pool_lock() {
+    struct Probe(u8);
+    static POOL: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+    impl Default for Probe {
+        fn default() -> Self {
+            assert!(POOL.try_lock().is_ok(), "a miss must release its pool lock first");
+            Self(0)
+        }
+    }
+
+    POOL.lock().unwrap().push(Probe(1));
+    assert_eq!(pop_spare_or_default(&POOL).0, 1, "reuse the spare if present");
+    assert_eq!(pop_spare_or_default(&POOL).0, 0, "initialize only when empty");
 }
 
 /// Seeds one pre-created, closed, and driver-primed `HostList` into the idle
@@ -1243,13 +1399,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 projected += 1;
             }
             if !scratch.states.is_empty() {
-                {
-                    let mut spare = crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES");
-                    let take = IDLE_MOST.0.saturating_sub(spare.len()).min(scratch.states.len());
-                    spare.extend(scratch.states.drain(..take));
-                }
-                // Drop any overflow states outside the `SPARE_STATES` lock.
-                scratch.states.clear();
+                keep_spare_states(&mut scratch.states);
             }
             if !scratch.to_idle.is_empty() {
                 if split_pool {
@@ -1343,14 +1493,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES");
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
-            }
+            let mut states = states;
+            keep_spare_states(&mut states);
         }
         if !to_idle.is_empty() {
             let mut overflow = Vec::new();
@@ -1394,10 +1538,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            keep_spare_state(state);
         }
         drop(_uploads);
         if !keep_all && !ran.contains(&i) {
@@ -1862,9 +2003,7 @@ fn take_spare_lists_batch(
 fn take_spare_states_batch(count: usize, out: &mut Vec<Box<crate::draw::State>>) {
     {
         let mut spare = crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES");
-        let take = count.min(spare.len());
-        let split = spare.len() - take;
-        out.extend(spare.drain(split..));
+        spare.drain_up_to(count, out);
     }
     while out.len() < count {
         out.push(Box::default());
@@ -2979,6 +3118,15 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Most legacy batches fit inline. Spill unusually large batches without
+/// reordering the barriers or retaining scratch after the native call.
+fn legacy_barrier_records(
+    barriers: &[Barrier],
+    translate: impl FnMut(&Barrier) -> Option<Barrier>,
+) -> smallvec::SmallVec<[Barrier; 8]> {
+    barriers.iter().filter_map(translate).collect()
+}
+
 /// # Safety
 /// For a nonzero count and a non-null pointer, the caller provides an
 /// initialized, readable slice of `count` barriers for the call.
@@ -2999,10 +3147,7 @@ unsafe fn record_barrier_call(
     } else {
         unsafe { std::slice::from_raw_parts(barriers, count as usize) }
     };
-    let mut host: Vec<Barrier> = barriers
-        .iter()
-        .filter_map(|b| host_barrier(list, b))
-        .collect();
+    let mut host = legacy_barrier_records(barriers, |b| host_barrier(list, b));
     // Buffers have host copies, not resources the barrier can name:
     // a barrier on one waits for every shader write before it.
     if barriers.iter().any(|b| {
@@ -4266,6 +4411,30 @@ fn stage_cross_format_texture_copy(
     )
 }
 
+const COPY_FOOTPRINT: u32 = 1;
+
+/// Snapshots a hair colour lookup table's CPU footprint on the recording thread
+/// so thin-list deferred translation still sees the pre-reuse bytes when
+/// `XIAOHU_HAIR_TABLE_SNAPSHOT=1`.
+pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) -> Option<Box<[u8]>> {
+    if src.kind != COPY_FOOTPRINT
+        || !crate::hairtables::should_snapshot(dst.kind == COPY_FOOTPRINT, dst.resource as usize)
+    {
+        return None;
+    }
+    let bytes = src.footprint.bytes()?;
+    let len = usize::try_from(bytes).ok()?;
+    let data = buffer_range(src.resource, src.footprint.offset, bytes)?;
+    if crate::regions::owned(data as usize, len) {
+        return None;
+    }
+    let mut snapshot = Vec::new();
+    snapshot.try_reserve_exact(len).ok()?;
+    snapshot.resize(len, 0);
+    crate::host::fill_at_recording(snapshot.as_mut_ptr(), data, len);
+    Some(snapshot.into_boxed_slice())
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -4278,11 +4447,25 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    copy_texture_region_snapshot(this, dst, x, y, z, src, source_box, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_texture_region_snapshot(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+    snapshot: Option<&[u8]>,
+) {
     let _zone = xiaohu_tracy::zone_fine!("list: copy texture region");
     maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
-    const FOOTPRINT: u32 = 1;
+    const FOOTPRINT: u32 = COPY_FOOTPRINT;
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
@@ -4374,7 +4557,15 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if let Some(captured) = snapshot.filter(|s| s.len() == bytes as usize) {
+                // SAFETY: `staging` is a live upload allocation of `bytes` bytes
+                // owned by `list`, disjoint from the recording-thread snapshot.
+                unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };
+            } else if crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize) {
+                list.fill_now(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -7523,8 +7714,23 @@ mod pix_table_tests {
 
 #[cfg(test)]
 mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use super::{Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier};
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_barrier_storage_preserves_order_when_inline_and_when_spilled() {
+        let title: [Barrier; 18] = std::array::from_fn(|i| Barrier { second: i as u64, ..UAV_BARRIER });
+        for (input, spill) in [(&title[..0], false), (&title[..14], false), (&title[..16], true)] {
+            let mut out = legacy_barrier_records(input, |b| (b.second % 2 == 0).then_some(*b));
+            out.push(UAV_BARRIER);
+            assert_eq!(out.spilled(), spill);
+            assert_eq!(out.len(), input.len().div_ceil(2) + 1);
+            for (i, b) in out[..out.len() - 1].iter().enumerate() {
+                assert_eq!(b.second, (i * 2) as u64);
+            }
+            assert_eq!(out.last().expect("appended UAV").kind, UAV_BARRIER.kind);
+        }
+    }
 
     #[test]
     fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
@@ -9523,5 +9729,84 @@ mod zero_count_barrier_tests {
         log.assert_no_failures();
         let ops = log.ops.lock().unwrap();
         assert!(matches!(ops.get(start), Some(MockListPixOp::Global(_))), "{ops:?}");
+    }
+}
+
+#[cfg(test)]
+mod spare_states_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_enforces_per_state_and_global_payload_budgets() {
+        let mut pool = SpareStates::default();
+        assert!(
+            pool.keep(
+                Box::default(),
+                SPARE_STATE_PAYLOAD_BYTES_MOST + 1,
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(pool.payload_bytes, 0);
+
+        for _ in 0..4 {
+            assert!(
+                pool.keep(Box::default(), SPARE_STATE_PAYLOAD_BYTES_MOST, true)
+                    .is_ok()
+            );
+        }
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(Box::default(), 1, true).is_err());
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+
+        assert!(pool.pop().is_some());
+        assert_eq!(
+            pool.payload_bytes,
+            SPARE_STATES_PAYLOAD_BYTES_MOST - SPARE_STATE_PAYLOAD_BYTES_MOST
+        );
+    }
+
+    #[test]
+    fn spare_state_batch_limits_sizing_and_rechecks_bytes() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        for (slots, bytes, kept, rejected) in [
+            (0, 0, 0, 64),
+            (1, 0, 1, 63),
+            (1, SPARE_STATES_PAYLOAD_BYTES_MOST, 0, 64),
+        ] {
+            let mut initial = SpareStates::default();
+            let mut remaining = bytes;
+            for _ in 0..IDLE_MOST.0 - slots {
+                let charge = remaining.min(SPARE_STATE_PAYLOAD_BYTES_MOST);
+                assert!(initial.keep(Box::default(), charge, true).is_ok());
+                remaining -= charge;
+            }
+            assert_eq!(remaining, 0, "test initializes the aggregate budget through keep");
+            let pool = Mutex::new(initial);
+            let estimates = Cell::new(0);
+            let mut states: Vec<Box<crate::draw::State>> = (0..64).map(|_| Box::default()).collect();
+            let dropped = keep_spare_states_in(&pool, &mut states, true, |_| {
+                assert!(pool.try_lock().is_ok(), "estimate must run outside the pool lock");
+                estimates.set(estimates.get() + 1);
+                16
+            });
+            assert_eq!(estimates.get(), slots);
+            assert_eq!(dropped, rejected);
+            let pool = pool.into_inner().expect("test pool lock");
+            assert_eq!(pool.states.len(), IDLE_MOST.0 - slots + kept);
+            assert_eq!(pool.payload_bytes, bytes + 16 * kept);
+        }
+    }
+
+    #[test]
+    fn spare_state_pool_enforces_count_limit() {
+        let mut pool = SpareStates::default();
+        for _ in 0..IDLE_MOST.0 {
+            assert!(pool.keep(Box::default(), 0, false).is_ok());
+        }
+        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert!(pool.keep(Box::default(), 0, false).is_err());
     }
 }

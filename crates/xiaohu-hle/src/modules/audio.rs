@@ -1886,6 +1886,9 @@ mod mmcss {
                     tracing::info!(high, "XMA decoder: joined Pro Audio");
                     return Some(guard);
                 }
+                tracing::warn!(
+                    "XMA decoder: failed to join Windows MMCSS Pro Audio class; falling back to ABOVE_NORMAL priority (check `Get-Service MMCSS` if audio crackles)"
+                );
                 THREAD_PRIORITY_ABOVE_NORMAL
             }
             XmaPriority::Offset(offset) => offset,

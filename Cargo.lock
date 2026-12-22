@@ -814,6 +814,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "smallvec",
  "tracing",
  "tracing-subscriber",
  "windows",

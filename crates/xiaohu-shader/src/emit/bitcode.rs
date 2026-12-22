@@ -11,6 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod opt;
 mod pairs;
 
+#[cfg(test)]
+const IBFE: u32 = 51;
+const UBFE: u32 = 52;
+
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
 #[derive(Default)]
@@ -1033,8 +1037,9 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(i64::from(UBFE))
                 {
+                    // Only Ubfe zero-extends the field. Ibfe can sign-extend to all ones.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
@@ -2953,6 +2958,38 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn known_u32_max_matches_ubfe_opcode_52_and_not_ibfe_51() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fn_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(fn_ty);
+        m.function("main", fn_ty, None, true);
+        let b = m.new_block();
+        let ter_i32_ty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        let _ = m.ptr(ter_i32_ty);
+        let ter_i32 = m.function("dx.op.tertiary.i32", ter_i32_ty, Some(Attr::ReadNone), false);
+        let read_ty = m.func_ty(i32t, vec![]);
+        let _ = m.ptr(read_ty);
+        let read_fn = m.function("dx.op.threadId.i32", read_ty, Some(Attr::ReadNone), false);
+        let x = m.call(b, read_fn, vec![]);
+        let k0 = m.i32(0);
+        let k4 = m.i32(4);
+        let k6 = m.i32(6);
+        assert_eq!((IBFE, UBFE), (51, 52));
+        let signed = m.i32(IBFE);
+        let unsigned = m.i32(UBFE);
+        let ibfe6 = m.call(b, ter_i32, vec![signed, k6, k4, x]);
+        let ubfe6 = m.call(b, ter_i32, vec![unsigned, k6, k4, x]);
+        let ubfe0 = m.call(b, ter_i32, vec![unsigned, k0, k4, x]);
+        m.terminate(b, Term::Ret);
+        // A negative signed field can produce all ones.
+        assert_eq!(m.known_u32_max(ibfe6, 12), u32::MAX);
+        assert_eq!(m.known_u32_max(ubfe6, 12), 63);
+        assert_eq!(m.known_u32_max(ubfe0, 12), 0);
     }
 }
 

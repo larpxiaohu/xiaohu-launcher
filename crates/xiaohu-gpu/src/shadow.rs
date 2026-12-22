@@ -356,10 +356,11 @@ static SHADOW_TLS_TRIMMED: AtomicU64 = AtomicU64::new(0);
 static SHADOW_TLS_PAGE_REUSES: AtomicU64 = AtomicU64::new(0);
 static SHADOW_TLS_LOGGED: AtomicBool = AtomicBool::new(false);
 
+type WatchWrites = Vec<(usize, u64)>;
+
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable write-watch results, with no borrow held during a refresh.
+    static WATCH_SCRATCH: std::cell::Cell<WatchWrites> = const { std::cell::Cell::new(Vec::new()) };
     /// Re-entry-safe, capacity-bounded TLS scratch slots (`XIAOHU_SHADOW_TLS=1`).
     static WATCH_TLS: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
     static BUSY_TLS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
@@ -368,6 +369,69 @@ thread_local! {
     static GROUP_TLS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
     static STALE_MARKS_TLS: std::cell::Cell<Vec<Option<bool>>> = const { std::cell::Cell::new(Vec::new()) };
     static TITLE_PAGE_TLS: std::cell::Cell<Option<Box<[u8; PAGE]>>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_watch_scratch<T>(f: impl FnOnce(&mut WatchWrites) -> T) -> T {
+    struct Scratch<'a> {
+        home: &'a std::cell::Cell<WatchWrites>,
+        writes: WatchWrites,
+    }
+
+    impl Drop for Scratch<'_> {
+        fn drop(&mut self) {
+            use crate::host::Reuse as _;
+            self.writes.reuse();
+            self.home.set(std::mem::take(&mut self.writes));
+        }
+    }
+
+    WATCH_SCRATCH.with(|home| {
+        // Nesting gets a separate buffer; Drop returns this one empty and
+        // does not retain capacity above the shared scratch budget.
+        let mut scratch = Scratch { home, writes: home.take() };
+        f(&mut scratch.writes)
+    })
+}
+
+#[cfg(test)]
+mod watch_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn nested_and_unwinding_refreshes_leave_empty_scratch() {
+        let marker = (17, 42);
+        with_watch_scratch(|outer| {
+            outer.push(marker);
+            with_watch_scratch(|inner| {
+                assert!(inner.is_empty());
+                inner.push((23, 99));
+            });
+            assert_eq!(outer.as_slice(), &[marker]);
+        });
+        with_watch_scratch(|writes| {
+            assert!(writes.is_empty());
+            assert!(writes.capacity() >= 1);
+        });
+        let result = std::panic::catch_unwind(|| {
+            with_watch_scratch(|writes| {
+                writes.push(marker);
+                panic!("exercise scratch cleanup");
+            });
+        });
+        assert!(result.is_err());
+        with_watch_scratch(|writes| assert!(writes.is_empty()));
+    }
+
+    #[test]
+    fn an_exceptionally_large_refresh_releases_its_scratch_capacity() {
+        let limit = crate::host::KEEP_BYTES;
+        let entries = limit / std::mem::size_of::<(usize, u64)>() + 1;
+        with_watch_scratch(|writes| {
+            writes.reserve_exact(entries);
+            assert!(writes.capacity() * std::mem::size_of::<(usize, u64)>() > limit);
+        });
+        with_watch_scratch(|writes| assert_eq!(writes.capacity(), 0));
+    }
 }
 
 /// Re-entry-safe, unwind-safe, bounded thread-local `Vec<T>` scratch guard
@@ -944,16 +1008,20 @@ pub(crate) fn complement_ranges(total: u64, covered: &[(usize, usize)]) -> Vec<(
 }
 
 /// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -3930,9 +3998,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
+            let Some((now, stale)) = with_watch_scratch(|written| {
+                let now = crate::watch::writes_into(a, e, written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -4341,9 +4408,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                let copied_opt = WATCH_SCRATCH.with(|cell| {
-                    let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_into(first, last, &mut written)?;
+                let copied_opt = with_watch_scratch(|written| {
+                    let now = crate::watch::writes_into(first, last, written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4352,7 +4418,7 @@ impl Shadow {
                         crate::regions::asked(first, us);
                         crate::askwhy::asked(first, last, us);
                     }
-                    let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    let copied = self.copy_stale_pieces(&group, span, now, written);
                     Some(copied)
                 });
                 if let Some(copied) = copied_opt {
@@ -4492,9 +4558,8 @@ impl Shadow {
                     None
                 }
             } else {
-                WATCH_SCRATCH.with(|cell| {
-                    let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_into(from, to, &mut written)?;
+                with_watch_scratch(|written| {
+                    let now = crate::watch::writes_into(from, to, written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4503,7 +4568,7 @@ impl Shadow {
                         crate::regions::asked(from, us);
                         crate::askwhy::asked(from, to, us);
                     }
-                    Some(self.copy_stale(from, to, now, &written))
+                    Some(self.copy_stale(from, to, now, written))
                 })
             };
             if let Some(copied) = copied_opt {
@@ -6665,7 +6730,11 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
-        if crate::perf_flags::effective_sweep_budget_us() > 0 {
+        if crate::perf_flags::defer_empty_drops() {
+            // SAFETY: plain desc queries on live upload arena buffers outside `OWNED_SENDS`.
+            let bytes: u64 = released.iter().map(|arena| unsafe { arena.GetDesc() }.Width).sum();
+            crate::host::release_later(crate::host::DeferredDropKind::UploadArena, released, bytes);
+        } else if crate::perf_flags::effective_sweep_budget_us() > 0 {
             crate::host::drop_later(released);
         }
     }

@@ -677,6 +677,8 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
     match key {
         "upscaler" => "VICTORY_UPSCALER".to_owned(),
         "upscaler_mode" => "VICTORY_MENU_DLSS".to_owned(),
+        "upscaler_stabilise" => "XIAOHU_DLSS_STABILISE".to_owned(),
+        "reflection_calm" => "XIAOHU_REFL_CALM".to_owned(),
         "upscaler_sharpening" => "VICTORY_NIS_SHARPEN".to_owned(),
         "resolution" => "VICTORY_RESOLUTION".to_owned(),
         "frame_generation" => "VICTORY_MENU_FRAMEGEN".to_owned(),
@@ -909,6 +911,8 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_FRAME_RATE" => Some("VICTORY_FRAME_RATE"),
         "XIAOHU_UPSCALER" => Some("VICTORY_UPSCALER"),
         "XIAOHU_UPSCALER_SCALE" => Some("VICTORY_UPSCALER_SCALE"),
+        "XIAOHU_DLSS_STABILISE" => Some("VICTORY_DLSS_STABILISE"),
+        "XIAOHU_REFL_CALM" => Some("VICTORY_REFL_CALM"),
         "XIAOHU_SHARPENING" => Some("VICTORY_NIS_SHARPEN"),
         "XIAOHU_EXPOSURE" => Some("VICTORY_EXPOSURE"),
         "XIAOHU_FRAME_GENERATION" => Some("VICTORY_FRAME_GENERATION"),
@@ -1496,8 +1500,9 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
-        Target::Reflex if text.trim() == "1" => Some(1.0),
-        Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::ReflCalm if text.trim() == "1" => Some(1.0),
+        Target::ReflCalm if text.trim() == "0" => Some(0.0),
+        Target::Reflex | Target::Stabilise | Target::ReflCalm | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::DrawScale => {
             let t = text.trim();
             s.choices
@@ -1593,8 +1598,8 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 3", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::Reflex => format!("{}, or 1 for on", names()),
-        Target::Weather | Target::Fov(_) => names(),
+        Target::Reflex | Target::ReflCalm => format!("{}, or 1 for on", names()),
+        Target::Stabilise | Target::Weather | Target::Fov(_) => names(),
         Target::DrawScale => format!("{}, or a number from 0.2 to 1.5", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -1674,6 +1679,8 @@ fn ours(target: Target, value: Option<f64>) {
             crate::console::current() == crate::console::Console::SeriesS,
         )),
         Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(xiaohu_gpu::sharpen::DEFAULT)),
+        Target::Stabilise => xiaohu_gpu::stabilise::ask(xiaohu_gpu::stabilise::Mode::of_value(value)),
+        Target::ReflCalm => xiaohu_gpu::refl_calm::ask_value(value),
         Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => xiaohu_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -1750,6 +1757,8 @@ fn ours_status(target: Target) -> String {
         Target::MfgUnlocker => xiaohu_gpu::mfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
         Target::Sharpening => xiaohu_gpu::sharpen::status(),
+        Target::Stabilise => xiaohu_gpu::stabilise::status(),
+        Target::ReflCalm => xiaohu_gpu::refl_calm::status(),
         Target::Exposure => xiaohu_gpu::planes::exposure_status(),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::status(),
         Target::TextureDetail => xiaohu_gpu::cardmem::texture_drop_status(),
@@ -2705,6 +2714,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
+            | Target::ReflCalm
             | Target::Exposure
             | Target::FrameGeneration
             | Target::MfgUnlocker
@@ -2741,6 +2752,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
+            | Target::ReflCalm
             | Target::Exposure
             | Target::FrameGeneration
             | Target::MfgUnlocker
@@ -2795,6 +2808,38 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
     Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
+/// Opt-in guard that keeps the title generating sub-pixel projection jitter
+/// when `taa=0` is configured alongside an external temporal upscaler
+/// (`XIAOHU_PRESERVE_UPSCALER_JITTER`, alias `VICTORY_PRESERVE_UPSCALER_JITTER`,
+/// default OFF).
+static PRESERVE_UPSCALER_JITTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static JITTER_PRESERVED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn preserve_upscaler_jitter_enabled() -> bool {
+    *PRESERVE_UPSCALER_JITTER.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_PRESERVE_UPSCALER_JITTER",
+            "VICTORY_PRESERVE_UPSCALER_JITTER",
+        );
+        if on {
+            tracing::info!(
+                "settings: preserving temporal upscaler jitter on taa=0 enabled (XIAOHU_PRESERVE_UPSCALER_JITTER=1)"
+            );
+        }
+        on
+    })
+}
+
+fn effective_title_value(key: &str, v: f64, preserve_jitter: bool, external_upscaler: bool) -> f64 {
+    if key == "frame_rate" && v >= 1000.0 {
+        59.0
+    } else if key == "taa" && v == 0.0 && preserve_jitter && external_upscaler {
+        1.0
+    } else {
+        v
+    }
+}
+
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
@@ -2839,11 +2884,16 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 // "uncapped" (1000.0) writes 59 to the title so its game clock
                 // steps cleanly while host frame pacing runs uncapped (0 ms).
-                let title_v = if o.def.key == "frame_rate" && v >= 1000.0 {
-                    59.0
-                } else {
-                    v
-                };
+                let preserve_jitter = preserve_upscaler_jitter_enabled();
+                let external_upscaler = preserve_jitter && xiaohu_gpu::dlss::external_requested();
+                let title_v = effective_title_value(o.def.key, v, preserve_jitter, external_upscaler);
+                if o.def.key == "taa" && v == 0.0 && title_v != v
+                    && !JITTER_PRESERVED_LOGGED.swap(true, Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        "settings: preserved temporal upscaler jitter (writing taa=1 to title block while external upscaler is active)"
+                    );
+                }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, title_v) };
                 if first {
@@ -3001,11 +3051,16 @@ pub unsafe fn asking(manager: usize) {
         } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
-            let title_v = if o.def.key == "frame_rate" && v >= 1000.0 {
-                59.0
-            } else {
-                v
-            };
+            let preserve_jitter = preserve_upscaler_jitter_enabled();
+            let external_upscaler = preserve_jitter && xiaohu_gpu::dlss::external_requested();
+            let title_v = effective_title_value(o.def.key, v, preserve_jitter, external_upscaler);
+            if o.def.key == "taa" && v == 0.0 && title_v != v
+                && !JITTER_PRESERVED_LOGGED.swap(true, Ordering::Relaxed)
+            {
+                tracing::info!(
+                    "settings: preserved temporal upscaler jitter (writing taa=1 to title block while external upscaler is active)"
+                );
+            }
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, title_v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -4163,6 +4218,85 @@ mod tests {
         assert_eq!(xiaohu_gpu::sharpen::DEFAULT, 0.0, "default stays off (no sharpening)");
         assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
         assert!(s.choices.iter().any(|c| c.text == "0.2" && c.value == 0.2), "0.2 stays an opt-in choice");
+    }
+
+    // The stabiliser left unset is the mode the menu names as the default (off, opt-in),
+    // and every choice reaches the mode of its name.
+    #[test]
+    fn the_stabiliser_left_unset_is_the_choice_the_menu_names() {
+        use xiaohu_gpu::stabilise::Mode;
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_stabilise").expect("stabiliser setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        assert_eq!(named, Mode::DEFAULT.name());
+        assert_eq!(Mode::DEFAULT, Mode::Off, "default stays off (opt-in)");
+        assert_eq!(Mode::of_value(None), Mode::DEFAULT, "unset");
+        let modes = [Mode::Off, Mode::Notch, Mode::Temporal, Mode::On, Mode::Strong];
+        assert_eq!(s.choices.len(), modes.len(), "a choice for each mode, and no other");
+        for mode in modes {
+            let choice = s.choices.iter().find(|c| c.text == mode.name()).expect("each mode is a choice");
+            assert_eq!(Mode::of_value(Some(choice.value)), mode, "{}", choice.text);
+        }
+        assert!(s.choices.iter().any(|c| c.text == named), "the default is one of the choices");
+    }
+
+    // The calmer reflections: taken by name or by the number the
+    // variable took before there was a choice.
+    #[test]
+    fn the_calmer_reflections_take_their_modes_by_name_and_one_for_on() {
+        use xiaohu_gpu::refl_calm::Mode;
+        let s = SETTINGS.iter().find(|s| s.key == "reflection_calm").expect("the setting exists");
+        assert_eq!(s.target.layer_default(), Some(Mode::DEFAULT.name()));
+        assert_eq!(s.choices.len(), 3);
+        for mode in [Mode::Off, Mode::On, Mode::Strong] {
+            let choice = s.choices.iter().find(|c| c.text == mode.name()).expect("each mode is a choice");
+            assert_eq!(Mode::of_value(Some(choice.value)), mode);
+        }
+        let in_env = |text: &str| {
+            env_with(s, "XIAOHU_REFL_CALM", &|_| Some(text.to_owned()), &mut Vec::new()).map(|(_, v)| Mode::of_value(Some(v)))
+        };
+        for (text, want) in [("0", Mode::Off), ("off", Mode::Off), ("1", Mode::On), ("On", Mode::On), ("strong", Mode::Strong)] {
+            assert_eq!(in_env(text), Some(want), "{text:?}");
+        }
+        assert_eq!(in_env("7"), None);
+    }
+
+    // settings.ini and XIAOHU_DLSS_STABILISE take the modes by name; a word or
+    // number no choice has is refused (the file's line is ignored, the
+    // default runs), never read as another mode.
+    #[test]
+    fn the_stabiliser_takes_its_modes_by_name_and_refuses_others() {
+        use xiaohu_gpu::stabilise::Mode;
+        let key = "upscaler_stabilise";
+        let s = SETTINGS.iter().find(|s| s.key == key).expect("stabiliser setting exists");
+        assert_eq!(s.env, Some("XIAOHU_DLSS_STABILISE"));
+        let in_file = |text: &str| parse(s, text).map(|pick| Mode::of_value(pick.map(|i| s.choices[i].value)));
+        let in_env = |text: &str| {
+            env_with(s, "XIAOHU_DLSS_STABILISE", &|_| Some(text.to_owned()), &mut Vec::new())
+                .map(|(_, v)| Mode::of_value(Some(v)))
+        };
+        for (text, want) in [
+            ("off", Mode::Off),
+            ("notch", Mode::Notch),
+            ("Temporal", Mode::Temporal),
+            (" on ", Mode::On),
+            ("STRONG", Mode::Strong),
+        ] {
+            assert_eq!(in_env(text), Some(want), "variable {text:?}");
+            assert_eq!(in_file(text.trim()), Some(want), "file {text:?}");
+        }
+        assert_eq!(in_file("default"), Some(Mode::DEFAULT), "the file's `default`");
+        let via_alias = env_with(
+            s,
+            "XIAOHU_DLSS_STABILISE",
+            &|name| (name == "VICTORY_DLSS_STABILISE").then(|| "strong".to_owned()),
+            &mut Vec::new(),
+        )
+        .map(|(_, v)| Mode::of_value(Some(v)));
+        assert_eq!(via_alias, Some(Mode::Strong), "VICTORY_DLSS_STABILISE alias fallback");
+        for refused in ["show", "5", "mirrors"] {
+            assert_eq!(in_file(refused), None, "file {refused:?}");
+            assert_eq!(in_env(refused), None, "variable {refused:?}");
+        }
     }
 
     #[test]
@@ -5603,5 +5737,14 @@ mod hdr_settings_tests {
                 "{var}: a start option's variable the warm manifest treats otherwise than listed here"
             );
         }
+    }
+
+    #[test]
+    fn effective_title_value_preserves_jitter_only_when_opt_in_and_external_upscaler() {
+        assert_eq!(super::effective_title_value("taa", 0.0, false, true), 0.0);
+        assert_eq!(super::effective_title_value("taa", 0.0, true, false), 0.0);
+        assert_eq!(super::effective_title_value("taa", 0.0, true, true), 1.0);
+        assert_eq!(super::effective_title_value("taa", 2.0, true, true), 2.0);
+        assert_eq!(super::effective_title_value("frame_rate", 1000.0, false, false), 59.0);
     }
 }

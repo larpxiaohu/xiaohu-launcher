@@ -53,7 +53,7 @@
 use super::*;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -64,6 +64,8 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Whether the switch is on (set once, before the first thin list is made).
 pub(crate) static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUBMIT_ORDER: AtomicBool = AtomicBool::new(false);
+static EARLY_LARGE_ON: AtomicBool = AtomicBool::new(false);
+static TAIL_BOOST_ON: AtomicBool = AtomicBool::new(false);
 
 /// Words of a standard block of a stream (32 KiB).
 const BLOCK_WORDS: usize = 4096;
@@ -174,9 +176,16 @@ pub(crate) fn on() -> bool {
             "XIAOHU_THIN_SUBMIT_ORDER"
         };
         let submit_order = crate::perf_flags::env_bool_default_off(&ORDER, order_var, "thin submit order");
+        let early_large = crate::perf_flags::thin_early_large();
+        let tail_boost = crate::perf_flags::thin_tail_boost();
         let requested = threads();
         let diag = queue_diag::start();
-        let Some(threads) = start(requested, bind, load, diag) else {
+        if early_large {
+            held(&READY).early_large = EarlyLarge::Scan;
+        }
+        EARLY_LARGE_ON.store(early_large, Ordering::Relaxed);
+        TAIL_BOOST_ON.store(tail_boost, Ordering::Relaxed);
+        let Some(threads) = start(requested, bind, load, diag, tail_boost) else {
             tracing::warn!(on = false, threads = 0, requested, "deferred lists: no workers started, using ordinary recording");
             return false;
         };
@@ -196,6 +205,8 @@ pub(crate) fn on() -> bool {
             bind,
             load,
             submit_order,
+            early_large,
+            tail_boost,
             "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)"
         );
         true
@@ -421,6 +432,12 @@ pub(super) struct Rec {
     reader: UnsafeCell<Reader>,
     /// Its close was translated.
     done: AtomicBool,
+    /// Submission or settle requested this recording; speculative reordering
+    /// must not jump ahead of it (`XIAOHU_THIN_EARLY_LARGE`).
+    demanded: AtomicBool,
+    /// Active background translator worker token (`pack_owner(idx, epoch)`),
+    /// or 0 when idle or translated inline (`XIAOHU_THIN_TAIL_BOOST`).
+    owner: AtomicU64,
     /// Submission found this recording behind. Its next reuse can record inline.
     late_at_submit: AtomicBool,
     /// Persistent tables it bound (index modulo 128).
@@ -450,6 +467,16 @@ impl Drop for Rec {
 impl Rec {
     fn table_bits(&self) -> u128 {
         u128::from(self.tables[0].load(Ordering::Acquire)) | u128::from(self.tables[1].load(Ordering::Acquire)) << 64
+    }
+
+    fn remaining_work(&self) -> u64 {
+        self.published
+            .load(Ordering::Acquire)
+            .saturating_sub(self.translated.load(Ordering::Acquire))
+    }
+
+    fn is_demanded(&self) -> bool {
+        self.demanded.load(Ordering::Acquire) || self.waiters.load(Ordering::Acquire) != 0
     }
 }
 
@@ -657,6 +684,8 @@ impl Front {
             state: AtomicU8::new(IDLE),
             reader: UnsafeCell::new(Reader { block: first, pos: 0, total: 0, frame, scope }),
             done: AtomicBool::new(false),
+            demanded: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
             late_at_submit: AtomicBool::new(false),
             tables: [AtomicU64::new(0), AtomicU64::new(0)],
             registered: AtomicBool::new(false),
@@ -782,8 +811,9 @@ enum N {
     OtherUs,
     IndirectCallsSaved,
     SelfRuns,
+    EarlyLargePicks,
 }
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 fn add(n: N, v: u64) {
     COUNTS[n as usize].fetch_add(v, Ordering::Relaxed);
 }
@@ -804,8 +834,9 @@ fn report() {
             _ => *last = Some(now),
         }
     }
-    let c: [u64; 9] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 10] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let subs = c[N::Submissions as usize].max(1) as f64;
+    let tail_on = TAIL_BOOST_ON.load(Ordering::Relaxed);
     tracing::info!(
         submissions = c[N::Submissions as usize],
         lists_behind = c[N::ListsBehind as usize],
@@ -817,6 +848,10 @@ fn report() {
         indirect_calls_saved = merge_draws_enabled().then_some(c[N::IndirectCallsSaved as usize]),
         other_wait_ms_total = format_args!("{:.1}", c[N::OtherUs as usize] as f64 / 1000.0),
         self_translations = c[N::SelfRuns as usize],
+        early_large_picks = EARLY_LARGE_ON.load(Ordering::Relaxed).then_some(c[N::EarlyLargePicks as usize]),
+        tail_boost_grants = tail_on.then_some(TAIL_BOOST.grants.swap(0, Ordering::Relaxed)),
+        tail_boost_restores = tail_on.then_some(TAIL_BOOST.restores.swap(0, Ordering::Relaxed)),
+        tail_boost_failures = tail_on.then_some(TAIL_BOOST.failures.swap(0, Ordering::Relaxed)),
         "deferred lists (XIAOHU_THIN_LISTS): waits for translation over the last 10 s"
     );
 }
@@ -826,14 +861,33 @@ fn report() {
 
 mod queue_diag;
 
+/// Bounded lookahead window and size threshold for `XIAOHU_THIN_EARLY_LARGE`.
+const EARLY_LARGE_WINDOW: usize = 8;
+const EARLY_LARGE_MIN_WORDS: u64 = 1536;
+
+/// Shared alternation state under [`READY`]: after one speculative large pick,
+/// the very next dequeue takes the FIFO front so smaller front lists never starve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EarlyLarge {
+    Off,
+    Scan,
+    Front,
+}
+
 struct Ready {
     lists: VecDeque<Arc<Rec>>,
     has_reserve: bool,
     // Only tracked when load-sensitive scheduling is requested.
     waiting_regular: usize,
+    early_large: EarlyLarge,
 }
 
-static READY: Mutex<Ready> = Mutex::new(Ready { lists: VecDeque::new(), has_reserve: false, waiting_regular: 0 });
+static READY: Mutex<Ready> = Mutex::new(Ready {
+    lists: VecDeque::new(),
+    has_reserve: false,
+    waiting_regular: 0,
+    early_large: EarlyLarge::Off,
+});
 static WORK: Condvar = Condvar::new();
 // A shallow queue must wake a worker that can take its last item.
 static RESERVE_WORK: Condvar = Condvar::new();
@@ -864,8 +918,277 @@ impl Ready {
         }
     }
 
+    /// Dequeue the next recording. Pure FIFO when `early_large` is `Off`;
+    /// otherwise inspects at most [`EARLY_LARGE_WINDOW`] entries using only
+    /// atomics and alternates early large picks with FIFO front picks.
+    fn take(&mut self) -> Option<Arc<Rec>> {
+        if matches!(self.early_large, EarlyLarge::Off) {
+            return self.lists.pop_front();
+        }
+        if matches!(self.early_large, EarlyLarge::Front) || self.lists.len() < 2 {
+            self.early_large = EarlyLarge::Scan;
+            return self.lists.pop_front();
+        }
+        let mut best = 0usize;
+        let mut front_words = 0u64;
+        let mut largest_words = 0u64;
+        for (i, rec) in self.lists.iter().take(EARLY_LARGE_WINDOW).enumerate() {
+            if rec.is_demanded() {
+                return self.lists.pop_front();
+            }
+            let words = rec.remaining_work();
+            if i == 0 {
+                front_words = words;
+            } else if words >= EARLY_LARGE_MIN_WORDS
+                && words / 2 >= front_words
+                && words > largest_words
+                && !rec.done.load(Ordering::Acquire)
+            {
+                best = i;
+                largest_words = words;
+            }
+        }
+        if best == 0 {
+            return self.lists.pop_front();
+        }
+        self.early_large = EarlyLarge::Front;
+        add(N::EarlyLargePicks, 1);
+        self.lists.remove(best)
+    }
+
     fn can_take(&self, reserve: bool) -> bool {
         self.lists.len() > if reserve { self.waiting_regular } else { 0 }
+    }
+}
+
+/// Stall threshold before `XIAOHU_THIN_TAIL_BOOST` upgrades the single stalled
+/// translator worker by one OS priority step.
+const TAIL_BOOST_STALL_MS: u64 = 5;
+const OWNER_INDEX_MASK: u64 = 0xFF;
+const OWNER_EPOCH_SHIFT: u32 = 8;
+
+fn pack_owner(worker_idx: usize, epoch: u64) -> u64 {
+    debug_assert!(worker_idx < MOST_THREADS && epoch != 0);
+    (epoch << OWNER_EPOCH_SHIFT) | ((worker_idx as u64) + 1)
+}
+
+fn unpack_owner(token: u64) -> Option<(usize, u64)> {
+    if token == 0 {
+        return None;
+    }
+    let idx = usize::try_from((token & OWNER_INDEX_MASK).checked_sub(1)?).ok()?;
+    let epoch = token >> OWNER_EPOCH_SHIFT;
+    (idx < MOST_THREADS && epoch != 0).then_some((idx, epoch))
+}
+
+#[cfg(windows)]
+fn boost_priority_level(base_level: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    if base_level >= THREAD_PRIORITY_ABOVE_NORMAL {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_priority_level(base_level: i32) -> i32 {
+    base_level + 1
+}
+
+#[cfg(windows)]
+fn duplicate_current_thread_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    let mut dup: HANDLE = std::ptr::null_mut();
+    let access = THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION;
+    // SAFETY: pseudo-handles identify this process and worker thread; `dup` is an out-parameter.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut dup,
+            access,
+            0,
+            0,
+        )
+    };
+    if ok != 0 { dup as usize } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn duplicate_current_thread_handle() -> usize {
+    0
+}
+
+#[cfg(windows)]
+fn set_worker_priority_os(handle: usize, is_self: bool, level: i32) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    let target: HANDLE = if is_self {
+        // SAFETY: pseudo-handle for the calling thread.
+        unsafe { GetCurrentThread() }
+    } else if handle != 0 {
+        handle as HANDLE
+    } else {
+        return false;
+    };
+    // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
+    unsafe { SetThreadPriority(target, level) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_worker_priority_os(_handle: usize, _is_self: bool, _level: i32) -> bool {
+    false
+}
+
+struct WorkerSlot {
+    handle: AtomicUsize,
+    base_level: AtomicI32,
+    next_epoch: AtomicU64,
+    active_epoch: AtomicU64,
+    boosted: AtomicBool,
+    priority_mu: Mutex<()>,
+}
+
+impl WorkerSlot {
+    const fn new() -> Self {
+        Self {
+            handle: AtomicUsize::new(0),
+            base_level: AtomicI32::new(0),
+            next_epoch: AtomicU64::new(1),
+            active_epoch: AtomicU64::new(0),
+            boosted: AtomicBool::new(false),
+            priority_mu: Mutex::new(()),
+        }
+    }
+
+    fn register(&self, handle: usize, base_level: i32) {
+        let _g = held(&self.priority_mu);
+        self.handle.store(handle, Ordering::Release);
+        self.base_level.store(base_level, Ordering::Release);
+    }
+
+    fn begin_recording(&self) -> u64 {
+        let _g = held(&self.priority_mu);
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        let epoch = if epoch == 0 {
+            self.next_epoch.fetch_add(1, Ordering::Relaxed).max(1)
+        } else {
+            epoch
+        };
+        self.active_epoch.store(epoch, Ordering::Release);
+        epoch
+    }
+}
+
+static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; MOST_THREADS];
+
+/// Exclusive single-worker priority upgrade for a required thin recording
+/// still owned by the same worker after [`TAIL_BOOST_STALL_MS`].
+struct TailBoost {
+    owner: AtomicU64,
+    grants: AtomicU64,
+    restores: AtomicU64,
+    failures: AtomicU64,
+}
+
+impl TailBoost {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(0),
+            grants: AtomicU64::new(0),
+            restores: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+        }
+    }
+
+    fn try_boost_with(
+        &self,
+        rec: &Rec,
+        observed_token: u64,
+        slots: &[WorkerSlot],
+        set_prio: impl FnOnce(usize, bool, i32) -> bool,
+    ) -> bool {
+        let Some((idx, epoch)) = unpack_owner(observed_token) else {
+            return false;
+        };
+        if idx >= slots.len() || self.owner.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        if rec.owner.load(Ordering::Acquire) != observed_token {
+            return false;
+        }
+        if self
+            .owner
+            .compare_exchange(0, observed_token, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let slot = &slots[idx];
+        let _g = held(&slot.priority_mu);
+        let still_valid = slot.active_epoch.load(Ordering::Acquire) == epoch
+            && rec.owner.load(Ordering::Acquire) == observed_token
+            && !slot.boosted.load(Ordering::Acquire);
+        let handle = slot.handle.load(Ordering::Acquire);
+        if !still_valid || handle == 0 {
+            let _ = self.owner.compare_exchange(observed_token, 0, Ordering::AcqRel, Ordering::Relaxed);
+            return false;
+        }
+        let level = boost_priority_level(slot.base_level.load(Ordering::Acquire));
+        if set_prio(handle, false, level) {
+            slot.boosted.store(true, Ordering::Release);
+            self.grants.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            let _ = self.owner.compare_exchange(observed_token, 0, Ordering::AcqRel, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn finish_with(
+        &self,
+        worker_idx: usize,
+        token: u64,
+        slots: &[WorkerSlot],
+        set_prio: impl FnOnce(usize, bool, i32) -> bool,
+    ) {
+        let slot = &slots[worker_idx];
+        let _g = held(&slot.priority_mu);
+        slot.active_epoch.store(0, Ordering::Release);
+        if slot.boosted.load(Ordering::Acquire) {
+            let base = slot.base_level.load(Ordering::Acquire);
+            if set_prio(slot.handle.load(Ordering::Acquire), true, base) {
+                slot.boosted.store(false, Ordering::Release);
+                self.restores.fetch_add(1, Ordering::Relaxed);
+                let _ = self.owner.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Relaxed);
+            } else {
+                // Keep `owner` claimed so no second worker is boosted while restore failed.
+                self.failures.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            let _ = self.owner.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+static TAIL_BOOST: TailBoost = TailBoost::new();
+
+struct TailOwnerGuard<'a> {
+    worker_idx: usize,
+    token: u64,
+    rec: &'a Rec,
+}
+
+impl Drop for TailOwnerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.rec.owner.compare_exchange(self.token, 0, Ordering::AcqRel, Ordering::Relaxed);
+        TAIL_BOOST.finish_with(self.worker_idx, self.token, &WORKER_SLOTS, set_worker_priority_os);
     }
 }
 
@@ -896,9 +1219,10 @@ fn schedule(rec: &Arc<Rec>) {
     }
 }
 
-fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZeroUsize> {
+fn start(n: usize, bind: bool, load: bool, diag: bool, tail_boost: bool) -> Option<std::num::NonZeroUsize> {
     start_workers(n, load, |i, reserve| {
         let worker = move || {
+            let mut base_level = 0i32;
             if bind {
                 // Bound where the title's threads and the layer's frame
                 // threads run (the host's better cores), as they are.
@@ -909,6 +1233,8 @@ fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZe
                 // SAFETY: the pseudo-handle identifies this worker.
                 if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
                     tracing::warn!(worker = i, error = %std::io::Error::last_os_error(), "thin worker priority");
+                } else {
+                    base_level = THREAD_PRIORITY_ABOVE_NORMAL;
                 }
                 xiaohu_core::threads::promote_critical_thread(
                     xiaohu_core::threads::CriticalTier::FrameCore,
@@ -916,13 +1242,17 @@ fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZe
             } else if let Some(start) = super::TRANSLATION_THREAD_START.get() {
                 start();
             }
+            if tail_boost && i < MOST_THREADS {
+                let handle = duplicate_current_thread_handle();
+                WORKER_SLOTS[i].register(handle, base_level);
+            }
             let work = if reserve { &RESERVE_WORK } else { &WORK };
             loop {
                 let rec = {
                     let mut ready = held(&READY);
                     loop {
                         if ready.can_take(reserve) {
-                            let r = ready.lists.pop_front().expect("nonempty ready queue");
+                            let r = ready.take().expect("nonempty ready queue");
                             QUEUED_LEN.store(ready.lists.len(), Ordering::Relaxed);
                             if diag {
                                 queue_diag::depth(ready.lists.len());
@@ -942,7 +1272,14 @@ fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZe
                     if diag {
                         queue_diag::BUSY.fetch_add(1, Ordering::Relaxed);
                     }
+                    let _tail_guard = (tail_boost && i < MOST_THREADS).then(|| {
+                        let epoch = WORKER_SLOTS[i].begin_recording();
+                        let token = pack_owner(i, epoch);
+                        rec.owner.store(token, Ordering::Release);
+                        TailOwnerGuard { worker_idx: i, token, rec: &rec }
+                    });
                     run(&rec);
+                    drop(_tail_guard);
                     if diag {
                         queue_diag::BUSY.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -1022,6 +1359,7 @@ fn run(rec: &Arc<Rec>) {
 /// published), translating it here if no thread of ours has begun.
 fn settle_rec(rec: &Arc<Rec>, target: u64) {
     let _hitch = crate::hitch::Kind::ThinSettle.enter();
+    rec.demanded.store(true, Ordering::Release);
     loop {
         if rec.translated.load(Ordering::Acquire) >= target {
             return;
@@ -1142,6 +1480,7 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
             rec.published.load(Ordering::Acquire)
         };
         if rec.translated.load(Ordering::Acquire) < target {
+            rec.demanded.store(true, Ordering::Release);
             if inline_late {
                 rec.late_at_submit.store(true, Ordering::Relaxed);
             }
@@ -1161,6 +1500,8 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
     if SUBMIT_ORDER.load(Ordering::Relaxed) {
         held(&READY).prioritize(&pending);
     }
+    let tail_boost_on = TAIL_BOOST_ON.load(Ordering::Relaxed);
+    let mut tail_watch: Option<(usize, u64, std::time::Instant, bool)> = None;
     while !pending.is_empty() {
         // Those no thread has begun, here, in order.
         for (rec, target) in &pending {
@@ -1194,6 +1535,30 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
                 }
             }
             rec.waiters.fetch_sub(1, Ordering::SeqCst);
+            if tail_boost_on && rec.translated.load(Ordering::Acquire) < *target {
+                let owner_token = rec.owner.load(Ordering::Acquire);
+                let rec_ptr = Arc::as_ptr(rec) as usize;
+                if owner_token != 0 {
+                    match tail_watch {
+                        Some((p, t, since, attempted)) if p == rec_ptr && t == owner_token => {
+                            if !attempted && since.elapsed() >= std::time::Duration::from_millis(TAIL_BOOST_STALL_MS) {
+                                let _ = TAIL_BOOST.try_boost_with(
+                                    rec,
+                                    owner_token,
+                                    &WORKER_SLOTS,
+                                    set_worker_priority_os,
+                                );
+                                tail_watch = Some((p, t, since, true));
+                            }
+                        }
+                        _ => {
+                            tail_watch = Some((rec_ptr, owner_token, std::time::Instant::now(), false));
+                        }
+                    }
+                } else {
+                    tail_watch = None;
+                }
+            }
         }
     }
     let elapsed = t0.elapsed();
@@ -1325,9 +1690,14 @@ const SYNC_WAIT: u16 = 45;
 const UPLOAD: u16 = 46;
 const MARKER: u16 = 47;
 const RESET: u16 = 48;
+/// Hair colour-table copy with CPU footprint bytes snapshotted on the recording
+/// thread (`XIAOHU_HAIR_TABLE_SNAPSHOT=1`).
+const COPY_TEXTURE_SNAPSHOT: u16 = 49;
 
-/// Frees any `UPLOAD` or `MARKER` boxes in untranslated words of a stream
-/// dropped before translation finished.
+struct HairCopySnapshot(Box<[u8]>);
+
+/// Frees any `UPLOAD`, `MARKER`, or `COPY_TEXTURE_SNAPSHOT` boxes in
+/// untranslated words of a stream dropped before translation finished.
 fn drop_untranslated(mut block: *mut Block, mut pos: usize, mut total: u64, written: u64) {
     while total < written && !block.is_null() {
         // SAFETY: words written by this Front before drop/end.
@@ -1350,6 +1720,9 @@ fn drop_untranslated(mut block: *mut Block, mut pos: usize, mut total: u64, writ
         } else if op == MARKER && !w.is_empty() && w[0] != 0 {
             // SAFETY: owned `Box<DecodedMarker>` written by `marker`.
             unsafe { drop(Box::from_raw(w[0] as *mut crate::pix::DecodedMarker)) };
+        } else if op == COPY_TEXTURE_SNAPSHOT && !w.is_empty() && w[0] != 0 {
+            // SAFETY: owned `Box<HairCopySnapshot>` written by `t_copy_texture_region`.
+            unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
         }
     }
 }
@@ -1609,7 +1982,7 @@ fn scan_blocks(mut block: *mut Block, target: u64, #[cfg(feature = "diagnostics"
                 }
                 route = Route::Native;
             }
-            COPY_TEXTURE | COPY_BUFFER | COPY_RESOURCE | COPY_MEMORY => return Route::Copyback,
+            COPY_TEXTURE | COPY_TEXTURE_SNAPSHOT | COPY_BUFFER | COPY_RESOURCE | COPY_MEMORY => return Route::Copyback,
             SET_PIPELINE | SYNC_CACHE => {}
             DISPATCH | DISPATCH_X | WRITE32 | WRITE64 | WAIT32 | WAIT64 | SYNC_WAIT => route = Route::Native,
             _ => return Route::GraphicsCmd,
@@ -2116,6 +2489,27 @@ fn call<const CAMERA: bool, const DUMP: bool>(
             let source_box = if b(5) { ptr_at::<[u32; 6]>(w, box_at, 1) } else { std::ptr::null() };
             super::copy_texture_region(this, dst, lo(0), lo(1), lo(2), src, source_box);
         }
+        COPY_TEXTURE_SNAPSHOT => {
+            // w: snapshot ptr, x, y, z, dst given, src given, box given, then each.
+            // SAFETY: owned `Box<HairCopySnapshot>` written once by `t_copy_texture_region`.
+            let snapshot = unsafe { Box::from_raw(w[0] as *mut HairCopySnapshot) };
+            let step = words_of::<CopyLocation>();
+            let dst = if b(4) { ptr_at::<CopyLocation>(w, 7, 1) } else { std::ptr::null() };
+            let src_at = 7 + if b(4) { step } else { 0 };
+            let src = if b(5) { ptr_at::<CopyLocation>(w, src_at, 1) } else { std::ptr::null() };
+            let box_at = src_at + if b(5) { step } else { 0 };
+            let source_box = if b(6) { ptr_at::<[u32; 6]>(w, box_at, 1) } else { std::ptr::null() };
+            super::copy_texture_region_snapshot(
+                this,
+                dst,
+                lo(1),
+                lo(2),
+                lo(3),
+                src,
+                source_box,
+                Some(&snapshot.0),
+            );
+        }
         COPY_RESOURCE => super::copy_resource(this, w[0] as This, w[1] as This),
         RESOLVE => super::resolve(this, w[0] as This, lo(1), w[2] as This, lo(3), lo(4)),
         CLEAR_RTV => {
@@ -2589,20 +2983,33 @@ extern "system" fn t_copy_texture_region(
         return super::copy_texture_region(this, dst, x, y, z, src, source_box);
     };
     // SAFETY: the title passes copy locations or null.
-    unsafe {
+    let snapshot = unsafe {
         if let Some(d) = dst.as_ref() {
             f.retain(d.resource);
         }
         if let Some(s) = src.as_ref() {
             f.retain(s.resource);
         }
-    }
+        match (dst.as_ref(), src.as_ref()) {
+            (Some(d), Some(s)) => super::snapshot_hair_footprint(d, s),
+            _ => None,
+        }
+    };
     let (d, s, b) = (!dst.is_null(), !src.is_null(), !source_box.is_null());
-    f.put(
-        COPY_TEXTURE,
-        &[u64::from(x), u64::from(y), u64::from(z), u64::from(d), u64::from(s), u64::from(b)],
-        &[bytes_of(dst, usize::from(d)), bytes_of(src, usize::from(s)), bytes_of(source_box, usize::from(b))],
-    );
+    if let Some(bytes) = snapshot {
+        let ptr = Box::into_raw(Box::new(HairCopySnapshot(bytes))) as u64;
+        f.put(
+            COPY_TEXTURE_SNAPSHOT,
+            &[ptr, u64::from(x), u64::from(y), u64::from(z), u64::from(d), u64::from(s), u64::from(b)],
+            &[bytes_of(dst, usize::from(d)), bytes_of(src, usize::from(s)), bytes_of(source_box, usize::from(b))],
+        );
+    } else {
+        f.put(
+            COPY_TEXTURE,
+            &[u64::from(x), u64::from(y), u64::from(z), u64::from(d), u64::from(s), u64::from(b)],
+            &[bytes_of(dst, usize::from(d)), bytes_of(src, usize::from(s)), bytes_of(source_box, usize::from(b))],
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments

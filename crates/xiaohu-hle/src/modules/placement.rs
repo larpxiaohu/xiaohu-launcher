@@ -1771,6 +1771,23 @@ fn l3_caches() -> Vec<(u64, u64)> {
 /// the lowest-numbered domain only when it can provide all console processors;
 /// otherwise preserve the union.
 fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric_ccd: bool) -> u64 {
+    // Union mode takes all largest eligible domains; neither order nor duplicate records matter.
+    if !pin_symmetric_ccd {
+        let mut largest = 0;
+        let mut union = 0;
+        for &(size, mask) in caches {
+            let eligible = mask & fast;
+            if eligible == 0 || size < largest {
+                continue;
+            }
+            if size > largest {
+                largest = size;
+                union = 0;
+            }
+            union |= eligible;
+        }
+        return union;
+    }
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -1787,8 +1804,7 @@ fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric_ccd: 
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if pin_symmetric_ccd
-        && masks.len() > 1
+    if masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -4551,6 +4567,13 @@ mod affinity_mask_tests {
         );
         assert_eq!(forwarded, Some((thread, all_host)));
         assert_eq!(returned, 0xffff);
+    }
+
+    #[test]
+    fn fast_mode_unions_only_eligible_largest_domains() {
+        let caches = [(32, 0x03), (64, 0x1c), (128, 0xc0), (64, 0x70), (64, 0x1c)];
+        assert_eq!(largest_cache_mask_with(&caches, 0x3f, false), 0x3c);
+        assert_eq!(largest_cache_mask_with(&caches, 0, false), 0);
     }
 
     #[test]

@@ -1147,9 +1147,10 @@ pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
     shift_for_stride_inner(shift, stride_word, table_atomics())
 }
 
-/// A buffer view's structure stride, whether it is raw, and its format;
+/// Buffer view descriptor fields that distinguish two host views over the same
+/// byte range (`(unordered, raw, format, structure_byte_stride, buffer_flags)`);
 /// `None` if `view` is not a buffer view.
-fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+pub(crate) fn buffer_view_key_fields(view: &View) -> Option<(bool, bool, u32, u32, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1164,13 +1165,22 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+            let flags = b.Flags.0 as u32;
+            (true, flags & D3D12_BUFFER_UAV_FLAG_RAW.0 as u32 != 0, d.Format.0 as u32, b.StructureByteStride, flags)
         } else {
             let d = srv_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+            let flags = b.Flags.0 as u32;
+            (false, flags & D3D12_BUFFER_SRV_FLAG_RAW.0 as u32 != 0, d.Format.0 as u32, b.StructureByteStride, flags)
         }
     })
+}
+
+/// A buffer view's structure stride, whether it is raw, and its format;
+/// `None` if `view` is not a buffer view.
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+    let (_, raw, format, stride, _) = buffer_view_key_fields(view)?;
+    Some((stride, raw, format))
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -1597,12 +1607,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -1719,12 +1723,17 @@ impl HostHeap {
         // the whole heap is filled as before.)
         let fill = null_fill_count(sampler && !defer_padding, count, size);
         if let Err(e) = h.fill_null(kind, fill) {
-            // Staging allocation failed before any copy. Restore the original linear padding.
-            if defer_padding {
-                fill_padding(&h.heap, size);
-            }
-            tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
+            tracing::warn!(error = %e, "host descriptor heap: its slots not made null; retrying heap creation");
+            return None;
         }
+        // Register GPU_RANGES only after null-fill succeeds so a retried heap
+        // never leaves duplicate stale ranges behind.
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
@@ -3709,6 +3718,26 @@ impl HostHeap {
         self.keep_shown(index, texture);
     }
 
+    /// Makes dynamic slot `index` a view of the first mip of the 2D
+    /// `texture` in this shader-visible heap ([`crate::refl_calm`]).
+    pub(crate) fn srv_2d_at(&self, index: u32, texture: &ID3D12Resource, format: DXGI_FORMAT) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        // SAFETY: dynamic slot of our heap and live texture resource.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a 2D texture SRV");
+        self.set_shift(index, 0);
+        self.set_stride(index, 0);
+        self.keep_shown(index, texture);
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -4993,7 +5022,7 @@ impl HostHeap {
         let guard = ArcAheadGuard { host: Arc::clone(self), index };
         #[cfg(feature = "diagnostics")]
         {
-            let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+            let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).slots.contains(&index);
             let was = prev_made;
             let what = || match view_at(was as u32, (was >> 32) as u32) {
                 _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -5813,6 +5842,47 @@ fn with_slack(count: u32, element: u64) -> u32 {
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
+/// Advances a buffer view by a byte offset without allowing its element index to wrap.
+fn first_after_offset(first: u64, offset: u64, element: u64) -> Option<u64> {
+    if element == 0 || !offset.is_multiple_of(element) {
+        return None;
+    }
+    first.checked_add(offset / element)
+}
+
+#[cfg(test)]
+mod first_after_offset_tests {
+    use super::{DXGI_FORMAT_R32_TYPELESS, buffer_view_ok, first_after_offset};
+
+    #[test]
+    fn an_offset_cannot_wrap_a_buffer_view_into_a_valid_range() {
+        let first = u64::MAX - 1;
+        let offset = 8;
+        let element = 4;
+        let wrapped = first.wrapping_add(offset / element);
+
+        assert_eq!(wrapped, 0);
+        assert!(buffer_view_ok(
+            DXGI_FORMAT_R32_TYPELESS,
+            wrapped,
+            1,
+            0,
+            true,
+            4096,
+            false,
+        ));
+        assert_eq!(first_after_offset(first, offset, element), None);
+        assert_eq!(first_after_offset(u64::MAX - 1, 2, 1), None);
+    }
+
+    #[test]
+    fn an_offset_advances_only_by_aligned_elements() {
+        assert_eq!(first_after_offset(3, 16, 4), Some(7));
+        assert_eq!(first_after_offset(3, 3, 4), None);
+        assert_eq!(first_after_offset(3, 0, 0), None);
+    }
+}
+
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -6466,7 +6536,25 @@ fn buffer_srv_on(
             start = at_grid;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, start, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset = start,
+                element,
+                "buffer view: element offset overflows, left null"
+            );
+            left_null(
+                w::REFUSED,
+                false,
+                address,
+                len,
+                element,
+                buffer.FirstElement,
+            );
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -6600,7 +6688,18 @@ fn buffer_uav(
             null_buffer(w::OFF_ELEMENT);
             return Err(BufferFailure::Refused);
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, offset, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset,
+                element,
+                "unordered buffer view: element offset overflows, left null"
+            );
+            left_null(w::REFUSED, true, address, len, element, buffer.FirstElement);
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
@@ -11943,18 +12042,19 @@ mod tests {
         use super::super::{FUNCTIONS, Heap, HeapDesc, make_ahead, shader_heaps_change, upkeep};
         let Some(mut s) = Streamed::new() else { return };
         // (The heap's own host heap: the records are those of `s`.)
+        let Some(host_heap) = HostHeap::new(false, 64) else { return };
         let heap = Box::new(Heap {
             object: crate::object::Object::new(&FUNCTIONS),
             desc: HeapDesc::views(STREAMED_SLOTS),
             start: s.start,
             memory: None,
-            host: std::sync::OnceLock::from(HostHeap::new(false, 64).map(Arc::new)),
+            host: std::sync::OnceLock::from(Arc::new(host_heap)),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
         shader_heaps_change(|heaps| heaps.push(entry));
         let made = |index: u32| {
-            let host = heap.host.get().and_then(Option::as_ref).expect("a host view heap");
+            let host = heap.host.get().expect("a host view heap");
             host.made[index as usize].load(std::sync::atomic::Ordering::Relaxed)
         };
         // (Bounds a failure only.)
@@ -12177,7 +12277,7 @@ mod tests {
             desc: HeapDesc::views(count),
             start,
             memory: None,
-            host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            host: std::sync::OnceLock::from(Arc::clone(&host_arc)),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
@@ -12308,7 +12408,7 @@ mod tests {
             desc: HeapDesc::views(count),
             start: ret_start,
             memory: None,
-            host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            host: std::sync::OnceLock::from(Arc::clone(&host_arc)),
             pending: Default::default(),
         });
         let ret_entry = (ret_heap.start, ret_heap.end(), std::ptr::from_ref::<Heap>(&ret_heap) as usize);
