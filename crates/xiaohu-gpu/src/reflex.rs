@@ -852,6 +852,7 @@ fn driver_sleep(frame: u64, pacing: TickPacing) {
 fn slept(us: u64) {
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
+    crate::loadwatch::reflex_slept(us);
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
@@ -904,6 +905,9 @@ pub fn frame_built() {
 pub fn frame_posted(token: u64) {
     crate::hitch_more::title_thread(crate::hitch_more::Role::Render);
     crate::framewarp::on_frame_posted(token);
+    if token != 0 {
+        crate::frame::REPEATED.fetch_add(1, Relaxed);
+    }
     let mut submitting = submitting();
     let built = std::mem::take(&mut submitting.built);
     if token != 0 {

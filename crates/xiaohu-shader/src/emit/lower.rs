@@ -81,6 +81,10 @@ pub(crate) struct Lowered {
     /// For tests: barrier modes emitted by `s_barrier` calls before clean-up.
     #[cfg(test)]
     pub(super) barrier_modes: Vec<u32>,
+    /// For tests: each thread's own variable of the lowered IR (`XIAOHU_AMD_LOOP_EXIT`'s stuck
+    /// flag), before clean-up, as (loads, stores) that name it.
+    #[cfg(test)]
+    pub(super) private_globals: Vec<(usize, usize)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -2377,6 +2381,11 @@ struct Lower<'a> {
     /// Next iteration count pre-computed by a folded branch for a dedicated
     /// latch block (`XIAOHU_AMD_LOOP_EXIT`), keyed by latch IR block.
     latch_next: HashMap<usize, V>,
+    /// `XIAOHU_AMD_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
+    /// loop stopped it at the iteration limit. From then on every folded loop leaves at its
+    /// next latch, so the work after a limit stays bounded: a stuck inner loop no longer
+    /// starts over, to its limit again, on each pass of the loop around it.
+    stuck: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -7584,6 +7593,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             loop_caps: HashMap::new(),
             latch_next: HashMap::new(),
+            stuck: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -8537,6 +8547,8 @@ impl<'a> Lower<'a> {
         let barrier_modes = self.s.m.barrier_modes();
         #[cfg(all(test, windows))]
         let blocks_and_phis = self.s.m.blocks_and_phis();
+        #[cfg(test)]
+        let private_globals = self.s.m.private_global_uses();
         let dxil = {
             let _zone = xiaohu_tracy::zone!("shader: write DXIL");
             if self.x.native.stage == HwStage::Ps {
@@ -8553,6 +8565,8 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             barrier_modes,
+            #[cfg(test)]
+            private_globals,
             wave_size,
             meets: self.meets,
             #[cfg(test)]
@@ -21556,24 +21570,31 @@ impl<'a> Lower<'a> {
                     // (No `xor` of a compare: a loop exit testing one hung the
                     // AMD driver.)
                     let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
-                        let (ok, next) = self.count_ahead(h, pred::IULT);
+                        // (`cond` stays in the loop)
+                        let (over, next) = self.count_ahead(h, pred::IUGE);
+                        let no = self.s.m.bool(false);
                         if super::loop_report() {
-                            let over = self.over_limit(h, next);
-                            let no = self.s.m.bool(false);
                             let stop = self.s.m.select(self.cur, cond, over, no);
                             self.report_limit(h, stop);
                         }
+                        let halt = self.halt_folded(over);
+                        let stopped = self.s.m.select(self.cur, cond, halt, no);
+                        self.mark_stuck(stopped);
                         self.latch_next.insert(taken, next);
-                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        self.s.m.select(self.cur, halt, no, cond)
                     } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
-                        let (stop, next) = self.count_ahead(h, pred::IUGE);
+                        // (`cond` leaves the loop)
+                        let (over, next) = self.count_ahead(h, pred::IUGE);
+                        let no = self.s.m.bool(false);
                         if super::loop_report() {
-                            let no = self.s.m.bool(false);
-                            let stopped = self.s.m.select(self.cur, cond, no, stop);
+                            let stopped = self.s.m.select(self.cur, cond, no, over);
                             self.report_limit(h, stopped);
                         }
+                        let halt = self.halt_folded(over);
+                        let stopped = self.s.m.select(self.cur, cond, no, halt);
+                        self.mark_stuck(stopped);
                         self.latch_next.insert(not_taken, next);
-                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        self.s.m.bin(self.cur, Bin::Or, cond, halt)
                     } else if back(self, taken) {
                         let ok = self.count_iteration(taken, pred::IULT);
                         self.s.m.bin(self.cur, Bin::And, cond, ok)
@@ -21841,6 +21862,38 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `XIAOHU_AMD_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in
+    /// some loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let zero = self.s.m.i32(0);
+        let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
+        self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `XIAOHU_AMD_LOOP_EXIT`: the lanes where `stopped` holds have been stopped by a limit
+    /// ([`Self::stuck`]).
+    fn mark_stuck(&mut self, stopped: V) {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let one = self.s.m.i32(1);
+        let v = self.s.m.select(self.cur, stopped, one, f);
+        self.s.m.store(self.cur, flag, v);
+    }
+
+    /// The variable [`Self::stuck`] lives in.
+    fn stuck_flag(&mut self) -> V {
+        if let Some(g) = self.stuck {
+            return g;
+        }
+        let zero = self.s.m.i32(0);
+        let g = self.s.m.private_global("loop_stuck", zero);
+        self.stuck = Some(g);
+        g
     }
 
     /// Emits the loop-limit diagnostic report in a block guarded by `stop`.

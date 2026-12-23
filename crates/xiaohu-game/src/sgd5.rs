@@ -154,6 +154,11 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
+                // If the final step is smaller than a doubling, Vec's
+                // amortized growth would retain capacity past the size cap.
+                if !out.is_empty() && next_len < out.len().saturating_mul(2) {
+                    out.reserve_exact(next_len - out.len());
+                }
                 out.resize(next_len, 0);
             }
             let status = state
@@ -307,6 +312,27 @@ mod tests {
             let big = Record { unpacked_size: raw.len() + 1, ..rec };
             assert_eq!(big.unpack_legacy(), None);
             assert_eq!(big.unpack_fast(), None);
+        }
+    }
+
+    #[test]
+    fn valid_streams_keep_only_the_needed_terminal_capacity() {
+        for unpacked_size in [8192usize, 8193] {
+            let raw = vec![b'A'; unpacked_size];
+            let packed = raw_deflate(&raw);
+            let rec = Record {
+                offset: 0,
+                name: None,
+                kind: 0x32,
+                packed: &packed,
+                unpacked_size,
+            };
+            let fast = rec.unpack_fast().unwrap();
+            assert_eq!(fast, raw);
+            assert_eq!(fast.capacity(), unpacked_size);
+            let leg = rec.unpack_legacy().unwrap();
+            assert_eq!(leg, raw);
+            assert_eq!(leg.capacity(), unpacked_size);
         }
     }
 

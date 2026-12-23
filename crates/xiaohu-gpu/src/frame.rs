@@ -717,6 +717,12 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended): on a thread that
 /// translates a title list's calls later (`XIAOHU_THIN_LISTS`), the count
 /// when the call was made.
+///
+/// The count is the SUBMIT thread's: that thread moves it when it comes to the
+/// frame's token item, behind the present of the frame before. The render
+/// thread posts the item and records on, so the first lists of a frame can
+/// be recorded while the count still names the frame before it. By the time
+/// they are submitted it has moved: they stand behind the item.
 #[inline]
 pub fn current() -> u64 {
     if OVERRIDE_ON.load(Ordering::Relaxed) {
@@ -727,6 +733,10 @@ pub fn current() -> u64 {
     }
     FRAME.load(Ordering::Relaxed)
 }
+
+/// Frames the render thread recorded anew under a token they had: their item
+/// moves no count (`crate::reflex::frame_posted`), so they get no heap pass.
+pub(crate) static REPEATED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether some thread may stand at another frame than [`FRAME`]
 /// ([`set_override`]).
@@ -967,6 +977,9 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        if let Some(hold) = crate::perf_flags::test_frame_count_hold() {
+            std::thread::sleep(hold);
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         crate::drawpairs::report();

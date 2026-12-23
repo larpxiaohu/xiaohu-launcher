@@ -1,7 +1,7 @@
 # One-click GTA VI on Xiaohu: DLSS / FSR Super Resolution + frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in this folder, else near this folder, else a search of every drive; asks if none)
-#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
+#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A without its temp folder) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which locates victory.exe / victory.exe (building release if needed)
 # Modes: 1 Series X 1440p + frame generation 2x
@@ -34,6 +34,227 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+
+function Format-BackupByteSize([int64]$Bytes) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -ge 1GB) { return ([string]::Format($inv, '{0:0.0} GB', ($Bytes / 1GB))) }
+    if ($Bytes -ge 1MB) { return ([string]::Format($inv, '{0:0.0} MB', ($Bytes / 1MB))) }
+    if ($Bytes -ge 1KB) { return ([string]::Format($inv, '{0:0} KB', ($Bytes / 1KB))) }
+    return ([string]::Format($inv, '{0} B', [Math]::Max([int64]0, $Bytes)))
+}
+
+function Test-IsReparsePoint([IO.FileSystemInfo]$Item) {
+    if ($null -eq $Item) { return $false }
+    return [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-SafeDirectoryStats([string]$DirPath) {
+    $bytes = [int64]0
+    $hasLink = $false
+    try {
+        $rootInfo = New-Object IO.DirectoryInfo($DirPath)
+        if (-not $rootInfo.Exists) { return @{ Bytes = [int64]0; HasReparsePoint = $false } }
+        if (Test-IsReparsePoint $rootInfo) { return @{ Bytes = [int64]0; HasReparsePoint = $true } }
+        $stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
+        $stack.Push($rootInfo)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            foreach ($f in $cur.EnumerateFiles()) {
+                if (Test-IsReparsePoint $f) { $hasLink = $true; return @{ Bytes = $bytes; HasReparsePoint = $true } }
+                $bytes += $f.Length
+            }
+            foreach ($d in $cur.EnumerateDirectories()) {
+                if (Test-IsReparsePoint $d) { $hasLink = $true; return @{ Bytes = $bytes; HasReparsePoint = $true } }
+                $stack.Push($d)
+            }
+        }
+    } catch {
+        return @{ Bytes = $bytes; HasReparsePoint = $hasLink; Failed = $true }
+    }
+    return @{ Bytes = $bytes; HasReparsePoint = $hasLink; Failed = $false }
+}
+
+function Get-LauncherSaveBackups {
+    param(
+        [Parameter(Mandatory)][string]$BackupRoot,
+        [string]$TitleId = '7952987A'
+    )
+    if (-not $BackupRoot -or -not $TitleId) { return @() }
+    try {
+        $rootInfo = New-Object IO.DirectoryInfo($BackupRoot)
+        if (-not $rootInfo.Exists) { return @() }
+        $rx = '^' + [regex]::Escape($TitleId) + '-(\d{8}-\d{6})-before-nvidia$'
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $out = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($d in $rootInfo.EnumerateDirectories()) {
+            if (Test-IsReparsePoint $d) { continue }
+            if ($d.Name -notmatch $rx) { continue }
+            $ts = [DateTime]::MinValue
+            if (-not [DateTime]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmss', $inv, [Globalization.DateTimeStyles]::None, [ref]$ts)) { continue }
+            $out.Add([pscustomobject]@{
+                Name      = $d.Name
+                FullName  = $d.FullName
+                Timestamp = $ts
+            })
+        }
+        return @($out.ToArray() | Sort-Object -Property @{ Expression = 'Timestamp'; Descending = $true }, @{ Expression = 'Name'; Descending = $true })
+    } catch {
+        return @()
+    }
+}
+
+function Clear-OldBackupTempDumps {
+    param(
+        [Parameter(Mandatory)][string]$BackupRoot,
+        [string]$TitleId = '7952987A',
+        [int]$MaxFiles = 16,
+        [int]$MaxBackupsScanned = 25,
+        [int]$MaxMilliseconds = 400
+    )
+    $deletedCount = 0
+    $deletedBytes = [int64]0
+    $hitLimit = $false
+    if (-not $BackupRoot -or $MaxFiles -le 0 -or $MaxBackupsScanned -le 0) {
+        return @{ DeletedCount = 0; DeletedBytes = [int64]0; HitLimit = $false }
+    }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $backups = @(Get-LauncherSaveBackups -BackupRoot $BackupRoot -TitleId $TitleId)
+    $scanned = 0
+    foreach ($b in $backups) {
+        if ($deletedCount -ge $MaxFiles -or $scanned -ge $MaxBackupsScanned -or ($scanned -gt 0 -and $MaxMilliseconds -gt 0 -and $sw.ElapsedMilliseconds -ge $MaxMilliseconds)) {
+            $hitLimit = $true
+            break
+        }
+        $tempPath = Join-Path $b.FullName 'temp'
+        if (-not [IO.Directory]::Exists($tempPath)) { continue }
+        try {
+            $tempInfo = New-Object IO.DirectoryInfo($tempPath)
+            if (Test-IsReparsePoint $tempInfo) { continue }
+            # Only a backup that still holds a dump counts: with many cleared ones in front the older were never reached.
+            $dump = $null
+            foreach ($d in $tempInfo.EnumerateFiles('*.dmp', [IO.SearchOption]::AllDirectories)) { $dump = $d; break }
+            if (-not $dump) { continue }
+            $scanned++
+            $stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
+            $stack.Push($tempInfo)
+            while ($stack.Count -gt 0) {
+                if ($deletedCount -ge $MaxFiles -or ($deletedCount -gt 0 -and $MaxMilliseconds -gt 0 -and $sw.ElapsedMilliseconds -ge $MaxMilliseconds)) {
+                    $hitLimit = $true
+                    break
+                }
+                $cur = $stack.Pop()
+                foreach ($f in $cur.EnumerateFiles()) {
+                    if (Test-IsReparsePoint $f) { continue }
+                    if ($f.Extension -ine '.dmp') { continue }
+                    try {
+                        $len = $f.Length
+                        [IO.File]::Delete($f.FullName)
+                        $deletedCount++
+                        $deletedBytes += $len
+                    } catch { }
+                    if ($deletedCount -ge $MaxFiles -or ($MaxMilliseconds -gt 0 -and $sw.ElapsedMilliseconds -ge $MaxMilliseconds)) {
+                        $hitLimit = $true
+                        break
+                    }
+                }
+                if ($hitLimit) { break }
+                foreach ($sub in $cur.EnumerateDirectories()) {
+                    if (-not (Test-IsReparsePoint $sub)) { $stack.Push($sub) }
+                }
+            }
+        } catch { }
+    }
+    return @{ DeletedCount = $deletedCount; DeletedBytes = [int64]$deletedBytes; HitLimit = $hitLimit }
+}
+
+function Clear-LiveTempDumps {
+    param(
+        [Parameter(Mandatory)][string]$LiveDataDir,
+        [int]$KeepNewest = 5
+    )
+    $deletedCount = 0
+    $deletedBytes = [int64]0
+    if (-not $LiveDataDir) { return @{ DeletedCount = 0; DeletedBytes = [int64]0 } }
+    $tempPath = Join-Path $LiveDataDir 'temp'
+    if (-not [IO.Directory]::Exists($tempPath)) { return @{ DeletedCount = 0; DeletedBytes = [int64]0 } }
+    $keep = [Math]::Max(1, $KeepNewest)
+    try {
+        $tempInfo = New-Object IO.DirectoryInfo($tempPath)
+        if (Test-IsReparsePoint $tempInfo) { return @{ DeletedCount = 0; DeletedBytes = [int64]0 } }
+        $dumps = New-Object 'System.Collections.Generic.List[IO.FileInfo]'
+        $stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
+        $stack.Push($tempInfo)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            foreach ($f in $cur.EnumerateFiles()) {
+                if (-not (Test-IsReparsePoint $f) -and $f.Extension -ieq '.dmp') { $dumps.Add($f) }
+            }
+            foreach ($sub in $cur.EnumerateDirectories()) {
+                if (-not (Test-IsReparsePoint $sub)) { $stack.Push($sub) }
+            }
+        }
+        if ($dumps.Count -le $keep) { return @{ DeletedCount = 0; DeletedBytes = [int64]0 } }
+        $ordered = @($dumps.ToArray() | Sort-Object -Property @{ Expression = 'LastWriteTimeUtc'; Descending = $true }, @{ Expression = 'CreationTimeUtc'; Descending = $true }, @{ Expression = 'Name'; Descending = $true })
+        for ($i = $keep; $i -lt $ordered.Count; $i++) {
+            try {
+                $len = $ordered[$i].Length
+                [IO.File]::Delete($ordered[$i].FullName)
+                $deletedCount++
+                $deletedBytes += $len
+            } catch { }
+        }
+    } catch { }
+    return @{ DeletedCount = $deletedCount; DeletedBytes = [int64]$deletedBytes }
+}
+
+function Format-SaveCleanupSummary {
+    param(
+        [int]$OldTempDumps = 0,
+        [int]$LiveTempDumps = 0,
+        [int64]$TotalBytes = 0
+    )
+    $parts = @()
+    $totalDumps = $OldTempDumps + $LiveTempDumps
+    if ($totalDumps -gt 0) {
+        $parts += ('{0} old crash {1}' -f $totalDumps, $(if ($totalDumps -eq 1) { 'dump' } else { 'dumps' }))
+    }
+    if ($parts.Count -eq 0) { return '' }
+    return ('Cleared {0} ({1} freed).' -f ($parts -join ' and '), (Format-BackupByteSize $TotalBytes))
+}
+
+# Only crash dumps are cleared. The backups themselves are never thinned out: a rule that counts starts cannot tell
+# the last good save from the bad ones made after it, and without the dumps a backup is a few MB.
+function Invoke-SaveBackupMaintenance {
+    param(
+        [string]$BackupRoot = '',
+        [string]$LiveDataDir = '',
+        [string]$TitleId = '7952987A',
+        [int]$KeepLiveDumps = 5,
+        [int]$MaxOldDumpFiles = 16,
+        [int]$MaxOldBackupsScanned = 25,
+        [int]$MaxOldDumpMilliseconds = 400
+    )
+    $oldDumps = if ($BackupRoot) {
+        Clear-OldBackupTempDumps -BackupRoot $BackupRoot -TitleId $TitleId -MaxFiles $MaxOldDumpFiles -MaxBackupsScanned $MaxOldBackupsScanned -MaxMilliseconds $MaxOldDumpMilliseconds
+    } else {
+        @{ DeletedCount = 0; DeletedBytes = [int64]0; HitLimit = $false }
+    }
+    $liveDumps = if ($LiveDataDir) {
+        Clear-LiveTempDumps -LiveDataDir $LiveDataDir -KeepNewest $KeepLiveDumps
+    } else {
+        @{ DeletedCount = 0; DeletedBytes = [int64]0 }
+    }
+    $totalBytes = [int64]$oldDumps.DeletedBytes + [int64]$liveDumps.DeletedBytes
+    $summary = Format-SaveCleanupSummary -OldTempDumps $oldDumps.DeletedCount -LiveTempDumps $liveDumps.DeletedCount -TotalBytes $totalBytes
+    return @{
+        OldTempDumps  = $oldDumps.DeletedCount
+        LiveTempDumps = $liveDumps.DeletedCount
+        TotalBytes    = $totalBytes
+        Summary       = $summary
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($DriverAdvicePrompt) {
     $ErrorActionPreference = 'Continue'
@@ -342,9 +563,12 @@ if ($driverAdvice -and $env:VICTORY_DRIVER_ADVICE_SHOWN -ne '1' -and (Get-Comman
 # drive whose root the user may not write, a disc drive, a full disk). When no backup can be made the game still
 # starts and says so: a backup that cannot be made must not keep anybody from playing. Only a backup that WAS made
 # and does not match its source stops the start.
+# The `temp` folder stays out: it is the title's scratch drive (T:) and holds no save, but every crash dump the title
+# ever wrote (30 to 40 MB each). They were copied and read twice for their hashes at every start, and kept in every
+# backup: on one PC 458 of 466 MB, about 4 seconds a start and 76 GB of backups (22 Dec 2026).
 if (-not $NoBackup) {
     $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
-    if (Test-Path $src) {
+    if (Test-Path -LiteralPath $src) {
         $roots = @()
         foreach ($named in @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS)) { if ($named) { $roots += $named } }
         foreach ($old in @('D:\victory-save-backups', (Join-Path $env:USERPROFILE 'victory-save-backups'))) {
@@ -366,24 +590,41 @@ if (-not $NoBackup) {
         $dst = ''
         if ($root) {
             $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
-            try { Copy-Item $src $dst -Recurse -Force -ErrorAction Stop; $copied = $true }
-            catch { Write-Host "Saves NOT backed up this time ($($_.Exception.Message)). Starting anyway." }
+            try {
+                New-Item -ItemType Directory -Path $dst -ErrorAction Stop | Out-Null
+                $parts = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop | Where-Object { -not ($_.PSIsContainer -and $_.Name -eq 'temp') })
+                foreach ($part in $parts) { Copy-Item -LiteralPath $part.FullName -Destination $dst -Recurse -Force -ErrorAction Stop }
+                $copied = $true
+            }
+            catch {
+                Write-Host "Saves NOT backed up this time ($($_.Exception.Message)). Starting anyway."
+                # What was copied so far must not pass for a whole backup.
+                try { Rename-Item -LiteralPath $dst -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
+            }
         } else {
             Write-Host 'Saves NOT backed up this time: no backup folder could be written. Starting anyway.'
             Write-Host '  (To choose a folder: set XIAOHU_SAVE_BACKUPS=<folder> before starting.)'
         }
         if ($copied) {
-            $files = @(Get-ChildItem $src -Recurse -File)
+            $files = @($parts | ForEach-Object { if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -File } else { $_ } })
             $bad = 0
             foreach ($f in $files) {
                 $t = Join-Path $dst $f.FullName.Substring($src.Length)
                 try {
-                    if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
+                    if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $bad++ }
                 } catch { $bad++ }
             }
-            if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
+            if ($bad) {
+                Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."
+                try { Rename-Item -LiteralPath $dst -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
+                exit 1
+            }
             Write-Host "Saves backed up and checked: $dst ($($files.Count) files)"
         }
+        try {
+            $maint = Invoke-SaveBackupMaintenance -BackupRoot $root -LiveDataDir $src -TitleId '7952987A'
+            if ($maint.Summary) { Write-Host $maint.Summary }
+        } catch { }
     }
 }
 
@@ -412,7 +653,7 @@ $more = @{ VICTORY_PLACED_ORDER = '1'; VICTORY_LAUNCHER_MODE = $(if ($Ram16) { '
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
+if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4'; $more.XIAOHU_WORKERS_BY_LAUNCHER = '1' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {

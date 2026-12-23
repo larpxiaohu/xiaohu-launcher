@@ -134,7 +134,13 @@ pub use dred_after_hang::{DredAfterHangOutcome, init as init_dred_after_hang};
 mod draw;
 mod drawpairs;
 mod latency;
+mod later;
 mod slowtrace;
+mod loadwatch;
+pub use loadwatch::{
+    LoadState, boosting, init_load_boost, load_boost, load_state, storage_drive, storage_full, storage_idle,
+    storage_ran, storage_readers, storage_waited, want_load_state,
+};
 mod hitch;
 mod hitch_more;
 mod hitch_subphase;
@@ -195,6 +201,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod queuestand;
 mod ramtrim;
 pub use ramtrim::init_ram_trim;
 mod bgwork;
@@ -347,6 +354,17 @@ pub use watch::{
 pub fn editor_view_frame() -> u64 { queue::presented().saturating_add(1) }
 
 pub use draw::camera_override::title_camera_pose;
+
+/// Starts the periodic memory diagnostics worker before title/present threads begin
+/// when opt-in `XIAOHU_MEM_DIAG` / `XIAOHU_LOG_MEMORY_MAP` is enabled.
+/// Returns `true` without spawning any thread when memory diagnostics are disabled,
+/// or `false` if enabled and the worker could not be created.
+pub fn start_memory_diagnostics() -> bool {
+    if !memdiag::enabled() {
+        return true;
+    }
+    memdiag::start()
+}
 
 /// Serializes D3D12 WARP (`D3D10Warp.dll`) device lifetimes across parallel
 /// unit tests in this crate. Concurrent WARP devices in the same process

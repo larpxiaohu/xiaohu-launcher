@@ -68,7 +68,7 @@ Windows keeps the graphics driver's shader cache **per program path** (`%LOCALAP
 To avoid that, do one of these:
 - update with the launcher's own updater (`Xiaohu-Launcher.cmd` asks when a new release is out and replaces the files in place), or
 - unpack a new release **over the same folder path** as the last one, or
-- set the Windows environment variable `XIAOHU_STABLE_PATH=1` once: the launcher then always starts the game through one fixed path, whichever folder you unpack to.
+- set the Windows environment variable `XIAOHU_STABLE_PATH=auto` once (`1` also works, but starts one cold cache if this folder's is already filled): the launcher then always starts the game through one fixed path, whichever folder you unpack to.
 
 Old caches can be removed with Windows **Disk Cleanup > DirectX Shader Cache** (this empties the cache of every game; each rebuilds its own).
 

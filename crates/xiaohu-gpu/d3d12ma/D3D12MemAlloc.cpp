@@ -5512,6 +5512,8 @@ public:
 
     // xiaohu: GetTickCount64() (ms) at which the block last became empty. Kept by BlockVector.
     UINT64 m_EmptySinceMs;
+    // Protected by the block vector lock. A pending piece still owns its bytes.
+    UINT64 m_XiaohuRetiring = 0;
     bool m_XiaohuDraining = false; // xiaohu: allocate here last until empty or reused.
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
@@ -8746,6 +8748,7 @@ void BlockVector::XiaohuLeaving(Allocation* piece)
     {
         piece->m_Placed.leaving = true;
         m_XiaohuPending += piece->GetSize();
+        piece->m_Placed.block->m_XiaohuRetiring += piece->GetSize();
     }
 }
 
@@ -8753,7 +8756,12 @@ void BlockVector::XiaohuReturned(Allocation* piece, NormalBlock* block)
 {
     ++m_XiaohuRevision;
     m_XiaohuTaken -= piece->GetSize();
-    if (piece->m_Placed.leaving) m_XiaohuPending -= piece->GetSize();
+    if (piece->m_Placed.leaving)
+    {
+        D3D12MA_ASSERT(block->m_XiaohuRetiring >= piece->GetSize());
+        block->m_XiaohuRetiring -= piece->GetSize();
+        m_XiaohuPending -= piece->GetSize();
+    }
     if (block->m_XiaohuDraining && block->m_pMetadata->IsEmpty())
     {
         block->m_XiaohuDraining = false;
@@ -9135,14 +9143,32 @@ HRESULT BlockVector::AllocatePage(
         (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations. xiaohu: try draining blocks last, before growing.
-    for (unsigned pass = 0; pass <= (m_XiaohuDraining != 0 ? 1u : 0u); ++pass)
+    // Among ordinary blocks leave a wholly retiring block alone if another
+    // occupied block fits. Reuse it before opening an empty block. Explicit
+    // drains still come last. In the common case a single scan suffices.
+    unsigned remaining = 1;
+    for (unsigned pass = 0; remaining; ++pass)
     {
+        if (!(remaining & (1u << pass))) continue;
+        remaining &= ~(1u << pass);
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
-            if (pCurrBlock->m_XiaohuDraining != (pass != 0)) continue; // xiaohu
+            unsigned priority = 0;
+            if (pCurrBlock->m_XiaohuDraining)
+                priority = 3;
+            else if (m_XiaohuPending != 0)
+            {
+                const UINT64 retiring = pCurrBlock->m_XiaohuRetiring;
+                if (retiring && retiring == pCurrBlock->GetSize() - pCurrBlock->m_pMetadata->GetSumFreeSize())
+                    priority = 1;
+                else if (m_EmptyBlockCount && pCurrBlock->m_pMetadata->IsEmpty())
+                    priority = 2;
+            }
+            if (priority > pass) remaining |= 1u << priority;
+            if (pass != priority) continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,

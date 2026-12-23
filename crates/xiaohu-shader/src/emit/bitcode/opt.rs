@@ -2852,7 +2852,9 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
+                // A constant table reads the same whatever is stored. (Not a thread's own
+                // variable, `Module::private_global`: a load after its store reads what was
+                // stored, not what an earlier load read.)
                 let base = match *p {
                     V::Inst(g) => match &self.insts[g as usize].op {
                         Op::Gep(_, base, _) => *base,
@@ -2861,7 +2863,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].is_constant_table() => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -3802,7 +3804,7 @@ impl Module {
             return false;
         };
         let global = &self.globals[*gid as usize];
-        if global.init.is_none() {
+        if !global.is_constant_table() {
             return false;
         }
         let TypeDef::Array(len, elem_ty) = self.types[global.ty.0 as usize] else {
@@ -5841,12 +5843,13 @@ impl Module {
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
         // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // reads them again. Only remap live calls, whose old IDs were marked
+        // in used above; a later pass cannot index a dead call's stale ID.
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -7305,6 +7308,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeat_function_pruning_ignores_dead_calls_and_remaps_live_calls() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let later = k.m.function("later", fty, Some(Attr::ReadNone), false);
+        let high = k.m.function("dead_first", fty, Some(Attr::ReadNone), false);
+        let one = k.m.i32(1);
+        let live = k.m.call(k.b, k.writes, vec![one, one]);
+        let later_call = k.m.call(k.b, later, vec![one, one]);
+        let dead_call = k.m.call(k.b, high, vec![one, one]);
+        k.m.terminate(k.b, Term::Ret);
+        let V::Inst(dead) = dead_call else { unreachable!() };
+        let V::Inst(later) = later_call else { unreachable!() };
+        let V::Inst(live) = live else { unreachable!() };
+        let V::Func(high) = high else { unreachable!() };
+        // DCE leaves instruction storage intact but removes it from blocks.
+        k.m.blocks[k.b].body.retain(|&i| i != dead);
+        k.m.drop_unused_functions();
+        assert!(!k.m.funcs.iter().any(|f| f.name == "dead_first"));
+        assert!(k.m.funcs.iter().any(|f| f.name == "later"));
+        assert!(high as usize >= k.m.funcs.len());
+        k.m.blocks[k.b].body.retain(|&i| i != later);
+        k.m.drop_unused_functions();
+        assert!(!k.m.funcs.iter().any(|f| f.name == "later"));
+        let Op::Call(f, _) = k.m.insts[live as usize].op else { unreachable!() };
+        assert_eq!(k.m.funcs[f as usize].name, "dx.op.bufferStore.i32");
+        assert!(k.m.funcs.iter().any(|f| f.name == "main"));
+        let bytes = k.m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
     fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
         m.blocks[b]
             .body
@@ -7316,6 +7351,67 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// [`LICM`] reads a thread's own variable (`Module::private_global`) as memory, not as a
+    /// constant table: the load in a loop that stores to it stays in the loop.
+    #[test]
+    fn licm_keeps_a_threads_own_variable_in_its_loop() {
+        let mut k = kit();
+        let (k0, k1, k8) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let own = k.m.private_global("own", k0);
+        let (h, x) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(h));
+        let now = k.m.load(h, own);
+        let next = k.m.bin(h, Bin::Add, now, k1);
+        k.m.store(h, own, next);
+        let more = k.m.cmp(h, pred::IULT, next, k8);
+        k.m.terminate(h, Term::CondBr(more, h, x));
+        k.m.call(x, k.writes, vec![next, k1]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(LICM);
+        let in_loop = |b: usize, want: fn(&Op) -> bool| {
+            k.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| want(&k.m.insts[id as usize].op))
+                .count()
+        };
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Load(_))),
+            1,
+            "the loop reads the variable on every pass"
+        );
+        assert_eq!(
+            in_loop(h, |op| matches!(op, Op::Store(V::Global(_), _))),
+            1,
+            "the loop writes the variable on every pass"
+        );
+        k.m.write();
+    }
+
+    /// [`LICM`]'s bounds test takes a constant table, never a thread's own variable with the
+    /// same initialiser: hoisting a load of the variable would read a stale value.
+    #[test]
+    fn is_in_bounds_const_global_ptr_rejects_a_threads_own_variable() {
+        let mut k = kit();
+        let i32_ty = k.m.int(32);
+        let arr_ty = k.m.array(1, i32_ty);
+        let k0 = k.m.i32(0);
+        let arr_init = k.m.aggregate(arr_ty, &[k0]);
+        let table = k.m.constant_global("table", arr_init);
+        let own = k.m.private_global("own", arr_init);
+        let p_table = k.m.element(k.b, table, k0);
+        let p_own = k.m.element(k.b, own, k0);
+        assert!(
+            k.m.is_in_bounds_const_global_ptr(p_table, i32_ty),
+            "the constant table is in bounds"
+        );
+        assert!(
+            !k.m.is_in_bounds_const_global_ptr(p_own, i32_ty),
+            "the thread's own variable is not a table"
+        );
     }
 
     #[test]
@@ -11984,6 +12080,87 @@ mod deriv_lanes_and_road_grad_tests {
         let mut d_off = make_discard();
         with_opt_switches(false, false, || d_off.m.optimise(REUSE | DEAD));
         assert_eq!(count_op(&d_off, 83), 1, "default OFF keeps baseline CSE behavior");
+    }
+
+    #[test]
+    fn deriv_lanes_licm_keeps_all_four_derivatives_and_f16_when_on() {
+        let make_loop = || {
+            let mut s = Shader::new(true);
+            let entry = s.entry;
+            let hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let f16t = s.m.half();
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let h_uav = s.root_uav_handle(0);
+            let load = s.raw_buffer_load_i32(entry, h_uav, zero, 1, 4, true);
+            let x_i = s.m.extract(entry, load, 0);
+            let x_f = s.m.cast(entry, Cast::Bitcast, x_i, f32t);
+            let x_h = s.m.cast(entry, Cast::FpTrunc, x_f, f16t);
+            s.m.terminate(entry, Term::Br(hdr));
+
+            let i_phi = s.m.phi(hdr, i32t);
+            let acc_phi = s.m.phi(hdr, f32t);
+            let mut sum = s.op(hdr, "unary.f32", Attr::ReadNone, f32t, 6, &[x_f]); // FAbs
+            for opcode in 83..=86 {
+                let d32 = s.op(hdr, "unary.f32", Attr::ReadNone, f32t, opcode, &[x_f]);
+                sum = s.m.bin(hdr, Bin::Add, sum, d32);
+                let d16 = s.op(hdr, "unary.f16", Attr::ReadNone, f16t, opcode, &[x_h]);
+                let d16_f32 = s.m.cast(hdr, Cast::FpExt, d16, f32t);
+                sum = s.m.bin(hdr, Bin::Add, sum, d16_f32);
+            }
+            let acc_next = s.m.bin(hdr, Bin::Add, acc_phi, sum);
+            let i_next = s.m.bin(hdr, Bin::Add, i_phi, one);
+            let cond = s.m.cmp(hdr, pred::IULT, i_next, four);
+            s.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+            let zero_f = s.m.f32(0);
+            s.m.set_phi(i_phi, vec![(zero, entry), (i_next, hdr)]);
+            s.m.set_phi(acc_phi, vec![(zero_f, entry), (acc_next, hdr)]);
+
+            let out_i = s.m.cast(exit, Cast::Bitcast, acc_next, i32t);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(
+                exit,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, zero, undef, out_i, undef, undef, undef, mask, align],
+            );
+            s.m.terminate(exit, Term::Ret);
+            (s, entry, hdr)
+        };
+
+        let has_unary = |s: &Shader, blk: usize, fname: &str, code: i64| {
+            s.m.blocks[blk].body.iter().any(|&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == fname
+                    && args.first().and_then(|&v| s.m.int_value(v)) == Some(code))
+            })
+        };
+
+        let (mut s_on, entry_on, hdr_on) = make_loop();
+        with_opt_switches(true, false, || s_on.m.optimise(LICM));
+        assert!(has_unary(&s_on, entry_on, "dx.op.unary.f32", 6), "FAbs hoists");
+        for opcode in 83..=86 {
+            for fname in ["dx.op.unary.f32", "dx.op.unary.f16"] {
+                assert!(has_unary(&s_on, hdr_on, fname, opcode), "{fname} op {opcode} must stay in loop when ON");
+                assert!(!has_unary(&s_on, entry_on, fname, opcode), "{fname} op {opcode} must not hoist when ON");
+            }
+        }
+
+        // Default OFF leaves existing shaders' LICM behavior untouched.
+        let (mut s_off, entry_off, hdr_off) = make_loop();
+        with_opt_switches(false, false, || s_off.m.optimise(LICM));
+        for opcode in 83..=86 {
+            assert!(has_unary(&s_off, entry_off, "dx.op.unary.f32", opcode));
+            assert!(!has_unary(&s_off, hdr_off, "dx.op.unary.f32", opcode));
+        }
     }
 
     #[test]

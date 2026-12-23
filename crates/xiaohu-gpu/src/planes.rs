@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -169,9 +169,17 @@ const VIEWS: u32 = 64;
 /// Number of 32-bit root constants in `cbuffer Params` (exposure, paper white, flags, u/v scales).
 const ROOT_CONSTANTS: usize = 5;
 
+/// Frames to wait before retrying a failed plane pass or PSO creation (~1 s at
+/// 60 fps) so a passing OOM does not leave the screen or HUD permanently blank.
+const RETRY_FRAMES: u64 = 60;
+
+enum PipelineSlot<P = ID3D12PipelineState> {
+    Ready(P),
+    RetryAt(u64),
+}
+
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+/// signature, and a pipeline for each back buffer format, blending or not.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -179,7 +187,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, PipelineSlot)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -188,15 +196,103 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
-        Ok(pass) => Some(pass),
-        Err(e) => {
-            tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
-            None
+    static PASS: OnceLock<Pass> = OnceLock::new();
+    static PASS_INIT: Mutex<()> = Mutex::new(());
+    static PASS_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+    cached_try_init_backoff(&PASS, &PASS_INIT, &PASS_RETRY_AT, crate::frame::current(), RETRY_FRAMES, || {
+        Pass::new(device)
+    })
+    .map_err(|(e, first)| {
+        if first
+            && let Some(e) = e
+        {
+            tracing::warn!(
+                error = %e,
+                retry_frames = RETRY_FRAMES,
+                "present planes: nothing to draw them with; retrying after cooldown"
+            );
         }
     })
-    .as_ref()
+    .ok()
+}
+
+/// Like [`cached_try_init`], with a frame-based retry cooldown after failure so
+/// a passing OOM does not permanently disable present-plane rendering or spin
+/// every frame. Returns `Err((err, first_in_outage))` on an attempted failure.
+fn cached_try_init_backoff<'a, T, E>(
+    cache: &'a OnceLock<T>,
+    init_lock: &Mutex<()>,
+    retry_at: &AtomicU64,
+    frame: u64,
+    retry_frames: u64,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<&'a T, (Option<E>, bool)> {
+    if let Some(value) = cache.get() {
+        return Ok(value);
+    }
+    let until = retry_at.load(Ordering::Relaxed);
+    if until != 0 && frame < until {
+        return Err((None, false));
+    }
+    let _guard = init_lock.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(value) = cache.get() {
+        return Ok(value);
+    }
+    let until = retry_at.load(Ordering::Relaxed);
+    if until != 0 && frame < until {
+        return Err((None, false));
+    }
+    match init() {
+        Ok(value) => {
+            retry_at.store(0, Ordering::Relaxed);
+            let _ = cache.set(value);
+            Ok(cache.get().expect("successful initializer sets the cache"))
+        }
+        Err(err) => {
+            let first = retry_at.swap(frame.saturating_add(retry_frames).max(1), Ordering::Relaxed) == 0;
+            Err((Some(err), first))
+        }
+    }
+}
+
+/// Looks up or builds a plane pipeline for `key`, cooling down for
+/// `retry_frames` after a failure instead of permanently caching `None`.
+fn pipeline_or_make<P: Clone, E>(
+    slots: &mut Vec<(i32, bool, PipelineSlot<P>)>,
+    key: (i32, bool),
+    frame: u64,
+    retry_frames: u64,
+    make: impl FnOnce() -> Result<P, E>,
+) -> (Option<P>, Option<(E, bool)>) {
+    if let Some((_, _, slot)) = slots.iter().find(|m| (m.0, m.1) == key) {
+        match slot {
+            PipelineSlot::Ready(p) => return (Some(p.clone()), None),
+            PipelineSlot::RetryAt(until) if frame < *until => return (None, None),
+            PipelineSlot::RetryAt(_) => {}
+        }
+    }
+    match make() {
+        Ok(pipeline) => {
+            if let Some(entry) = slots.iter_mut().find(|m| (m.0, m.1) == key) {
+                entry.2 = PipelineSlot::Ready(pipeline.clone());
+            } else {
+                slots.push((key.0, key.1, PipelineSlot::Ready(pipeline.clone())));
+            }
+            (Some(pipeline), None)
+        }
+        Err(err) => {
+            let next = frame.saturating_add(retry_frames).max(1);
+            let first = if let Some(entry) = slots.iter_mut().find(|m| (m.0, m.1) == key) {
+                let was_ready = matches!(entry.2, PipelineSlot::Ready(_));
+                entry.2 = PipelineSlot::RetryAt(next);
+                was_ready
+            } else {
+                slots.push((key.0, key.1, PipelineSlot::RetryAt(next)));
+                true
+            };
+            (None, Some((err, first)))
+        }
+    }
 }
 
 /// Return the cached value, retrying initialization after an error.
@@ -318,20 +414,28 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
+    /// (`blend`) or not. A transient creation error cools down briefly instead
+    /// of permanently caching `None`.
     fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
-            return pipeline.clone();
+        let (pipeline, err) = pipeline_or_make(
+            &mut made,
+            (format.0, blend),
+            crate::frame::current(),
+            RETRY_FRAMES,
+            || self.make(device, format, blend),
+        );
+        if let Some((e, first)) = err
+            && first
+        {
+            tracing::warn!(
+                error = %e,
+                format = format.0,
+                blend,
+                retry_frames = RETRY_FRAMES,
+                "present planes: no pipeline to draw one; retrying after cooldown"
+            );
         }
-        let pipeline = match self.make(device, format, blend) {
-            Ok(pipeline) => Some(pipeline),
-            Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
-                None
-            }
-        };
-        made.push((format.0, blend, pipeline.clone()));
         pipeline
     }
 
@@ -1420,5 +1524,47 @@ mod tests {
             assert_eq!(px_32_9(x, 9), bg, "32:9 band 1 ({x}, 9)");
             assert_eq!(px_32_9(x, 15), bg, "32:9 band 2 ({x}, 15)");
         }
+    }
+
+    #[test]
+    fn pass_and_pipeline_recover_after_transient_oom() {
+        let cache = OnceLock::<u32>::new();
+        let lock = Mutex::new(());
+        let retry_at = AtomicU64::new(0);
+        let err = cached_try_init_backoff(&cache, &lock, &retry_at, 10, RETRY_FRAMES, || Err::<u32, _>("oom"));
+        assert!(matches!(err, Err((Some("oom"), true))));
+        // Throttled during cooldown without calling init.
+        let mut calls = 0;
+        let throttled = cached_try_init_backoff(&cache, &lock, &retry_at, 10 + RETRY_FRAMES - 1, RETRY_FRAMES, || {
+            calls += 1;
+            Ok::<u32, &str>(1)
+        });
+        assert!(matches!(throttled, Err((None, false))));
+        assert_eq!(calls, 0);
+        // Retries once cooldown elapses and caches the success.
+        let ok = cached_try_init_backoff(&cache, &lock, &retry_at, 10 + RETRY_FRAMES, RETRY_FRAMES, || {
+            calls += 1;
+            Ok::<u32, &str>(42)
+        });
+        assert_eq!(ok, Ok(&42));
+        assert_eq!(calls, 1);
+
+        // Per-(format, blend) pipeline cache retries after cooldown instead of latching None forever.
+        let mut slots: Vec<(i32, bool, PipelineSlot<u32>)> = Vec::new();
+        let (p, err) = pipeline_or_make(&mut slots, (28, false), 100, RETRY_FRAMES, || Err::<u32, _>("E_OUTOFMEMORY"));
+        assert!(p.is_none());
+        assert_eq!(err, Some(("E_OUTOFMEMORY", true)));
+        let (p2, err2) = pipeline_or_make(&mut slots, (28, false), 120, RETRY_FRAMES, || -> Result<u32, &str> {
+            panic!("should still be cooling down");
+        });
+        assert!(p2.is_none() && err2.is_none());
+        let (p3, err3) = pipeline_or_make(&mut slots, (28, false), 100 + RETRY_FRAMES, RETRY_FRAMES, || Ok::<u32, &str>(7));
+        assert_eq!(p3, Some(7));
+        assert!(err3.is_none());
+        let (p4, err4) = pipeline_or_make(&mut slots, (28, false), 100 + RETRY_FRAMES + 1, RETRY_FRAMES, || -> Result<u32, &str> {
+            panic!("cached Ready pipeline must be reused");
+        });
+        assert_eq!(p4, Some(7));
+        assert!(err4.is_none());
     }
 }

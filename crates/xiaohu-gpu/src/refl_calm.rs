@@ -48,6 +48,14 @@
 //! opaque surfaces of `strong`), two a target, and 4 for the title's image,
 //! made at the first use and let go when the switch goes off.
 //!
+//! There are two sets of the passes, with the same pictures and the same
+//! histories, so that either goes on where the other stopped ([`Set`]). The
+//! quick one (`XIAOHU_REFL_CALM_FAST`, the default, 23 Dec 2026) keeps the
+//! title's image aside first and then writes into it from the main pass
+//! itself, shares one surround between 16 x 16 pixels, reads four pixels at
+//! a time and what it needs of the history side by side, and does next to
+//! nothing where there is no surface.
+//!
 //! `strong` ([`Mode::Strong`], 22 Dec 2026) is for rough surfaces: on a
 //! wooden floor few rays find a bright window, and the glow's noise comes in
 //! blotches wider than `on`'s window that last for many frames, so its
@@ -217,6 +225,8 @@ impl Camera {
 pub(crate) struct Rays {
     /// The surface's normal, and its roughness in w.
     pub(crate) surfaces: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// That texture's size, pixels.
+    pub(crate) surfaces_size: [u32; 2],
     /// The rays' lengths and the camera (`strong` follows the glow by them).
     pub(crate) lengths: Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Camera)>,
 }
@@ -373,9 +383,9 @@ pub fn status() -> String {
     match mode() {
         0 => text("status.refl_calm_off"),
         _ if !xiaohu_shader::emit::hw_rt() => text("status.refl_calm_no_rt"),
-        _ if READY.get().is_some_and(Option::is_none) => text("status.refl_calm_failed"),
-        _ if READY.get().is_none() => text("status.refl_calm_making"),
-        _ => text("status.refl_calm_running"),
+        _ if ready().is_some() => text("status.refl_calm_running"),
+        _ if READY[Set::Plain as usize].get().is_some() => text("status.refl_calm_failed"),
+        _ => text("status.refl_calm_making"),
     }
 }
 
@@ -385,12 +395,52 @@ const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const META: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 const PACKED: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 
+/// Which set of the passes (the shader's `QUICK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Set {
+    Plain = 0,
+    Quick = 1,
+}
+
+impl Set {
+    fn source(self, source: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Set::Plain => source.into(),
+            Set::Quick => format!("#define QUICK 1\n{source}").into(),
+        }
+    }
+
+    /// From the set's own root signature on in the shader's text, which has
+    /// both (the quick one's first): for a compiler that leaves it out of
+    /// the code.
+    fn root_text(self, source: &str) -> &str {
+        let at = match self {
+            Set::Plain => source.rfind("#define RS "),
+            Set::Quick => source.find("#define RS "),
+        };
+        &source[at.unwrap_or(0)..]
+    }
+
+    /// Pixels a side of the main pass's groups (the shader's `GROUP`).
+    fn group(self) -> u32 {
+        match self {
+            Set::Plain => 8,
+            Set::Quick => 16,
+        }
+    }
+}
+
 struct Pass {
+    set: Set,
     root: ID3D12RootSignature,
-    /// Makes the next history, and writes it into the title's image, which
-    /// is kept aside: for `on` and for `strong`.
+    /// Makes the next history: for `on` and for `strong`. The quick set's
+    /// also writes it into the title's image.
     calm: [ID3D12PipelineState; 2],
-    put: [ID3D12PipelineState; 2],
+    /// The plain set's, behind it: keeps the title's image aside and writes
+    /// the history into it, for `on` and for `strong`. The quick set's,
+    /// ahead of it: keeps the title's image aside, one for both.
+    copy: [ID3D12PipelineState; 2],
     /// Writes the title's image back.
     back: ID3D12PipelineState,
 }
@@ -399,18 +449,47 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-/// The pipelines, once made ([`make_ahead`]); None inside if they could not
-/// be.
-static READY: OnceLock<Option<Pass>> = OnceLock::new();
+/// The pipelines of each [`Set`], once made ([`make_ahead`]); None inside if
+/// they could not be.
+static READY: [OnceLock<Option<Pass>>; 2] = [const { OnceLock::new() }; 2];
+
+/// The set asked for while the title runs ([`ask_quick`]); past 1: what
+/// `XIAOHU_REFL_CALM_FAST` says.
+static ASKED_QUICK: AtomicU8 = AtomicU8::new(AUTO);
+
+/// Diagnostics (`crate::frameplan`): the quick set or the plain one from the
+/// next dispatch on that finds it made.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ask_quick(quick: bool) {
+    ASKED_QUICK.store(u8::from(quick), Relaxed);
+}
+
+/// The set asked for.
+fn asked_set() -> Set {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let quick = match ASKED_QUICK.load(Relaxed) {
+        AUTO => crate::perf_flags::env_bool_alias(
+            &ON,
+            "XIAOHU_REFL_CALM_FAST",
+            "VICTORY_REFL_CALM_FAST",
+            "calmer reflections with less work, the same picture",
+        ),
+        asked => asked != 0,
+    };
+    if quick { Set::Quick } else { Set::Plain }
+}
+
+/// The set that runs: the one asked for, the other while that is not there.
+fn ready() -> Option<&'static Pass> {
+    let asked = asked_set() as usize;
+    [asked, 1 - asked].into_iter().find_map(|set| READY[set].get()?.as_ref())
+}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    match READY.get() {
-        Some(pass) => pass.as_ref(),
-        None => {
-            make_ahead(device);
-            None
-        }
+    if READY[asked_set() as usize].get().is_none_or(Option::is_none) {
+        make_ahead(device);
     }
+    ready()
 }
 
 /// The shader's source: in diagnostics builds a file's instead, if
@@ -429,10 +508,11 @@ fn source() -> std::borrow::Cow<'static, str> {
     SHADER.into()
 }
 
-fn make(device: &ID3D12Device, source: &str) -> windows::core::Result<Pass> {
-    let compile = |entry| crate::host::compile(source, entry, s!("cs_5_1"));
+fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<Pass> {
+    let source = set.source(source);
+    let compile = |entry| crate::host::compile(&source, entry, s!("cs_5_1"));
     let calm = compile(s!("calm"))?;
-    let root = crate::root_sig_fallback::create_root_signature_or_text(device, &calm, source)?;
+    let root = crate::root_sig_fallback::create_root_signature_or_text(device, &calm, set.root_text(&source))?;
     let pipeline = |code: &[u8]| {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -444,19 +524,33 @@ fn make(device: &ID3D12Device, source: &str) -> windows::core::Result<Pass> {
         // SAFETY: `root` and `code` live through the call.
         unsafe { device.CreateComputePipelineState(&desc) }
     };
+    let copy = match set {
+        Set::Plain => [pipeline(&compile(s!("put"))?)?, pipeline(&compile(s!("put_strong"))?)?],
+        Set::Quick => {
+            let keep: ID3D12PipelineState = pipeline(&compile(s!("keep"))?)?;
+            [keep.clone(), keep]
+        }
+    };
     Ok(Pass {
+        set,
         calm: [pipeline(&calm)?, pipeline(&compile(s!("strong"))?)?],
-        put: [pipeline(&compile(s!("put"))?)?, pipeline(&compile(s!("put_strong"))?)?],
+        copy,
         back: pipeline(&compile(s!("back"))?)?,
         root,
     })
 }
 
-/// Makes the pipelines on a background thread, once: the compiler takes a
-/// second or more, and the switch can be turned while the title runs.
+/// Makes the pipelines of the set asked for on a background thread, once:
+/// the compiler takes a second or more, and the switch can be turned while
+/// the title runs. The plain set if the quick one cannot be made.
 fn make_ahead(device: &ID3D12Device) {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, Relaxed) {
+    use std::sync::atomic::AtomicBool;
+    static STARTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let mut set = asked_set();
+    if set == Set::Quick && READY[set as usize].get().is_some_and(Option::is_none) {
+        set = Set::Plain;
+    }
+    if STARTED[set as usize].swap(true, Relaxed) {
         return;
     }
     struct Device(ID3D12Device);
@@ -466,15 +560,15 @@ fn make_ahead(device: &ID3D12Device) {
     let spawned = std::thread::Builder::new().name("xiaohu-refl-calm".into()).spawn(move || {
         let device = device;
         let start = std::time::Instant::now();
-        let made = make(&device.0, &source())
-            .inspect_err(|error| tracing::warn!(%error, "calmer reflections unavailable: the title's stay as they are"))
+        let made = make(&device.0, &source(), set)
+            .inspect_err(|error| tracing::warn!(%error, ?set, "calmer reflections: a set of the passes is unavailable"))
             .ok();
-        tracing::info!(ms = start.elapsed().as_millis() as u64, made = made.is_some(), "calmer reflections: pipelines made");
-        let _ = READY.set(made);
+        tracing::info!(ms = start.elapsed().as_millis() as u64, made = made.is_some(), ?set, "calmer reflections: pipelines made");
+        let _ = READY[set as usize].set(made);
     });
     if let Err(error) = spawned {
         tracing::warn!(%error, "calmer reflections: no thread to make them on; the title's stay as they are");
-        let _ = READY.set(None);
+        let _ = READY[set as usize].set(None);
     }
 }
 
@@ -561,6 +655,43 @@ struct History {
 
 static HISTORIES: Mutex<[Option<History>; 2]> = Mutex::new([const { None }; 2]);
 
+/// Frames without a pass after which stale reflection histories are retired
+/// ([`reclaim_idle`]): ~4 s at 60 fps, matching `stabilise::IDLE_FRAMES`.
+const IDLE_FRAMES: u64 = 240;
+
+/// Whether a history held in `HISTORIES` can be retired as idle: no pass has
+/// touched it for more than [`IDLE_FRAMES`] and its `ours_in` is no longer live
+/// for [`restore`].
+fn should_reclaim_idle(last_frame: u64, ours_in: usize, now: u64) -> bool {
+    last_frame != u64::MAX
+        && now.saturating_sub(last_frame) > IDLE_FRAMES
+        && (ours_in == 0 || !follows(last_frame, now))
+}
+
+/// Releases stale reflection histories (43–225 MiB at typical render sizes)
+/// once no pass has run for [`IDLE_FRAMES`] (menus, cutscenes, reloads).
+/// Lists still in flight hold their `Arc<Textures>` via `list.hold`, and
+/// resources are retired outside `HISTORIES` via `host::retire_references`.
+pub(crate) fn reclaim_idle() {
+    let now = crate::frame::current();
+    let Ok(mut histories) = HISTORIES.try_lock() else { return };
+    let mut retired = Vec::new();
+    for slot in histories.iter_mut() {
+        if slot.as_ref().is_some_and(|h| should_reclaim_idle(h.frame, h.ours_in, now))
+            && let Some(h) = slot.take()
+        {
+            retired.push(h.textures);
+        }
+    }
+    if !retired.is_empty() && mode() == 0 {
+        LEAVING.store(histories.iter().any(Option::is_some), Relaxed);
+    }
+    drop(histories);
+    if !retired.is_empty() {
+        crate::host::retire(retired);
+    }
+}
+
 /// The textures of a pass over an image of `size` recorded for `frame`, the
 /// one of the two to read, and whether it holds the frame before.
 /// `image`: the host texture of the title's image the pass will write.
@@ -581,16 +712,27 @@ fn turn(
     }
     let strong = is_strong(mode, target);
     if slot.as_ref().is_none_or(|h| h.textures.size != size || (strong && h.textures.noise.is_none())) {
-        static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if FAILED.load(Relaxed) {
+        // (Its memory is short for a moment at most, as a save loads or the
+        // resolution changes: tried again later, not given up for the run.)
+        static FAILED: [crate::later::Later; 2] = [const { crate::later::Later::new() }; 2];
+        let failed = &FAILED[target as usize];
+        if failed.waits(frame) {
             return None;
+        }
+        // A history of another size holds nothing for this one, and no image
+        // of the title's holds a picture of it ([`History::is_in`]): its
+        // memory goes first, once the lists that use it have run.
+        if slot.as_ref().is_some_and(|h| h.textures.size != size) {
+            *slot = None;
         }
         let textures = Textures::make(device, size, strong)
             .inspect_err(|error| {
-                FAILED.store(true, Relaxed);
-                tracing::warn!(%error, "calmer reflections: no memory for a history; the title's stay as they are");
+                if failed.failed(frame) {
+                    tracing::warn!(%error, ?target, "calmer reflections: no memory for a history; the title's stay as they are until there is");
+                }
             })
             .ok()?;
+        failed.made();
         tracing::info!(?target, width = size[0], height = size[1], "calmer reflections: history made");
         *slot = Some(History { textures: Arc::new(textures), written: 0, frame: u64::MAX, ours_in: 0, mode });
     }
@@ -629,22 +771,24 @@ const KNOWN_ROUGHNESS: u32 = 1;
 const KNOWN_CAMERA: u32 = 2;
 
 /// Slots of the title's heap a pass needs: the image, whose view the title
-/// has in a format of its own, and the histories.
-pub(crate) const SLOTS: usize = 8;
+/// has in a format of its own, and the histories; the last for the quick
+/// set alone.
+pub(crate) const SLOTS: usize = 9;
 
 /// The root parameters of the image and what comes after it.
 const IMAGE: u32 = 5;
 const KEPT: u32 = IMAGE + 5;
 
-/// One of our pipelines over a picture of `size`, and the wait behind it.
-fn run(list: &HostList, pipeline: &ID3D12PipelineState, size: [u32; 2]) {
+/// One of our pipelines, in groups of `group` pixels a side, over a picture
+/// of `size`, and the wait behind it.
+fn run(list: &HostList, pipeline: &ID3D12PipelineState, group: u32, size: [u32; 2]) {
     crate::barriers::drop_covered::work(list);
     crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: an open list with our root signature and everything the
     // pipeline reads set.
     unsafe {
         list.list.SetPipelineState(pipeline);
-        list.list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        list.list.Dispatch(size[0].div_ceil(group), size[1].div_ceil(group), 1);
     }
     crate::barriers::uav_wait(list);
 }
@@ -721,7 +865,7 @@ pub(crate) fn restore(
         l.SetComputeRootDescriptorTable(IMAGE, heap.gpu_handle(slots[0]));
         l.SetComputeRootDescriptorTable(KEPT, heap.gpu_handle(slots[1]));
     }
-    run(list, &pass.back, size);
+    run(list, &pass.back, 8, size);
     crate::barriers::record_global(list, None, &[again, kept_back]);
     list.hold(Box::new(textures));
     static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
@@ -765,16 +909,33 @@ pub(crate) fn after(
         return false;
     };
     let write = 1 - read;
+    let quick = pass.set == Set::Quick;
+    // What a pass only reads: the plain set does it through unordered access.
+    let view_read = |slot: u32, texture: &ID3D12Resource| {
+        if quick { heap.srv_2d_at(slot, texture, META) } else { heap.uav_2d_at(slot, texture, META, 0) }
+    };
     heap.uav_2d_at(slots[0], image, PACKED, 0);
     heap.srv_2d_at(slots[1], &textures.colour[read], COLOUR);
-    heap.uav_2d_at(slots[2], &textures.meta[read], META, 0);
+    view_read(slots[2], &textures.meta[read]);
     heap.uav_2d_at(slots[3], &textures.colour[write], COLOUR, 0);
     heap.uav_2d_at(slots[4], &textures.meta[write], META, 0);
     heap.uav_2d_at(slots[5], &textures.kept, PACKED, 0);
     // (`on` reads and writes no noise: any view of its kind.)
     let noise = textures.noise.as_ref().unwrap_or(&textures.meta);
-    heap.uav_2d_at(slots[6], &noise[read], META, 0);
+    view_read(slots[6], &noise[read]);
     heap.uav_2d_at(slots[7], &noise[write], META, 0);
+    if quick {
+        heap.srv_2d_at(slots[8], &textures.kept, PACKED);
+    }
+    let mut rays = rays;
+    if quick && rays.surfaces.is_some() && rays.surfaces_size != size {
+        // (The quick set reads it by the place in the picture, not by pixel.)
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(surfaces = ?rays.surfaces_size, image = ?size, "calmer reflections: the surfaces are of another size; every one is held as a mirror");
+        });
+        rays.surfaces = None;
+    }
     let constants = Constants {
         size,
         follows: u32::from(follows),
@@ -787,17 +948,21 @@ pub(crate) fn after(
     let surfaces = rays.surfaces.unwrap_or(depth);
     let hits = rays.lengths.map_or(depth, |(hits, _)| hits);
     let l = &list.list;
+    // What the passes use through unordered access views, there and back.
     // (`noise` is `meta` again for `on`: each texture once.)
-    let [there, back] = written([&textures.meta[read], &textures.meta[write], &textures.colour[write], &textures.kept]);
-    let noises = textures.noise.as_ref().map(|n| written([&n[0], &n[1]]));
-    let all = |own: [crate::barriers::Texture; 4], noise: Option<[crate::barriers::Texture; 2]>| -> Vec<_> {
-        own.into_iter().chain(noise.into_iter().flatten()).collect()
-    };
-    let (noises_there, noises_back) = noises.map_or((None, None), |[there, back]| (Some(there), Some(back)));
+    let mut used = vec![&textures.meta[write], &textures.colour[write]];
+    used.extend(textures.noise.as_ref().map(|n| &n[write]));
+    if !quick {
+        used.push(&textures.meta[read]);
+        used.extend(textures.noise.as_ref().map(|n| &n[read]));
+    }
+    let (mut there, mut back): (Vec<_>, Vec<_>) = used.into_iter().map(|t| written([t])).map(|[[a], [b]]| (a, b)).unzip();
+    let [[kept_there], [kept_back]] = written([&textures.kept]);
+    there.push(kept_there);
     crate::cardzones::own(list, target.zone());
     crate::barriers::uav_wait(list);
     crate::barriers::drop_covered::opaque(list);
-    crate::barriers::record_global(list, None, &all(there, noises_there));
+    crate::barriers::record_global(list, None, &there);
     // SAFETY: the title's passes just wrote this image and read the other
     // textures; its heap remains set; our slots hold live textures the
     // slots keep.
@@ -807,15 +972,26 @@ pub(crate) fn after(
         for (at, table) in [depth, vectors, surfaces, hits].into_iter().enumerate() {
             l.SetComputeRootDescriptorTable(1 + at as u32, table);
         }
-        for (at, slot) in slots.into_iter().enumerate() {
+        for (at, slot) in slots.into_iter().take(if quick { SLOTS } else { SLOTS - 1 }).enumerate() {
             l.SetComputeRootDescriptorTable(IMAGE + at as u32, heap.gpu_handle(slot));
         }
     }
-    run(list, &pass.calm[usize::from(strong)], size);
-    if writes {
-        run(list, &pass.put[usize::from(strong)], size);
+    let main = &pass.calm[usize::from(strong)];
+    let copy = &pass.copy[usize::from(strong)];
+    if quick {
+        // (Under `WATCH` the shader leaves the title's image alone.)
+        run(list, copy, 8, size);
+        // The common layout holds the main pass's reads of it.
+        crate::barriers::record_global(list, None, &[kept_back]);
+        run(list, main, pass.set.group(), size);
+    } else {
+        run(list, main, pass.set.group(), size);
+        if writes {
+            run(list, copy, 8, size);
+        }
+        back.push(kept_back);
     }
-    crate::barriers::record_global(list, None, &all(back, noises_back));
+    crate::barriers::record_global(list, None, &back);
     list.hold(Box::new(textures));
     static PASSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     if PASSES[target as usize].fetch_add(1, Relaxed) == 0 {
@@ -825,6 +1001,7 @@ pub(crate) fn after(
             height = size[1],
             known = constants.known,
             mode,
+            set = ?pass.set,
             "calmer reflections: first pass recorded"
         );
     }
@@ -866,7 +1043,7 @@ mod tests {
 
     #[test]
     fn the_rays_are_taken_once_and_by_their_own_list() {
-        let rays = Rays { surfaces: Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 7 }), lengths: None };
+        let rays = Rays { surfaces: Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 7 }), ..Rays::default() };
         note(3, rays);
         assert!(noted(4).surfaces.is_none(), "another list's");
         assert!(noted(3).surfaces.is_none(), "gone with the first asking");
@@ -935,10 +1112,41 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_idle_only_retires_stale_histories() {
+        assert!(!should_reclaim_idle(u64::MAX, 0, 1000), "unwritten");
+        assert!(!should_reclaim_idle(100, 0, 100 + IDLE_FRAMES), "at boundary");
+        assert!(should_reclaim_idle(100, 0, 100 + IDLE_FRAMES + 1), "past idle window");
+        assert!(!should_reclaim_idle(100, 0x1234, 101), "active ours_in must stay for restore");
+        assert!(should_reclaim_idle(100, 0x1234, 100 + IDLE_FRAMES + 1), "stale ours_in no longer follows");
+    }
+
+    #[test]
     fn source_compiles() {
-        for entry in [s!("calm"), s!("strong"), s!("put"), s!("put_strong"), s!("back")] {
-            let code = crate::host::compile(SHADER, entry, s!("cs_5_1"));
-            assert!(code.is_ok(), "{:?}", code.err());
+        let plain = [s!("calm"), s!("strong"), s!("put"), s!("put_strong"), s!("back")];
+        let quick = [s!("calm"), s!("strong"), s!("keep"), s!("back")];
+        for (set, entries) in [(Set::Plain, &plain[..]), (Set::Quick, &quick[..])] {
+            for entry in entries {
+                let code = crate::host::compile(&set.source(SHADER), *entry, s!("cs_5_1"));
+                assert!(code.is_ok(), "{set:?}: {:?}", code.err());
+            }
         }
+    }
+
+    #[test]
+    fn the_groups_are_the_shaders() {
+        let quick = SHADER.find("#define GROUP 16").expect("the quick set's groups");
+        let plain = SHADER.find("#define GROUP 8").expect("the plain set's groups");
+        assert!(quick < plain, "in the two arms of `#ifdef QUICK`");
+        assert_eq!([Set::Plain, Set::Quick].map(Set::group), [8, 16]);
+    }
+
+    #[test]
+    fn each_set_has_its_own_root_signature() {
+        let line = |set: Set| set.root_text(SHADER).lines().next().unwrap_or_default().to_owned();
+        assert!(line(Set::Quick).contains("SRV(t7)") && !line(Set::Quick).contains("UAV(u1)"));
+        assert!(line(Set::Plain).contains("UAV(u1)") && !line(Set::Plain).contains("SRV(t7)"));
+        // A table for each view: the four images of the title's, then ours.
+        assert_eq!(line(Set::Quick).matches("DescriptorTable").count(), 4 + SLOTS);
+        assert_eq!(line(Set::Plain).matches("DescriptorTable").count(), 4 + SLOTS - 1);
     }
 }

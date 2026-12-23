@@ -615,7 +615,10 @@ fn stage_kept(
         return Err(std::io::ErrorKind::StorageFull.into());
     }
     for (from, to) in copies {
-        io.retry(|| std::fs::copy(from, &to))?;
+        io.retry(|| {
+            std::fs::copy(from, &to)?;
+            std::fs::OpenOptions::new().write(true).open(&to)?.sync_all()
+        })?;
         step();
     }
     Ok(())
@@ -635,27 +638,34 @@ fn commit(
         io.remove(&staged)?;
     }
     io.retry(|| std::fs::create_dir_all(&staged))?;
-    let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = io.retry(|| std::fs::File::create(&path))?;
-        file.write_all(data)?;
-        file.sync_all()
-    };
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    let manifest = manifest(name, display, &names);
-    stage_kept(
-        io, &staged, blobs, manifest.len(),
-        |from, to| std::fs::hard_link(from, to), storage::disk_free,
-    )?;
-    for (i, (_, source)) in blobs.iter().enumerate() {
-        if let Source::Data(data) = source {
-            write(staged.join(i.to_string()), data)?;
-            step();
+    let committed = (|| -> std::io::Result<()> {
+        let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
+            let mut file = io.retry(|| std::fs::File::create(&path))?;
+            file.write_all(data)?;
+            file.sync_all()
+        };
+        let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+        let manifest = manifest(name, display, &names);
+        stage_kept(
+            io, &staged, blobs, manifest.len(),
+            |from, to| std::fs::hard_link(from, to), storage::disk_free,
+        )?;
+        for (i, (_, source)) in blobs.iter().enumerate() {
+            if let Source::Data(data) = source {
+                write(staged.join(i.to_string()), data)?;
+                step();
+            }
         }
+        write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
+        write(staged.join(MANIFEST), &manifest)?;
+        step();
+        io.retry(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
+        Ok(())
+    })();
+    if let Err(err) = committed {
+        let _ = io.remove(&staged);
+        return Err(err);
     }
-    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest)?;
-    step();
-    io.retry(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
     step();
     Ok(())
 }

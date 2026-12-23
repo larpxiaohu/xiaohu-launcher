@@ -15,6 +15,11 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! Before that, 3 s into a stand past boot, it says in two lines where the
+//! card's queues are ([`crate::queuestand`]), and a second later whether
+//! anything moved ([`stand`]): the title ends itself after 30 s, and a card
+//! that stands without a driver reset leaves nothing else in the log.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -266,6 +271,45 @@ fn stack_reason(said: u32, frame: u64) -> Option<&'static str> {
 /// worth the run's stack dump (see [`stack_reason`]).
 const BOOT_FRAMES: u64 = 4;
 
+/// Seconds without a frame after which the queues are looked at ([`stand`]).
+const STAND_S: u64 = 3;
+
+/// Stands said in a run at most: a load on a slow disk may bring several.
+const STANDS: u32 = 8;
+
+/// The look due `s` seconds into a stand at `frame` of which `looks` were
+/// taken: the first after [`STAND_S`], the second a second later. None while
+/// the title boots, nor once [`STANDS`] stands were said.
+fn stand_due(s: u64, frame: u64, looks: u32, stands: u32) -> bool {
+    frame > BOOT_FRAMES && looks < 2 && s >= STAND_S + u64::from(looks) && (looks == 1 || stands < STANDS)
+}
+
+/// Says where the queues stand; with `before`, the look a second earlier,
+/// whether they moved since, and if not, the oldest submission in the air.
+fn stand(s: u64, frame: u64, before: Option<crate::queuestand::Look>) -> Option<crate::queuestand::Look> {
+    let look = crate::host::stand_look()?;
+    match before {
+        None => {
+            tracing::warn!("stand: no frame begun for {s} s (frame {frame}); {}", look.numbers());
+            tracing::warn!("stand: {}; {}", look.verdict(), crate::host::submitting_now());
+        }
+        Some(before) if before.finished != look.finished => {
+            tracing::warn!("stand: a second later the card has moved on; {}", look.numbers());
+        }
+        Some(_) => {
+            tracing::warn!(
+                "stand: a second later nothing has moved; {}{}",
+                if look.card_busy() { "" } else { "the card has nothing of ours to do; " },
+                crate::host::stand_flights()
+            );
+            for line in crate::queue::held_report() {
+                tracing::warn!("  stand: {line}");
+            }
+        }
+    }
+    Some(look)
+}
+
 /// `XIAOHU_STALL_S`'s value in seconds, 20 when unset or not a number.
 /// Trimmed like the other env numbers: `set XIAOHU_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
@@ -275,7 +319,22 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOOT_FRAMES, parse_stall_s, stack_reason};
+    use super::{BOOT_FRAMES, STAND_S, STANDS, parse_stall_s, stack_reason, stand_due};
+
+    /// Two looks a stand, a second apart, none at boot; a run's last stand
+    /// still gets its second look.
+    #[test]
+    fn a_stand_is_looked_at_twice() {
+        let frame = BOOT_FRAMES + 1;
+        assert!(!stand_due(STAND_S - 1, frame, 0, 0));
+        assert!(stand_due(STAND_S, frame, 0, 0));
+        assert!(!stand_due(STAND_S, frame, 1, 1));
+        assert!(stand_due(STAND_S + 1, frame, 1, 1));
+        assert!(!stand_due(STAND_S + 9, frame, 2, 1));
+        assert!(!stand_due(STAND_S, BOOT_FRAMES, 0, 0));
+        assert!(!stand_due(STAND_S, frame, 0, STANDS));
+        assert!(stand_due(STAND_S + 1, frame, 1, STANDS));
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -319,16 +378,31 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
+            // This stand's looks at the queues, the last one, and the run's stands.
+            let (mut looks, mut look, mut stands) = (0u32, None, 0u32);
             loop {
+                let slept = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
+                if slept.elapsed() > std::time::Duration::from_secs(1) {
+                    // The PC slept or a debugger held the process: nobody
+                    // stood still, the clock starts anew.
+                    since = std::time::Instant::now();
+                    (looks, look) = (0, None);
+                }
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (looks, look) = (0, None);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
+                if stand_due(s, frame, looks, stands) {
+                    stands += u32::from(looks == 0);
+                    looks += 1;
+                    look = stand(s, frame, look);
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));

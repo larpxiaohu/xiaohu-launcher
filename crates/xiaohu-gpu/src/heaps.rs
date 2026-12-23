@@ -130,7 +130,7 @@ fn total_physical_ram() -> u64 {
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: valid sized pointer.
         if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            m.ullTotalPhys
+            xiaohu_core::sim_pc::total_ram(m.ullTotalPhys)
         } else {
             0
         }
@@ -234,7 +234,11 @@ fn heap_size_for(kind: Kind, len: u64) -> u64 {
         }
         Kind::GpuUpload => gpu_upload_heap_size_for_profile(len, crate::cardmem::card12_profile()),
         Kind::Upload => pc_heap_block().max(len),
-        Kind::ReadBack => readback_heap_size_for(len, pc_heap_block, crate::perf_flags::alloc_off_frame()),
+        Kind::ReadBack => readback_heap_size_for(
+            len,
+            pc_heap_block,
+            crate::perf_flags::alloc_off_frame() || crate::perf_flags::heap_grow_ahead(),
+        ),
         Kind::Shared => shared_heap_size_for(
             len,
             pc_heap_block,
@@ -420,9 +424,37 @@ fn shared_pool_slice_len(size: u64) -> Option<u64> {
 /// created under `XIAOHU_HEAP_GROW_AHEAD` is considered unneeded and released
 /// after [`SPARE_IDLE`].
 const HEAP_GROW_AHEAD_RELEASE_PCT: u64 = 50;
-/// Bounded wait when foreground `take_inner` coalesces onto an already
-/// in-flight background `CreateHeap` under `XIAOHU_HEAP_GROW_AHEAD`.
-const HEAP_GROW_AHEAD_COALESCE_WAIT: Duration = Duration::from_millis(50);
+/// Bounded wait when foreground `take_inner` coalesces onto an actively
+/// running background `CreateHeap` under `XIAOHU_HEAP_GROW_AHEAD`.
+/// Card heaps average ~5 ms (`15 ms` cap); PC upload/readback heaps average
+/// ~15-34 ms (`50 ms` cap).
+const HEAP_GROW_AHEAD_COALESCE_WAIT_CARD: Duration = Duration::from_millis(15);
+const HEAP_GROW_AHEAD_COALESCE_WAIT_PC: Duration = Duration::from_millis(50);
+/// Sliding burst-detection window and hold duration for `XIAOHU_HEAP_GROW_AHEAD`:
+/// `>= 2` grows or pregrown spare hits within `3 s` transiently raise the target
+/// spare cap from `1` to `2` for `Card` (12 GB+ cards with `>= 1 GiB` free VRAM
+/// headroom only) and `Upload` (`>= 4 GiB + 2 blocks` free RAM, Normal commit),
+/// decaying back to `1` after `5 s` of quiet.
+const HEAP_GROW_AHEAD_BURST_WINDOW: Duration = Duration::from_secs(3);
+const HEAP_GROW_AHEAD_BURST_THRESHOLD: u8 = 2;
+const HEAP_GROW_AHEAD_BURST_HOLD: Duration = Duration::from_secs(5);
+const HEAP_GROW_AHEAD_MAX_BURST_SPARES: usize = 2;
+/// Minimum DXGI local budget (`8.5 GiB`) required for speculative `Kind::Card`
+/// grow-ahead when dedicated VRAM is unknown, keeping 6 GB and 8 GB cards at
+/// `0 MiB` extra card memory.
+const HEAP_GROW_AHEAD_CARD_BUDGET_MIN: u64 = 8_704 << 20;
+/// Minimum DXGI VRAM free headroom (`1,024 MiB`) required before a 12 GB+ card
+/// may transiently hold a 2nd `Kind::Card` spare during a burst.
+const HEAP_GROW_AHEAD_CARD_BURST_RESERVE: u64 = 1 << 30;
+
+#[inline]
+fn grow_ahead_coalesce_wait(kind: Kind) -> Duration {
+    if kind.is_card_side() {
+        HEAP_GROW_AHEAD_COALESCE_WAIT_CARD
+    } else {
+        HEAP_GROW_AHEAD_COALESCE_WAIT_PC
+    }
+}
 
 /// Pure policy check: whether `kind` participates in background prewarm,
 /// proactive refill, and headroom-gated single-spare retention.
@@ -830,12 +862,20 @@ struct Pool<T = ID3D12Heap> {
     creation: HeapCreation,
     /// True while a background heap refill is queued or running for this kind.
     refill_in_flight: bool,
+    /// True only while `refill_from_bg` is actively inside `CreateHeap` (not
+    /// merely queued behind other `alloc_bg` work), so foreground coalescing
+    /// never stalls on a busy background worker queue.
+    refill_running: bool,
     /// True while a background dirty-slice zeroing pass is queued or running.
     scrub_in_flight: bool,
     /// Sliding 2-bucket high-water window of recent allocation request sizes.
     recent_req_cur: u64,
     recent_req_prev: u64,
     recent_req_count: u32,
+    /// Burst tracking for `XIAOHU_HEAP_GROW_AHEAD` (only mutated when on).
+    burst_grows: u8,
+    burst_window_start: Option<Instant>,
+    burst_until: Option<Instant>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
@@ -853,10 +893,14 @@ impl<T> Pool<T> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
             refill_in_flight: false,
+            refill_running: false,
             scrub_in_flight: false,
             recent_req_cur: 0,
             recent_req_prev: 0,
             recent_req_count: 0,
+            burst_grows: 0,
+            burst_window_start: None,
+            burst_until: None,
         }
     }
 }
@@ -999,13 +1043,45 @@ impl<T: Clone> Pool<T> {
         total > 0 && u128::from(used) * 100 >= u128::from(total) * u128::from(watermark_pct)
     }
 
+    fn note_grow_ahead_activity(&mut self, now: Instant) {
+        let in_window = self
+            .burst_window_start
+            .is_some_and(|start| now.saturating_duration_since(start) <= HEAP_GROW_AHEAD_BURST_WINDOW);
+        if in_window {
+            self.burst_grows = self.burst_grows.saturating_add(1);
+        } else {
+            self.burst_window_start = Some(now);
+            self.burst_grows = 1;
+        }
+        if self.burst_grows >= HEAP_GROW_AHEAD_BURST_THRESHOLD {
+            self.burst_until = Some(now + HEAP_GROW_AHEAD_BURST_HOLD);
+        }
+    }
+
+    fn in_grow_ahead_burst(&self, now: Instant) -> bool {
+        self.burst_until.is_some_and(|until| now < until)
+    }
+
+    fn grow_ahead_target_spares(&self, kind: Kind, now: Instant) -> usize {
+        if matches!(kind, Kind::Card | Kind::Upload) && self.in_grow_ahead_burst(now) {
+            HEAP_GROW_AHEAD_MAX_BURST_SPARES
+        } else {
+            1
+        }
+    }
+
     /// Watermark trigger for `XIAOHU_HEAP_GROW_AHEAD`:
-    /// - Strictly caps pre-growth at **at most one** empty spare heap per pool.
+    /// - Caps pre-growth at `target_spares` (`1` steady state, `2` during a burst).
     /// - Never speculatively pre-grows an unused pool (`heaps` all empty/none).
     /// - Triggers once active heap usage crosses `watermark_pct` (default 75%)
-    ///   OR `max_free_run` drops below `refill_target_run(block_size)`.
-    fn below_grow_ahead_water(&self, block_size: u64, watermark_pct: u64) -> bool {
-        if watermark_pct == 0 || self.empty_heap_count() >= 1 {
+    ///   OR `non_empty_max_free_run` drops below `refill_target_run(block_size)`.
+    fn below_grow_ahead_water_for(
+        &self,
+        block_size: u64,
+        watermark_pct: u64,
+        target_spares: usize,
+    ) -> bool {
+        if watermark_pct == 0 || target_spares == 0 || self.empty_heap_count() >= target_spares {
             return false;
         }
         let has_active = self.heaps.iter().flatten().any(|h| !h.empty());
@@ -1013,7 +1089,12 @@ impl<T: Clone> Pool<T> {
             return false;
         }
         self.usage_above_watermark(watermark_pct)
-            || self.max_free_run() < self.refill_target_run(block_size)
+            || self.non_empty_max_free_run() < self.refill_target_run(block_size)
+    }
+
+    #[cfg(test)]
+    fn below_grow_ahead_water(&self, block_size: u64, watermark_pct: u64) -> bool {
+        self.below_grow_ahead_water_for(block_size, watermark_pct, 1)
     }
 
     /// Whether an idle empty spare heap in this pool is no longer needed under
@@ -1030,7 +1111,7 @@ impl<T: Clone> Pool<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn below_refill_water_with_grow_ahead(
+    fn below_refill_water_with_grow_ahead_cap(
         &self,
         kind: Kind,
         block_size: u64,
@@ -1038,9 +1119,10 @@ impl<T: Clone> Pool<T> {
         buf_commit_pool: bool,
         shared_buf_pool: bool,
         grow_ahead_pct: u64,
+        target_spares: usize,
     ) -> bool {
         if grow_ahead_pct > 0 && matches!(kind, Kind::Card | Kind::Upload | Kind::ReadBack) {
-            if self.below_grow_ahead_water(block_size, grow_ahead_pct) {
+            if self.below_grow_ahead_water_for(block_size, grow_ahead_pct, target_spares) {
                 return true;
             }
             if !bg_refill_enabled_for(kind, alloc_off_frame, buf_commit_pool, shared_buf_pool) {
@@ -1058,16 +1140,18 @@ impl<T: Clone> Pool<T> {
         buf_commit_pool: bool,
         shared_buf_pool: bool,
     ) -> bool {
-        self.needs_refill_with_grow_ahead(
+        self.needs_refill_with_grow_ahead_cap(
             kind,
             block_size,
             alloc_off_frame,
             buf_commit_pool,
             shared_buf_pool,
             0,
+            1,
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn needs_refill_with_grow_ahead(
         &self,
@@ -1078,6 +1162,28 @@ impl<T: Clone> Pool<T> {
         shared_buf_pool: bool,
         grow_ahead_pct: u64,
     ) -> bool {
+        self.needs_refill_with_grow_ahead_cap(
+            kind,
+            block_size,
+            alloc_off_frame,
+            buf_commit_pool,
+            shared_buf_pool,
+            grow_ahead_pct,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn needs_refill_with_grow_ahead_cap(
+        &self,
+        kind: Kind,
+        block_size: u64,
+        alloc_off_frame: bool,
+        buf_commit_pool: bool,
+        shared_buf_pool: bool,
+        grow_ahead_pct: u64,
+        target_spares: usize,
+    ) -> bool {
         bg_refill_enabled_with_grow_ahead(
             kind,
             alloc_off_frame,
@@ -1086,13 +1192,14 @@ impl<T: Clone> Pool<T> {
             grow_ahead_pct > 0,
         ) && !self.refill_in_flight
             && matches!(self.creation, HeapCreation::Ready(_))
-            && self.below_refill_water_with_grow_ahead(
+            && self.below_refill_water_with_grow_ahead_cap(
                 kind,
                 block_size,
                 alloc_off_frame,
                 buf_commit_pool,
                 shared_buf_pool,
                 grow_ahead_pct,
+                target_spares,
             )
     }
 
@@ -1176,10 +1283,15 @@ impl<T: Clone> Pool<T> {
         {
             let fresh = h.slots.cut(at, n, len);
             h.empty_since = None;
-            if std::mem::take(&mut h.pregrown) {
+            let hit_pregrown = std::mem::take(&mut h.pregrown);
+            let out = HeapRequest::Existing(h.heap.clone(), i, at, fresh);
+            if hit_pregrown {
                 note_grow_ahead_spare_hit();
+                if crate::perf_flags::heap_grow_ahead() {
+                    self.note_grow_ahead_activity(Instant::now());
+                }
             }
-            return (Some(HeapRequest::Existing(h.heap.clone(), i, at, fresh)), reclaimed);
+            return (Some(out), reclaimed);
         }
         (self.creation.begin(now).map(HeapRequest::Grow), reclaimed)
     }
@@ -1209,7 +1321,15 @@ impl<T: Clone> Pool<T> {
         {
             let fresh = h.slots.cut(at, n, len);
             h.empty_since = None;
-            return (Some((h.heap.clone(), i, at, fresh)), reclaimed);
+            let hit_pregrown = std::mem::take(&mut h.pregrown);
+            let out = (h.heap.clone(), i, at, fresh);
+            if hit_pregrown {
+                note_grow_ahead_spare_hit();
+                if crate::perf_flags::heap_grow_ahead() {
+                    self.note_grow_ahead_activity(Instant::now());
+                }
+            }
+            return (Some(out), reclaimed);
         }
         (None, reclaimed)
     }
@@ -1236,10 +1356,15 @@ impl<T: Clone> Pool<T> {
             let fresh = h.slots.cut_at(entry_at, entry_n, cut_at, len);
             debug_assert!(fresh);
             h.empty_since = None;
-            if std::mem::take(&mut h.pregrown) {
+            let hit_pregrown = std::mem::take(&mut h.pregrown);
+            let out = HeapRequest::Existing(h.heap.clone(), i, cut_at, true);
+            if hit_pregrown {
                 note_grow_ahead_spare_hit();
+                if crate::perf_flags::heap_grow_ahead() {
+                    self.note_grow_ahead_activity(Instant::now());
+                }
             }
-            return Some(HeapRequest::Existing(h.heap.clone(), i, cut_at, true));
+            return Some(out);
         }
         if self.total_free_bytes() < len {
             self.creation.begin(now).map(HeapRequest::Grow)
@@ -1254,11 +1379,250 @@ static POOLS: Mutex<[Pool; KIND_COUNT]> = Mutex::new([const { Pool::new() }; KIN
 /// foreground coalescing waiters (`XIAOHU_HEAP_GROW_AHEAD`) wake promptly.
 static REFILL_DONE: Condvar = Condvar::new();
 
+/// Opt-in `XIAOHU_HEAP_MAKE_COALESCE=1` (alias `VICTORY_HEAP_MAKE_COALESCE`,
+/// default OFF): coalesces concurrent foreground slow-path `CreateHeap` calls
+/// of the same kind through a per-kind wakeable [`MakerGate`] (at most 250 ms
+/// wait before one bounded fallback maker; past that, wait for a returned range
+/// or maker exit). Never blocks `alloc_bg` workers and leaves `upload_keep` and
+/// `XIAOHU_HEAP_GROW_AHEAD` policies intact.
+fn heap_make_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_HEAP_MAKE_COALESCE",
+            "VICTORY_HEAP_MAKE_COALESCE",
+        );
+        if on {
+            tracing::info!("placed buffer heaps: slow-path maker coalescing (XIAOHU_HEAP_MAKE_COALESCE): on");
+        }
+        on
+    })
+}
+
+/// Maximum time a same-kind miss waits for an active heap maker before using
+/// one bounded fallback allocation.
+const MAKER_WAIT: Duration = Duration::from_millis(250);
+const MAX_MAKERS: usize = 2;
+
+struct MakerState {
+    active: usize,
+    fallback_used: bool,
+    generation: u64,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+/// Per-kind coordination of slow-path heap creation. Lock order is strictly
+/// `MakerGate::state -> POOLS`; `put_back` and `refill_from_bg` drop `POOLS`
+/// before calling [`MakerGate::notify_return`].
+struct MakerGate {
+    state: Mutex<MakerState>,
+    maker_active: AtomicBool,
+    changed: Condvar,
+    #[cfg(test)]
+    waiters_changed: Condvar,
+}
+
+impl MakerGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(MakerState {
+                active: 0,
+                fallback_used: false,
+                generation: 0,
+                #[cfg(test)]
+                waiters: 0,
+            }),
+            maker_active: AtomicBool::new(false),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            waiters_changed: Condvar::new(),
+        }
+    }
+
+    /// Wake slow-path callers after a returned range or pre-grown heap becomes
+    /// available. Must be called strictly outside `POOLS`.
+    fn notify_return(&self) {
+        if !self.maker_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active > 0 {
+            state.generation = state.generation.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_until_waiting(&self, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.waiters < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self
+                .waiters_changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if result.timed_out() && state.waiters < count {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct MakerPermit<'a> {
+    gate: &'a MakerGate,
+}
+
+impl Drop for MakerPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        if state.active == 0 {
+            self.gate.maker_active.store(false, Ordering::Release);
+            state.fallback_used = false;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        self.gate.changed.notify_all();
+    }
+}
+
+static MAKER_GATES: [MakerGate; KIND_COUNT] = [const { MakerGate::new() }; KIND_COUNT];
+
+/// Outcome of [`take_from_pool_maker`] when `XIAOHU_HEAP_MAKE_COALESCE=1`.
+enum MakerTaken<T> {
+    Existing(T, usize, u64, bool),
+    Created(T, usize, u64, bool),
+}
+
+/// Coalesces concurrent slow-path heap misses on `gate` without holding either
+/// `gate.state` or `POOLS` across `make_and_install`. Waiters recheck `POOLS`
+/// under `gate.state -> POOLS` and sleep on `gate.generation` so `put_back`
+/// wakes them immediately on returned ranges without waiting on `CreateHeap`.
+fn take_from_pool_maker<T, Guard>(
+    len: u64,
+    to_dirty: bool,
+    mut lock_pool: impl FnMut() -> Guard,
+    gate: &MakerGate,
+    mut on_pool_check: impl FnMut(&mut Pool<T>, bool, bool),
+    make_and_install: impl FnOnce(u64) -> Option<(T, usize, u64, bool)>,
+) -> Option<MakerTaken<T>>
+where
+    T: Clone,
+    Guard: std::ops::DerefMut<Target = Pool<T>>,
+{
+    let deadline = Instant::now() + MAKER_WAIT;
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+
+    loop {
+        let mut pool = lock_pool();
+        let (existing, reclaimed) = pool.request_existing_only(len, to_dirty);
+        if let Some((heap, number, at, fresh)) = existing {
+            on_pool_check(&mut pool, true, reclaimed);
+            drop(pool);
+            drop(state);
+            return Some(MakerTaken::Existing(heap, number, at, fresh));
+        }
+        if reclaimed {
+            on_pool_check(&mut pool, false, true);
+        }
+
+        let fallback = Instant::now() >= deadline
+            && state.active > 0
+            && state.active < MAX_MAKERS
+            && !state.fallback_used;
+        if state.active == 0 || fallback {
+            if state.active == 0 {
+                gate.maker_active.store(true, Ordering::Release);
+            }
+            state.active += 1;
+            if fallback {
+                state.fallback_used = true;
+            }
+            let Some(attempt) = pool.creation.begin(Instant::now) else {
+                state.active -= 1;
+                if state.active == 0 {
+                    gate.maker_active.store(false, Ordering::Release);
+                    state.fallback_used = false;
+                }
+                state.generation = state.generation.wrapping_add(1);
+                drop(pool);
+                gate.changed.notify_all();
+                drop(state);
+                return None;
+            };
+            drop(pool);
+            drop(state);
+
+            let permit = MakerPermit { gate };
+            let created = make_and_install(attempt);
+            drop(permit);
+            return created.map(|(h, n, at, fresh)| MakerTaken::Created(h, n, at, fresh));
+        }
+
+        drop(pool);
+        let now = Instant::now();
+        let generation = state.generation;
+        #[cfg(test)]
+        {
+            state.waiters += 1;
+            gate.waiters_changed.notify_all();
+        }
+        let unchanged = |state: &mut MakerState| state.generation == generation;
+        // Before the deadline, wait at most until it so one bounded fallback
+        // maker may start. Past it, wait for the next returned range or maker
+        // exit (`MakerPermit::drop` always bumps generation, on unwind too).
+        let next = if now < deadline {
+            gate.changed
+                .wait_timeout_while(state, deadline - now, unchanged)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        } else {
+            gate.changed
+                .wait_while(state, unchanged)
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        #[cfg(test)]
+        let next = {
+            let mut next = next;
+            next.waiters -= 1;
+            next
+        };
+        state = next;
+    }
+}
+
+struct PoolGuard {
+    pools: std::sync::MutexGuard<'static, [Pool; KIND_COUNT]>,
+    kind: usize,
+}
+
+impl std::ops::Deref for PoolGuard {
+    type Target = Pool;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pools[self.kind]
+    }
+}
+
+impl std::ops::DerefMut for PoolGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pools[self.kind]
+    }
+}
+
 /// Snapshot of card-memory pressure signals sampled outside `POOLS` to decide
 /// whether `XIAOHU_HEAP_GROW_AHEAD` may pre-create or retain a card-side spare.
 #[derive(Clone, Copy, Debug)]
 struct CardPressureInput {
     snapshot: Option<crate::cardmem::Snapshot>,
+    dedicated_vram_mb: Option<u64>,
+    commit_pressure: crate::commit_pressure::CommitPressure,
     low_reserve_raw: bool,
     trim_pressure_raw: bool,
     pressure_level: u32,
@@ -1270,6 +1634,9 @@ impl CardPressureInput {
     fn sample_for(heap_size: u64) -> Self {
         Self {
             snapshot: crate::cardmem::snapshot(),
+            dedicated_vram_mb: crate::host::host_if_initialized()
+                .and_then(|h| h.dedicated_vram_mb()),
+            commit_pressure: crate::commit_pressure::current(),
             low_reserve_raw: crate::cardmem::low_reserve_raw(),
             trim_pressure_raw: crate::cardmem::trim_pressure_raw(),
             pressure_level: crate::cardmem::pressure_level(),
@@ -1279,12 +1646,43 @@ impl CardPressureInput {
     }
 }
 
+/// Returns `true` only on cards with `>= 10 GB` dedicated VRAM
+/// (`ALLOC_OFF_FRAME_MIN_VRAM_MB = 9,216 MiB`, respecting `XIAOHU_SIMULATE_VRAM_MB`),
+/// or `>= 8.5 GiB` DXGI local budget when dedicated VRAM is unavailable.
+/// Keeps 6 GB and 8 GB cards at `0 MiB` extra card memory from `XIAOHU_HEAP_GROW_AHEAD`.
+#[inline]
+fn card_grow_ahead_tier_ok(
+    dedicated_vram_mb: Option<u64>,
+    snapshot: Option<crate::cardmem::Snapshot>,
+) -> bool {
+    match dedicated_vram_mb {
+        Some(mb) if mb > 0 => mb >= crate::perf_flags::ALLOC_OFF_FRAME_MIN_VRAM_MB,
+        _ => snapshot.is_none_or(|s| {
+            s.local.budget == 0 || s.local.budget >= HEAP_GROW_AHEAD_CARD_BUDGET_MIN
+        }),
+    }
+}
+
+/// Fast device-level check so 6 GB and 8 GB cards do not wake `alloc_bg` for
+/// speculative `Kind::Card` refills when `XIAOHU_HEAP_GROW_AHEAD` is enabled.
+#[inline]
+fn card_grow_ahead_enabled_for_device() -> bool {
+    let dedicated = crate::host::host_if_initialized().and_then(|h| h.dedicated_vram_mb());
+    if let Some(mb) = dedicated.filter(|&mb| mb > 0) {
+        return mb >= crate::perf_flags::ALLOC_OFF_FRAME_MIN_VRAM_MB;
+    }
+    true
+}
+
 /// Pure card-memory pressure gate for `XIAOHU_HEAP_GROW_AHEAD`:
-/// never pre-grows (and immediately releases) a card-side spare heap whenever
-/// card memory is under pressure — honouring `--card-budget` and
-/// `XIAOHU_SIMULATE_VRAM_MB=8192` even when `XIAOHU_VRAM_WATERMARKS=0`.
+/// never pre-grows (and immediately releases) a card-side spare heap on `< 10 GB`
+/// cards (6 GB / 8 GB) or whenever card/commit memory is under pressure —
+/// honouring `--card-budget` and `XIAOHU_SIMULATE_VRAM_MB=8192` even when
+/// `XIAOHU_VRAM_WATERMARKS=0`.
 fn card_grow_ahead_allowed(input: CardPressureInput, heap_size: u64) -> bool {
-    if input.trim_pressure_raw
+    if !card_grow_ahead_tier_ok(input.dedicated_vram_mb, input.snapshot)
+        || input.commit_pressure != crate::commit_pressure::CommitPressure::Normal
+        || input.trim_pressure_raw
         || input.low_reserve_raw
         || input.pressure_level > 0
         || input.shared_or_commit_tight
@@ -1318,11 +1716,57 @@ fn card_grow_ahead_allowed(input: CardPressureInput, heap_size: u64) -> bool {
     true
 }
 
+/// Stricter card headroom gate required before a 12 GB+ card may hold a 2nd
+/// transient `Kind::Card` spare during a grow burst (`>= 1 GiB` DXGI free
+/// headroom and `used + 2 * heap_size + reserve <= target`).
+fn card_grow_ahead_burst_allowed(input: CardPressureInput, heap_size: u64) -> bool {
+    if !card_grow_ahead_allowed(input, heap_size.saturating_mul(2)) {
+        return false;
+    }
+    if let Some(s) = input.snapshot
+        && !crate::alloc_bg::has_vram_headroom(
+            s.local.budget,
+            s.local.used,
+            heap_size,
+            HEAP_GROW_AHEAD_CARD_BURST_RESERVE,
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Pure host-memory headroom gate for `XIAOHU_HEAP_GROW_AHEAD` (`Upload`/`ReadBack`):
+/// steps back immediately under non-Normal Windows commit pressure, shared/commit
+/// tightness, `< 2 GiB` free RAM, or `< 4 GiB + extra_bytes` free physical RAM.
+fn pc_grow_ahead_allowed(
+    free_ram: Option<u64>,
+    extra_bytes: u64,
+    shared_or_commit_tight: bool,
+    commit_pressure: crate::commit_pressure::CommitPressure,
+) -> bool {
+    if shared_or_commit_tight || commit_pressure != crate::commit_pressure::CommitPressure::Normal {
+        return false;
+    }
+    match free_ram {
+        Some(avail) => {
+            avail >= LOW_AVAIL_RAM
+                && crate::alloc_bg::has_ram_headroom(
+                    avail,
+                    extra_bytes,
+                    crate::alloc_bg::RAM_PREALLOC_RESERVE,
+                )
+        }
+        None => true,
+    }
+}
+
 /// `XIAOHU_HEAP_GROW_AHEAD` telemetry counters:
 /// `[0]` bg_pregrown, `[1]` bg_pregrown_us, `[2]` spare_hits,
 /// `[3]` fg_fallback, `[4]` fg_fallback_us, `[5]` coalesced, `[6]` coalesced_us,
-/// `[7]` pressure_skips, `[8]` released_idle, `[9]` released_pressure.
-static GROW_AHEAD_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// `[7]` pressure_skips, `[8]` released_idle, `[9]` released_pressure,
+/// `[10]` burst_spares, `[11]` released_burst, `[12]` peak_spares.
+static GROW_AHEAD_STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const GA_BG_PREGROWN: usize = 0;
 const GA_BG_PREGROWN_US: usize = 1;
 const GA_SPARE_HITS: usize = 2;
@@ -1333,6 +1777,9 @@ const GA_COALESCED_US: usize = 6;
 const GA_PRESSURE_SKIPS: usize = 7;
 const GA_RELEASED_IDLE: usize = 8;
 const GA_RELEASED_PRESSURE: usize = 9;
+const GA_BURST_SPARES: usize = 10;
+const GA_RELEASED_BURST: usize = 11;
+const GA_PEAK_SPARES: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GrowAheadStats {
@@ -1346,6 +1793,9 @@ pub(crate) struct GrowAheadStats {
     pub(crate) pressure_skips: u64,
     pub(crate) released_idle: u64,
     pub(crate) released_pressure: u64,
+    pub(crate) burst_spares: u64,
+    pub(crate) released_burst: u64,
+    pub(crate) peak_spares: u64,
 }
 
 #[inline]
@@ -1367,16 +1817,22 @@ pub(crate) fn grow_ahead_stats() -> GrowAheadStats {
         pressure_skips: GROW_AHEAD_STATS[GA_PRESSURE_SKIPS].load(Ordering::Relaxed),
         released_idle: GROW_AHEAD_STATS[GA_RELEASED_IDLE].load(Ordering::Relaxed),
         released_pressure: GROW_AHEAD_STATS[GA_RELEASED_PRESSURE].load(Ordering::Relaxed),
+        burst_spares: GROW_AHEAD_STATS[GA_BURST_SPARES].load(Ordering::Relaxed),
+        released_burst: GROW_AHEAD_STATS[GA_RELEASED_BURST].load(Ordering::Relaxed),
+        peak_spares: GROW_AHEAD_STATS[GA_PEAK_SPARES].load(Ordering::Relaxed),
     }
 }
 
 fn format_grow_ahead_status_line(watermark_pct: u64, s: GrowAheadStats) -> String {
     format!(
         "  heap_grow_ahead (XIAOHU_HEAP_GROW_AHEAD, watermark={watermark_pct}%): \
-         bg_pregrown={} ({:.1} ms), spare_hits={}, fg_fallback={} ({:.1} ms), \
-         coalesced={} ({:.1} ms), pressure_skips={}, released_idle={}, released_pressure={}",
+         bg_pregrown={} ({:.1} ms, burst_spares={}, peak_spares={}), spare_hits={}, \
+         fg_fallback={} ({:.1} ms), coalesced={} ({:.1} ms), pressure_skips={}, \
+         released_idle={}, released_burst={}, released_pressure={}",
         s.bg_pregrown,
         s.bg_pregrown_us as f64 / 1000.0,
+        s.burst_spares,
+        s.peak_spares,
         s.spare_hits,
         s.fg_fallback,
         s.fg_fallback_us as f64 / 1000.0,
@@ -1384,6 +1840,7 @@ fn format_grow_ahead_status_line(watermark_pct: u64, s: GrowAheadStats) -> Strin
         s.coalesced_us as f64 / 1000.0,
         s.pressure_skips,
         s.released_idle,
+        s.released_burst,
         s.released_pressure,
     )
 }
@@ -1405,6 +1862,7 @@ pub(crate) fn grow_ahead_status_line() {
         || stats.coalesced > 0
         || stats.pressure_skips > 0
         || stats.released_idle > 0
+        || stats.released_burst > 0
         || stats.released_pressure > 0;
     if !has_activity || *last == Some(stats) {
         return;
@@ -1749,7 +2207,9 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     let grow_ahead_pct = crate::perf_flags::heap_grow_ahead_watermark_pct();
     let grow_ahead_on = grow_ahead_pct > 0;
     let clear_in_flight = || {
-        pools()[kind_idx].refill_in_flight = false;
+        let mut p = pools();
+        p[kind_idx].refill_running = false;
+        p[kind_idx].refill_in_flight = false;
         REFILL_DONE.notify_all();
     };
     if !bg_refill_enabled_with_grow_ahead(
@@ -1763,22 +2223,33 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
         return false;
     }
     let heap_size = heap_size_for(kind, STEP);
-    let headroom_ok = if kind.is_card_side() {
+    let (headroom_ok, burst_headroom_ok) = if kind.is_card_side() {
         if grow_ahead_on {
-            !crate::vram_stock::should_pause_pregrow()
-                && card_grow_ahead_allowed(CardPressureInput::sample_for(heap_size), heap_size)
+            let pause = crate::vram_stock::should_pause_pregrow();
+            let input = CardPressureInput::sample_for(heap_size);
+            (
+                !pause && card_grow_ahead_allowed(input, heap_size),
+                !pause && card_grow_ahead_burst_allowed(input, heap_size),
+            )
         } else {
-            !should_skip_card_refill(
+            let ok = !should_skip_card_refill(
                 kind,
                 crate::cardmem::low_reserve() || crate::vram_stock::should_pause_pregrow(),
-            )
-                && crate::cardmem::may_grow(heap_size)
-                && crate::alloc_bg::vram_headroom_allows(heap_size)
+            ) && crate::cardmem::may_grow(heap_size)
+                && crate::alloc_bg::vram_headroom_allows(heap_size);
+            (ok, false)
         }
+    } else if grow_ahead_on {
+        let free_ram = sampled_free_ram();
+        let tight = crate::cardmem::shared_or_commit_tight();
+        let cp = crate::commit_pressure::current();
+        (
+            pc_grow_ahead_allowed(free_ram, heap_size, tight, cp),
+            pc_grow_ahead_allowed(free_ram, heap_size.saturating_mul(2), tight, cp),
+        )
     } else {
-        !low_physical_ram()
-            && crate::alloc_bg::ram_headroom_allows(heap_size)
-            && (!grow_ahead_on || !crate::cardmem::shared_or_commit_tight())
+        let ok = !low_physical_ram() && crate::alloc_bg::ram_headroom_allows(heap_size);
+        (ok, false)
     };
     let keep_upload = kind == Kind::Upload && crate::perf_flags::upload_heap_keep();
     if !headroom_ok {
@@ -1798,22 +2269,34 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     let attempt = {
         let mut p = pools();
         let pool = &mut p[kind_idx];
-        if !pool.below_refill_water_with_grow_ahead(
+        let target_spares = if grow_ahead_on {
+            let t = pool.grow_ahead_target_spares(kind, Instant::now());
+            if t > 1 && !burst_headroom_ok { 1 } else { t }
+        } else {
+            1
+        };
+        if !pool.below_refill_water_with_grow_ahead_cap(
             kind,
             heap_size,
             alloc_off_frame,
             buf_commit_pool,
             shared_buf_pool,
             grow_ahead_pct,
+            target_spares,
         ) || !matches!(pool.creation, HeapCreation::Ready(_))
         {
+            pool.refill_running = false;
             pool.refill_in_flight = false;
             REFILL_DONE.notify_all();
             return false;
         }
         match pool.creation.begin(Instant::now) {
-            Some(attempt) => attempt,
+            Some(attempt) => {
+                pool.refill_running = true;
+                attempt
+            }
             None => {
+                pool.refill_running = false;
                 pool.refill_in_flight = false;
                 REFILL_DONE.notify_all();
                 return false;
@@ -1827,6 +2310,7 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
         let notice = {
             let mut p = pools();
             let pool = &mut p[kind_idx];
+            pool.refill_running = false;
             pool.refill_in_flight = false;
             let notice = pool.creation.failed(attempt, error, Instant::now);
             REFILL_DONE.notify_all();
@@ -1859,21 +2343,48 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     let mut discard_heap: Option<ID3D12Heap> = None;
     let mut discard_pressure = false;
     let mut excess_uploads: Vec<Heap> = Vec::new();
+    let mut chain_next = false;
+    let post_pc_pressure = grow_ahead_on
+        && !kind.is_card_side()
+        && !pc_grow_ahead_allowed(
+            sampled_free_ram(),
+            0,
+            crate::cardmem::shared_or_commit_tight(),
+            crate::commit_pressure::current(),
+        );
+    let post_card_pressure = grow_ahead_on
+        && kind.is_card_side()
+        && (crate::cardmem::trim_pressure_raw()
+            || crate::cardmem::low_reserve_raw()
+            || crate::cardmem::pressure_level() > 0
+            || crate::cardmem::shared_or_commit_tight()
+            || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal);
     let recovered = {
         let mut p = pools();
         let pool = &mut p[kind_idx];
-        let pressure_now = grow_ahead_on
-            && kind.is_card_side()
-            && (crate::cardmem::trim_pressure_raw()
-                || crate::cardmem::low_reserve_raw()
-                || crate::cardmem::pressure_level() > 0);
-        let excess_now = grow_ahead_on && pool.empty_heap_count() >= 1;
+        let now = Instant::now();
+        let cur_empty = pool.empty_heap_count();
+        let allowed_spares = if grow_ahead_on {
+            let t = pool.grow_ahead_target_spares(kind, now);
+            if t > 1 && !burst_headroom_ok { 1 } else { t }
+        } else {
+            1
+        };
+        let pressure_now = post_card_pressure || post_pc_pressure;
+        let excess_now = grow_ahead_on && cur_empty >= allowed_spares;
         if pressure_now || excess_now {
             discard_heap = Some(heap);
             discard_pressure = pressure_now;
+            pool.refill_in_flight = false;
         } else {
-            let now = Instant::now();
             pool.install_empty(heap, heap_size, now);
+            let new_empty = cur_empty + 1;
+            if grow_ahead_on {
+                GROW_AHEAD_STATS[GA_PEAK_SPARES].fetch_max(new_empty as u64, Ordering::Relaxed);
+                if new_empty > 1 {
+                    GROW_AHEAD_STATS[GA_BURST_SPARES].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             // Invariant guard if free RAM dipped below reserve and two empty
             // Upload heaps accumulated while this refill was in flight.
             if keep_upload && pool.empty_heap_count() > crate::upload_keep::MAX_KEPT {
@@ -1883,13 +2394,29 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
             if keep_upload {
                 sync_upload_empty_state(pool);
             }
+            let can_chain = grow_ahead_on
+                && new_empty < allowed_spares
+                && matches!(pool.creation, HeapCreation::Ready(_))
+                && pool.below_grow_ahead_water_for(heap_size, grow_ahead_pct, allowed_spares);
+            if can_chain {
+                chain_next = true;
+                pool.refill_in_flight = true;
+            } else {
+                pool.refill_in_flight = false;
+            }
         }
-        pool.refill_in_flight = false;
+        pool.refill_running = false;
         let recovered = pool.creation.succeeded(attempt);
         REFILL_DONE.notify_all();
         recovered
     };
     let installed = discard_heap.is_none();
+    if installed {
+        MAKER_GATES[kind_idx].notify_return();
+    }
+    if chain_next {
+        dispatch_refill(device, kind);
+    }
     release_uploads_off_thread(excess_uploads, false);
     if let Some(unused) = discard_heap {
         crate::hostmem::heap_of_pieces_gone(kind.place(), heap_size);
@@ -2120,7 +2647,14 @@ fn take_inner(
     let alloc_off_frame = crate::perf_flags::alloc_off_frame();
     let buf_commit_pool = crate::perf_flags::buf_commit_pool();
     let shared_buf_pool = crate::perf_flags::shared_buf_pool();
-    let grow_ahead_pct = crate::perf_flags::heap_grow_ahead_watermark_pct();
+    let grow_ahead_raw_pct = crate::perf_flags::heap_grow_ahead_watermark_pct();
+    let grow_ahead_pct = if grow_ahead_raw_pct > 0
+        && (!kind.is_card_side() || card_grow_ahead_enabled_for_device())
+    {
+        grow_ahead_raw_pct
+    } else {
+        0
+    };
     let grow_ahead_on = grow_ahead_pct > 0;
     let keep_upload = crate::perf_flags::upload_heap_keep();
     let shared_dirty_mode = kind == Kind::Shared && shared_buf_pool && !buf_commit_pool;
@@ -2136,7 +2670,9 @@ fn take_inner(
         && kind.is_card_side()
         && (crate::cardmem::trim_pressure_raw()
             || crate::cardmem::low_reserve_raw()
-            || crate::cardmem::pressure_level() > 0);
+            || crate::cardmem::pressure_level() > 0
+            || crate::cardmem::shared_or_commit_tight()
+            || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal);
     if mode == TakeMode::ExistingCleanNoWait {
         let (found, trigger_refill, trigger_scrub) = {
             let mut p = pools();
@@ -2148,16 +2684,22 @@ fn take_inner(
             } else {
                 false
             };
+            let target_spares = if grow_ahead_on {
+                pool.grow_ahead_target_spares(kind, Instant::now())
+            } else {
+                1
+            };
             let trigger_refill = if refill_on
                 && !card_fast_pressure
                 && !upload_refill_backed_off(kind, keep_upload)
-                && pool.needs_refill_with_grow_ahead(
+                && pool.needs_refill_with_grow_ahead_cap(
                     kind,
                     block,
                     alloc_off_frame,
                     buf_commit_pool,
                     shared_buf_pool,
                     grow_ahead_pct,
+                    target_spares,
                 ) {
                 pool.refill_in_flight = true;
                 true
@@ -2173,6 +2715,279 @@ fn take_inner(
             dispatch_refill(device, kind);
         }
         return found;
+    }
+    let coalesce_active =
+        mode == TakeMode::AnyOrGrow && !crate::hitch::in_bg_alloc() && heap_make_coalesce();
+    let create_and_install = |attempt: u64| -> Option<(ID3D12Heap, usize, u64, bool)> {
+        let heap_size = heap_size_for(kind, len);
+        let fg_create = !crate::hitch::in_bg_alloc();
+        if fg_create {
+            crate::alloc_bg::note_fg_heap_grow(kind.grow_kind(), heap_size);
+        }
+        let fg_t0 = ((grow_ahead_raw_pct > 0 || keep_upload) && fg_create).then(Instant::now);
+        let made = create_heap_raw(device, kind, heap_size);
+        if let Some(start) = fg_t0 {
+            let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if keep_upload {
+                note_waited_create(kind, heap_size, elapsed_us);
+            }
+            if grow_ahead_raw_pct > 0 {
+                GROW_AHEAD_STATS[GA_FG_FALLBACK].fetch_add(1, Ordering::Relaxed);
+                GROW_AHEAD_STATS[GA_FG_FALLBACK_US].fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+        }
+        let Some(heap) = made.as_ref().ok().and_then(|h| h.clone()) else {
+            let error = made.err().map(|err| err.code());
+            let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
+            match notice {
+                Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                    kind = kind as usize,
+                    cooldown = ?HEAP_RETRY_DELAY,
+                    "out of memory creating a heap for placed buffers; pausing heap creation of this kind"
+                ),
+                Some(CreationNotice::Refused) => tracing::warn!(
+                    kind = kind as usize,
+                    ?error,
+                    "no heap for placed buffers; disabling heap creation of this kind"
+                ),
+                None => (),
+            }
+            return None;
+        };
+        crate::made::at("heap of placed buffers", heap_size);
+        crate::hostmem::heap_of_pieces(kind.place(), heap_size);
+        crate::residency::set_heap(device, &heap, kind.residency_priority());
+        crate::host::name(&heap, || "a heap of placed buffers".into());
+        let mut slots = HeapSlots::new(heap_size);
+        let fresh = slots.cut(0, heap_size, len);
+        let made = Heap {
+            heap: heap.clone(),
+            slots,
+            empty_since: None,
+            pregrown: false,
+        };
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        let number = match pool.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                pool.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                pool.heaps.push(Some(made));
+                pool.heaps.len() - 1
+            }
+        };
+        let recovered = pool.creation.succeeded(attempt);
+        let target_spares = if grow_ahead_on {
+            let now = Instant::now();
+            if fg_create {
+                pool.note_grow_ahead_activity(now);
+            }
+            pool.grow_ahead_target_spares(kind, now)
+        } else {
+            1
+        };
+        let trigger_next = if refill_on
+            && !card_fast_pressure
+            && !upload_refill_backed_off(kind, keep_upload)
+            && pool.needs_refill_with_grow_ahead_cap(
+                kind,
+                block,
+                alloc_off_frame,
+                buf_commit_pool,
+                shared_buf_pool,
+                grow_ahead_pct,
+                target_spares,
+            ) {
+            pool.refill_in_flight = true;
+            true
+        } else {
+            false
+        };
+        drop(pools);
+        if recovered {
+            tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
+        }
+        if trigger_next {
+            dispatch_refill(device, kind);
+        }
+        Some((heap, number, 0, fresh))
+    };
+    if coalesce_active {
+        let mut trigger_scrub = false;
+        let fast_hit = {
+            let mut p = pools();
+            let mut found = {
+                let pool = &mut p[kind as usize];
+                let (existing, reclaimed) = pool.request_existing_only(len, shared_dirty_mode);
+                if shared_dirty_mode && reclaimed && pool.has_dirty() && !pool.scrub_in_flight {
+                    pool.scrub_in_flight = true;
+                    trigger_scrub = true;
+                }
+                if keep_upload && kind == Kind::Upload {
+                    if reclaimed {
+                        let now = Instant::now();
+                        for h in pool.heaps.iter_mut().flatten() {
+                            if h.empty() && h.empty_since.is_none() {
+                                h.empty_since = Some(now);
+                            }
+                        }
+                    }
+                    sync_upload_empty_state(pool);
+                }
+                existing
+            };
+            if grow_ahead_on && found.is_none() && len <= block && p[kind as usize].refill_running {
+                let wait_t0 = Instant::now();
+                let deadline = wait_t0 + grow_ahead_coalesce_wait(kind);
+                while p[kind as usize].refill_running {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, timeout) = REFILL_DONE
+                        .wait_timeout(p, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    p = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                let pool = &mut p[kind as usize];
+                let (retry, reclaimed) = pool.request_existing_only(len, shared_dirty_mode);
+                if shared_dirty_mode && reclaimed && pool.has_dirty() && !pool.scrub_in_flight {
+                    pool.scrub_in_flight = true;
+                    trigger_scrub = true;
+                }
+                if keep_upload && kind == Kind::Upload {
+                    if reclaimed {
+                        let now = Instant::now();
+                        for h in pool.heaps.iter_mut().flatten() {
+                            if h.empty() && h.empty_since.is_none() {
+                                h.empty_since = Some(now);
+                            }
+                        }
+                    }
+                    sync_upload_empty_state(pool);
+                }
+                if retry.is_some() {
+                    let waited_us = wait_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    GROW_AHEAD_STATS[GA_COALESCED].fetch_add(1, Ordering::Relaxed);
+                    GROW_AHEAD_STATS[GA_COALESCED_US].fetch_add(waited_us, Ordering::Relaxed);
+                }
+                found = retry;
+            }
+            if let Some(hit) = found {
+                let pool = &mut p[kind as usize];
+                let target_spares = if grow_ahead_on {
+                    pool.grow_ahead_target_spares(kind, Instant::now())
+                } else {
+                    1
+                };
+                let trigger = if refill_on
+                    && !card_fast_pressure
+                    && !upload_refill_backed_off(kind, keep_upload)
+                    && pool.needs_refill_with_grow_ahead_cap(
+                        kind,
+                        block,
+                        alloc_off_frame,
+                        buf_commit_pool,
+                        shared_buf_pool,
+                        grow_ahead_pct,
+                        target_spares,
+                    ) {
+                    pool.refill_in_flight = true;
+                    true
+                } else {
+                    false
+                };
+                Some((hit, trigger))
+            } else {
+                None
+            }
+        };
+        if trigger_scrub {
+            dispatch_shared_scrub(device);
+        }
+        if let Some((hit, trigger_refill)) = fast_hit {
+            if trigger_refill {
+                dispatch_refill(device, kind);
+            }
+            return Some(hit);
+        }
+        // Run idle-spare reclamation strictly outside both `POOLS` and `MakerGate`,
+        // preserving our `upload_keep` skip rule for `Kind::Upload`.
+        let skip_upload_idle = keep_upload && upload_keep_active_for(sampled_free_ram());
+        sweep_idle_before_grow(
+            &POOLS,
+            Instant::now(),
+            Some(kind),
+            skip_upload_idle,
+            current_spare_budget,
+            release_idle_heap,
+        );
+        let mut gate_scrub = false;
+        let mut gate_refill = false;
+        let taken = take_from_pool_maker(
+            len,
+            shared_dirty_mode,
+            || PoolGuard { pools: pools(), kind: kind as usize },
+            &MAKER_GATES[kind as usize],
+            |pool, found, reclaimed| {
+                if shared_dirty_mode && reclaimed && pool.has_dirty() && !pool.scrub_in_flight {
+                    pool.scrub_in_flight = true;
+                    gate_scrub = true;
+                }
+                if keep_upload && kind == Kind::Upload {
+                    if reclaimed {
+                        let now = Instant::now();
+                        for h in pool.heaps.iter_mut().flatten() {
+                            if h.empty() && h.empty_since.is_none() {
+                                h.empty_since = Some(now);
+                            }
+                        }
+                    }
+                    sync_upload_empty_state(pool);
+                }
+                let target_spares = if found && grow_ahead_on {
+                    pool.grow_ahead_target_spares(kind, Instant::now())
+                } else {
+                    1
+                };
+                if found
+                    && refill_on
+                    && !card_fast_pressure
+                    && !upload_refill_backed_off(kind, keep_upload)
+                    && pool.needs_refill_with_grow_ahead_cap(
+                        kind,
+                        block,
+                        alloc_off_frame,
+                        buf_commit_pool,
+                        shared_buf_pool,
+                        grow_ahead_pct,
+                        target_spares,
+                    )
+                {
+                    pool.refill_in_flight = true;
+                    gate_refill = true;
+                }
+            },
+            create_and_install,
+        );
+        if gate_scrub {
+            dispatch_shared_scrub(device);
+        }
+        if gate_refill {
+            dispatch_refill(device, kind);
+        }
+        return taken.map(|t| match t {
+            MakerTaken::Existing(h, n, at, fresh) | MakerTaken::Created(h, n, at, fresh) => {
+                (h, n, at, fresh)
+            }
+        });
     }
     let attempt = {
         let mut p = pools();
@@ -2203,19 +3018,20 @@ fn take_inner(
         };
         let mut req = first_req;
         // Single-maker coalescing under `XIAOHU_HEAP_GROW_AHEAD`: when a
-        // background refill of this kind is already inside `CreateHeap` and its
-        // block size fits `len`, wait briefly for it rather than firing a
-        // duplicate 128 MiB `CreateHeap` on the frame thread. Skip on `alloc_bg`
-        // workers so a worker never blocks 50 ms waiting on a queued refill.
+        // background refill of this kind is actively inside `CreateHeap`
+        // (`refill_running`, not merely queued behind busy `alloc_bg` workers)
+        // and its block size fits `len`, wait briefly for it rather than firing
+        // a duplicate `CreateHeap` on the frame thread. Skip on `alloc_bg`
+        // workers so a worker never blocks waiting on another refill.
         if grow_ahead_on
             && !crate::hitch::in_bg_alloc()
             && matches!(req, Some(HeapRequest::Grow(_)))
             && len <= block
-            && p[kind as usize].refill_in_flight
+            && p[kind as usize].refill_running
         {
             let wait_t0 = Instant::now();
-            let deadline = wait_t0 + HEAP_GROW_AHEAD_COALESCE_WAIT;
-            while p[kind as usize].refill_in_flight {
+            let deadline = wait_t0 + grow_ahead_coalesce_wait(kind);
+            while p[kind as usize].refill_running {
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
@@ -2273,16 +3089,22 @@ fn take_inner(
         match req {
             HeapRequest::Existing(heap, number, at, fresh) => {
                 let pool = &mut p[kind as usize];
+                let target_spares = if grow_ahead_on {
+                    pool.grow_ahead_target_spares(kind, Instant::now())
+                } else {
+                    1
+                };
                 let trigger = if refill_on
                     && !card_fast_pressure
                     && !upload_refill_backed_off(kind, keep_upload)
-                    && pool.needs_refill_with_grow_ahead(
+                    && pool.needs_refill_with_grow_ahead_cap(
                         kind,
                         block,
                         alloc_off_frame,
                         buf_commit_pool,
                         shared_buf_pool,
                         grow_ahead_pct,
+                        target_spares,
                     ) {
                     pool.refill_in_flight = true;
                     true
@@ -2320,90 +3142,7 @@ fn take_inner(
         current_spare_budget,
         release_idle_heap,
     );
-    let heap_size = heap_size_for(kind, len);
-    let fg_create = !crate::hitch::in_bg_alloc();
-    if fg_create {
-        crate::alloc_bg::note_fg_heap_grow(kind.grow_kind(), heap_size);
-    }
-    let fg_t0 = ((grow_ahead_on || keep_upload) && fg_create).then(Instant::now);
-    let made = create_heap_raw(device, kind, heap_size);
-    if let Some(start) = fg_t0 {
-        let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        if keep_upload {
-            note_waited_create(kind, heap_size, elapsed_us);
-        }
-        if grow_ahead_on {
-            GROW_AHEAD_STATS[GA_FG_FALLBACK].fetch_add(1, Ordering::Relaxed);
-            GROW_AHEAD_STATS[GA_FG_FALLBACK_US].fetch_add(elapsed_us, Ordering::Relaxed);
-        }
-    }
-    let Some(heap) = made.as_ref().ok().and_then(|h| h.clone()) else {
-        let error = made.err().map(|err| err.code());
-        let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
-        match notice {
-            Some(CreationNotice::OutOfMemory) => tracing::warn!(
-                kind = kind as usize,
-                cooldown = ?HEAP_RETRY_DELAY,
-                "out of memory creating a heap for placed buffers; pausing heap creation of this kind"
-            ),
-            Some(CreationNotice::Refused) => tracing::warn!(
-                kind = kind as usize,
-                ?error,
-                "no heap for placed buffers; disabling heap creation of this kind"
-            ),
-            None => (),
-        }
-        return None;
-    };
-    crate::made::at("heap of placed buffers", heap_size);
-    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-    crate::residency::set_heap(device, &heap, kind.residency_priority());
-    crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut slots = HeapSlots::new(heap_size);
-    let fresh = slots.cut(0, heap_size, len);
-    let made = Heap {
-        heap: heap.clone(),
-        slots,
-        empty_since: None,
-        pregrown: false,
-    };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
-    let recovered = pool.creation.succeeded(attempt);
-    let trigger_next = if refill_on
-        && !card_fast_pressure
-        && !upload_refill_backed_off(kind, keep_upload)
-        && pool.needs_refill_with_grow_ahead(
-            kind,
-            block,
-            alloc_off_frame,
-            buf_commit_pool,
-            shared_buf_pool,
-            grow_ahead_pct,
-        ) {
-        pool.refill_in_flight = true;
-        true
-    } else {
-        false
-    };
-    drop(pools);
-    if recovered {
-        tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
-    }
-    if trigger_next {
-        dispatch_refill(device, kind);
-    }
-    Some((heap, number, 0, fresh))
+    create_and_install(attempt)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -2485,16 +3224,54 @@ fn should_release_empty_spare(
 enum GrowAheadRelease {
     Keep,
     ReleaseExcess,
+    ReleaseBurst,
     ReleasePressure,
     ReleaseIdle,
 }
 
 /// Pure release rule for empty spare heaps under `XIAOHU_HEAP_GROW_AHEAD`:
-/// - At most one empty spare heap per pool (`kept_one` drops extras immediately).
-/// - Card-side spares drop immediately when card memory is under pressure.
-/// - PC-side spares drop immediately under RAM or shared-memory pressure.
-/// - Any spare that has been idle for `SPARE_IDLE` (`15 s`) while active pool
-///   usage no longer needs it (`spare_unneeded`) is released.
+/// - Card-side spares drop immediately on `< 10 GB` cards or under card/commit pressure.
+/// - PC-side spares drop immediately under RAM, shared-memory, or commit pressure.
+/// - Any 2nd (burst) spare drops immediately if burst headroom tightens
+///   (`ReleasePressure`) or once burst mode cools back to `target_spares == 1`
+///   (`ReleaseBurst`).
+/// - Any spare above `target_spares` drops immediately (`ReleaseExcess`).
+/// - Any spare idle for `SPARE_IDLE` (`15 s`) while active pool usage no longer
+///   needs it (`spare_unneeded`) is released (`ReleaseIdle`).
+#[allow(clippy::too_many_arguments)]
+fn should_release_grow_ahead_spare_capped(
+    kind: Kind,
+    idle: Option<Duration>,
+    kept_count: usize,
+    target_spares: usize,
+    card_grow_ok: bool,
+    pc_headroom_ok: bool,
+    burst_headroom_ok: bool,
+    spare_unneeded: bool,
+) -> GrowAheadRelease {
+    if kind.is_card_side() {
+        if !card_grow_ok {
+            return GrowAheadRelease::ReleasePressure;
+        }
+    } else if !pc_headroom_ok {
+        return GrowAheadRelease::ReleasePressure;
+    }
+    if kept_count >= target_spares {
+        if target_spares == 1 && kept_count == 1 {
+            return GrowAheadRelease::ReleaseBurst;
+        }
+        return GrowAheadRelease::ReleaseExcess;
+    }
+    if kept_count >= 1 && !burst_headroom_ok {
+        return GrowAheadRelease::ReleasePressure;
+    }
+    if spare_unneeded && idle.is_some_and(|d| d >= SPARE_IDLE) {
+        return GrowAheadRelease::ReleaseIdle;
+    }
+    GrowAheadRelease::Keep
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn should_release_grow_ahead_spare(
     kind: Kind,
@@ -2507,17 +3284,16 @@ fn should_release_grow_ahead_spare(
     if kept_one {
         return GrowAheadRelease::ReleaseExcess;
     }
-    if kind.is_card_side() {
-        if !card_grow_ok {
-            return GrowAheadRelease::ReleasePressure;
-        }
-    } else if !pc_headroom_ok {
-        return GrowAheadRelease::ReleasePressure;
-    }
-    if spare_unneeded && idle.is_some_and(|d| d >= SPARE_IDLE) {
-        return GrowAheadRelease::ReleaseIdle;
-    }
-    GrowAheadRelease::Keep
+    should_release_grow_ahead_spare_capped(
+        kind,
+        idle,
+        0,
+        1,
+        card_grow_ok,
+        pc_headroom_ok,
+        true,
+        spare_unneeded,
+    )
 }
 
 /// A piece free again: joined with the free pieces beside it (or routed into
@@ -2563,16 +3339,52 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     } else {
         (true, !low_ram)
     };
-    let card_grow_ok = if grow_ahead_on && do_sweep {
-        card_grow_ahead_allowed(CardPressureInput::sample_for(0), 0)
+    let card_input = if grow_ahead_on && do_sweep {
+        Some(CardPressureInput::sample_for(0))
     } else {
-        true
+        None
     };
-    let pc_grow_ok = ram_headroom_ok && (!grow_ahead_on || !crate::cardmem::shared_or_commit_tight());
-    let (released, trigger_scrub, ga_idle_rel, ga_press_rel): (Vec<(usize, Heap)>, bool, u64, u64) = {
+    let card_grow_ok = card_input.is_none_or(|inp| card_grow_ahead_allowed(inp, 0));
+    let card_burst_ok = card_input
+        .is_none_or(|inp| card_grow_ahead_burst_allowed(inp, heap_size_for(Kind::Card, STEP)));
+    let ga_tight = if grow_ahead_on {
+        crate::cardmem::shared_or_commit_tight()
+    } else {
+        false
+    };
+    let ga_commit = if grow_ahead_on {
+        crate::commit_pressure::current()
+    } else {
+        crate::commit_pressure::CommitPressure::Normal
+    };
+    let pc_grow_ok = if grow_ahead_on {
+        pc_grow_ahead_allowed(free_ram, 0, ga_tight, ga_commit)
+    } else {
+        ram_headroom_ok
+    };
+    let pc_burst_ok = if grow_ahead_on {
+        pc_grow_ahead_allowed(
+            free_ram,
+            heap_size_for(Kind::Upload, STEP).saturating_mul(2),
+            ga_tight,
+            ga_commit,
+        )
+    } else {
+        false
+    };
+    let (released, ga_released, trigger_scrub, ga_idle_rel, ga_burst_rel, ga_press_rel): (
+        Vec<(usize, Heap)>,
+        Vec<(Kind, Heap)>,
+        bool,
+        u64,
+        u64,
+        u64,
+    ) = {
         let mut pools = pools();
         let mut out = Vec::new();
+        let mut ga_out = Vec::new();
         let mut ga_idle = 0u64;
+        let mut ga_burst = 0u64;
         let mut ga_press = 0u64;
         {
             let pool = &mut pools[kind];
@@ -2605,17 +3417,25 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                 let over = crate::upload_keep::over_cap(&pool.empties(now));
                 late.extend(pool.take_numbers(&over));
             } else if became_empty {
-                let other_empty = pool
-                    .heaps
-                    .iter()
-                    .enumerate()
-                    .any(|(i, slot)| i != heap && slot.as_ref().is_some_and(Heap::empty));
-                let card_side = kind_from_index(kind).is_some_and(Kind::is_card_side);
+                let parsed_kind = kind_from_index(kind);
+                let card_side = parsed_kind.is_some_and(Kind::is_card_side);
+                let ga_target = if grow_ahead_on {
+                    parsed_kind.map_or(1, |pk| pool.grow_ahead_target_spares(pk, now))
+                } else {
+                    1
+                };
+                let empty_total = pool.empty_heap_count();
+                let over_empty_cap = empty_total > ga_target;
                 let ga_card_pressure = grow_ahead_on
                     && card_side
-                    && (crate::cardmem::trim_pressure_raw() || crate::cardmem::low_reserve_raw());
+                    && (crate::cardmem::trim_pressure_raw()
+                        || crate::cardmem::low_reserve_raw()
+                        || crate::cardmem::pressure_level() > 0
+                        || ga_tight
+                        || ga_commit != crate::commit_pressure::CommitPressure::Normal
+                        || !card_grow_ahead_enabled_for_device());
                 let release_now = has_unusable
-                    || other_empty
+                    || over_empty_cap
                     || (!card_side && low_ram)
                     || (card_side && trim_pressure)
                     || ga_card_pressure;
@@ -2623,7 +3443,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                     if ga_card_pressure {
                         ga_press += 1;
                     }
-                    out.push((kind, h));
+                    if grow_ahead_on
+                        && let Some(pk) = parsed_kind
+                            .filter(|pk| matches!(pk, Kind::Card | Kind::Upload | Kind::ReadBack))
+                    {
+                        ga_out.push((pk, h));
+                    } else {
+                        out.push((kind, h));
+                    }
                 }
             }
         }
@@ -2642,7 +3469,17 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                 } else {
                     false
                 };
-                let mut kept_one = false;
+                let ga_target_k = if ga_managed_k {
+                    parsed_k.map_or(1, |pk| pool.grow_ahead_target_spares(pk, now))
+                } else {
+                    1
+                };
+                let ga_burst_ok_k = match parsed_k {
+                    Some(Kind::Card) => card_burst_ok && !trim_pressure,
+                    Some(Kind::Upload) => pc_burst_ok,
+                    _ => false,
+                };
+                let mut kept_count = 0usize;
                 for slot in &mut pool.heaps {
                     if safe_retire
                         && let Some(h) = slot.as_mut()
@@ -2662,16 +3499,22 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                         }
                         let idle = h.empty_since.map(|t| now.saturating_duration_since(t));
                         let release = if let Some(pk) = parsed_k.filter(|_| ga_managed_k) {
-                            match should_release_grow_ahead_spare(
+                            match should_release_grow_ahead_spare_capped(
                                 pk,
                                 idle,
-                                kept_one,
+                                kept_count,
+                                ga_target_k,
                                 card_grow_ok && !trim_pressure,
                                 pc_grow_ok,
+                                ga_burst_ok_k,
                                 spare_unneeded,
                             ) {
                                 GrowAheadRelease::Keep => false,
                                 GrowAheadRelease::ReleaseExcess => true,
+                                GrowAheadRelease::ReleaseBurst => {
+                                    ga_burst += 1;
+                                    true
+                                }
                                 GrowAheadRelease::ReleasePressure => {
                                     ga_press += 1;
                                     true
@@ -2689,19 +3532,23 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                                 alloc_off_frame,
                                 buf_commit_pool,
                                 shared_buf_pool,
-                                kept_one,
+                                kept_count > 0,
                                 vram_headroom_ok,
                                 ram_headroom_ok,
                                 trim_pressure,
                             )
                         };
                         if !release {
-                            kept_one = true;
+                            kept_count += 1;
                         }
                         release
                     });
                     if should_release && let Some(h) = slot.take() {
-                        out.push((k, h));
+                        if let Some(pk) = parsed_k.filter(|_| ga_managed_k) {
+                            ga_out.push((pk, h));
+                        } else {
+                            out.push((k, h));
+                        }
                     }
                 }
             }
@@ -2720,10 +3567,16 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         } else {
             false
         };
-        (out, trigger_scrub, ga_idle, ga_press)
+        (out, ga_out, trigger_scrub, ga_idle, ga_burst, ga_press)
     };
+    // `POOLS` was dropped at the end of the block above; never acquire
+    // `MakerGate::state` while `POOLS` is held.
+    MAKER_GATES[kind].notify_return();
     if ga_idle_rel > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_IDLE].fetch_add(ga_idle_rel, Ordering::Relaxed);
+    }
+    if ga_burst_rel > 0 {
+        GROW_AHEAD_STATS[GA_RELEASED_BURST].fetch_add(ga_burst_rel, Ordering::Relaxed);
     }
     if ga_press_rel > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_PRESSURE].fetch_add(ga_press_rel, Ordering::Relaxed);
@@ -2731,6 +3584,12 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of each heap.
     release_uploads_off_thread(late, false);
     let mut wm_card_bytes = 0u64;
+    for (pk, h) in ga_released {
+        if trim_pressure && pk.is_card_side() {
+            wm_card_bytes = wm_card_bytes.saturating_add(h.slots.size);
+        }
+        release_grow_ahead_heap_off_thread(pk, h);
+    }
     for (k, h) in released {
         let size = h.slots.size;
         let parsed = kind_from_index(k);
@@ -2811,6 +3670,9 @@ pub(crate) fn second(now: Instant) {
     if crate::perf_flags::upload_heap_keep() {
         sweep_kept_uploads(now);
     }
+    if crate::perf_flags::heap_grow_ahead() {
+        sweep_grow_ahead_spares(now);
+    }
     if crate::commit_pressure::live_enabled() {
         let pressure = crate::commit_pressure::current();
         if pressure_idle_limit(pressure).is_some() {
@@ -2820,9 +3682,6 @@ pub(crate) fn second(now: Instant) {
     }
     if CARD_SPLIT.get() == Some(&true) {
         sweep_brief(&POOLS, now, retire_brief_heap);
-    }
-    if crate::perf_flags::heap_grow_ahead() {
-        sweep_grow_ahead_spares(now);
     }
 }
 
@@ -2979,29 +3838,54 @@ pub(crate) fn waited_creates_line() {
     tracing::info!("{}", format_waited_creates_line(by_kind, sums, sampled_free_ram(), kept));
 }
 
+/// Releases an empty grow-ahead spare heap on `xiaohu-drop` so neither the
+/// 1 Hz present-thread sweep nor `put_back` ever blocks a frame thread on
+/// synchronous `ID3D12Heap::Release()`. Called strictly outside `POOLS`.
+fn release_grow_ahead_heap_off_thread(kind: Kind, heap: Heap) {
+    let size = heap.slots.size;
+    let gone = ReleasedHeap { kind, size, _heap: heap };
+    let in_flight = if crate::intelgen::intel_heap_retire() {
+        let (started, finished) = crate::host::submissions();
+        started > finished
+    } else {
+        false
+    };
+    if in_flight {
+        crate::host::retire(DeferDrop::new(gone, crate::host::drop_later));
+    } else {
+        crate::host::drop_later(gone);
+    }
+}
+
 /// 1 Hz sweep under `XIAOHU_HEAP_GROW_AHEAD` that releases empty spares once
-/// card/PC memory enters pressure or when idle past [`SPARE_IDLE`] and no
-/// longer needed, even if no recent `put_back` ran. Samples `cardmem` and
-/// drops heaps strictly outside `POOLS`.
+/// card/PC memory enters pressure, when a 2nd burst spare's hold expires, or
+/// when idle past [`SPARE_IDLE`] and no longer needed, even if no recent
+/// `put_back` ran. Samples `cardmem` and hands released heaps to `xiaohu-drop`
+/// strictly outside `POOLS`.
 fn sweep_grow_ahead_spares(now: Instant) {
     let free_ram = sampled_free_ram();
-    let low_ram = free_ram.is_some_and(|avail| avail < LOW_AVAIL_RAM);
     let skip_upload_keep = crate::perf_flags::upload_heap_keep() && upload_keep_active_for(free_ram);
-    let card_grow_ok = card_grow_ahead_allowed(CardPressureInput::sample_for(0), 0)
-        && !crate::cardmem::trim_pressure();
-    let pc_grow_ok = !low_ram
-        && crate::alloc_bg::ram_headroom_allows(0)
-        && !crate::cardmem::shared_or_commit_tight();
+    let trim_pressure = crate::cardmem::trim_pressure();
+    let card_input = CardPressureInput::sample_for(0);
+    let card_grow_ok = card_grow_ahead_allowed(card_input, 0) && !trim_pressure;
+    let card_burst_ok =
+        card_grow_ahead_burst_allowed(card_input, heap_size_for(Kind::Card, STEP)) && !trim_pressure;
+    let tight = crate::cardmem::shared_or_commit_tight();
+    let cp = crate::commit_pressure::current();
+    let pc_grow_ok = pc_grow_ahead_allowed(free_ram, 0, tight, cp);
+    let pc_burst_ok =
+        pc_grow_ahead_allowed(free_ram, heap_size_for(Kind::Upload, STEP).saturating_mul(2), tight, cp);
     let safe_retire = crate::intelgen::intel_heap_retire();
-    let (started, finished) = if safe_retire {
-        crate::host::submissions()
+    let finished = if safe_retire {
+        crate::host::submissions().1
     } else {
-        (0, 0)
+        0
     };
-    let (released, ga_idle, ga_press): (Vec<(Kind, Heap)>, u64, u64) = {
+    let (released, ga_idle, ga_burst, ga_press): (Vec<(Kind, Heap)>, u64, u64, u64) = {
         let mut pools = pools();
         let mut out = Vec::new();
         let mut idle_n = 0u64;
+        let mut burst_n = 0u64;
         let mut press_n = 0u64;
         for kind in [Kind::Card, Kind::Upload, Kind::ReadBack] {
             if kind == Kind::Upload && skip_upload_keep {
@@ -3010,7 +3894,13 @@ fn sweep_grow_ahead_spares(now: Instant) {
             let pool = &mut pools[kind as usize];
             let block = heap_size_for(kind, STEP);
             let spare_unneeded = pool.spare_unneeded_when_idle(block);
-            let mut kept_one = false;
+            let target_spares = pool.grow_ahead_target_spares(kind, now);
+            let burst_ok_k = match kind {
+                Kind::Card => card_burst_ok,
+                Kind::Upload => pc_burst_ok,
+                _ => false,
+            };
+            let mut kept_count = 0usize;
             for slot in &mut pool.heaps {
                 if safe_retire
                     && let Some(h) = slot.as_mut()
@@ -3029,19 +3919,25 @@ fn sweep_grow_ahead_spares(now: Instant) {
                         return true;
                     }
                     let idle = h.empty_since.map(|t| now.saturating_duration_since(t));
-                    match should_release_grow_ahead_spare(
+                    match should_release_grow_ahead_spare_capped(
                         kind,
                         idle,
-                        kept_one,
+                        kept_count,
+                        target_spares,
                         card_grow_ok,
                         pc_grow_ok,
+                        burst_ok_k,
                         spare_unneeded,
                     ) {
                         GrowAheadRelease::Keep => {
-                            kept_one = true;
+                            kept_count += 1;
                             false
                         }
                         GrowAheadRelease::ReleaseExcess => true,
+                        GrowAheadRelease::ReleaseBurst => {
+                            burst_n += 1;
+                            true
+                        }
                         GrowAheadRelease::ReleasePressure => {
                             press_n += 1;
                             true
@@ -3060,27 +3956,19 @@ fn sweep_grow_ahead_spares(now: Instant) {
                 sync_upload_empty_state(pool);
             }
         }
-        (out, idle_n, press_n)
+        (out, idle_n, burst_n, press_n)
     };
     if ga_idle > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_IDLE].fetch_add(ga_idle, Ordering::Relaxed);
+    }
+    if ga_burst > 0 {
+        GROW_AHEAD_STATS[GA_RELEASED_BURST].fetch_add(ga_burst, Ordering::Relaxed);
     }
     if ga_press > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_PRESSURE].fetch_add(ga_press, Ordering::Relaxed);
     }
     for (kind, h) in released {
-        let size = h.slots.size;
-        if safe_retire {
-            crate::hostmem::heap_of_pieces_gone(kind.place(), size);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
-            if started > finished {
-                crate::host::retire(h);
-            } else {
-                crate::host::drop_later(h);
-            }
-        } else {
-            release_empty_heap_now(kind, h);
-        }
+        release_grow_ahead_heap_off_thread(kind, h);
     }
 }
 
@@ -3776,11 +4664,7 @@ mod tests {
                 pregrown: false,
             })],
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
             Some(HeapRequest::Grow(epoch)) => epoch,
@@ -3987,11 +4871,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
         assert!(pool.needs_refill(Kind::Card, HEAP, true, false, false));
         assert!(pool.needs_refill(Kind::Upload, HEAP, true, false, false));
@@ -4471,11 +5351,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
         // Install two 128 MiB heaps and checkerboard-fragment them so total_free_bytes
         // reaches 128 MiB (== HEAP) while no single contiguous run exceeds 4 MiB.
@@ -4519,11 +5395,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
 
         // Compact 32 MiB ReadBack block under XIAOHU_ALLOC_OFF_FRAME=1 (0 MiB VRAM).
@@ -4552,11 +5424,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
 
         // With all switches OFF: no kind triggers bg refill, ReadBack uses legacy pc_block, spares expire at SPARE_IDLE.
@@ -4595,11 +5463,7 @@ mod card12_tests {
         let pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
 
         // When only BUF_COMMIT_POOL is ON: Card, Shared, GpuUpload refill; Upload and ReadBack do not.
@@ -4632,11 +5496,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
         pool.install_empty(7, 3 * STEP, now);
 
@@ -4663,11 +5523,7 @@ mod card12_tests {
         let mut pool = Pool::<u8> {
             heaps: Vec::new(),
             creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
+            ..Pool::new()
         };
         let empty_idx = pool.install_empty(1, 2 * STEP, now);
         let live_idx = pool.install_empty(2, 2 * STEP, now);
@@ -4732,15 +5588,7 @@ mod shared_buf_pool_tests {
     use super::*;
 
     fn empty_pool() -> Pool<u8> {
-        Pool {
-            heaps: Vec::new(),
-            creation: HeapCreation::Ready(0),
-            refill_in_flight: false,
-            scrub_in_flight: false,
-            recent_req_cur: 0,
-            recent_req_prev: 0,
-            recent_req_count: 0,
-        }
+        Pool::new()
     }
 
     #[test]
@@ -5311,6 +6159,7 @@ mod shared_buf_pool_tests {
 
     #[test]
     fn grow_ahead_respects_cardmem_pressure_and_simulated_8gb() {
+        use crate::commit_pressure::CommitPressure;
         const MIB: u64 = 1 << 20;
         // Comfortable 12 GB card (~11,242 MiB budget, 7,375 MiB used): allowed.
         let card12_snap = crate::cardmem::Snapshot::from_video_memory(
@@ -5320,6 +6169,8 @@ mod shared_buf_pool_tests {
         );
         let healthy12 = CardPressureInput {
             snapshot: Some(card12_snap),
+            dedicated_vram_mb: Some(12_010),
+            commit_pressure: CommitPressure::Normal,
             low_reserve_raw: false,
             trim_pressure_raw: false,
             pressure_level: 0,
@@ -5327,6 +6178,45 @@ mod shared_buf_pool_tests {
             may_grow_ok: true,
         };
         assert!(card_grow_ahead_allowed(healthy12, HEAP));
+        assert!(card_grow_ahead_burst_allowed(healthy12, HEAP));
+
+        // 6 GB and 8 GB cards: NEVER pre-grow card-side heaps (0 MiB extra VRAM),
+        // even with ample unused VRAM (honours `XIAOHU_SIMULATE_VRAM_MB`).
+        let empty6_snap = crate::cardmem::Snapshot::from_video_memory(
+            [5_200 * MIB, 1_500 * MIB, 16_000 * MIB, 1_000 * MIB],
+            0,
+            Some(false),
+        );
+        assert!(!card_grow_ahead_allowed(
+            CardPressureInput {
+                snapshot: Some(empty6_snap),
+                dedicated_vram_mb: Some(6_144),
+                ..healthy12
+            },
+            HEAP
+        ));
+        let empty8_snap = crate::cardmem::Snapshot::from_video_memory(
+            [6_881 * MIB, 2_000 * MIB, 16_000 * MIB, 1_000 * MIB],
+            0,
+            Some(false),
+        );
+        assert!(!card_grow_ahead_allowed(
+            CardPressureInput {
+                snapshot: Some(empty8_snap),
+                dedicated_vram_mb: Some(8_192),
+                ..healthy12
+            },
+            HEAP
+        ));
+        // Even if dedicated_vram_mb is unknown, an 8 GB DXGI budget (< 8.5 GiB) is blocked.
+        assert!(!card_grow_ahead_allowed(
+            CardPressureInput {
+                snapshot: Some(empty8_snap),
+                dedicated_vram_mb: None,
+                ..healthy12
+            },
+            HEAP
+        ));
 
         // Simulated 8 GB card (`XIAOHU_SIMULATE_VRAM_MB=8192` -> ~6,881 MiB DXGI budget).
         // Under typical city-drive usage (6,200 MiB used): over/near small-card target -> NEVER pre-grow.
@@ -5337,6 +6227,8 @@ mod shared_buf_pool_tests {
         );
         let sim8_tight = CardPressureInput {
             snapshot: Some(sim8_tight_snap),
+            dedicated_vram_mb: Some(8_192),
+            commit_pressure: CommitPressure::Normal,
             low_reserve_raw: false,
             trim_pressure_raw: false,
             pressure_level: 0,
@@ -5345,7 +6237,7 @@ mod shared_buf_pool_tests {
         };
         assert!(!card_grow_ahead_allowed(sim8_tight, HEAP));
 
-        // Even with ample raw numbers, any single pressure flag blocks pre-grow.
+        // Even with ample raw numbers, any single pressure or commit flag blocks pre-grow.
         assert!(!card_grow_ahead_allowed(
             CardPressureInput { low_reserve_raw: true, ..healthy12 },
             HEAP
@@ -5363,7 +6255,23 @@ mod shared_buf_pool_tests {
             HEAP
         ));
         assert!(!card_grow_ahead_allowed(
+            CardPressureInput { commit_pressure: CommitPressure::Tight, ..healthy12 },
+            HEAP
+        ));
+        assert!(!card_grow_ahead_allowed(
             CardPressureInput { may_grow_ok: false, ..healthy12 },
+            HEAP
+        ));
+
+        // 12 GB card with ~800 MiB free below budget: allows 1 steady spare (512 MiB reserve)
+        // when under target-reserve, but blocks 2nd burst spare (requires >= 1 GiB free).
+        let mid12_snap = crate::cardmem::Snapshot::from_video_memory(
+            [11_242 * MIB, 10_200 * MIB, 16_000 * MIB, 2_000 * MIB],
+            0,
+            Some(false),
+        );
+        assert!(!card_grow_ahead_burst_allowed(
+            CardPressureInput { snapshot: Some(mid12_snap), ..healthy12 },
             HEAP
         ));
 
@@ -5377,6 +6285,14 @@ mod shared_buf_pool_tests {
             CardPressureInput { snapshot: Some(spill_snap), ..healthy12 },
             HEAP
         ));
+
+        // PC-side gate: requires >= 4 GiB + extra free RAM and Normal commit pressure.
+        assert!(pc_grow_ahead_allowed(Some(6_000 * MIB), HEAP, false, CommitPressure::Normal));
+        assert!(!pc_grow_ahead_allowed(Some(4_150 * MIB), 2 * HEAP, false, CommitPressure::Normal));
+        assert!(!pc_grow_ahead_allowed(Some(3_900 * MIB), HEAP, false, CommitPressure::Normal));
+        assert!(!pc_grow_ahead_allowed(Some(6_000 * MIB), HEAP, true, CommitPressure::Normal));
+        assert!(!pc_grow_ahead_allowed(Some(6_000 * MIB), HEAP, false, CommitPressure::Tight));
+        assert!(!pc_grow_ahead_allowed(Some(6_000 * MIB), HEAP, false, CommitPressure::Critical));
 
         // Under pressure, an existing card spare is released immediately (even idle = 0s).
         assert_eq!(
@@ -5395,6 +6311,70 @@ mod shared_buf_pool_tests {
     }
 
     #[test]
+    fn grow_ahead_burst_raises_cap_to_two_and_decays_when_quiet() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut pool: Pool<u8> = Pool::new();
+
+        // Install one active heap at 75% usage (96 MiB / 128 MiB).
+        pool.install_empty(1, HEAP, t0);
+        for _ in 0..3 {
+            assert!(pool.request(32 * MIB, || t0).is_some());
+        }
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Upload, t0), 1);
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Card, t0), 1);
+        assert_eq!(pool.grow_ahead_target_spares(Kind::ReadBack, t0), 1);
+
+        // First activity alone does not enter burst mode.
+        pool.note_grow_ahead_activity(t0);
+        assert!(!pool.in_grow_ahead_burst(t0));
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Upload, t0), 1);
+
+        // Second activity within 3 s activates burst mode (target_spares = 2 for Card/Upload, still 1 for ReadBack).
+        let t1 = t0 + Duration::from_secs(1);
+        pool.note_grow_ahead_activity(t1);
+        assert!(pool.in_grow_ahead_burst(t1));
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Upload, t1), 2);
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Card, t1), 2);
+        assert_eq!(pool.grow_ahead_target_spares(Kind::ReadBack, t1), 1);
+
+        // With 1 empty spare already installed, burst mode still triggers a 2nd spare while active pool is >= 75%.
+        pool.install_empty(2, HEAP, t1);
+        assert_eq!(pool.empty_heap_count(), 1);
+        assert!(!pool.below_grow_ahead_water_for(HEAP, 75, 1));
+        assert!(pool.below_grow_ahead_water_for(HEAP, 75, 2));
+
+        // With 2 empty spares installed, capped at 2.
+        pool.install_empty(3, HEAP, t1);
+        assert_eq!(pool.empty_heap_count(), 2);
+        assert!(!pool.below_grow_ahead_water_for(HEAP, 75, 2));
+
+        // While burst holds and burst headroom is ok, the 2nd spare is retained; if burst headroom drops, 2nd spare releases.
+        assert_eq!(
+            should_release_grow_ahead_spare_capped(Kind::Upload, Some(Duration::ZERO), 1, 2, true, true, true, false),
+            GrowAheadRelease::Keep
+        );
+        assert_eq!(
+            should_release_grow_ahead_spare_capped(Kind::Upload, Some(Duration::ZERO), 1, 2, true, true, false, false),
+            GrowAheadRelease::ReleasePressure
+        );
+
+        // After 5 s of quiet, burst expires -> target_spares returns to 1 and 2nd spare is released as ReleaseBurst.
+        let t_quiet = t1 + HEAP_GROW_AHEAD_BURST_HOLD;
+        assert!(!pool.in_grow_ahead_burst(t_quiet));
+        assert_eq!(pool.grow_ahead_target_spares(Kind::Upload, t_quiet), 1);
+        assert_eq!(
+            should_release_grow_ahead_spare_capped(Kind::Upload, Some(Duration::ZERO), 1, 1, true, true, true, false),
+            GrowAheadRelease::ReleaseBurst
+        );
+
+        // Coalesce wait is tighter for Card (15 ms) than Upload/ReadBack (50 ms).
+        assert_eq!(grow_ahead_coalesce_wait(Kind::Card), HEAP_GROW_AHEAD_COALESCE_WAIT_CARD);
+        assert_eq!(grow_ahead_coalesce_wait(Kind::Upload), HEAP_GROW_AHEAD_COALESCE_WAIT_PC);
+        assert_eq!(grow_ahead_coalesce_wait(Kind::ReadBack), HEAP_GROW_AHEAD_COALESCE_WAIT_PC);
+    }
+
+    #[test]
     fn grow_ahead_status_line_formats_counts_and_ms() {
         let line = format_grow_ahead_status_line(
             75,
@@ -5409,15 +6389,19 @@ mod shared_buf_pool_tests {
                 pressure_skips: 5,
                 released_idle: 1,
                 released_pressure: 2,
+                burst_spares: 2,
+                released_burst: 1,
+                peak_spares: 2,
             },
         );
         assert!(line.contains("XIAOHU_HEAP_GROW_AHEAD, watermark=75%"));
-        assert!(line.contains("bg_pregrown=4 (32.5 ms)"));
+        assert!(line.contains("bg_pregrown=4 (32.5 ms, burst_spares=2, peak_spares=2)"));
         assert!(line.contains("spare_hits=3"));
         assert!(line.contains("fg_fallback=1 (12.4 ms)"));
         assert!(line.contains("coalesced=2 (1.5 ms)"));
         assert!(line.contains("pressure_skips=5"));
         assert!(line.contains("released_idle=1"));
+        assert!(line.contains("released_burst=1"));
         assert!(line.contains("released_pressure=2"));
     }
 
@@ -5448,5 +6432,322 @@ mod shared_buf_pool_tests {
         assert!(out.is_none());
         assert!(saw_err);
         assert_eq!(*log.borrow(), vec!["buffer", "owner"]);
+    }
+
+    // `unsafe impl Send for Pool<ID3D12Heap>` suppresses auto-Send for other `T`;
+    // `Pool<u32>` holds only `Send` fields (`u32`, `HeapSlots`, `Instant`, etc.).
+    unsafe impl Send for Pool<u32> {}
+
+    fn assert_gate_unlocked(gate: &std::sync::Arc<MakerGate>, context: &str) {
+        let gate = std::sync::Arc::clone(gate);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(gate.state.lock().unwrap_or_else(|e| e.into_inner()));
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "maker gate state was held during {context}"
+        );
+    }
+
+    fn install_test_heap(pool: &Mutex<Pool<u32>>, id: u32, len: u64, attempt: u64) -> (u32, usize, u64, bool) {
+        let mut slots = HeapSlots::new(HEAP);
+        let fresh = slots.cut(0, HEAP, len);
+        let made = Heap {
+            heap: id,
+            slots,
+            empty_since: None,
+            pregrown: false,
+        };
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let number = match p.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                p.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                p.heaps.push(Some(made));
+                p.heaps.len() - 1
+            }
+        };
+        let _ = p.creation.succeeded(attempt);
+        (id, number, 0, fresh)
+    }
+
+    #[test]
+    fn maker_gate_coalesces_concurrent_misses_with_gate_unlocked() {
+        use std::sync::{Arc, mpsc};
+
+        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
+        let gate = Arc::new(MakerGate::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let p1 = Arc::clone(&pool);
+        let g1 = Arc::clone(&gate);
+        let a1 = Arc::clone(&attempts);
+        let t1 = std::thread::spawn(move || {
+            take_from_pool_maker(
+                STEP,
+                false,
+                || p1.lock().unwrap_or_else(|e| e.into_inner()),
+                &g1,
+                |_, _, _| {},
+                |attempt| {
+                    let id = a1.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+                    assert_gate_unlocked(&g1, "heap creation");
+                    let _ = started_tx.send(());
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(install_test_heap(&p1, id, STEP, attempt))
+                },
+            )
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("maker started");
+
+        let p2 = Arc::clone(&pool);
+        let g2 = Arc::clone(&gate);
+        let a2 = Arc::clone(&attempts);
+        let t2 = std::thread::spawn(move || {
+            take_from_pool_maker(
+                STEP,
+                false,
+                || p2.lock().unwrap_or_else(|e| e.into_inner()),
+                &g2,
+                |_, _, _| {},
+                |attempt| {
+                    let id = a2.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+                    Some(install_test_heap(&p2, id, STEP, attempt))
+                },
+            )
+        });
+
+        assert!(gate.wait_until_waiting(1, Duration::from_secs(5)));
+        release_tx.send(()).unwrap();
+
+        let r1 = t1.join().unwrap().expect("maker succeeds");
+        let r2 = t2.join().unwrap().expect("waiter succeeds");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let (h1, o1) = match r1 {
+            MakerTaken::Created(h, _, o, _) | MakerTaken::Existing(h, _, o, _) => (h, o),
+        };
+        let (h2, o2) = match r2 {
+            MakerTaken::Created(h, _, o, _) | MakerTaken::Existing(h, _, o, _) => (h, o),
+        };
+        assert_eq!(h1, h2);
+        assert_ne!(o1, o2);
+    }
+
+    #[test]
+    fn maker_gate_wakes_waiter_on_returned_range_while_maker_blocked() {
+        use std::sync::{Arc, mpsc};
+
+        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
+        // Install one completely full heap (all bytes taken).
+        {
+            let mut slots = HeapSlots::new(HEAP);
+            slots.cut(0, HEAP, HEAP);
+            pool.lock().unwrap().heaps.push(Some(Heap {
+                heap: 10,
+                slots,
+                empty_since: None,
+                pregrown: false,
+            }));
+        }
+        let gate = Arc::new(MakerGate::new());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let p1 = Arc::clone(&pool);
+        let g1 = Arc::clone(&gate);
+        let maker = std::thread::spawn(move || {
+            take_from_pool_maker(
+                STEP,
+                false,
+                || p1.lock().unwrap_or_else(|e| e.into_inner()),
+                &g1,
+                |_, _, _| {},
+                |attempt| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(install_test_heap(&p1, 11, STEP, attempt))
+                },
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("maker started");
+
+        let p2 = Arc::clone(&pool);
+        let g2 = Arc::clone(&gate);
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = take_from_pool_maker(
+                STEP,
+                false,
+                || p2.lock().unwrap_or_else(|e| e.into_inner()),
+                &g2,
+                |_, _, _| {},
+                |_| unreachable!("waiter should take returned range"),
+            );
+            done_tx.send(res.map(|t| match t {
+                MakerTaken::Existing(h, n, at, _) => (h, n, at),
+                MakerTaken::Created(..) => panic!("expected Existing"),
+            })).unwrap();
+        });
+        assert!(gate.wait_until_waiting(1, Duration::from_secs(2)));
+
+        // Return a range to heap 0 outside gate lock, then notify outside POOLS.
+        {
+            let mut p = pool.lock().unwrap();
+            p.heaps[0].as_mut().unwrap().slots.give(0, STEP);
+        }
+        gate.notify_return();
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some((10, 0, 0)));
+        release_tx.send(()).unwrap();
+        maker.join().unwrap();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn maker_gate_allows_one_bounded_fallback_and_waits_third_caller() {
+        use std::sync::{Arc, mpsc};
+
+        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
+        let gate = Arc::new(MakerGate::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (second_started_tx, second_started_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let (release_second_tx, release_second_rx) = mpsc::channel();
+        let (results_tx, results_rx) = mpsc::channel();
+
+        let p1 = Arc::clone(&pool);
+        let g1 = Arc::clone(&gate);
+        let a1 = Arc::clone(&attempts);
+        let first = std::thread::spawn(move || {
+            take_from_pool_maker(
+                STEP,
+                false,
+                || p1.lock().unwrap_or_else(|e| e.into_inner()),
+                &g1,
+                |_, _, _| {},
+                |attempt| {
+                    let id = a1.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+                    first_started_tx.send(()).unwrap();
+                    release_first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(install_test_heap(&p1, id, STEP, attempt))
+                },
+            )
+            .map(|t| match t {
+                MakerTaken::Created(h, n, at, _) | MakerTaken::Existing(h, n, at, _) => (h, n, at),
+            })
+        });
+        first_started_rx.recv_timeout(Duration::from_secs(2)).expect("first maker started");
+
+        let release_second_rx = Arc::new(Mutex::new(release_second_rx));
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let p = Arc::clone(&pool);
+            let g = Arc::clone(&gate);
+            let a = Arc::clone(&attempts);
+            let s_tx = second_started_tx.clone();
+            let r_rx = Arc::clone(&release_second_rx);
+            let res_tx = results_tx.clone();
+            waiters.push(std::thread::spawn(move || {
+                let out = take_from_pool_maker(
+                    STEP,
+                    false,
+                    || p.lock().unwrap_or_else(|e| e.into_inner()),
+                    &g,
+                    |_, _, _| {},
+                    |attempt| {
+                        let id = a.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+                        let _ = s_tx.send(());
+                        r_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                        Some(install_test_heap(&p, id, STEP, attempt))
+                    },
+                )
+                .map(|t| match t {
+                    MakerTaken::Created(h, n, at, _) | MakerTaken::Existing(h, n, at, _) => (h, n, at),
+                });
+                res_tx.send(out).unwrap();
+            }));
+        }
+
+        second_started_rx.recv_timeout(Duration::from_secs(2)).expect("bounded fallback started");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        // Third caller waits past its deadline instead of failing or starting a third maker.
+        assert!(results_rx.recv_timeout(MAKER_WAIT + Duration::from_millis(50)).is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        release_first_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Some((1, 0, 0)));
+        assert_eq!(results_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Some((1, 0, STEP)));
+
+        release_second_tx.send(()).unwrap();
+        assert_eq!(results_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Some((2, 1, 0)));
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn maker_gate_wakes_waiter_promptly_when_maker_panics() {
+        use std::sync::{Arc, mpsc};
+
+        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
+        let gate = Arc::new(MakerGate::new());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (panic_tx, panic_rx) = mpsc::channel::<()>();
+
+        let p1 = Arc::clone(&pool);
+        let g1 = Arc::clone(&gate);
+        let first = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                take_from_pool_maker(
+                    STEP,
+                    false,
+                    || p1.lock().unwrap_or_else(|e| e.into_inner()),
+                    &g1,
+                    |_, _, _| {},
+                    |_attempt| -> Option<(u32, usize, u64, bool)> {
+                        started_tx.send(()).unwrap();
+                        let _ = panic_rx.recv_timeout(Duration::from_secs(5));
+                        panic!("the maker panics");
+                    },
+                )
+                .is_some()
+            }))
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("maker started");
+
+        let p2 = Arc::clone(&pool);
+        let g2 = Arc::clone(&gate);
+        let (res_tx, res_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let out = take_from_pool_maker(
+                STEP,
+                false,
+                || p2.lock().unwrap_or_else(|e| e.into_inner()),
+                &g2,
+                |_, _, _| {},
+                |attempt| Some(install_test_heap(&p2, 7, STEP, attempt)),
+            )
+            .map(|t| match t {
+                MakerTaken::Created(h, ..) | MakerTaken::Existing(h, ..) => h,
+            });
+            res_tx.send(out).unwrap();
+        });
+        assert!(gate.wait_until_waiting(1, Duration::from_secs(2)));
+
+        panic_tx.send(()).unwrap();
+        assert!(first.join().unwrap().is_err(), "maker panicked");
+        assert_eq!(res_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(7));
+        waiter.join().unwrap();
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((state.active, state.fallback_used), (0, false));
     }
 }

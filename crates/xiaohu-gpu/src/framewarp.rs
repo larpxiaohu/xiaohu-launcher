@@ -201,6 +201,15 @@ pub(crate) fn parse_env_switch(primary: Option<&OsStr>, alias: Option<&OsStr>) -
         .unwrap_or(false)
 }
 
+/// Whether Frame Warp can be asked for at all: only with `XIAOHU_FRAME_WARP_TRY=1`.
+/// Taken out on 23 Dec 2026: while the camera turned, the player's character
+/// came out blurred. Without it a value in a settings file does nothing, and
+/// neither the F1 menu nor the launcher shows the row.
+pub fn offered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::opt_in("XIAOHU_FRAME_WARP_TRY"))
+}
+
 /// Reads and logs `XIAOHU_FRAME_WARP` (alias `VICTORY_FRAME_WARP`) once at
 /// startup. Safe to call multiple times; subsequent calls return the cached
 /// startup switch value without re-logging.
@@ -210,6 +219,10 @@ pub fn init() -> bool {
             std::env::var_os("XIAOHU_FRAME_WARP").as_deref(),
             std::env::var_os("VICTORY_FRAME_WARP").as_deref(),
         );
+        if on && !offered() {
+            tracing::info!("frame warp: asked for, but taken out until it is repaired (XIAOHU_FRAME_WARP_TRY)");
+        }
+        let on = on && offered();
         if on {
             ASKED.store(true, Release);
         }
@@ -230,6 +243,7 @@ pub fn env_requested() -> bool {
 /// Turns Frame Warp on or off live (from F1 settings or startup).
 pub fn ask(on: bool) {
     let _ = init();
+    let on = on && offered();
     let prev = ASKED.swap(on, Release);
     if !on {
         RUNNING.store(false, Release);

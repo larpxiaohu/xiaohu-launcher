@@ -498,7 +498,7 @@ fn resolve_victory_bindings_path(
     let home = user_config_dir(victory_home, local_appdata)?;
     let file = home.join("bindings.ini");
     if !file.is_file() {
-        let _ = save_atomic(&file, DEFAULT_BINDINGS_INI);
+        let _ = save_atomic_as(&file, DEFAULT_BINDINGS_INI, false);
     }
     Some(file)
 }

@@ -143,11 +143,23 @@ extern "C" HRESULT xiaohu_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ada
 // Shared with the Rust placed-resource path. Counts rounded mip0 tiles
 // before the driver sees a request for small placement.
 extern "C" int xiaohu_mip0_fits_small(const D3D12_RESOURCE_DESC* desc);
+// Opt-in switch (`XIAOHU_SMALL_ALIGN_ARRAYS=1`): when non-zero, also probe 4 KiB
+// placement for arrays and volumes whose total footprint exceeds 128 KiB.
+extern "C" int xiaohu_small_align_arrays();
 
-// The most a texture takes at the default alignment for the small alignment to be asked for it.
-// The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
-// texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
+// The most a texture takes at the default alignment when `XIAOHU_SMALL_ALIGN_ARRAYS`
+// is off (default). Larger pieces still route to `target` via `pool_for` so they
+// never fragment the dedicated 4 KiB pool.
 static const UINT64 SMALL_MOST = 128 << 10;
+
+// Alignment eligibility is per mip-zero slice, but fragmentation depends on the
+// entire allocation. Keep only genuinely small pieces in the dedicated 4 KiB pool.
+constexpr int pool_for(bool on_small, UINT64 bytes, int target) {
+    return on_small && bytes <= (128ULL << 10) ? 2 : target;
+}
+static_assert(pool_for(true, 128 << 10, 0) == 2);
+static_assert(pool_for(true, 132 << 10, 0) == 0);
+static_assert(pool_for(false, 4096, 1) == 1);
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
@@ -156,7 +168,7 @@ static const UINT64 SMALL_MOST = 128 << 10;
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
-    if (whole->SizeInBytes > SMALL_MOST || !xiaohu_mip0_fits_small(desc))
+    if ((whole->SizeInBytes > SMALL_MOST && !xiaohu_small_align_arrays()) || !xiaohu_mip0_fits_small(desc))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
@@ -198,7 +210,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = heaps->pools[pool_for(on_small, info->SizeInBytes, target)];
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
@@ -255,7 +267,9 @@ extern "C" HRESULT xiaohu_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, co
     const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    // Dedicated heaps have no neighbours to use the tail. Do not probe or
+    // count small-alignment savings when the default footprint exceeds a block.
+    if (whole.SizeInBytes <= heaps->block && on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;

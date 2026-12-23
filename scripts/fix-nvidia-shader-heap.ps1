@@ -62,7 +62,7 @@ if (-not $victory) {
         }
     }
 }
-if ($victory -and -not $Exe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+if ($victory -and -not $Exe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled -Repo $repo) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
     $victory = Get-StableExe $victory $repo
 }
 

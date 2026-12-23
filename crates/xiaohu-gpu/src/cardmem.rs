@@ -786,10 +786,26 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 /// `None` where the system reports no figures, with the count of looks it
 /// is from: without a look, for a caller under a lock of the title's, which
 /// a look (this module's lock, the system's figures, the heaps' count)
-/// must not be taken under (`crate::pager`'s loan). The room is the card's
-/// free memory under the target past everything on it now, whoever's.
+/// must not be taken under (`crate::pager`'s loan). The room is what the
+/// title's streamed memory may still grow by ([`pool_room`]).
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+/// What the title's streamed memory may grow by with the card's use kept at
+/// or under the target: the card's free memory under it, past everything on
+/// the card now (whoever's) and the `pending` bytes admitted and not yet in
+/// the system's count, and `free`, the free space of the textures' heaps.
+/// Those heaps are in the card's use already, and a texture placed in their
+/// free space adds nothing to it. Textures the title gives back leave their
+/// space free there (a heap goes back only when it is empty), so without
+/// `free` a card at its target had no room for the next textures, with
+/// hundreds of MB held for them. Past the target by more than `free` there
+/// is no room: the space is then what the use is to come down by. A buffer
+/// takes none of that space: what the title streams of those instead can
+/// pass the target by up to `free`.
+fn pool_room(f: Figures, pending: u64, free: u64) -> u64 {
+    f.target().saturating_add(free).saturating_sub(f.used.saturating_add(pending))
 }
 
 /// A look at the card that gave `room` (`None`: no figures), for tests.
@@ -1134,7 +1150,7 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
             .is_none_or(|at| now.saturating_duration_since(at) >= PRESSURE_CHECK_INTERVAL);
         (need, l.avail_page_file)
     };
-    let (avail_page_file, raw, sample_gen, heaps) = {
+    let (avail_page_file, raw, sample_gen, heaps, taken) = {
         let _hitch = if background {
             crate::hitch::PagingSub::BudgetBg.enter()
         } else {
@@ -1145,8 +1161,8 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
         let raw = host.video_memory();
         let sample_gen = sample.finish(raw.is_some());
         crate::pager::sample_local_budget(raw);
-        let heaps = crate::texheap::bytes().map_or(0, |[h, _]| h);
-        (avail, raw, sample_gen, heaps)
+        let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+        (avail, raw, sample_gen, heaps, taken)
     };
     let uma = host.uma_classification();
     let asked = ASKED.load(Relaxed);
@@ -1190,7 +1206,7 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
     let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
     l.room_look = publish_room(
         &ROOM_LOOK,
-        figs.map(|f| f.target().saturating_sub(f.used.saturating_add(pending_card))),
+        figs.map(|f| pool_room(f, pending_card, heaps.saturating_sub(taken))),
     );
     l.sample_gen = sample_gen;
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
@@ -1299,12 +1315,13 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
             "card memory: shared GPU and OS commit pressure cleared"
         );
     }
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    l.heaps = heaps;
     let figs = l.figures.map(|s| s.local);
     let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
     l.room_look = publish_room(
         &ROOM_LOOK,
-        figs.map(|f| f.target().saturating_sub(f.used.saturating_add(pending_card))),
+        figs.map(|f| pool_room(f, pending_card, heaps.saturating_sub(taken))),
     );
     l.sample_gen = sample_gen;
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
@@ -1754,7 +1771,7 @@ pub(crate) fn adaptive_drop_fast(level: u32, band: u32) -> u32 {
 /// that takes what it asks is calm), the calm asked for doubling each time a
 /// lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0: nothing changes there.
+/// stays at level 0. A full quiet interval there clears residual backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
@@ -1897,8 +1914,20 @@ impl Pressure {
             self.calm = 0;
             return None;
         }
+        if self.level == 0 {
+            // A fully recovered, quiet interval ends the old pressure
+            // episode. Never make a later unrelated spike pay its backoff.
+            if self.bounces != 0 {
+                self.calm += 1;
+                if self.calm >= LOWER_FRAMES {
+                    self.bounces = 0;
+                    self.calm = 0;
+                }
+            }
+            return None;
+        }
         self.calm += 1;
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+        if self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
@@ -3415,6 +3444,22 @@ mod tests {
     }
 
     #[test]
+    fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
+        let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
+        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(PRESSED), None);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(CALM), None);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+    }
+
+    #[test]
     fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
         let mut p = Pressure::default();
         run(&mut p, PRESSED, RAISE_FRAMES * 2);
@@ -4362,5 +4407,32 @@ mod vram_reserve_tests {
             "card memory: 7178 MB of the card's own reserved for this process (XIAOHU_VRAM_RESERVE): asked 7178 MB, \
              the system could reserve 8100 MB, budget 7178 MB (the system's 15800 MB), held before 0 MB"
         );
+    }
+
+    /// The room of the title's streamed memory counts the free space of the
+    /// textures' heaps, which are in the card's use already: with the use at
+    /// the target, what the pool gave back is room for the next loads; past
+    /// the target, only what the space has over the excess. What is admitted
+    /// and not yet on the card takes from it, and with no free space it is
+    /// the card's own room.
+    #[test]
+    fn the_streamed_pools_room_counts_the_free_space_of_the_textures_heaps() {
+        const MB: u64 = 1 << 20;
+        let budget = 7000 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let at = |used| Figures { budget, system: budget, used };
+        assert_eq!(pool_room(at(target - 300 * MB), 0, 0), 300 * MB);
+        assert_eq!(pool_room(at(target), 0, 500 * MB), 500 * MB);
+        assert_eq!(pool_room(at(target - 200 * MB), 50 * MB, 500 * MB), 650 * MB);
+        assert_eq!(pool_room(at(target + 150 * MB), 0, 500 * MB), 350 * MB);
+        assert_eq!(pool_room(at(target + 600 * MB), 0, 500 * MB), 0);
+        // A load into that space takes from the room what it adds to the
+        // pool's use, and a release gives it back, with the card's use the
+        // same: the pause's ceiling (the use and the room) stands.
+        let (pool, moved) = (2000 * MB, 120 * MB);
+        let ceiling = |pool: u64, free: u64| pool + pool_room(at(target), 0, free);
+        assert_eq!(ceiling(pool, 500 * MB), 2500 * MB);
+        assert_eq!(ceiling(pool + moved, 500 * MB - moved), 2500 * MB);
+        assert_eq!(ceiling(pool - moved, 500 * MB + moved), 2500 * MB);
     }
 }

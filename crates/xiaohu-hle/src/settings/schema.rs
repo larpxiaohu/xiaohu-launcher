@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use xiaohu_game::settings::{Page, SETTINGS, Setting, Target, When};
 
 use super::file::victory_txt;
-use super::menu::{PAGE0_LAYOUT, Page0Item, section_fallback};
+use super::menu::{PAGE0_LAYOUT, Page0Item, opt_offered, section_fallback};
 use super::{
     EXTRAS, ExtraDef, choice_label_key, extra_choice_label_key, title_case_choice,
     victory_env_alias, victory_key_for_opt, victory_writes_for_opt,
@@ -284,12 +284,12 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "2 levels down" => push_unique_str(&mut aliases, "2"),
             _ => {}
         },
-        "first_person" | "nvapi_cvv" | "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" => match choice_text {
+        "first_person" | "nvapi_cvv" | "aniso_16" | "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" => match choice_text {
             "off" => {
                 for a in ["0", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-                if matches!(def.key, "vsync" | "mfg_unlocker" | "frame_warp") {
+                if matches!(def.key, "vsync" | "mfg_unlocker" | "frame_warp" | "aniso_16") {
                     push_unique_str(&mut aliases, "");
                     push_unique_str(&mut aliases, "default");
                 }
@@ -366,7 +366,7 @@ fn build_opt_spec(
         None => "Default".to_owned(),
     };
 
-    let is_toggle_opt = matches!(def.key, "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker");
+    let is_toggle_opt = matches!(def.key, "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" | "aniso_16");
     let mut values = Vec::with_capacity(def.choices.len() + usize::from(!is_toggle_opt));
     if !is_toggle_opt {
         values.push(ValueSpec {
@@ -526,6 +526,22 @@ fn build_extra_spec(
         if def.key == "hdr_paper_white" && ini_val == "default" {
             push_unique_str(&mut aliases, "150");
         }
+        if def.key == "skip_intro" {
+            match ini_val {
+                "auto" => push_unique_str(&mut aliases, "default"),
+                "on" => {
+                    for a in ["1", "true", "yes"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                "off" => {
+                    for a in ["0", "false", "no"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                _ => {}
+            }
+        }
         if def.is_toggle {
             if ini_val == "off" {
                 for a in ["0", "false", "no"] {
@@ -617,6 +633,7 @@ fn build_schema() -> MenuSchema {
             Page0Item::Section(sec_key) => {
                 cur_section = Some(sec_key);
             }
+            Page0Item::Opt(key) if !opt_offered(key) => {}
             Page0Item::Opt(key) => {
                 if let Some(def) = SETTINGS.iter().find(|s| s.key == key) {
                     if let Some(sec_key) = cur_section
@@ -652,7 +669,7 @@ fn build_schema() -> MenuSchema {
     }
 
     // Page 1 (Picture): exact same filter & order as `menu::entries_for_page(s, 1)`.
-    for def in SETTINGS.iter().filter(|s| s.page == Page::Picture) {
+    for def in SETTINGS.iter().filter(|s| s.page == Page::Picture && opt_offered(s.key)) {
         settings.push(build_opt_spec(def, "picture", None));
     }
 
@@ -1302,5 +1319,67 @@ mod tests {
         assert_eq!(rr.values[1].id, "on");
         assert_eq!(rr.values[1].value, "1");
         assert!(schema.managed_keys.contains("XIAOHU_DLSS_RR_SHADOWS"));
+    }
+
+    #[test]
+    fn aniso_16_exports_under_picture_default_off_restart_only() {
+        let schema = build_schema();
+        let entry = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "aniso_16" && s.page == "xiaohu")
+            .expect("aniso_16 in xiaohu page schema");
+        assert_eq!(entry.section.as_deref(), Some("visual"));
+        assert_eq!(entry.default_id, "off");
+        assert!(entry.restart_needed);
+        assert_eq!(entry.key, "XIAOHU_ANISO_16");
+        assert!(schema.managed_keys.contains("XIAOHU_ANISO_16"));
+        assert!(schema.managed_keys.contains("VICTORY_ANISO_16"));
+    }
+
+    #[test]
+    fn load_tip_exports_under_framegen_default_short_restart_only() {
+        let schema = build_schema();
+        let entry = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "load_tip" && s.page == "xiaohu")
+            .expect("load_tip in xiaohu page schema");
+        assert_eq!(entry.section.as_deref(), Some("framegen"));
+        assert_eq!(entry.kind, "choice");
+        assert_eq!(entry.default_id, "short");
+        assert!(entry.restart_needed);
+        assert_eq!(entry.read_keys, vec!["XIAOHU_LOAD_TIP", "VICTORY_LOAD_TIP"]);
+        let values: Vec<_> = entry.values.iter().map(|v| (v.id.as_str(), v.value.as_str(), v.label_key)).collect();
+        assert_eq!(
+            values,
+            [("short", "", Some("menu.choice.short")), ("keep", "keep", Some("menu.choice.full_length"))]
+        );
+        assert!(schema.managed_keys.contains("XIAOHU_LOAD_TIP"));
+    }
+
+    #[test]
+    fn skip_intro_exports_under_framegen_default_auto_restart_only() {
+        let schema = build_schema();
+        let entry = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "skip_intro" && s.page == "xiaohu")
+            .expect("skip_intro in xiaohu page schema");
+        assert_eq!(entry.section.as_deref(), Some("framegen"));
+        assert_eq!(entry.kind, "choice");
+        assert_eq!(entry.default_id, "auto");
+        assert!(entry.restart_needed);
+        assert_eq!(entry.key, "XIAOHU_SKIP_INTRO");
+        assert_eq!(entry.read_keys, vec!["XIAOHU_SKIP_INTRO", "VICTORY_SKIP_INTRO"]);
+        let ids: Vec<&str> = entry.values.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["auto", "on", "off"]);
+        assert_eq!(entry.values[0].value, "");
+        assert_eq!(entry.values[1].value, "on");
+        assert_eq!(entry.values[2].value, "off");
+        assert!(entry.values[0].aliases.iter().any(|a| a == "default"));
+        assert!(entry.values[1].aliases.iter().any(|a| a == "1"));
+        assert!(entry.values[2].aliases.iter().any(|a| a == "0"));
+        assert!(schema.managed_keys.contains("XIAOHU_SKIP_INTRO"));
     }
 }

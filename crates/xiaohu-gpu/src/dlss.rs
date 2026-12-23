@@ -1940,11 +1940,57 @@ fn discover_model_paths() -> Vec<PathBuf> {
     discover_model_paths_from(&explicit, exe_dir.as_deref(), cwd.as_deref(), local_app_data.as_deref())
 }
 
+/// [`prepare`]'s work under way on a thread of its own ([`prepare_ahead`]).
+static AHEAD: Mutex<Option<std::thread::JoinHandle<Result<String, String>>>> = Mutex::new(None);
+
+/// `XIAOHU_NGX_AHEAD=1` (default off): starts [`prepare`]'s work on a thread
+/// of its own, while the start goes on with what does not need its answer.
+/// NVIDIA's core takes 1.7 s or more for it, nearly all of it waiting (for
+/// each model it starts NVIDIA's updater and its telemetry), and nothing else
+/// of the start is as long. To be called once the settings are read and only
+/// where [`prepare`] will be called, which waits for it.
+pub fn prepare_ahead() {
+    if !xiaohu_core::switch::on_either("XIAOHU_NGX_AHEAD", "VICTORY_NGX_AHEAD") {
+        return;
+    }
+    // Made here, on the thread that would have made it, not on the new one.
+    if crate::host::host().is_none() || !crate::device::is_discrete_nvidia() {
+        return;
+    }
+    let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    if ahead.is_some() || NGX.get().is_some() {
+        return;
+    }
+    // Without the thread [`prepare`] does it as before.
+    *ahead = std::thread::Builder::new()
+        .name("xiaohu-ngx".into())
+        .spawn(|| {
+            let start = Instant::now();
+            let made = prepare_now();
+            tracing::info!(
+                ms = start.elapsed().as_millis() as u64,
+                ready = made.is_ok(),
+                "DLSS: NGX started beside the rest of the start (XIAOHU_NGX_AHEAD)"
+            );
+            made
+        })
+        .ok();
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
+/// Err: why DLSS is not used. Waits for [`prepare_ahead`]'s where that
+/// began it.
 pub fn prepare() -> Result<String, String> {
+    let ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match ahead {
+        Some(thread) => thread.join().unwrap_or_else(|_| Err("NGX's start panicked".to_owned())),
+        None => prepare_now(),
+    }
+}
+
+fn prepare_now() -> Result<String, String> {
     let _zone = xiaohu_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     if !crate::device::is_discrete_nvidia() {
@@ -2485,9 +2531,34 @@ fn sr_feature_fits(made: SrShape, asked: SrShape) -> bool {
 enum Slot<F> {
     Empty,
     Made(SrShape, Arc<F>),
-    /// The last feature asked for could not be made: not tried again as long
-    /// as the title asks the same shape.
-    Refused(SrShape),
+    /// The last feature asked for could not be made: while the title asks the
+    /// same shape it is tried again a few times ([`Refusal`]).
+    Refused(SrShape, Refusal),
+}
+
+/// How often NGX refused a shape in a row, and when it did last. Without a
+/// feature the title's upscaled picture is not written: it stands still under
+/// a live interface. A refusal is as a rule a moment without card memory (a
+/// new mode's feature is made while the old one still runs, or a save loads
+/// over the last world), so the same shape is asked for again after
+/// [`REFUSED_AGAIN`], twice as long after each refusal, [`REFUSED_MOST`]
+/// times in all: a creation takes the recording thread's time, and one that
+/// always fails is no use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Refusal {
+    times: u32,
+    at: Instant,
+}
+
+const REFUSED_AGAIN: Duration = Duration::from_secs(1);
+const REFUSED_MOST: u32 = 7;
+
+impl Refusal {
+    /// Whether the shape is asked for again at `now`.
+    fn over(self, now: Instant) -> bool {
+        self.times < REFUSED_MOST
+            && now.saturating_duration_since(self.at) >= REFUSED_AGAIN * (1 << (self.times.max(1) - 1))
+    }
 }
 
 /// What a context's [`Slot`] has for a dispatch.
@@ -2508,11 +2579,11 @@ enum MakeOutcome<F> {
 }
 
 impl<F> Slot<F> {
-    fn find(&self, asked: SrShape, create: SrShape) -> Found<F> {
+    fn find(&self, asked: SrShape, create: SrShape, now: impl Fn() -> Instant) -> Found<F> {
         match self {
             Slot::Made(made, feature) if sr_feature_fits(*made, asked) => Found::Fits(feature.clone()),
-            Slot::Refused(refused) if *refused == create => Found::Refused,
-            Slot::Made(_, _) | Slot::Refused(_) | Slot::Empty => Found::Missing(create),
+            Slot::Refused(refused, refusal) if *refused == create && !refusal.over(now()) => Found::Refused,
+            Slot::Made(_, _) | Slot::Refused(_, _) | Slot::Empty => Found::Missing(create),
         }
     }
 }
@@ -2533,16 +2604,28 @@ fn find_or_make<F>(
     create: SrShape,
     make: impl FnOnce(SrShape, Option<&Arc<F>>) -> MakeOutcome<F>,
 ) -> (Option<Arc<F>>, bool) {
-    match slot.lock().unwrap_or_else(|e| e.into_inner()).find(asked, create) {
+    find_or_make_at(slot, ngx, asked, create, Instant::now, make)
+}
+
+/// [`find_or_make`] with the clock given ([`Refusal::over`]).
+fn find_or_make_at<F>(
+    slot: &Mutex<Slot<F>>,
+    ngx: &Mutex<()>,
+    asked: SrShape,
+    create: SrShape,
+    now: impl Fn() -> Instant,
+    make: impl FnOnce(SrShape, Option<&Arc<F>>) -> MakeOutcome<F>,
+) -> (Option<Arc<F>>, bool) {
+    match slot.lock().unwrap_or_else(|e| e.into_inner()).find(asked, create, &now) {
         Found::Fits(feature) => return (Some(feature), false),
         Found::Refused => return (None, false),
         Found::Missing(_) => {}
     }
     let (feature, replaced, made_here) = {
         let _held = ngx.lock().unwrap_or_else(|e| e.into_inner());
-        let (shape, prev) = {
+        let (shape, prev, before) = {
             let s = slot.lock().unwrap_or_else(|e| e.into_inner());
-            match s.find(asked, create) {
+            match s.find(asked, create, &now) {
                 Found::Fits(feature) => return (Some(feature), false),
                 Found::Refused => return (None, false),
                 Found::Missing(shape) => {
@@ -2550,17 +2633,35 @@ fn find_or_make<F>(
                         Slot::Made(_, f) => Some(f.clone()),
                         _ => None,
                     };
-                    (shape, prev)
+                    let before = match &*s {
+                        Slot::Refused(refused, refusal) if *refused == shape => refusal.times,
+                        _ => 0,
+                    };
+                    (shape, prev, before)
                 }
             }
         };
         let outcome = make(shape, prev.as_ref());
         let (feature, now, made_here) = match outcome {
             MakeOutcome::Made(f) => {
+                if before > 0 {
+                    tracing::info!(refused_before = before, "DLSS: the feature NGX refused was made at a later try");
+                }
                 let arc = Arc::new(f);
                 (Some(arc.clone()), Slot::Made(shape, arc), true)
             }
-            MakeOutcome::Refused => (None, Slot::Refused(shape), true),
+            MakeOutcome::Refused => {
+                let times = before + 1;
+                if times == REFUSED_MOST {
+                    tracing::warn!(
+                        times,
+                        render = format_args!("{}x{}", shape.render[0], shape.render[1]),
+                        output = format_args!("{}x{}", shape.output[0], shape.output[1]),
+                        "DLSS: NGX refused this feature every time; not asked again until the title asks for another size or mode"
+                    );
+                }
+                (None, Slot::Refused(shape, Refusal { times, at: now() }), true)
+            }
             MakeOutcome::Deferred => (None, Slot::Empty, false),
         };
         let replaced = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), now);
@@ -2859,8 +2960,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2900,6 +3000,17 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Halton jitter phase count for a render-to-display width ratio, matching
+/// NVIDIA DLSS Programming Guide section 3.7.1 and FidelityFX FSR2/FSR3:
+/// `ceil(8 * (display / render)^2)`, clamped to at least 1.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    if render == 0 || display == 0 {
+        return 1;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -5118,7 +5229,44 @@ mod reactive_and_lock_tests {
     }
 
     #[test]
-    fn a_refused_feature_is_asked_again_only_after_another_shape() {
+    fn a_refused_feature_is_asked_again_later_and_not_for_ever() {
+        use std::time::Instant;
+        use super::{REFUSED_AGAIN, REFUSED_MOST, find_or_make_at};
+        let (slot, ngx) = (Mutex::new(Slot::<u32>::Empty), Mutex::new(()));
+        let mode = shape([1280, 720], PRESET_M, false);
+        let start = Instant::now();
+        let ask = |now: Instant, outcome: Option<MakeOutcome<u32>>| {
+            find_or_make_at(&slot, &ngx, mode, mode, || now, |_, _| outcome.expect("not asked now"))
+        };
+        // A mode change with no card memory left for a moment.
+        assert_eq!(ask(start, Some(MakeOutcome::Refused)), (None, true));
+        assert_eq!(ask(start, None), (None, false), "not every frame");
+        assert_eq!(ask(start + REFUSED_AGAIN / 2, None), (None, false));
+        let second = start + REFUSED_AGAIN;
+        assert_eq!(ask(second, Some(MakeOutcome::Refused)), (None, true));
+        assert_eq!(ask(second + REFUSED_AGAIN, None), (None, false), "twice as long after the second");
+        let third = second + REFUSED_AGAIN * 2;
+        assert_eq!(ask(third, Some(MakeOutcome::Made(5))), (Some(Arc::new(5)), true), "there is room again");
+        assert_eq!(ask(third, None), (Some(Arc::new(5)), false));
+
+        // One NGX never makes: the tries end.
+        *slot.lock().unwrap() = Slot::Empty;
+        let (mut now, mut tries) = (start, 0);
+        for _ in 0..1000 {
+            let (feature, asked) = find_or_make_at(&slot, &ngx, mode, mode, || now, |_, _| MakeOutcome::Refused);
+            assert!(feature.is_none());
+            tries += u32::from(asked);
+            now += REFUSED_AGAIN;
+        }
+        assert_eq!(tries, REFUSED_MOST);
+        // Another shape is asked for at once, and counts from the start.
+        let other = shape([1707, 960], PRESET_M, false);
+        assert!(find_or_make_at(&slot, &ngx, other, other, || now, |_, _| MakeOutcome::Refused).1);
+        assert!(find_or_make_at(&slot, &ngx, other, other, || now + REFUSED_AGAIN, |_, _| MakeOutcome::Made(1)).1);
+    }
+
+    #[test]
+    fn a_refused_feature_is_asked_again_at_once_after_another_shape() {
         let locks = Locks::new();
         let (quality, perf) = (shape([1707, 960], PRESET_K, false), shape([1280, 720], PRESET_M, false));
         assert_eq!(locks.ask(perf, |_| MakeOutcome::Made(1)), (Some(1), true));
@@ -5179,6 +5327,22 @@ mod reactive_and_lock_tests {
         assert_eq!(held.as_ref().map(Arc::strong_count), Some(1), "the list's share is the last");
         drop(held);
         assert_eq!(*locks.dropped.lock().unwrap(), [(1, true)]);
+    }
+
+    #[test]
+    fn jitter_phase_count_rounds_up_per_dlss_spec() {
+        assert_eq!(super::jitter_phase_count(2560, 2560), 8);
+        // Quality 2560/1707 => 8 * 1.4997^2 = 17.993 -> 18 (not truncated to 17).
+        assert_eq!(super::jitter_phase_count(1707, 2560), 18);
+        // Ultra Quality 2560/1972 => 8 * 1.2982^2 = 13.482 -> 14 (not 13).
+        assert_eq!(super::jitter_phase_count(1972, 2560), 14);
+        // Balanced 2560/1484 => 8 * 1.725^2 = 23.80 -> 24 (not 23).
+        assert_eq!(super::jitter_phase_count(1484, 2560), 24);
+        // Performance 2560/1280 => 32.
+        assert_eq!(super::jitter_phase_count(1280, 2560), 32);
+        // Supersampling / zero guards clamp to >= 1.
+        assert_eq!(super::jitter_phase_count(8192, 1080), 1);
+        assert_eq!(super::jitter_phase_count(0, 2560), 1);
     }
 
     /// A title resource numbered `n`, never read.

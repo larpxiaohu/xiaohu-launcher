@@ -13,6 +13,10 @@ use xiaohu_game::settings::{Page, SETTINGS, Setting, When};
 #[derive(Clone)]
 pub(super) struct File {
     lines: Vec<String>,
+    /// `false` when the on-disk file existed at startup but could not be read
+    /// (e.g. locked by a scanner or another process), so later saves refuse to
+    /// clobber the unread file with an empty in-memory copy.
+    can_replace: bool,
 }
 
 /// One `key = value` line: its 1-based line number, key, and trimmed value
@@ -104,7 +108,25 @@ impl File {
                     None => l.to_owned(),
                 })
                 .collect(),
+            can_replace: true,
         }
+    }
+
+    /// Empty in-memory file created when an existing `settings.ini` could not
+    /// be read at startup (`can_replace = false` prevents wiping the unread file).
+    pub(super) fn unloaded() -> File {
+        File {
+            lines: Vec::new(),
+            can_replace: false,
+        }
+    }
+
+    pub(super) fn can_replace(&self) -> bool {
+        self.can_replace
+    }
+
+    pub(super) fn mark_saved(&mut self) {
+        self.can_replace = true;
     }
 
     pub(super) fn strays(&self) -> impl Iterator<Item = usize> + '_ {
@@ -245,6 +267,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
             "setting.start_reason.mfg_unlocker"
         }
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
+        "static samplers and pipelines are built with this setting at start" => "setting.start_reason.aniso_16",
         "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
             "setting.start_reason.rt_local_shadows"
         }
@@ -519,6 +542,10 @@ pub(super) mod victory_txt {
         }
     }
 
+    fn write_atomic_txt(p: &std::path::Path, text: &str) -> std::io::Result<()> {
+        crate::settings::save_ini_with(p, text, |tmp, dst| std::fs::rename(tmp, dst))
+    }
+
     /// Atomically updates one or more keys in `victory-settings.txt`,
     /// preserving all foreign keys and non-header comments in place.
     /// Decodes UTF-16 / ANSI-comment files safely and returns `Err` on any
@@ -535,9 +562,7 @@ pub(super) mod victory_txt {
         }
         let existing = read_existing_for_write(&p)?;
         let text = update_text(existing.as_deref(), updates);
-        let tmp = p.with_extension("txt.new");
-        std::fs::write(&tmp, &text)?;
-        std::fs::rename(&tmp, &p)?;
+        write_atomic_txt(&p, &text)?;
         Ok(p)
     }
 
@@ -553,9 +578,7 @@ pub(super) mod victory_txt {
         };
         match remove_keys_text(&existing, keys) {
             Some(text) => {
-                let tmp = p.with_extension("txt.new");
-                std::fs::write(&tmp, &text)?;
-                std::fs::rename(&tmp, &p)?;
+                write_atomic_txt(&p, &text)?;
                 Ok(Some(p))
             }
             None => {
@@ -607,9 +630,7 @@ pub(super) mod victory_txt {
             }
         }
         let text = update_text(existing.as_deref(), &all);
-        let tmp = p.with_extension("txt.new");
-        std::fs::write(&tmp, &text)?;
-        std::fs::rename(&tmp, &p)?;
+        write_atomic_txt(&p, &text)?;
         Ok(p)
     }
 }
@@ -820,6 +841,36 @@ mod tests {
         let saved2 = std::fs::read_to_string(&path).unwrap();
         assert!(saved2.contains("VICTORY_HW_RT=1\r\n"), "{saved2:?}");
         assert!(!saved2.contains("XIAOHU_HW_RT="), "{saved2:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn victory_txt_update_preserves_existing_file_and_cleans_temp_when_locked() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt-locked");
+        let path = home.victory_settings();
+        std::fs::write(&path, "VICTORY_HW_RT=1\r\nXIAOHU_RT_COUNTERS=1\r\n").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let err = victory_txt::update("VICTORY_HW_RT", "0");
+        drop(held);
+
+        assert!(err.is_err(), "locked victory-settings.txt must fail instead of wiping");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "VICTORY_HW_RT=1\r\nXIAOHU_RT_COUNTERS=1\r\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 
     /// Every start reason in the settings table must map to a catalogue key

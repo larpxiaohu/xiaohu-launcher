@@ -469,7 +469,15 @@ impl Textures {
                     Some(t)
                 }
                 (result, _) => {
-                    give_up(format!("{what} ({}x{}, format {}: {result:?})", size[0], size[1], desc.Format.0));
+                    if FAILED.failed(crate::frame::current()) {
+                        tracing::warn!(
+                            "stabiliser: no texture for {what} ({}x{}, format {}: {result:?}); DLSS's picture is not \
+                             stabilised until there is one",
+                            size[0],
+                            size[1],
+                            desc.Format.0
+                        );
+                    }
                     None
                 }
             }
@@ -509,6 +517,10 @@ struct History {
 
 static HISTORY: Mutex<History> = Mutex::new(History { textures: None, last: None, written: 0 });
 
+/// The textures could not be made: tried again later, not given up for one
+/// moment without memory (a new resolution, a save that loads).
+static FAILED: crate::later::Later = crate::later::Later::new();
+
 /// The textures for an output of `size` and `format`: the ones there are
 /// if they fit, else new ones (made with no lock held), and whether they
 /// are new.
@@ -519,7 +531,17 @@ fn textures(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Optio
             return Some((t.clone(), false));
         }
     }
+    if FAILED.waits(crate::frame::current()) {
+        return None;
+    }
+    // Those of the old size go first (the lists that use them keep them).
+    {
+        let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        history.textures = None;
+        history.last = None;
+    }
     let made = Arc::new(Textures::make(device, size, format)?);
+    FAILED.made();
     tracing::info!(
         size = format_args!("{}x{}", size[0], size[1]),
         format = format.0,
@@ -571,6 +593,16 @@ pub(crate) fn skipped() {
         return;
     }
     HISTORY.lock().unwrap_or_else(|e| e.into_inner()).last = None;
+}
+
+/// Takes a descriptor slot, restarting temporal history when every slot is
+/// still held by an in-flight command list.
+fn acquire_slot(ring: &Mutex<RingState<RING>>) -> Option<(usize, Arc<()>)> {
+    let slot = ring.lock().unwrap_or_else(|e| e.into_inner()).acquire();
+    if slot.is_none() {
+        skipped();
+    }
+    slot
 }
 
 /// The motion vectors' grid (the render size, or the output's for
@@ -669,9 +701,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         return;
     };
     let size = [desc.Width as u32, desc.Height];
+    if size[0] == 0 || size[1] == 0 {
+        return;
+    }
     let Some((textures, made)) = textures(device, size, desc.Format) else { return };
     LAST_PASS.store(crate::frame::current(), Relaxed);
-    let Some((slot, token)) = pass.ring.lock().unwrap_or_else(|e| e.into_inner()).acquire() else {
+    let Some((slot, token)) = acquire_slot(&pass.ring) else {
         // The history is not written this frame: the next pass restarts it.
         #[cfg(feature = "diagnostics")]
         counts::RING_FULL.fetch_add(1, Relaxed);
@@ -727,7 +762,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&textures.copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     let [history_there, history_back] = crate::barriers::around(history_written, FIRST, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS);
-    let [read_ahead, read_behind] = crate::barriers::global_compute_read();
+    let [read_ahead, _] = crate::barriers::global_compute_read();
+    let rw_behind = crate::barriers::global_compute_rw_behind();
     crate::cardzones::own(list, "layer: stabilising DLSS's picture");
     list.leave_mesh();
     #[cfg(feature = "diagnostics")]
@@ -771,7 +807,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + (first * pass.step as usize) as u64 });
         l.Dispatch(size[0].div_ceil(TILE), size[1].div_ceil(TILE), 1);
-        crate::barriers::record_global(list, Some(&read_behind), &[history_back]);
+        crate::barriers::record_global(list, Some(&rw_behind), &[history_back]);
     }
     // The list holds the slot and our textures until it is reset.
     list.hold(Box::new((token, textures)));
@@ -913,6 +949,24 @@ mod tests {
         HISTORY.lock().unwrap().last = seen(9, 0x1000);
         skipped();
         assert_eq!(HISTORY.lock().unwrap().last, None);
+        let ring = Mutex::new(RingState::<RING>::new());
+        let held = {
+            let mut ring = ring.lock().unwrap();
+            (0..RING)
+                .map(|_| ring.acquire().expect("a free slot"))
+                .collect::<Vec<_>>()
+        };
+        HISTORY.lock().unwrap().last = seen(9, 0x1000);
+        assert!(
+            acquire_slot(&ring).is_none(),
+            "all descriptor slots remain in flight"
+        );
+        assert_eq!(
+            HISTORY.lock().unwrap().last,
+            None,
+            "a dropped pass must restart history"
+        );
+        drop(held);
         HISTORY.lock().unwrap().last = seen(9, 0x1000);
         ask(Mode::Off);
         assert_eq!(HISTORY.lock().unwrap().last, None);

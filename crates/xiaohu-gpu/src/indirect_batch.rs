@@ -52,10 +52,19 @@
 //! What the card noted (wild records, cut ones, the tag of a program with a
 //! wild one) is in the list's budget words 10..12 (`crate::host`), read at
 //! the list's next submission: a WARN names the program (first 8 times).
+//!
+//! The light variant (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`) takes the
+//! dispatch records (kind 2) of the fed heap too. In every hang report so far
+//! those are the title's batch cull and nothing else (4fb41636, 9146291b,
+//! 764ca63d, 87bf9e3f, 9f017d90, 3b471c12); one hang stopped in 4fb41636 with
+//! the standard clamp on. Kept: at most 65,535 groups a dimension (D3D12's
+//! limit) and 2^20 in all (`crate::indirect`'s bound of one dispatch; the
+//! cull's own records are (x, 1, 1)). The first wild record is said once with
+//! its program, address and counts ("a wild record was stopped").
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -81,6 +90,7 @@ pub(crate) const LIGHT_CAPACITY: u32 = 2048;
 /// Thread groups for an in-list light dispatch (256 threads, grid-stride loop up to [`LIGHT_CAPACITY`]).
 pub(crate) const LIGHT_GROUPS: u32 = 4;
 /// Threads launched by an in-list light dispatch (`LIGHT_GROUPS * 64`).
+#[cfg(test)]
 pub(crate) const LIGHT_THREADS: u32 = LIGHT_GROUPS * 64;
 /// Maximum thread groups for a prelude light dispatch (`32 * 64 == LIGHT_CAPACITY`).
 pub(crate) const LIGHT_MAX_PRELUDE_GROUPS: u32 = LIGHT_CAPACITY / 64;
@@ -90,6 +100,7 @@ pub(crate) const LIGHT_HEADER_WORDS: u32 = 4;
 /// `[src_word, dst_word | (kind << 16) | (stride_words << 20), limit, tag]`.
 pub(crate) const LIGHT_ENTRY_WORDS: u32 = 4;
 /// Bytes of one light stretch's table in the list's upload scratch (32,784 B).
+#[cfg(test)]
 pub(crate) const LIGHT_TABLE_BYTES: u64 = ((LIGHT_HEADER_WORDS + LIGHT_CAPACITY * LIGHT_ENTRY_WORDS) * 4) as u64;
 /// Bytes of one light stretch's place in the list's indirect scratch (matches
 /// `HostList::indirect_scratch`'s 64 KiB minimum allocation -> 0 extra VRAM).
@@ -120,8 +131,29 @@ pub(crate) const MOST_MESH_A_DIM: u32 = crate::indirect_gate::MOST_MESH_GROUPS_A
 #[cfg(test)]
 pub(crate) const MOST_MESH: u32 = 1 << 22;
 
+/// Groups of a dispatch in all ([`crate::indirect`]'s bound of one dispatch).
+#[cfg(test)]
+pub(crate) const MOST_DISPATCH: u32 = 1 << 20;
+
+/// Records of a light stretch opened by a dispatch: a compute list has a few
+/// records between two barriers, so its table and scratch place are small.
+pub(crate) const SMALL_CAPACITY: u32 = 64;
+/// Bytes of such a stretch's place in the list's indirect scratch.
+pub(crate) const SMALL_SCRATCH_BYTES: u64 = 1024;
+
+/// Words of the shared notes that hold the first wild record of the run: the
+/// claim, then kind, source word, the three counts as made, the program's tag,
+/// and whether all of them are there.
+pub(crate) const FIRST_WORDS: [u32; 8] = [16, 17, 18, 19, 20, 21, 22, 23];
+
+/// Word of the shared notes that counts sane mesh and compute dispatches of
+/// more than one group in y or z, run as made. The title's culls make (x, 1, 1),
+/// so many of these say which bound could be tighter, and a few are old bytes.
+pub(crate) const FLAT_WORD: u32 = 13;
+
 const DRAW: u32 = 0;
 const INDEXED: u32 = 1;
+const DISPATCH: u32 = 2;
 const MESH: u32 = 10;
 
 pub(crate) const SOURCE: &str = r#"
@@ -235,6 +267,7 @@ static const uint MOST_DRAW = 8388608u;
 static const uint MOST_VERTEX_INSTANCES = 67108864u;
 static const uint MOST_MESH_A_DIM = 65535u;
 static const uint MOST_MESH = 4194304u;
+static const uint MOST_DISPATCH = 1048576u;
 static const uint NO_LIMIT = 4294967295u;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -252,18 +285,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint a = src[s];
         uint b = src[s + 1u];
         uint c = src[s + 2u];
+        uint3 made = uint3(a, b, c);
         uint verdict = 0u;
         uint first_copied;
-        if (kind == 10u) {
+        if (kind == 10u || kind == 2u) {
             bool ok = a <= MOST_MESH_A_DIM && b <= MOST_MESH_A_DIM && c <= MOST_MESH_A_DIM;
             if (ok && c != 0u) {
-                ok = a * b <= MOST_MESH / c;
+                ok = a * b <= (kind == 2u ? MOST_DISPATCH : MOST_MESH) / c;
             }
             if (!ok) {
                 a = 0u;
                 b = 0u;
                 c = 0u;
                 verdict = 1u;
+            } else if (b > 1u || c > 1u) {
+                verdict = 3u;
             }
             dst[d + 2u] = c;
             first_copied = 3u;
@@ -294,8 +330,24 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (verdict == 1u) {
             InterlockedAdd(notes[10], 1u, was);
             InterlockedMax(notes[12], tag, was);
+            // The first one of the run, kept for the log. The words are zero
+            // until one thread claims them, so an add stores.
+            uint claimed;
+            InterlockedCompareExchange(notes[16], 0u, 1u, claimed);
+            if (claimed == 0u) {
+                InterlockedAdd(notes[17], kind, was);
+                InterlockedAdd(notes[18], s, was);
+                InterlockedAdd(notes[19], made.x, was);
+                InterlockedAdd(notes[20], made.y, was);
+                InterlockedAdd(notes[21], made.z, was);
+                InterlockedAdd(notes[22], tag, was);
+                InterlockedAdd(notes[23], 1u, was);
+            }
         } else if (verdict == 2u) {
             InterlockedAdd(notes[11], 1u, was);
+        } else if (verdict == 3u) {
+            // Run as made: only counted (the title's own are (x, 1, 1)).
+            InterlockedAdd(notes[13], 1u, was);
         }
     }
 }
@@ -389,8 +441,9 @@ fn decide_effective(
     (eff, base, light_asked)
 }
 
+static MODE: OnceLock<EffectiveMode> = OnceLock::new();
+
 fn effective() -> EffectiveMode {
-    static MODE: OnceLock<EffectiveMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let (eff, base, light_asked) = decide_effective(
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP").as_deref(),
@@ -480,11 +533,12 @@ pub(crate) enum Verdict {
 #[cfg(test)]
 pub(crate) fn check(kind: u32, words: &mut [u32], limit: u32) -> Verdict {
     let (a, b, c) = (words[0], words[1], words[2]);
-    if kind == MESH {
+    if matches!(kind, MESH | DISPATCH) {
+        let most = if kind == DISPATCH { MOST_DISPATCH } else { MOST_MESH };
         let ok = a <= MOST_MESH_A_DIM
             && b <= MOST_MESH_A_DIM
             && c <= MOST_MESH_A_DIM
-            && u64::from(a) * u64::from(b) * u64::from(c) <= u64::from(MOST_MESH);
+            && u64::from(a) * u64::from(b) * u64::from(c) <= u64::from(most);
         if ok {
             return Verdict::Sane;
         }
@@ -517,16 +571,17 @@ pub(crate) fn check(kind: u32, words: &mut [u32], limit: u32) -> Verdict {
 /// records that fit a stretch's scratch, a 4-aligned source offset, and the
 /// source words addressable by 32 bits.
 pub(crate) fn eligible(kind: u32, stride: u32, max: u32, src_offset: u64) -> bool {
-    eligible_for_scratch(kind, stride, max, src_offset, SCRATCH_BYTES)
+    kind != DISPATCH && eligible_for_scratch(kind, stride, max, src_offset, SCRATCH_BYTES)
 }
 
-/// As [`eligible`], for light mode's 64 KiB scratch place.
+/// As [`eligible`], for light mode's 64 KiB scratch place, dispatches
+/// (kind 2) included.
 pub(crate) fn eligible_light(kind: u32, stride: u32, max: u32, src_offset: u64) -> bool {
     eligible_for_scratch(kind, stride, max, src_offset, LIGHT_SCRATCH_BYTES)
 }
 
 fn eligible_for_scratch(kind: u32, stride: u32, max: u32, src_offset: u64, scratch_bytes: u64) -> bool {
-    let Some(min) = crate::indirect::min_stride(kind).filter(|_| matches!(kind, DRAW | INDEXED | MESH)) else {
+    let Some(min) = crate::indirect::min_stride(kind).filter(|_| matches!(kind, DRAW | INDEXED | DISPATCH | MESH)) else {
         return false;
     };
     if stride < min || !stride.is_multiple_of(4) || stride / 4 > MOST_STRIDE_WORDS {
@@ -584,6 +639,43 @@ pub(crate) struct PreludeJob {
     pub(crate) dst: ID3D12Resource,
     pub(crate) dst_gpu: u64,
     pub(crate) records: u32,
+}
+
+/// What a light stretch has room for ([`room_for`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Room {
+    records: u32,
+    bytes: u64,
+}
+
+impl Room {
+    fn table_bytes(self) -> u64 {
+        u64::from((LIGHT_HEADER_WORDS + self.records * LIGHT_ENTRY_WORDS) * 4)
+    }
+
+    /// Thread groups of the stretch's dispatch when it is recorded in the list.
+    fn groups(self) -> u32 {
+        (self.records / 64).min(LIGHT_GROUPS)
+    }
+}
+
+/// The room of a stretch that an execution of `max` records of `kind`, `bytes`
+/// in all, opens: small for a dispatch, else a whole draw pass's.
+fn room_for(kind: u32, max: u32, bytes: u64) -> Room {
+    if kind == DISPATCH && max <= SMALL_CAPACITY && bytes <= SMALL_SCRATCH_BYTES {
+        Room { records: SMALL_CAPACITY, bytes: SMALL_SCRATCH_BYTES }
+    } else {
+        Room { records: LIGHT_CAPACITY, bytes: LIGHT_SCRATCH_BYTES }
+    }
+}
+
+/// Whether a barrier that orders execute-indirect ends a light stretch:
+/// always when it publishes a buffer write itself; when it only has reads
+/// before it (`from_buffer`: of a buffer or unknown group), if this list may
+/// have written a buffer, as an earlier barrier may have published that write
+/// to shader reads and this one passes it on.
+pub(crate) fn ends_stretch(from_write: bool, from_buffer: bool, list_wrote: bool) -> bool {
+    from_write || (from_buffer && list_wrote)
 }
 
 /// Per-list submission metadata used by [`coalesce_prelude_span`].
@@ -649,6 +741,8 @@ pub(crate) struct Stretch {
     in_prelude: bool,
     /// Light mode: a buffer-write-ordering indirect barrier was recorded since reset.
     had_write_barrier: bool,
+    /// Light mode: what the open stretch has room for.
+    room: Room,
     /// Light mode: stretches hoisted to the list's prelude (kept across repeat submits).
     prelude_jobs: Vec<PreludeJob>,
 }
@@ -671,8 +765,8 @@ impl Stretch {
             && self.dst.is_some()
             && self.list == list
             && self.src == src
-            && self.records + records <= LIGHT_CAPACITY
-            && self.used + bytes <= LIGHT_SCRATCH_BYTES
+            && self.records + records <= self.room.records
+            && self.used + bytes <= self.room.bytes
     }
 
     /// Closes the open stretch (flushing `table[0]` once in light mode), keeping
@@ -698,8 +792,16 @@ impl Stretch {
 
     /// Replaces the currently open stretch (closing any previous one first)
     /// without clearing `had_write_barrier` or `prelude_jobs`.
-    fn open_light(&mut self, list: u64, src: usize, table: usize, dst: ID3D12Resource, dst_at: u64, in_prelude: bool) {
+    fn open_light(
+        &mut self,
+        (list, src): (u64, usize),
+        room: Room,
+        table: usize,
+        (dst, dst_at): (ID3D12Resource, u64),
+        in_prelude: bool,
+    ) {
         self.close();
+        self.room = room;
         self.list = list;
         self.src = src;
         self.table = table;
@@ -839,20 +941,89 @@ pub(crate) fn poll_shared_notes() {
     if wild == LAST_SHARED_WILD.load(Ordering::Relaxed) && cut == LAST_SHARED_CUT.load(Ordering::Relaxed) {
         return;
     }
+    // The first wild record's words may land after the count: a few polls more.
+    let first = if SAID.load(Ordering::Relaxed) || wild == 0 {
+        None
+    } else {
+        // SAFETY: as above.
+        let first = First::read(|w| unsafe { words.add(w as usize).read_volatile() });
+        if first.is_none() && FIRST_WAITS.fetch_add(1, Ordering::Relaxed) < 64 {
+            return;
+        }
+        first
+    };
     let dw = take_monotonic_delta(&LAST_SHARED_WILD, wild);
     let dc = take_monotonic_delta(&LAST_SHARED_CUT, cut);
     if dw > 0 || dc > 0 {
         // SAFETY: as above, word 12 holds the max wild program tag.
         let tag = unsafe { words.add(12).read_volatile() };
-        noted(dw, dc, tag);
+        said(dw, dc, tag, first);
     }
 }
+
+/// The first wild record of the run, as the card noted it ([`FIRST_WORDS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct First {
+    kind: u32,
+    /// Its first word, from the start of the fed heap.
+    word: u32,
+    /// Its first three words as made.
+    made: [u32; 3],
+    tag: u32,
+}
+
+impl First {
+    /// `None` until all its words are there.
+    fn read(word: impl Fn(u32) -> u32) -> Option<Self> {
+        let [_, kind, at, x, y, z, tag, ready] = FIRST_WORDS;
+        (word(ready) != 0).then(|| Self {
+            kind: word(kind),
+            word: word(at),
+            made: [word(x), word(y), word(z)],
+            tag: word(tag),
+        })
+    }
+
+    /// `heap`: the title address the fed heap starts at.
+    fn text(&self, heap: u64) -> String {
+        let what = match self.kind {
+            DRAW => "draw",
+            INDEXED => "indexed draw",
+            DISPATCH => "compute dispatch",
+            MESH => "mesh dispatch",
+            _ => "?",
+        };
+        let [x, y, z] = self.made;
+        format!(
+            "a {what} of program {:08x}, record at {:#x}, first words {x:#x} {y:#x} {z:#x}",
+            self.tag,
+            heap + u64::from(self.word) * 4
+        )
+    }
+}
+
+/// The shared notes' count of [`FLAT_WORD`] so far.
+fn not_flat() -> u32 {
+    match SHARED_NOTES.get() {
+        // SAFETY: as in `poll_shared_notes`.
+        Some(Some(notes)) => unsafe { (notes.ptr as *const u32).add(FLAT_WORD as usize).read_volatile() },
+        _ => 0,
+    }
+}
+
+static SAID: AtomicBool = AtomicBool::new(false);
+static FIRST_WAITS: AtomicU32 = AtomicU32::new(0);
 
 static EXECUTIONS: AtomicU64 = AtomicU64::new(0);
 static RECORDS: AtomicU64 = AtomicU64::new(0);
 static STRETCHES: AtomicU64 = AtomicU64::new(0);
 static PRELUDE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static PRELUDE_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Executions of dispatch records taken (light mode).
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+/// Executions of fed-heap records that ran as made: kinds, layouts or counts
+/// the clamp does not take, or no memory for a stretch.
+static NOT_TAKEN: AtomicU64 = AtomicU64::new(0);
 static WILD: AtomicU64 = AtomicU64::new(0);
 static CUT: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
@@ -869,9 +1040,26 @@ pub(crate) fn take(
     limit: u32,
     tag: u32,
 ) -> Option<(ID3D12Resource, u64, bool)> {
-    if light_on() {
-        return take_light(list, (kind, stride, max), (src, src_offset), limit, tag);
+    let taken = if light_on() {
+        take_light(list, (kind, stride, max), (src, src_offset), limit, tag)
+    } else {
+        take_standard(list, (kind, stride, max), (src, src_offset), limit, tag)
+    };
+    if taken.is_none() {
+        NOT_TAKEN.fetch_add(1, Ordering::Relaxed);
+    } else if kind == DISPATCH {
+        DISPATCHES.fetch_add(1, Ordering::Relaxed);
     }
+    taken
+}
+
+fn take_standard(
+    list: &HostList,
+    (kind, stride, max): (u32, u32, u32),
+    (src, src_offset): (&ID3D12Resource, u64),
+    limit: u32,
+    tag: u32,
+) -> Option<(ID3D12Resource, u64, bool)> {
     use windows::core::Interface;
     if !eligible(kind, stride, max, src_offset) {
         return None;
@@ -955,17 +1143,18 @@ fn take_light(
     let (open, had_write_barrier) = list.with_batch(|s| (s.takes_light(id, src_key, max, bytes), s.had_write_barrier));
     let mut dispatched = false;
     if !open {
+        let room = room_for(kind, max, bytes);
         let can_prelude = !list.is_fed_dirty() && !had_write_barrier;
         if can_prelude {
-            let (table, dst, dst_at, job) = open_prelude_stretch(list, src)?;
+            let (table, dst, dst_at, job) = open_prelude_stretch(list, src, room)?;
             list.with_batch(|s| {
-                s.open_light(id, src_key, table, dst, dst_at, true);
+                s.open_light((id, src_key), room, table, (dst, dst_at), true);
                 s.prelude_jobs.push(job);
             });
         } else {
-            let (table, dst, dst_at) = open_stretch_light(list, src)?;
+            let (table, dst, dst_at) = open_stretch_light(list, src, room)?;
             list.with_batch(|s| {
-                s.open_light(id, src_key, table, dst, dst_at, false);
+                s.open_light((id, src_key), room, table, (dst, dst_at), false);
             });
             dispatched = true;
             STRETCHES.fetch_add(1, Ordering::Relaxed);
@@ -985,7 +1174,7 @@ fn take_light(
                 tag,
             );
             let at = LIGHT_HEADER_WORDS + (s.records + i) * LIGHT_ENTRY_WORDS;
-            // SAFETY: mapped upload table of LIGHT_CAPACITY uint4 entries (`takes_light`);
+            // SAFETY: mapped upload table of `room.records` uint4 entries (`takes_light`);
             // strictly sequential writes keep CPU write-combining unbroken, and `table[0]`
             // is flushed once on `Stretch::close` / `HostList::close`.
             unsafe {
@@ -1010,12 +1199,12 @@ fn take_light(
 }
 
 /// Allocates a prelude-hoisted light stretch without recording any commands into `list`.
-fn open_prelude_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12Resource, u64, PreludeJob)> {
+fn open_prelude_stretch(list: &HostList, src: &ID3D12Resource, room: Room) -> Option<(usize, ID3D12Resource, u64, PreludeJob)> {
     // Ensure the light pipeline and shared notes exist before diverting draws to scratch.
     let _ = light_pipeline()?;
     let _ = shared_notes()?;
-    let (table_gpu, table) = list.scratch(LIGHT_TABLE_BYTES)?;
-    let (dst, dst_at) = list.indirect_slot(LIGHT_SCRATCH_BYTES)?;
+    let (table_gpu, table) = list.scratch(room.table_bytes())?;
+    let (dst, dst_at) = list.indirect_slot(room.bytes)?;
     // SAFETY: live D3D12 buffers.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
@@ -1028,13 +1217,13 @@ fn open_prelude_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize,
 }
 
 /// Opens an in-list light stretch: shared notes UAV (no per-list `card_budget`),
-/// 4-group grid-stride dispatch over a 2048-entry `uint4` table, and a targeted
+/// grid-stride dispatch (4 groups over 2048 `uint4` entries, 1 over 64), and a targeted
 /// `D3D12_BUFFER_BARRIER` on `dst` alone.
-fn open_stretch_light(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12Resource, u64)> {
+fn open_stretch_light(list: &HostList, src: &ID3D12Resource, room: Room) -> Option<(usize, ID3D12Resource, u64)> {
     let c = light_pipeline()?;
     let notes = shared_notes()?;
-    let (table_gpu, table) = list.scratch(LIGHT_TABLE_BYTES)?;
-    let (dst, dst_at) = list.indirect_slot(LIGHT_SCRATCH_BYTES)?;
+    let (table_gpu, table) = list.scratch(room.table_bytes())?;
+    let (dst, dst_at) = list.indirect_slot(room.bytes)?;
     // SAFETY: live D3D12 buffers.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
@@ -1043,8 +1232,11 @@ fn open_stretch_light(list: &HostList, src: &ID3D12Resource) -> Option<(usize, I
     // SAFETY: the table's mapped header word.
     unsafe { table.cast::<u32>().write_volatile(0) };
     list.leave_mesh();
+    // Barriers the layer holds back go first: the records are read here.
+    crate::barriers::flush(list);
     list.note_own("layer: indirect batch clamp light (compute)");
-    let constants = [LIGHT_CAPACITY, LIGHT_THREADS, 0, 0, 0, 0];
+    crate::cardzones::own(list, "layer: indirect guard");
+    let constants = [room.records, room.groups() * 64, 0, 0, 0, 0];
     // SAFETY: an open list; our light root signature and pipeline; the fed heap,
     // upload table, indirect scratch, and device-wide shared notes UAV are live.
     crate::barriers::drop_covered::work(list);
@@ -1058,7 +1250,7 @@ fn open_stretch_light(list: &HostList, src: &ID3D12Resource) -> Option<(usize, I
         l.SetComputeRootShaderResourceView(2, table_gpu);
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.SetComputeRootUnorderedAccessView(4, notes.gpu);
-        l.Dispatch(LIGHT_GROUPS, 1, 1);
+        l.Dispatch(room.groups(), 1, 1);
     }
     crate::barriers::clamp_after_buffer(list, &dst);
     Some((table as usize, dst, dst_at))
@@ -1154,17 +1346,50 @@ fn open_stretch(list: &HostList, src: &ID3D12Resource) -> Option<(usize, ID3D12R
 /// What the card noted for a list's last run (budget words 10..12), taken
 /// at its next submission (`crate::host`), or from light mode's shared notes.
 pub(crate) fn noted(wild: u32, cut: u32, tag: u32) {
+    said(wild, cut, tag, None);
+}
+
+fn said(wild: u32, cut: u32, tag: u32, first: Option<First>) {
     if wild == 0 && cut == 0 {
         return;
     }
     WILD.fetch_add(u64::from(wild), Ordering::Relaxed);
     CUT.fetch_add(u64::from(cut), Ordering::Relaxed);
+    if wild > 0 && !SAID.swap(true, Ordering::Relaxed) {
+        let heap = crate::heapfeed::card_buffer().map_or(0, |(_, start, _)| start);
+        let text = first.map_or_else(|| format!("of program {tag:08x}"), |f| f.text(heap));
+        tracing::warn!(
+            wild,
+            "a wild record was stopped: {text}. The card would have run it until Windows reset the driver; it ran empty \
+             instead (said once; the indirect batch clamp's lines count the rest)"
+        );
+    }
     if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::warn!(
             "indirect batch clamp: {wild} wild record(s) in the fed graphics heap ran empty, {cut} indexed draw(s) cut to \
              their index buffer, in one list's run; a wild one was of program {tag:08x}"
         );
     }
+}
+
+/// At a device removal: what the clamp stopped before it, said once. With the
+/// clamp on and nothing stopped, a wild record it takes was not the cause.
+pub(crate) fn at_removal() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(mode) = MODE.get() else {
+        return;
+    };
+    ONCE.call_once(|| {
+        poll_shared_notes();
+        tracing::error!(
+            mode = ?mode,
+            wild = WILD.load(Ordering::Relaxed),
+            cut = CUT.load(Ordering::Relaxed),
+            not_taken = NOT_TAKEN.load(Ordering::Relaxed),
+            "indirect batch clamp at the device removal: wild records stopped, draws cut, and fed-heap executions it did \
+             not take since its last line"
+        );
+    });
 }
 
 /// Periodic log line after the frame-rate line, with the switch on.
@@ -1177,18 +1402,23 @@ pub(crate) fn line(frames: f64) {
     let stretches = STRETCHES.swap(0, Ordering::Relaxed);
     let prelude_dispatches = PRELUDE_DISPATCHES.swap(0, Ordering::Relaxed);
     let prelude_batches = PRELUDE_BATCHES.swap(0, Ordering::Relaxed);
+    let dispatches = DISPATCHES.swap(0, Ordering::Relaxed);
+    let not_taken = NOT_TAKEN.swap(0, Ordering::Relaxed);
     if executions > 0 && frames > 0.0 {
         if light_on() {
             tracing::info!(
-                "indirect batch clamp (light): {:.1} executions, {:.1} records, {:.1} in-list + {:.1} prelude dispatches \
-                 ({:.1} prelude batches) a frame ({} wild, {} cut so far)",
+                "indirect batch clamp (light): {:.1} executions ({:.1} of dispatches, {:.1} more not taken), {:.1} records, \
+                 {:.1} in-list + {:.1} prelude dispatches ({:.1} prelude batches) a frame ({} wild, {} cut so far;                  {} sane with y or z over 1)",
                 executions as f64 / frames,
+                dispatches as f64 / frames,
+                not_taken as f64 / frames,
                 records as f64 / frames,
                 stretches as f64 / frames,
                 prelude_dispatches as f64 / frames,
                 prelude_batches as f64 / frames,
                 WILD.load(Ordering::Relaxed),
                 CUT.load(Ordering::Relaxed),
+                not_flat(),
             );
         } else {
             tracing::info!(
@@ -1229,6 +1459,10 @@ mod tests {
             (MESH, [1024, 0, 0, 0, 0], NO_LIMIT),
             (MESH, [0, 65_535, 65_535, 0, 0], NO_LIMIT),
             (MESH, [2048, 2048, 1, 0, 0], NO_LIMIT),
+            (DISPATCH, [1024, 1, 1, 7, 0], NO_LIMIT),
+            (DISPATCH, [65_535, 1, 1, 0, 0], NO_LIMIT),
+            (DISPATCH, [65_535, 0, 0, 0, 0], NO_LIMIT),
+            (DISPATCH, [1024, 1024, 1, 0, 0], NO_LIMIT),
         ] {
             assert_eq!(checked(kind, words, limit), (words, Verdict::Sane), "{kind} {words:?} {limit}");
         }
@@ -1244,6 +1478,10 @@ mod tests {
         assert_eq!(checked(MESH, [65_536, 1, 1, 4, 5], NO_LIMIT), ([0, 0, 0, 4, 5], Verdict::Wild));
         assert_eq!(checked(MESH, [2049, 2048, 1, 4, 5], NO_LIMIT), ([0, 0, 0, 4, 5], Verdict::Wild));
         assert_eq!(checked(MESH, [65_535, 65_535, 65_535, 0, 0], NO_LIMIT), ([0; 5], Verdict::Wild));
+        assert_eq!(checked(DISPATCH, [65_536, 1, 1, 4, 5], NO_LIMIT), ([0, 0, 0, 4, 5], Verdict::Wild));
+        assert_eq!(checked(DISPATCH, [1025, 1024, 1, 4, 5], NO_LIMIT), ([0, 0, 0, 4, 5], Verdict::Wild));
+        // The old bytes of the memory, a float: 1.0.
+        assert_eq!(checked(DISPATCH, [0x3f80_0000, 1, 1, 4, 5], NO_LIMIT), ([0, 0, 0, 4, 5], Verdict::Wild));
     }
 
     #[test]
@@ -1576,7 +1814,8 @@ mod tests {
         assert!(!eligible(DRAW, 1020, 32, 0));
         assert!(eligible_light(DRAW, 1020, 32, 0));
         assert!(eligible_light(MESH, 12, 1, 0x5bb_ac04));
-        assert!(!eligible_light(2, 12, 1, 0), "dispatches keep their own path");
+        assert!(eligible_light(DISPATCH, 12, 1, 0x2af_ca00), "the record of the hang with the standard clamp on");
+        assert!(!eligible_light(DISPATCH, 8, 1, 0), "short stride");
         assert!(!eligible_light(DRAW, 1020, 65, 0), "past MOST_PER_EXECUTION");
     }
 
@@ -1610,13 +1849,14 @@ mod tests {
             ("MOST_VERTEX_INSTANCES", MOST_VERTEX_INSTANCES),
             ("MOST_MESH_A_DIM", MOST_MESH_A_DIM),
             ("MOST_MESH", MOST_MESH),
+            ("MOST_DISPATCH", MOST_DISPATCH),
             ("NO_LIMIT", NO_LIMIT),
         ] {
             assert!(LIGHT_SOURCE.contains(&format!("static const uint {name} = {value}u;")), "{name}");
         }
         assert!(LIGHT_SOURCE.contains("StructuredBuffer<uint4> table : register(t1);"));
         assert!(LIGHT_SOURCE.contains("for (uint idx = id.x; idx < n; idx += step)"));
-        for w in NOTE_WORDS {
+        for w in NOTE_WORDS.into_iter().chain(FIRST_WORDS).chain([FLAT_WORD]) {
             assert!(LIGHT_SOURCE.contains(&format!("notes[{w}]")), "note word {w}");
         }
         for w in 0..10 {
@@ -1743,6 +1983,7 @@ mod tests {
             light: true,
             in_prelude: false,
             had_write_barrier: true,
+            room: Room::default(),
             prelude_jobs: Vec::new(),
         };
         s.close();
@@ -1752,6 +1993,50 @@ mod tests {
         assert_eq!(s.records, 0);
         assert_eq!(s.table, 0);
         assert!(!s.light);
+    }
+
+    #[test]
+    fn a_dispatch_opens_a_small_stretch_and_draws_a_whole_one() {
+        let small = room_for(DISPATCH, 1, 12);
+        assert_eq!(small, Room { records: 64, bytes: 1024 });
+        assert_eq!((small.groups(), small.table_bytes()), (1, 16 + 64 * 16));
+        let whole = Room { records: LIGHT_CAPACITY, bytes: LIGHT_SCRATCH_BYTES };
+        assert_eq!((whole.groups(), whole.table_bytes()), (LIGHT_GROUPS, LIGHT_TABLE_BYTES));
+        for kind in [DRAW, INDEXED, MESH] {
+            assert_eq!(room_for(kind, 1, 12), whole);
+        }
+        // The first execution always fits the stretch it opens.
+        assert_eq!(room_for(DISPATCH, 64, 64 * 1020), whole);
+        assert!(64 * 1020 <= LIGHT_SCRATCH_BYTES);
+        // Without room, nothing is taken into it (a closed stretch).
+        assert!(!Stretch { light: true, ..Default::default() }.takes_light(0, 0, 1, 12));
+    }
+
+    #[test]
+    fn a_write_published_in_two_steps_ends_the_stretch() {
+        // Write -> indirect: always.
+        assert!(ends_stretch(true, true, false));
+        // Shader read -> indirect, after this list wrote: the write passed on.
+        assert!(ends_stretch(false, true, true));
+        // The same in a list that wrote nothing, or a texture's barrier.
+        assert!(!ends_stretch(false, true, false));
+        assert!(!ends_stretch(false, false, true));
+    }
+
+    #[test]
+    fn the_first_wild_record_is_read_when_whole_and_said_with_its_address() {
+        let mut words = [0u32; 64];
+        words[16] = 1;
+        for (w, v) in FIRST_WORDS.into_iter().skip(1).zip([DISPATCH, 0x2af_ca00 / 4, 0x3f80_0000, 1, 1, 0x4fb4_1636]) {
+            words[w as usize] = v;
+        }
+        assert_eq!(First::read(|w| words[w as usize]), None, "not all there yet");
+        words[23] = 1;
+        let first = First::read(|w| words[w as usize]).expect("whole");
+        assert_eq!(
+            first.text(0xb1_0000),
+            "a compute dispatch of program 4fb41636, record at 0x360ca00, first words 0x3f800000 0x1 0x1"
+        );
     }
 
     #[test]
@@ -1855,6 +2140,9 @@ mod tests {
                 0 => cases.push((MESH, 12, vec![17 + (i % 50), 1, 1], NO_LIMIT)),
                 1 if i == 1 => cases.push((MESH, 12, vec![u32::MAX, u32::MAX, u32::MAX], NO_LIMIT)),
                 1 if i == 259 => cases.push((MESH, 12, vec![2049, 2048, 1], NO_LIMIT)),
+                1 if i == 13 => cases.push((MESH, 12, vec![5, 2, 1], NO_LIMIT)),
+                1 if i == 265 => cases.push((DISPATCH, 12, vec![0x3f80_0000, 1, 1], NO_LIMIT)),
+                1 if i % 12 == 7 => cases.push((DISPATCH, 12, vec![1024, 1, 1], NO_LIMIT)),
                 1 => cases.push((MESH, 16, vec![1024, 0, 0, 0x1234], NO_LIMIT)),
                 2 if i == 2 => cases.push((DRAW, 16, vec![1 << 24, 1, 7, 11], NO_LIMIT)),
                 2 => cases.push((DRAW, 16, vec![300, 2, 7, 11], NO_LIMIT)),
@@ -1920,9 +2208,16 @@ mod tests {
                 assert_eq!(*dst_p.add(at - 1), 0xABAB_ABAB, "before record {i}");
                 assert_eq!(*dst_p.add(at + want.len()), 0xABAB_ABAB, "after record {i}");
             }
-            assert_eq!(*notes_p.add(10), 3, "wild (indices 1, 2, 259)");
+            assert_eq!(*notes_p.add(10), 4, "wild (indices 1, 2, 259, 265)");
             assert_eq!(*notes_p.add(11), 1, "cut (index 262)");
-            assert_eq!(*notes_p.add(12), 0x2000 + 259, "largest tag of a wild one");
+            assert_eq!(*notes_p.add(12), 0x2000 + 265, "largest tag of a wild one");
+            assert_eq!(*notes_p.add(FLAT_WORD as usize), 1, "more than one group in y (index 13)");
+            // One of the four, whole.
+            let first = First::read(|w| *notes_p.add(w as usize)).expect("the first wild record");
+            let i = (first.tag - 0x2000) as usize;
+            assert!([1, 2, 259, 265].contains(&i), "{first:?}");
+            assert_eq!((first.kind, &first.made[..]), (cases[i].0, &cases[i].2[..3]));
+            assert_eq!(*src_p.add(first.word as usize), cases[i].2[0]);
         }
     }
 }

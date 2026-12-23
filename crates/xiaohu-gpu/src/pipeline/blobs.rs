@@ -305,23 +305,45 @@ pub(crate) fn prepare_host() {
     );
 }
 
-/// Writes `bytes` atomically via a unique temporary sibling + rename.
+/// Writes `bytes` atomically via a unique temporary sibling, flushed to disk
+/// and renamed into place with bounded Windows sharing-violation retries.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".tmp-{pid}-{seq}"));
+        let candidate = PathBuf::from(name);
+        match std::fs::File::create_new(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_data());
+    drop(file);
+    let result = written.and_then(|()| {
+        const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    let Some(ms) = delays.next() else { return Err(e) };
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +925,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/drive.rs", include_str!("drive.rs")),
+    ("pipeline/first_start.rs", include_str!("first_start.rs")),
     ("pipeline/first_use.rs", include_str!("first_use.rs")),
     ("pipeline/hitch_detail.rs", include_str!("hitch_detail.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
@@ -983,6 +1006,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("pipeline/blobs.rs", "blob I/O; key framing is pinned by BLOB_KEY_FORMAT_TAG and `blob_key_framing_is_pinned`"),
     ("pipeline/catalog.rs", "record storage; pending keys are recomputed from the described state"),
     ("pipeline/drive.rs", "scheduling"),
+    ("pipeline/first_start.rs", "scheduling"),
     ("pipeline/first_use.rs", "scheduling"),
     ("pipeline/hitch_detail.rs", "diagnostics"),
     ("pipeline/lock_closure.rs", "key machinery itself (its output is hashed)"),
@@ -1130,6 +1154,10 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_STATIC_SAMPLERS_27",
     "XIAOHU_SAMPLER_SEC_BIAS",
     "VICTORY_SAMPLER_SEC_BIAS",
+    "XIAOHU_ANISO_16",
+    "VICTORY_ANISO_16",
+    "XIAOHU_D16_S8_DEPTH_BIAS",
+    "VICTORY_D16_S8_DEPTH_BIAS",
     "XIAOHU_REPLACE_NVIDIA_ONLY_ANY",
     "VICTORY_REPLACE_NVIDIA_ONLY_ANY",
     "XIAOHU_ROOT_CONSTANTS_FIRST",
@@ -1172,6 +1200,12 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     let stamp = host.map_or([0u8; 32], crate::host::Host::driver_stamp);
     h.update(&stamp);
     super::samplers::mix_fingerprint(&mut h);
+    if crate::sampler::aniso_16() {
+        h.update(b"aniso_16=1");
+    }
+    if super::host::GraphicsState::d16_s8_depth_bias_enabled() {
+        h.update(b"d16_s8_depth_bias=1");
+    }
     h.update(&xiaohu_shader::emit::wave_lane_count_min().to_le_bytes());
     let pix = crate::pix::capturing()
         || WINDOWS_IDENTITY
@@ -1719,12 +1753,15 @@ fn open_pak_reader(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn open_pak_writer(path: &Path) -> std::io::Result<std::fs::File> {
+    // Allow concurrent overlapped readers (`open_pak_reader` opens with
+    // `FILE_SHARE_READ | FILE_SHARE_WRITE`), while refusing a second writer
+    // process so two copies of the game/preload cannot interleave `.pak`/`.idx`.
     std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
 }
 
@@ -4214,6 +4251,16 @@ pub(super) mod tests {
             "XIAOHU_OPT_FENCE_WAIT",
             "XIAOHU_FAST_HEAP_TABLES",
             "XIAOHU_OWNED_COPY_STATS",
+            "XIAOHU_OWNED_SLAB_SMALL_BINS",
+            "VICTORY_OWNED_SLAB_SMALL_BINS",
+            "XIAOHU_DEDUP_READABLE",
+            "VICTORY_DEDUP_READABLE",
+            "XIAOHU_NARROW_BUFFERS",
+            "VICTORY_NARROW_BUFFERS",
+            "XIAOHU_NARROW_OWNEDSLAB",
+            "VICTORY_NARROW_OWNEDSLAB",
+            "XIAOHU_BATCH_COPY_BARRIERS",
+            "VICTORY_BATCH_COPY_BARRIERS",
             "XIAOHU_SESSION_WATCH",
             "XIAOHU_RESIDENCY_PRIORITY",
             "XIAOHU_RESIDENCY_ALIAS_POOL",
@@ -4221,6 +4268,9 @@ pub(super) mod tests {
             "VICTORY_VRAM_RESERVE",
             "XIAOHU_TITLE_MEMORY",
             "XIAOHU_SKIP_INTRO",
+            "VICTORY_SKIP_INTRO",
+            "XIAOHU_LOAD_TIP",
+            "VICTORY_LOAD_TIP",
             "XIAOHU_SKIP_BINK",
             "XIAOHU_PAGER_WARM_POOL",
             "XIAOHU_MESH_WARM_HOLD",
@@ -4241,6 +4291,8 @@ pub(super) mod tests {
             "VICTORY_SHADER_DIGEST_KEEP",
             "XIAOHU_ARCHIVE_PRECOMPILE",
             "VICTORY_ARCHIVE_PRECOMPILE",
+            "XIAOHU_FIRST_START",
+            "VICTORY_FIRST_START",
             "XIAOHU_REFLEX_SLEEP",
             "VICTORY_REFLEX_SLEEP",
             "XIAOHU_REFLEX_MIN_QUEUE",
@@ -4867,5 +4919,49 @@ pub(super) mod tests {
             ("9402d2bc73e94e1548e2a550a55f878f", b"xiaohu-blob-key-v1".as_slice()),
             "blob key framing changed: bump BLOB_KEY_FORMAT_TAG and update this pin"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pak_writer_allows_concurrent_readers_and_blocks_second_writer() {
+        let dir = unique_temp_dir("pak-share");
+        let pak_path = dir.join("blobs-0.pak");
+        std::fs::write(&pak_path, b"seed").unwrap();
+
+        // 1. Reader opened first, writer opened second -> allowed, and a second
+        //    writer is refused with ERROR_SHARING_VIOLATION (32).
+        {
+            let _reader = open_pak_reader(&pak_path).expect("reader opens first");
+            let _writer = open_pak_writer(&pak_path).expect("writer opens alongside reader");
+            let second = open_pak_writer(&pak_path).expect_err("second writer must be refused");
+            assert_eq!(second.raw_os_error(), Some(32));
+            let _reader2 = open_pak_reader(&pak_path).expect("second reader opens alongside writer");
+        }
+
+        // 2. Writer opened first, reader opened second -> allowed, second writer refused.
+        {
+            let _writer = open_pak_writer(&pak_path).expect("writer opens first");
+            let _reader = open_pak_reader(&pak_path).expect("reader opens alongside writer");
+            let second = open_pak_writer(&pak_path).expect_err("second writer must be refused");
+            assert_eq!(second.raw_os_error(), Some(32));
+        }
+
+        // 3. Empty/corrupt idx/pak and failed write_atomic degrade cleanly without leftovers.
+        std::fs::write(dir.join("blobs-0.pak"), b"").unwrap();
+        std::fs::write(dir.join("blobs-0.idx"), b"BAD").unwrap();
+        let store = PackStore::open(dir.clone());
+        assert!(!store.contains(&key_for(1)));
+
+        let blocked = dir.join("blocked-warm-map.bin");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic(&blocked, b"data").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

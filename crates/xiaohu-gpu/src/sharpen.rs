@@ -447,6 +447,15 @@ impl Pass {
             give_up(format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0));
             return None;
         }
+        // Not given up for one moment without memory (a new resolution, a save
+        // that loads): the picture goes unsharpened and it is tried again.
+        static FAILED: crate::later::Later = crate::later::Later::new();
+        let frame = crate::frame::current();
+        if FAILED.waits(frame) {
+            return None;
+        }
+        // The one of the old size goes first (the lists that use it keep it).
+        *copy = None;
         let made_desc = D3D12_RESOURCE_DESC {
             MipLevels: 1,
             Alignment: 0,
@@ -471,10 +480,19 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                if FAILED.failed(frame) {
+                    tracing::warn!(
+                        "sharpening: no copy of the output ({}x{}, format {}: {result:?}); DLSS's picture is not sharpened \
+                         until there is one",
+                        desc.Width,
+                        desc.Height,
+                        desc.Format.0
+                    );
+                }
                 return None;
             }
         };
+        FAILED.made();
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         MADE.fetch_add(1, Relaxed);

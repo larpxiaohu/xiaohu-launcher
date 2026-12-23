@@ -269,9 +269,9 @@ fn allowed_processors() -> usize {
     // SAFETY: the current process's pseudo-handle and two out-parameters.
     let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
     if ok && process != 0 {
-        return process.count_ones() as usize;
+        return (process.count_ones() as usize).min(xiaohu_core::sim_pc::logical_processors(8));
     }
-    std::thread::available_parallelism().map_or(8, |n| n.get())
+    xiaohu_core::sim_pc::logical_processors(8)
 }
 
 // ---------------------------------------------------------------------------

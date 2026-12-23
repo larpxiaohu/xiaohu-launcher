@@ -168,7 +168,7 @@ struct File {
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
-    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// for an Intel or AMD card under Windows ([`host_build`]); its `wide` is that build for the
     /// 2M-slot heap.
     intel: Option<Box<File>>,
 }
@@ -239,6 +239,39 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     folder_identity_with(dir, replace_candidates_enabled())
 }
 
+/// Reads `paths` on a few threads, the results in the order of `paths`.
+/// This is the first time the start opens these hundreds of files. When they
+/// are in memory already that is a matter of 40 ms; after a restart of the PC
+/// or an update every one waits for the disk and for the virus scanner, and
+/// one after the other they held the start for 1 to 5 seconds, once for 16.
+/// The later readers ([`read_with_candidates`]) then find them in memory.
+fn read_side_by_side(paths: Vec<PathBuf>) -> Vec<std::io::Result<Vec<u8>>> {
+    const THREADS: usize = 8;
+    if paths.len() < 2 * THREADS {
+        return paths.iter().map(std::fs::read).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<OnceLock<std::io::Result<Vec<u8>>>> = paths.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(path) = paths.get(i) else { break };
+            let _ = done[i].set(std::fs::read(path));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..THREADS {
+            // A thread that cannot be made is not missed: this one reads too.
+            let _ = std::thread::Builder::new().name("xiaohu-replace-read".into()).spawn_scoped(scope, work);
+        }
+        work();
+    });
+    done.into_iter()
+        .zip(&paths)
+        .map(|(read, path)| read.into_inner().unwrap_or_else(|| std::fs::read(path)))
+        .collect()
+}
+
 fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
@@ -278,9 +311,10 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
             entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
-        for name in names {
+        let read = read_side_by_side(names.iter().map(|name| at.join(name)).collect());
+        for (name, bytes) in names.into_iter().zip(read) {
             part(name.as_encoded_bytes());
-            match std::fs::read(at.join(&name)) {
+            match bytes {
                 Ok(bytes) => part(&bytes),
                 Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
             }
@@ -335,10 +369,89 @@ pub(crate) fn has(hash: &str, stage: &str) -> bool {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    let file = files().get(&(hash, stage))?;
-    let file = host_build(file, committed_guard());
+    let key = ReplacementHash::parse(hash)?;
+    let file = files().get(&(key, stage))?;
+    let file = host_build(hash, file, committed_guard())?;
     select_heap_variant(file)
+}
+
+/// The replacements whose source reads a ray query's committed hit behind
+/// `XIAOHU_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s), the ones
+/// `apps/xiaohu/build.rs` also compiles into `intel/`. Kept equal to the sources
+/// by `apps/xiaohu/tests/shader_sources.rs`.
+const GUARDED: [&str; 60] = [
+    "002e93a6cc2aa355",
+    "02737aba304c298a",
+    "07c93bfb77fecebb",
+    "08e50a381bf0a55d",
+    "0e64f14fae060d04",
+    "0f9382de73901605",
+    "0fa0a1fcb90a8d21",
+    "1250dc0656b3c091",
+    "17829ac71aab4e8d",
+    "221925bf9ed4e06e",
+    "22f3f0f74693bff9",
+    "306e8053bb5c7b83",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "381ef16494cc782d",
+    "3adb6fc86da11a5b",
+    "3d121c93c7f9a057",
+    "41d9434155880e8a",
+    "43ce3255529b200a",
+    "47c46db387f30d7e",
+    "4e816e1ef600ddcf",
+    "534b3645dd344ab2",
+    "559d9f0184e15fe3",
+    "645f920002a6a43f",
+    "693d1d787d4a22eb",
+    "6d7fe7745ab9c6d8",
+    "7ec122fc9eedf367",
+    "813783478ebb80e6",
+    "881646f629ed5b13",
+    "8e5d070d8d4793ea",
+    "96ccb14ef981fd85",
+    "9701445db7a7e2f9",
+    "9ac4b1d124bf5473",
+    "9ad3577822ed8af2",
+    "a1b20bc47e3c9597",
+    "a41f0b553a07e79d",
+    "a74a0746279f960d",
+    "a96bb7e19625fc8d",
+    "aeb93e0888250bd3",
+    "afeea48bbb9913ad",
+    "b0f711280e298008",
+    "b1e1f8b58b12a8bb",
+    "b58eb3ca6ee46427",
+    "be1e7049f0bd75d0",
+    "be59cd593738e557",
+    "c2d3fdeffa839418",
+    "c44697c4f620d86e",
+    "ca91c1392fd098a4",
+    "caf96a3229145fa6",
+    "d50c03da6d935d87",
+    "d5f6125b52723fc9",
+    "dbdbf36298727135",
+    "e8c962358d862e3f",
+    "e9c39e7efe3c508d",
+    "f22a76fcb967ee59",
+    "f656e96a62bb116b",
+    "f76abe011ea678b3",
+    "fb515ca95d694c18",
+    "ffd9788ba9fec033",
+];
+
+/// Whether replacement `hash` has reads that need the committed guard on a host
+/// that takes it ([`GUARDED`]).
+pub fn needs_committed_guard(hash: &str) -> bool {
+    GUARDED.binary_search(&hash).is_ok()
+}
+
+/// Every replacement [`needs_committed_guard`] names, sorted (for the source check in
+/// `apps/xiaohu/tests/shader_sources.rs`).
+pub fn committed_guard_hashes() -> &'static [&'static str] {
+    &GUARDED
 }
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
@@ -349,13 +462,19 @@ fn committed_guard() -> bool {
     xiaohu_shader::emit::intel_forms() & xiaohu_shader::emit::INTEL_COMMITTED_GUARD != 0
 }
 
-/// The build of replacement `file` for this host: its `intel/` build where `guard`
-/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
-/// the file itself on NVIDIA and every other host or program.
-fn host_build(file: &File, guard: bool) -> &File {
+/// The build of replacement `hash` (`file`) for this host: its `intel/` build where
+/// `guard` ([`committed_guard`]) and the folder has one, the file itself on every other
+/// host and for every other program. With the guard on, a program that needs it
+/// ([`needs_committed_guard`]) and has no `intel/` build in the folder (a partial
+/// install) returns `None` so the guarded translation runs instead of unguarded reads.
+fn host_build<'a>(hash: &str, file: &'a File, guard: bool) -> Option<&'a File> {
     match file.intel.as_deref() {
-        Some(intel) if guard => intel,
-        _ => file,
+        Some(intel) if guard => Some(intel),
+        None if guard && needs_committed_guard(hash) => {
+            tracing::debug!(hash, "shader replacement: no guarded build, the translation is used");
+            None
+        }
+        _ => Some(file),
     }
 }
 
@@ -2519,7 +2638,7 @@ fn hash_files_with_guard(
     guard: bool,
 ) -> [u8; 32] {
     hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
-        let base = host_build(base, guard);
+        let base = host_build(hash, base, guard)?;
         let variant = select_heap_variant(base)?;
         resolve_file(hash, stage, variant, false)
     })
@@ -3398,6 +3517,31 @@ mod env_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn files_read_side_by_side_come_back_in_their_order() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-side-by-side-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for count in [0usize, 3, 100] {
+            let paths: Vec<PathBuf> = (0..count).map(|i| dir.join(format!("{i}.bin"))).collect();
+            // Every seventh is not there: its error keeps its place.
+            for (i, path) in paths.iter().enumerate() {
+                let _ = std::fs::remove_file(path);
+                if i % 7 != 6 {
+                    std::fs::write(path, vec![i as u8; i * 100]).unwrap();
+                }
+            }
+            let read = super::read_side_by_side(paths);
+            assert_eq!(read.len(), count);
+            for (i, bytes) in read.into_iter().enumerate() {
+                match bytes {
+                    Ok(bytes) => assert_eq!(bytes, vec![i as u8; i * 100], "file {i} of {count}"),
+                    Err(e) => assert!(i % 7 == 6 && e.kind() == std::io::ErrorKind::NotFound, "file {i}: {e}"),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {
         for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
             assert!(off_value(v), "{v:?} turns the replacements off");
@@ -3792,5 +3936,56 @@ mod env_tests {
             base_id,
             "sidecar folders must not change folder identity when their switches are OFF"
         );
+    }
+
+    #[test]
+    fn guarded_list_is_sorted_and_missing_guarded_build_falls_back_to_translation() {
+        fn file(intel: Option<super::File>, wide: bool) -> super::File {
+            super::File {
+                path: std::path::PathBuf::from("x.compute.dxil"),
+                bytes: vec![1],
+                digest_set: false,
+                bindings: Vec::new(),
+                views: Vec::new(),
+                heap: false,
+                interface: None,
+                od: None,
+                small: None,
+                structured: None,
+                rt_counters: None,
+                local_shadow_avg: None,
+                road_sample_grad: None,
+                wide: wide.then(|| Box::new(file(None, false))),
+                intel: intel.map(Box::new),
+            }
+        }
+
+        assert!(super::GUARDED.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::needs_committed_guard("3592426e3e9142d8"));
+        assert!(!super::needs_committed_guard("0123456789abcdef"));
+
+        let guarded = super::GUARDED[0];
+        let plain_only = file(None, true);
+        assert!(super::host_build(guarded, &plain_only, true).is_none());
+        assert!(std::ptr::eq(
+            super::host_build(guarded, &plain_only, false).unwrap(),
+            &plain_only
+        ));
+        assert!(std::ptr::eq(
+            super::host_build("0123456789abcdef", &plain_only, true).unwrap(),
+            &plain_only
+        ));
+
+        let both = file(Some(file(None, false)), true);
+        let taken = super::host_build(guarded, &both, true).unwrap();
+        assert!(std::ptr::eq(taken, both.intel.as_deref().unwrap()));
+        assert!(taken.wide.is_none(), "guarded build without wide must not take plain wide");
+
+        let complete = file(Some(file(None, true)), true);
+        let taken = super::host_build(guarded, &complete, true).unwrap();
+        assert!(std::ptr::eq(
+            taken.wide.as_deref().unwrap(),
+            complete.intel.as_deref().unwrap().wide.as_deref().unwrap()
+        ));
     }
 }

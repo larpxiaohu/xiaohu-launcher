@@ -174,10 +174,41 @@ pub fn print(options: &str) {
 /// A file's size and SHA-256.
 fn hash_file(path: &Path) -> Option<(u64, [u8; 32])> {
     let bytes = std::fs::read(path).ok()?;
-    Some((bytes.len() as u64, sha256(&bytes)))
+    let hash = system_sha256(&bytes).unwrap_or_else(|| sha256(&bytes));
+    Some((bytes.len() as u64, hash))
 }
 
-/// SHA-256 (FIPS 180-4), for the program's own file only: the published
+/// SHA-256 by Windows' own CNG, which uses the processor's SHA instructions:
+/// the program's nearly 50 MB are hashed before anything else at every start,
+/// for one line of the log. `None` where it does not answer (an old Wine):
+/// [`sha256`] does it then.
+#[cfg(windows)]
+fn system_sha256(data: &[u8]) -> Option<[u8; 32]> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let len = u32::try_from(data.len()).ok()?;
+    let mut out = [0u8; 32];
+    // SAFETY: the algorithm's pseudo handle, no secret, `len` readable bytes
+    // and an output of the 32 bytes this hash has.
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            data.as_ptr(),
+            len,
+            out.as_mut_ptr(),
+            out.len() as u32,
+        )
+    };
+    (status == 0).then_some(out)
+}
+
+#[cfg(not(windows))]
+fn system_sha256(_: &[u8]) -> Option<[u8; 32]> {
+    None
+}
+
+/// SHA-256 (FIPS 180-4) where [`system_sha256`] has no answer, for the program's own file only: the published
 /// releases are listed by this hash, and the workspace has no crate for it.
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -337,6 +368,14 @@ mod tests {
 
     fn hex(hash: [u8; 32]) -> String {
         hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn windows_own_sha256_is_the_same_as_ours() {
+        for len in [0usize, 1, 55, 56, 64, 65, 1 << 20] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 >> 3) as u8).collect();
+            assert_eq!(system_sha256(&data), Some(sha256(&data)), "{len} bytes");
+        }
     }
 
     #[test]

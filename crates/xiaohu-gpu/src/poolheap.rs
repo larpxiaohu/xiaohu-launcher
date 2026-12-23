@@ -281,7 +281,7 @@ pub(crate) fn note_submitted_pool_textures(
         let a = &c.existing;
         let b = &c.incoming;
         let cross_frame = a.first_live_frame < frame;
-        tracing::warn!(
+        tracing::info!(
             pool_id = a.span.pool_id,
             heap = a.span.heap,
             frame,

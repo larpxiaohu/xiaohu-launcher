@@ -325,6 +325,89 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
     }
 }
 
+fn guarded_sources(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for path in shader_sources::source_files(dir).unwrap() {
+        if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mentions_guard = source.contains("XIAOHU_COMMITTED_GUARD")
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include")
+                    && line.contains("trace_shadow_rays.hlsli")
+            });
+        if mentions_guard {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            found.insert(name.split('.').next().unwrap().to_owned());
+        }
+    }
+    found
+}
+
+fn guard_list_mismatches(
+    listed: &std::collections::BTreeSet<String>,
+    found: &std::collections::BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    (
+        listed.difference(found).cloned().collect(),
+        found.difference(listed).cloned().collect(),
+    )
+}
+
+fn hash_set(hashes: &[&str]) -> std::collections::BTreeSet<String> {
+    hashes.iter().map(|h| (*h).to_owned()).collect()
+}
+
+#[test]
+fn guarded_replacements_match_the_sources() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let found = guarded_sources(&root.join("shaders/replace"));
+    assert!(!found.is_empty(), "no source reads XIAOHU_COMMITTED_GUARD");
+    let intel_dir = root.join("target/shader-replace/intel");
+    if intel_dir.is_dir() {
+        let built: std::collections::BTreeSet<String> = std::fs::read_dir(&intel_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("dxil"))
+            .map(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split('.')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let (not_sources, not_built) = guard_list_mismatches(&built, &found);
+        assert!(not_built.is_empty(), "guarded sources with no intel/ build: {not_built:?}");
+        assert!(not_sources.is_empty(), "intel/ builds with no guarded source: {not_sources:?}");
+    }
+    let (stale, unlisted) = guard_list_mismatches(
+        &hash_set(xiaohu_gpu::shader_replace::committed_guard_hashes()),
+        &found,
+    );
+    assert!(stale.is_empty(), "listed as guarded with no guarded source: {stale:?}");
+    assert!(unlisted.is_empty(), "guarded sources not listed: {unlisted:?}");
+    for hash in &found {
+        assert!(xiaohu_gpu::shader_replace::needs_committed_guard(hash), "{hash}");
+    }
+}
+
+#[test]
+fn a_stale_guarded_hash_fails_the_comparison() {
+    let found: std::collections::BTreeSet<String> = ["aaaa".to_owned()].into_iter().collect();
+    assert_eq!(guard_list_mismatches(&hash_set(&["aaaa"]), &found), (vec![], vec![]));
+    let (stale, unlisted) = guard_list_mismatches(&hash_set(&["aaaa", "obsolete"]), &found);
+    assert_eq!(stale, vec!["obsolete".to_owned()]);
+    assert!(unlisted.is_empty());
+    let (stale, unlisted) = guard_list_mismatches(&hash_set(&[]), &found);
+    assert!(stale.is_empty());
+    assert_eq!(unlisted, vec!["aaaa".to_owned()]);
+}
+
 #[test]
 fn collect_shader_inputs_tracks_subdirectories_files_and_includes() {
     let nonce = std::time::SystemTime::now()

@@ -342,6 +342,20 @@ struct Port {
     mode: Mode,
     tasks: Mutex<VecDeque<ScheduledTask>>,
     ready: Condvar,
+    serialized_worker_running: AtomicBool,
+}
+
+struct SerializedWorkerExit(Arc<Port>);
+
+impl Drop for SerializedWorkerExit {
+    fn drop(&mut self) {
+        self.0
+            .serialized_worker_running
+            .store(false, Ordering::Release);
+        if std::thread::panicking() && Arc::strong_count(&self.0) > 1 {
+            self.0.ensure_serialized_worker();
+        }
+    }
 }
 
 impl Port {
@@ -350,30 +364,53 @@ impl Port {
             mode,
             tasks: Mutex::default(),
             ready: Condvar::new(),
+            serialized_worker_running: AtomicBool::new(false),
         });
         if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
-            let worker = port.clone();
-            std::thread::spawn(move || {
-                xiaohu_tracy::thread_name("xasync: serialized port");
-                super::placement::title_thread();
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => {
-                            let canceled = task.is_canceled();
-                            task.run(canceled);
-                        }
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
-                    }
-                }
-            });
+            port.ensure_serialized_worker();
         }
         port
     }
 
-    fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+    fn ensure_serialized_worker(self: &Arc<Self>) {
+        if self
+            .serialized_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let worker = Arc::clone(self);
+        if let Err(err) = std::thread::Builder::new()
+            .name("xasync: serialized port".into())
+            .spawn(move || Self::serialized_worker_loop(worker))
+        {
+            self.serialized_worker_running.store(false, Ordering::Release);
+            tracing::error!("xasync: failed to spawn serialized port worker: {err}");
+        }
+    }
+
+    fn serialized_worker_loop(worker: Arc<Port>) {
+        let _exit = SerializedWorkerExit(Arc::clone(&worker));
+        xiaohu_tracy::thread_name("xasync: serialized port");
+        super::placement::title_thread();
+        loop {
+            match worker.take(1000, || false) {
+                Some(task) => {
+                    let canceled = task.is_canceled();
+                    task.run(canceled);
+                }
+                None if Arc::strong_count(&worker) == 2 => {
+                    // Only `worker` and `_exit` hold references (every queue
+                    // using the port is closed) and nothing is left to run.
+                    break;
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn submit(self: &Arc<Self>, task: ScheduledTask) -> Result<(), ScheduledTask> {
         match self.mode {
             Mode::Immediate => {
                 if task.is_canceled() {
@@ -390,6 +427,11 @@ impl Port {
                 }
                 tasks.push_back(task);
                 drop(tasks);
+                if self.mode == Mode::Serialized
+                    && !self.serialized_worker_running.load(Ordering::Acquire)
+                {
+                    self.ensure_serialized_worker();
+                }
                 self.ready.notify_one();
                 Ok(())
             }
@@ -439,7 +481,7 @@ enum PoolWork {
     Monitors {
         queue: Arc<Queue>,
         port: u32,
-        monitors: Vec<(u64, usize, usize)>,
+        monitors: Arc<Vec<(u64, usize, usize)>>,
     },
 }
 
@@ -1024,8 +1066,7 @@ fn deliver_delayed(delivery: DelayedDelivery) {
     } = delivery;
     match queue.ports[port as usize].submit(scheduled) {
         Ok(()) => {
-            let monitors = lock(&queue.monitors).clone();
-            if !monitors.is_empty() {
+            if let Some(monitors) = queue.monitor_snapshot() {
                 POOL.enqueue(PoolWork::Monitors {
                     queue,
                     port,
@@ -1074,7 +1115,8 @@ struct TermState {
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    // Delivery clones only an Arc; writers copy on mutation while a callback is in flight.
+    monitors: Mutex<Arc<Vec<(u64, usize, usize)>>>,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -1082,7 +1124,7 @@ impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
         Arc::new(Queue {
             ports,
-            monitors: Mutex::default(),
+            monitors: Mutex::new(Arc::new(Vec::new())),
             accounting: QueueAccounting::new(),
         })
     }
@@ -1139,14 +1181,19 @@ impl Queue {
     /// Returns the task if terminated or no worker could start.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        self.invoke_monitors(port, monitors);
+        if let Some(monitors) = self.monitor_snapshot() {
+            self.invoke_monitors(port, monitors);
+        }
         Ok(())
     }
 
-    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: Vec<(u64, usize, usize)>) {
-        for (_, context, callback) in monitors {
+    fn monitor_snapshot(&self) -> Option<Arc<Vec<(u64, usize, usize)>>> {
+        let monitors = lock(&self.monitors);
+        (!monitors.is_empty()).then(|| Arc::clone(&monitors))
+    }
+
+    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: Arc<Vec<(u64, usize, usize)>>) {
+        for &(_, context, callback) in monitors.iter() {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
@@ -1421,7 +1468,9 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    let mut monitors = lock(&queue.monitors);
+    Arc::make_mut(&mut *monitors).push((id, context as usize, callback as usize));
+    drop(monitors);
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -1429,7 +1478,8 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        Arc::make_mut(&mut *monitors).retain(|m| m.0 != token);
     }
 }
 
@@ -1685,6 +1735,58 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
     };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
+    struct CompletePublishGuard<'a> {
+        call: &'a Arc<Call>,
+        block: usize,
+        status: &'a AtomicUsize,
+        size: &'a AtomicUsize,
+        result: HRESULT,
+        release_now: bool,
+        published: bool,
+    }
+    impl CompletePublishGuard<'_> {
+        fn publish(&mut self, result: HRESULT, required_size: usize) {
+            if self.published {
+                return;
+            }
+            self.published = true;
+            // Hold `CALLS` across removal and `status.store` so no concurrent
+            // `XAsyncGetStatus(block, true)` can miss `block` in `CALLS` while
+            // `status(block)` is still `E_PENDING`, and removal precedes
+            // `status.store` so a caller seeing the terminal status can reuse
+            // `block` immediately.
+            let mut calls = lock(&CALLS);
+            let mut state = lock(&self.call.state);
+            if self.release_now
+                && calls
+                    .get(&self.block)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, self.call))
+            {
+                calls.remove(&self.block);
+            }
+            self.size.store(required_size, Ordering::Release);
+            self.status.store(result as u32 as usize, Ordering::Release);
+            state.done = true;
+            self.call.finished.notify_all();
+        }
+    }
+    impl Drop for CompletePublishGuard<'_> {
+        fn drop(&mut self) {
+            if !self.published {
+                let hr = if self.result < 0 { self.result } else { E_FAIL };
+                self.publish(hr, 0);
+            }
+        }
+    }
+    let mut publish_guard = CompletePublishGuard {
+        call: &call,
+        block: block as usize,
+        status,
+        size,
+        result,
+        release_now,
+        published: false,
+    };
     if release_now {
         // Run cleanup before removing `block` from `CALLS` and publishing
         // `status`: neither `CALLS` nor `call.state` is held during
@@ -1692,26 +1794,7 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         // keeps waiting until completion is published.
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
-    {
-        // Hold `CALLS` across removal and `status.store` so no concurrent
-        // `XAsyncGetStatus(block, true)` can miss `block` in `CALLS` while
-        // `status(block)` is still `E_PENDING`, and removal precedes
-        // `status.store` so a caller seeing the terminal status can reuse
-        // `block` immediately.
-        let mut calls = lock(&CALLS);
-        let mut state = lock(&call.state);
-        if release_now
-            && calls
-                .get(&(block as usize))
-                .is_some_and(|cur| Arc::ptr_eq(cur, &call))
-        {
-            calls.remove(&(block as usize));
-        }
-        size.store(required_size, Ordering::Release);
-        status.store(result as u32 as usize, Ordering::Release);
-        state.done = true;
-        call.finished.notify_all();
-    }
+    publish_guard.publish(result, required_size);
     if let Some(routine) = routine {
         let task = Task::completion(block, routine);
         match completion_queue {
@@ -1916,25 +1999,44 @@ pub fn pending_with(
                 };
                 let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
-                std::thread::spawn(move || {
-                    xiaohu_tracy::thread_name("xasync: asynchronous work");
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    if worker_state.cleaned.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                    }
-                    // `worker_state` stays alive across `complete_with_context`,
-                    // so `context` cannot alias a newer call at the same `block`.
-                    complete_with_context(block as *mut AsyncBlock, context, hr, len);
-                });
+                if let Err(err) = std::thread::Builder::new()
+                    .name("xasync: asynchronous work".into())
+                    .spawn(move || {
+                        xiaohu_tracy::thread_name("xasync: asynchronous work");
+                        // (Its completion can run the title's callback on this thread.)
+                        super::placement::title_thread();
+                        let result = match work {
+                            Some(work) => {
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                                    Ok(res) => res,
+                                    Err(_) => {
+                                        tracing::error!(
+                                            "xasync: pending_with worker panicked; failing async block"
+                                        );
+                                        Err(E_FAIL)
+                                    }
+                                }
+                            }
+                            None => Err(E_ABORT),
+                        };
+                        if worker_state.cleaned.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let (hr, len) = match &result {
+                            Ok(bytes) => (S_OK, bytes.len()),
+                            Err(hr) => (*hr, 0),
+                        };
+                        if let Ok(bytes) = result {
+                            worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        }
+                        // `worker_state` stays alive across `complete_with_context`,
+                        // so `context` cannot alias a newer call at the same `block`.
+                        complete_with_context(block as *mut AsyncBlock, context, hr, len);
+                    })
+                {
+                    tracing::error!("xasync: failed to spawn pending_with worker: {err}");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
@@ -2307,7 +2409,7 @@ mod tests {
             queue: VecDeque::from([PoolWork::Monitors {
                 queue: Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]),
                 port: WORK,
-                monitors: Vec::new(),
+                monitors: Arc::new(Vec::new()),
             }]),
         };
         Pool::worker_unwound(&mut state, || Ok(()));
@@ -2322,7 +2424,7 @@ mod tests {
         let work = || PoolWork::Monitors {
             queue: queue.clone(),
             port: WORK,
-            monitors: Vec::new(),
+            monitors: Arc::new(Vec::new()),
         };
         let fail = || Err(std::io::Error::other("no thread"));
         assert!(pool.push_with(work(), fail).is_err());
@@ -4592,5 +4694,140 @@ mod tests {
         assert_ne!(mon_tid, other_tid);
         assert_ne!(mon_tid, timer_tid);
         assert_ne!(other_tid, timer_tid);
+    }
+}
+
+#[cfg(test)]
+mod monitor_snapshot_bench {
+    use super::lock;
+    use std::hint::black_box;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// Run with `cargo test -p xiaohu-hle --lib monitor_snapshot_clone_benchmark --release -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "microbenchmark; run explicitly in release mode"]
+    fn monitor_snapshot_clone_benchmark() {
+        const ITERATIONS: usize = 1_000_000;
+        for count in [1usize, 4, 8] {
+            let entries: Vec<(u64, usize, usize)> =
+                (0..count).map(|i| (i as u64, i, i)).collect();
+            let old = Mutex::new(entries.clone());
+            let shared = Mutex::new(Arc::new(entries));
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(lock(&old).clone());
+            }
+            let vec_elapsed = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(Arc::clone(&lock(&shared)));
+            }
+            let arc_elapsed = start.elapsed();
+            eprintln!("monitors={count}: Vec clone {vec_elapsed:?}; Arc snapshot {arc_elapsed:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod monitor_snapshot_tests {
+    use super::*;
+
+    extern "system" fn noop_monitor(_: *mut c_void, _: *const Queue, _: u32) {}
+
+    #[test]
+    fn snapshot_survives_unregister_until_delivery_finishes() {
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let handle = Arc::into_raw(Arc::clone(&queue));
+        let mut token = 0;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(handle, std::ptr::null_mut(), Some(noop_monitor), &mut token),
+            S_OK
+        );
+
+        let Some(snapshot) = queue.monitor_snapshot() else {
+            panic!("registered monitor must be visible in a delivery snapshot");
+        };
+        XTaskQueueUnregisterMonitor(handle, token);
+        assert_eq!(snapshot.len(), 1, "in-flight delivery keeps its old snapshot");
+        assert!(queue.monitor_snapshot().is_none(), "new deliveries see the unregister");
+
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn pending_with_panic_completes_with_e_fail_instead_of_hanging() {
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let handle = Arc::into_raw(Arc::clone(&queue));
+        let mut block = AsyncBlock {
+            queue: handle,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let hr = pending_with(&mut block, std::ptr::null(), || -> Result<Vec<u8>, HRESULT> {
+            panic!("simulated pending_with worker panic");
+        });
+        assert_eq!(hr, S_OK);
+        let status = XAsyncGetStatus(&mut block, true);
+        assert_eq!(status, E_FAIL);
+        XTaskQueueCloseHandle(handle);
+    }
+
+    #[test]
+    fn serialized_port_worker_respawns_after_unwind() {
+        use std::sync::mpsc;
+
+        extern "system" fn run_after_respawn(ctx: *mut c_void, canceled: bool) {
+            let tx = unsafe { Box::from_raw(ctx.cast::<mpsc::Sender<bool>>()) };
+            let _ = tx.send(canceled);
+        }
+
+        let port = Arc::new(Port {
+            mode: Mode::Serialized,
+            tasks: Mutex::default(),
+            ready: Condvar::new(),
+            serialized_worker_running: AtomicBool::new(false),
+        });
+        let queue = Queue::new([Arc::clone(&port), Port::new(Mode::Manual)]);
+        // 1) If initial worker spawn failed (`serialized_worker_running == false`),
+        //    submitting a task must start the worker instead of stranding it.
+        let (tx, rx) = mpsc::channel::<bool>();
+        let ctx = Box::into_raw(Box::new(tx)).cast::<c_void>();
+        assert_eq!(
+            queue.submit(WORK, 0, Task::new(ctx, run_after_respawn)),
+            S_OK
+        );
+        let canceled = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serialized port must spawn worker on submit when not running");
+        assert!(!canceled);
+        assert!(port.serialized_worker_running.load(Ordering::Acquire));
+
+        // 2) Verify SerializedWorkerExit respawns if the worker thread unwinds.
+        let port2 = Arc::new(Port {
+            mode: Mode::Serialized,
+            tasks: Mutex::default(),
+            ready: Condvar::new(),
+            serialized_worker_running: AtomicBool::new(true),
+        });
+        let queue2 = Queue::new([Arc::clone(&port2), Port::new(Mode::Manual)]);
+        let port2_bg = Arc::clone(&port2);
+        let panicker = std::thread::spawn(move || {
+            let _exit = SerializedWorkerExit(port2_bg);
+            panic!("simulated serialized worker unwind");
+        });
+        assert!(panicker.join().is_err());
+
+        let (tx2, rx2) = mpsc::channel::<bool>();
+        let ctx2 = Box::into_raw(Box::new(tx2)).cast::<c_void>();
+        assert_eq!(
+            queue2.submit(WORK, 0, Task::new(ctx2, run_after_respawn)),
+            S_OK
+        );
+        let canceled2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serialized port worker must drain tasks after unwind");
+        assert!(!canceled2);
     }
 }

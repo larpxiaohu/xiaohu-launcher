@@ -272,6 +272,24 @@ fn maybe_backoff() -> bool {
         .unwrap_or(false)
 }
 
+/// The nap of [`load_poll`]: asked for 250 us, Windows gives about 520.
+const LOAD_POLL_100NS: i64 = -2_500;
+
+/// `Sleep(ms)` of one of the title's loading polls (`apps/xiaohu` `load_polls`): with `short` a
+/// sleep of 1 or 2 ms (which takes about 2 and 3) becomes a high-resolution nap of about half a
+/// millisecond; any other sleep, or a thread that gets no such timer, is as it was.
+pub fn load_poll(ms: u32, short: bool) {
+    let napped = short
+        && matches!(ms, 1 | 2)
+        && TLS_SPIN
+            .try_with(|cell| cell.try_borrow_mut().is_ok_and(|mut tls| tls.wait_high_res(LOAD_POLL_100NS)))
+            .unwrap_or(false);
+    if !napped {
+        // SAFETY: the title's own sleep, on its own thread.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+    }
+}
+
 const PACER_SAMPLE_AT: u32 = 100;
 const PACER_PROMOTE_AT: u32 = 600;
 const PACER_MAX_BUSY_PERCENT: u64 = 30;

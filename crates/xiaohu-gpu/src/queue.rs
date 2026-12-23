@@ -1070,6 +1070,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         // `XIAOHU_THIN_LISTS`: each list translated to its end first.
         crate::list::thin_submitted(lists);
+        // Lists recorded before the frame's heap pass was begun, or while
+        // another thread still makes it, go to the card once the buffer
+        // views written for them are made.
+        crate::draw::before_submission(lists);
         xiaohu_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1684,6 +1688,7 @@ extern "system" fn present<const MODS: bool>(
     crate::frameplan::presented(frame);
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    crate::loadwatch::presented();
     if let Some(hook) = HLE_COUNT_PRESENT.get() {
         hook(frame);
     }

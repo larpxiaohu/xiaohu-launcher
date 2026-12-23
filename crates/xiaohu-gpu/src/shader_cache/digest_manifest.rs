@@ -21,11 +21,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::SHADER_CACHE_FORMAT_TAG;
 
 const MANIFEST_MAGIC: &[u8; 4] = b"XSD1";
-const MANIFEST_VERSION: u32 = 1;
-const SOURCES_DOMAIN: &[u8] = b"xiaohu-shader-digest-sources-v2\n";
-const PROFILE_SETTINGS_DOMAIN: &[u8] = b"xiaohu-shader-digest-profile-v1\n";
+const MANIFEST_VERSION_V1: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
+const MAX_PREV_SOURCES: usize = 32;
+const SOURCES_DOMAIN: &[u8] = b"xiaohu-shader-digest-sources-v4\n";
+const PROFILE_SETTINGS_DOMAIN: &[u8] = b"xiaohu-shader-digest-profile-v3\n";
+/// How the translator reads its switches (`xiaohu-core`): outside the
+/// translator's own sources, and a workspace crate has no checksum in
+/// `Cargo.lock`, so its text is bound here.
+const SWITCH_READER: &str = include_str!("../../../xiaohu-core/src/switch.rs");
+/// Kept beside the shaders once a canary has refused a manifest: the build and
+/// the profile it was refused for. That pair stays off on later starts too.
+const REFUSED_FILE: &str = "digest-refused.bin";
+const CORPUS_DIGEST_DOMAIN: &[u8] = b"xiaohu-shader-digest-corpus-v1\n";
 const RECORD_BYTES: usize = 32 + 4 + 16 + 16;
 const CHECKSUM_BYTES: usize = 16;
+
+/// Number of small-container manifest hits spot-checked against live
+/// translation per process so even a 100%-hit run verifies translator parity.
+const CANARY_SPOT_CHECK_BUDGET: u64 = 4;
+const CANARY_SPOT_CHECK_MAX_CONTAINER_BYTES: usize = 64 * 1024;
+
+const RUSTC_VERSION: &str = env!("XIAOHU_RUSTC_VERSION");
+const SCOPED_BUILD_CONFIG: &str = env!("XIAOHU_SCOPED_BUILD_CONFIG");
 
 const FLAG_HAS_BASE: u32 = 1 << 0;
 const FLAG_HAS_QUAD: u32 = 1 << 1;
@@ -73,7 +91,49 @@ pub struct DigestProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestManifest {
     pub sources_digest: [u8; 32],
+    /// Optional `shader_cache::sources_digest()` hashes of recent prior releases
+    /// used to verify and promote existing `v2` on-disk entries into `v3` in O(1).
+    pub prev_sources: Vec<[u8; 32]>,
     pub profiles: Vec<DigestProfile>,
+}
+
+impl DigestManifest {
+    /// Deterministic 32-byte fingerprint of all profile output digests in this
+    /// manifest, independent of translator `sources_digest` and `prev_sources`.
+    /// Two releases whose translated outputs are byte-identical across every
+    /// profile produce the exact same `corpus_digest()`.
+    pub fn corpus_digest(&self) -> [u8; 32] {
+        let mut order: Vec<usize> = (0..self.profiles.len()).collect();
+        order.sort_unstable_by_key(|&i| self.profiles[i].settings_digest);
+        let mut h = blake3::Hasher::new();
+        h.update(CORPUS_DIGEST_DOMAIN);
+        h.update(&(order.len() as u64).to_le_bytes());
+        for idx in order {
+            let p = &self.profiles[idx];
+            h.update(&p.settings_digest);
+            h.update(&(p.entries.len() as u64).to_le_bytes());
+            for entry in &p.entries {
+                h.update(&entry.container_hash);
+                let mut flags = 0u32;
+                let base = if let Some(d) = entry.base_digest {
+                    flags |= FLAG_HAS_BASE;
+                    d
+                } else {
+                    [0u8; 16]
+                };
+                let quad = if let Some(d) = entry.quad_digest {
+                    flags |= FLAG_HAS_QUAD;
+                    d
+                } else {
+                    [0u8; 16]
+                };
+                h.update(&flags.to_le_bytes());
+                h.update(&base);
+                h.update(&quad);
+            }
+        }
+        *h.finalize().as_bytes()
+    }
 }
 
 impl DigestProfile {
@@ -102,23 +162,46 @@ pub(crate) fn output_digest_of(vsh1_bytes: &[u8]) -> [u8; 16] {
 /// Deterministic 32-byte digest binding a manifest to this exact translator
 /// build: all `xiaohu_shader::manifest_sources()` (core, scoped, synth GS, and
 /// all `by_hash` rule data), `SHADER_CACHE_FORMAT_TAG`, `diagnostics` feature
-/// state, and `xiaohu-shader`'s transitive `Cargo.lock` dependency closure.
+/// state, `xiaohu-shader`'s transitive `Cargo.lock` dependency closure,
+/// `RUSTC_VERSION`, and `SCOPED_BUILD_CONFIG`.
 pub fn current_translator_sources_digest() -> [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     *DIGEST.get_or_init(|| {
         let lock = crate::pipeline::lock_closure::xiaohu_shader_lock_closure();
+        let mut sources = xiaohu_shader::manifest_sources().to_vec();
+        sources.push(SWITCH_READER);
         compute_translator_sources_digest(
-            xiaohu_shader::manifest_sources(),
+            &sources,
             &lock.digest,
             cfg!(feature = "diagnostics"),
+            RUSTC_VERSION,
+            SCOPED_BUILD_CONFIG,
         )
     })
+}
+
+/// Returns this build's 64-hex `shader_cache::sources_digest()` (used as
+/// `--prev-sources` when generating a subsequent release's `XSD1` manifest for
+/// O(1) `v2 -> v3` cache promotion).
+pub fn current_shader_sources_digest_hex() -> String {
+    blake3::Hash::from_bytes(super::sources_digest())
+        .to_hex()
+        .to_string()
+}
+
+/// Parses a 64-hex BLAKE3 digest string into 32 bytes.
+pub fn parse_hex32(hex: &str) -> Result<[u8; 32], String> {
+    blake3::Hash::from_hex(hex.trim())
+        .map(|h| *h.as_bytes())
+        .map_err(|_| format!("invalid 64-hex BLAKE3 digest `{}`", hex.trim()))
 }
 
 pub(crate) fn compute_translator_sources_digest(
     manifest_sources: &[&str],
     lock_closure_digest: &[u8; 32],
     diagnostics: bool,
+    rustc_version: &str,
+    scoped_build_config: &str,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(SOURCES_DOMAIN);
@@ -131,36 +214,198 @@ pub(crate) fn compute_translator_sources_digest(
         h.update(src.as_bytes());
     }
     h.update(lock_closure_digest);
+    h.update(&(rustc_version.len() as u64).to_le_bytes());
+    h.update(rustc_version.as_bytes());
+    h.update(&(scoped_build_config.len() as u64).to_le_bytes());
+    h.update(scoped_build_config.as_bytes());
     *h.finalize().as_bytes()
 }
 
 /// Complete profile settings digest for `XSD1` manifest selection: mixes
-/// `shader_cache::settings_digest()` together with per-host and per-program
-/// translation inputs that affect emitted `VSH1` bytes (`wave_lane_count_min`,
-/// `XIAOHU_WIDE_JOINS_ANY_GROUP`, `no_live_quads_except_key`, vendor/Wine
-/// flags, and `sites::counted`), without altering legacy `shaders/` v2 keys.
+/// `shader_cache::profile_settings_digest()` together with every per-host and
+/// per-program translation input that can affect emitted `VSH1` bytes
+/// (`wave_lane_count_min`, `host_max_wave`, `XIAOHU_WIDE_JOINS_ANY_GROUP`,
+/// `no_live_quads_except_key`, `host_nvidia`, `host_is_amd`, `host_is_amd_gfx12`,
+/// `host_is_intel`, `host_on_wine`, and `sites::counted`), without altering
+/// legacy `shaders/` v2 keys.
 pub(crate) fn current_profile_settings_digest() -> [u8; 32] {
-    let base = super::settings_digest();
+    let base = super::profile_settings_digest();
     let nlq_except = xiaohu_shader::emit::no_live_quads_except_key();
     compute_profile_settings_digest(
         &base,
         xiaohu_shader::emit::wave_lane_count_min(),
+        crate::devloss::effective_wave(),
         xiaohu_core::switch::exact_on("XIAOHU_WIDE_JOINS_ANY_GROUP", "1"),
         nlq_except.as_deref(),
+        xiaohu_shader::emit::host_nvidia(),
         xiaohu_shader::emit::host_is_amd(),
+        xiaohu_shader::emit::host_is_amd_gfx12(),
         xiaohu_shader::emit::host_is_intel(),
         xiaohu_shader::emit::host_on_wine(),
         xiaohu_shader::emit::sites::counted(),
     )
 }
 
+/// The live profile in words, for the log: which list a release would have to
+/// bring for this PC.
+fn profile_facts() -> String {
+    use xiaohu_shader::emit;
+    format!(
+        "nvidia={} amd={} gfx12={} intel={} wine={} wave={}..{} barycentrics_emulated={} keep_waterfall={} \
+         views={} title={} hw_rt={}",
+        u8::from(emit::host_nvidia()),
+        u8::from(emit::host_is_amd()),
+        u8::from(emit::host_is_amd_gfx12()),
+        u8::from(emit::host_is_intel()),
+        u8::from(emit::host_on_wine()),
+        emit::wave_lane_count_min(),
+        crate::devloss::effective_wave(),
+        u8::from(emit::barycentrics_emulated()),
+        u8::from(emit::ps_keep_waterfall_enabled()),
+        emit::view_heap_limit(),
+        emit::view_title_limit(),
+        u8::from(emit::hw_rt()),
+    )
+}
+
+/// Leading 16 hex digits of a digest, for the log.
+fn short_hex(digest: &[u8; 32]) -> String {
+    blake3::Hash::from_bytes(*digest).to_hex()[..16].to_owned()
+}
+
+/// Whether the manifest of this build was refused for this profile on an
+/// earlier start ([`trip_canary`]).
+fn refused_before(root: &Path, sources: &[u8; 32], settings: &[u8; 32]) -> bool {
+    std::fs::read(root.join(REFUSED_FILE))
+        .is_ok_and(|b| b.len() == 64 && b[..32] == sources[..] && b[32..] == settings[..])
+}
+
+fn note_refused(root: &Path, sources: &[u8; 32], settings: &[u8; 32]) {
+    let bytes = [&sources[..], &settings[..]].concat();
+    if let Err(error) = write_manifest_atomic(&root.join(REFUSED_FILE), &bytes) {
+        tracing::warn!(%error, "shader cache (XIAOHU_SHADER_DIGEST_KEEP): the refusal could not be kept for the next start");
+    }
+}
+
+/// A card a release makes a digest list for without having it: everything the
+/// device start tells the translator about a card, so the profile digest is
+/// the one a PC with that card computes. A fact told wrongly here gives a
+/// profile no PC has (its list is never used), not a wrong shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCard {
+    Nvidia,
+    /// GTX 10 series: no `SV_Barycentrics`.
+    NvidiaNoBarycentrics,
+    Amd,
+    /// RDNA 4.
+    AmdGfx12,
+    /// RDNA 1: no `SV_Barycentrics`.
+    AmdNoBarycentrics,
+}
+
+impl HostCard {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        Ok(match name.trim() {
+            "nvidia" => Self::Nvidia,
+            "nvidia-gtx10" => Self::NvidiaNoBarycentrics,
+            "amd" => Self::Amd,
+            "amd-rdna4" => Self::AmdGfx12,
+            "amd-rdna1" => Self::AmdNoBarycentrics,
+            other => {
+                return Err(format!(
+                    "unknown card `{other}` (nvidia, nvidia-gtx10, amd, amd-rdna4, amd-rdna1)"
+                ));
+            }
+        })
+    }
+
+    /// `(amd, gfx12, no barycentrics)`.
+    fn facts(self) -> (bool, bool, bool) {
+        match self {
+            Self::Nvidia => (false, false, false),
+            Self::NvidiaNoBarycentrics => (false, false, true),
+            Self::Amd => (true, false, false),
+            Self::AmdGfx12 => (true, true, false),
+            Self::AmdNoBarycentrics => (true, false, true),
+        }
+    }
+
+    /// Tells the translator what `host.rs` tells it on a Windows PC with this
+    /// card. Only for the list tool, before its first translation.
+    fn pretend(self, wide_heap: bool) -> Result<(), String> {
+        use xiaohu_shader::emit;
+        let (amd, gfx12, no_barycentrics) = self.facts();
+        if amd && wide_heap {
+            return Err("AMD cards under Windows never take the wide view heap".to_owned());
+        }
+        let max_wave = if amd { 64 } else { 32 };
+        emit::set_wave_lane_count_min(32);
+        emit::set_host_max_wave(max_wave);
+        crate::devloss::set_effective_wave(max_wave);
+        emit::set_emulate_barycentrics(no_barycentrics);
+        emit::set_host_on_wine(false);
+        emit::set_host_is_amd(amd);
+        emit::set_host_is_amd_gfx12(gfx12);
+        emit::set_host_intel(false);
+        emit::set_host_nvidia(!amd);
+        emit::set_ps_keep_waterfall_default(amd && no_barycentrics);
+        crate::descriptor::translate_as_host(crate::descriptor::host::views_for(wide_heap) - 1);
+        Ok(())
+    }
+}
+
+/// The `shader_cache::sources_digest()` of a release from its source folder
+/// (every release ships the sources it was built from), for `--prev-sources`:
+/// releases before this tool cannot print it themselves. Fails if that
+/// release made its keys another way.
+pub fn sources_digest_of_tree(root: &Path) -> Result<[u8; 32], String> {
+    let read = |path: PathBuf| {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let src = root.join("crates/xiaohu-shader/src");
+    let lib = read(src.join("lib.rs"))?;
+    let list = lib
+        .split_once("pub fn sources() -> &'static [&'static str] {")
+        .and_then(|(_, rest)| rest.split_once("&["))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .ok_or("no `sources()` list in that release's lib.rs")?;
+    let mut texts = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let name = item
+            .strip_prefix("include_str!(\"")
+            .and_then(|i| i.strip_suffix("\")"))
+            .ok_or_else(|| format!("`{item}` in `sources()` is not a file"))?;
+        texts.push(read(src.join(name))?);
+    }
+    if texts.is_empty() {
+        return Err("that release's `sources()` is empty".to_owned());
+    }
+    let cache = read(root.join("crates/xiaohu-gpu/src/shader_cache.rs"))?;
+    let key_parts: [(&str, &[u8]); 3] = [
+        ("SHADER_CACHE_FORMAT_TAG", SHADER_CACHE_FORMAT_TAG),
+        ("BUILD_KEY_DOMAIN", super::BUILD_KEY_DOMAIN),
+        ("SETTINGS_KEY_DOMAIN", super::SETTINGS_KEY_DOMAIN),
+    ];
+    for (name, value) in key_parts {
+        let line = format!("const {name}: &[u8] = b\"{}\";", String::from_utf8_lossy(value));
+        if !cache.contains(&line) {
+            return Err(format!("that release has another {name}: its cache keys cannot be made here"));
+        }
+    }
+    Ok(super::sources_digest_from(texts.iter().map(String::as_str)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_profile_settings_digest(
     base_settings_digest: &[u8; 32],
     wave_lane_count_min: u32,
+    host_max_wave: u32,
     wide_joins_any_group: bool,
     no_live_quads_except: Option<&str>,
+    host_nvidia: bool,
     host_is_amd: bool,
+    host_is_amd_gfx12: bool,
     host_is_intel: bool,
     host_on_wine: bool,
     sites_counted: bool,
@@ -169,9 +414,12 @@ pub(crate) fn compute_profile_settings_digest(
     h.update(PROFILE_SETTINGS_DOMAIN);
     h.update(base_settings_digest);
     h.update(&wave_lane_count_min.to_le_bytes());
+    h.update(&host_max_wave.to_le_bytes());
     h.update(&[
         u8::from(wide_joins_any_group),
+        u8::from(host_nvidia),
         u8::from(host_is_amd),
+        u8::from(host_is_amd_gfx12),
         u8::from(host_is_intel),
         u8::from(host_on_wine),
         u8::from(sites_counted),
@@ -189,16 +437,35 @@ pub(crate) fn compute_profile_settings_digest(
     *h.finalize().as_bytes()
 }
 
-/// Encodes `manifest` into the canonical `XSD1` binary format with a trailing
+/// Encodes `manifest` into the canonical `XSD1` v2 binary format with a trailing
 /// 16-byte BLAKE3 integrity checksum. Rejects unsorted or duplicate entries.
 pub fn encode_manifest(manifest: &DigestManifest) -> Result<Vec<u8>, String> {
+    if manifest.prev_sources.len() > MAX_PREV_SOURCES {
+        return Err(format!(
+            "too many prev_sources ({} > {MAX_PREV_SOURCES})",
+            manifest.prev_sources.len()
+        ));
+    }
     let total_entries: usize = manifest.profiles.iter().map(|p| p.entries.len()).sum();
     let mut out = Vec::with_capacity(
-        4 + 4 + 32 + 4 + manifest.profiles.len() * 36 + total_entries * RECORD_BYTES + CHECKSUM_BYTES,
+        4 + 4
+            + 32
+            + 4
+            + manifest.prev_sources.len() * 32
+            + 4
+            + manifest.profiles.len() * 36
+            + total_entries * RECORD_BYTES
+            + CHECKSUM_BYTES,
     );
     out.extend_from_slice(MANIFEST_MAGIC);
     out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
     out.extend_from_slice(&manifest.sources_digest);
+    let prev_count =
+        u32::try_from(manifest.prev_sources.len()).map_err(|_| "too many prev_sources".to_owned())?;
+    out.extend_from_slice(&prev_count.to_le_bytes());
+    for prev in &manifest.prev_sources {
+        out.extend_from_slice(prev);
+    }
     let profile_count =
         u32::try_from(manifest.profiles.len()).map_err(|_| "too many profiles".to_owned())?;
     out.extend_from_slice(&profile_count.to_le_bytes());
@@ -244,7 +511,7 @@ pub fn encode_manifest(manifest: &DigestManifest) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decodes and integrity-verifies an `XSD1` binary manifest.
+/// Decodes and integrity-verifies an `XSD1` binary manifest (v1 or v2).
 pub fn decode_manifest(bytes: &[u8]) -> Result<DigestManifest, String> {
     if bytes.len() < 4 + 4 + 32 + 4 + CHECKSUM_BYTES {
         return Err("manifest truncated".to_owned());
@@ -277,10 +544,21 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<DigestManifest, String> {
         return Err("invalid manifest magic".to_owned());
     }
     let version = take_u32(&mut cur)?;
-    if version != MANIFEST_VERSION {
+    if version != MANIFEST_VERSION_V1 && version != MANIFEST_VERSION {
         return Err(format!("unsupported manifest version {version}"));
     }
     let sources_digest = take_32(&mut cur)?;
+    let mut prev_sources = Vec::new();
+    if version >= MANIFEST_VERSION {
+        let prev_count = take_u32(&mut cur)? as usize;
+        if prev_count > MAX_PREV_SOURCES {
+            return Err(format!("excessive prev_sources count {prev_count}"));
+        }
+        prev_sources.reserve(prev_count);
+        for _ in 0..prev_count {
+            prev_sources.push(take_32(&mut cur)?);
+        }
+    }
     let profile_count = take_u32(&mut cur)? as usize;
     if profile_count > 1024 {
         return Err(format!("excessive profile count {profile_count}"));
@@ -328,22 +606,26 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<DigestManifest, String> {
 
     Ok(DigestManifest {
         sources_digest,
+        prev_sources,
         profiles,
     })
 }
 
 /// Runtime state of the active per-program digest profile.
 pub(crate) struct ActiveDigestProfile {
-    pub(crate) settings_digest: [u8; 32],
+    pub(crate) prev_sources: Vec<[u8; 32]>,
     pub(crate) profile: DigestProfile,
 }
 
 static ACTIVE_STATE: OnceLock<ActiveState> = OnceLock::new();
 static MANIFEST_TRIPPED: AtomicBool = AtomicBool::new(false);
 static DIGEST_HITS: AtomicU64 = AtomicU64::new(0);
+static DIGEST_PROMOTED_V2: AtomicU64 = AtomicU64::new(0);
 static DIGEST_MISSES: AtomicU64 = AtomicU64::new(0);
 static DIGEST_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static DIGEST_CORRUPT_REJECTED: AtomicU64 = AtomicU64::new(0);
+static DIGEST_CANARY_CLAIMED: AtomicU64 = AtomicU64::new(0);
+static DIGEST_CANARY_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static DIGEST_CANARY_TRIPS: AtomicU64 = AtomicU64::new(0);
 static SUMMARY_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -368,7 +650,20 @@ fn default_sidecar_path() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn load_manifest_bytes() -> Option<(String, Vec<u8>)> {
+fn load_manifest_bytes_with(override_path: Option<&Path>) -> Option<(String, Vec<u8>)> {
+    if let Some(path) = override_path {
+        return match std::fs::read(path) {
+            Ok(bytes) => Some((path.display().to_string(), bytes)),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "shader cache (XIAOHU_SHADER_DIGEST_KEEP): could not read manifest file"
+                );
+                None
+            }
+        };
+    }
     if let Some(path) = manifest_override_path() {
         return match std::fs::read(&path) {
             Ok(bytes) => Some((path.display().to_string(), bytes)),
@@ -393,6 +688,30 @@ fn load_manifest_bytes() -> Option<(String, Vec<u8>)> {
     None
 }
 
+fn load_manifest_bytes() -> Option<(String, Vec<u8>)> {
+    load_manifest_bytes_with(None)
+}
+
+/// Pure-CPU helper for `victory shader-key`: loads the manifest (from
+/// `override_path`, env override, `<exe_dir>/shader-digests.bin`, or embedded),
+/// verifies its checksum and `sources_digest == current_translator_sources_digest()`,
+/// and returns its deterministic `corpus_digest()` if non-empty. Never creates
+/// a D3D12 device.
+pub fn verified_manifest_corpus_digest(override_path: Option<&Path>) -> Option<[u8; 32]> {
+    if cfg!(feature = "diagnostics") {
+        return None;
+    }
+    let (_, bytes) = load_manifest_bytes_with(override_path)?;
+    let manifest = decode_manifest(&bytes).ok()?;
+    if manifest.sources_digest != current_translator_sources_digest() {
+        return None;
+    }
+    if manifest.profiles.is_empty() || manifest.profiles.iter().any(|p| p.entries.is_empty()) {
+        return None;
+    }
+    Some(manifest.corpus_digest())
+}
+
 fn select_matching_profile(
     bytes: &[u8],
     expected_sources: &[u8; 32],
@@ -402,13 +721,14 @@ fn select_matching_profile(
     if &manifest.sources_digest != expected_sources {
         return Err("sources_mismatch");
     }
+    let prev_sources = manifest.prev_sources;
     let profile = manifest
         .profiles
         .into_iter()
         .find(|p| &p.settings_digest == live_settings)
         .ok_or("settings_mismatch")?;
     Ok(ActiveDigestProfile {
-        settings_digest: *live_settings,
+        prev_sources,
         profile,
     })
 }
@@ -449,13 +769,25 @@ pub(crate) fn active_profile() -> Option<&'static ActiveDigestProfile> {
         };
         let expected_sources = current_translator_sources_digest();
         let live_settings = current_profile_settings_digest();
-        match select_matching_profile(&bytes, &expected_sources, &live_settings) {
+        let profile = short_hex(&live_settings);
+        let facts = profile_facts();
+        let picked = match super::CACHE.get() {
+            Some(cache) if refused_before(cache.root(), &expected_sources, &live_settings) => {
+                Err("refused_before")
+            }
+            _ => select_matching_profile(&bytes, &expected_sources, &live_settings),
+        };
+        match picked {
             Ok(active) => {
                 let entries = active.profile.entries.len();
+                let prev_sources = active.prev_sources.len();
                 tracing::info!(
                     status = "active",
                     source = %source,
                     entries,
+                    prev_sources,
+                    profile = %profile,
+                    facts = %facts,
                     "shader cache (XIAOHU_SHADER_DIGEST_KEEP): verified output-digest manifest active"
                 );
                 ActiveState {
@@ -469,6 +801,8 @@ pub(crate) fn active_profile() -> Option<&'static ActiveDigestProfile> {
                     status = reason,
                     source = %source,
                     entries = 0usize,
+                    profile = %profile,
+                    facts = %facts,
                     "shader cache (XIAOHU_SHADER_DIGEST_KEEP): digest manifest rejected; falling back to source-keyed cache"
                 );
                 ActiveState {
@@ -485,9 +819,42 @@ pub(crate) fn active_profile() -> Option<&'static ActiveDigestProfile> {
     state.active.as_ref()
 }
 
+/// Claims one of the per-process forced canary spot-check slots for a small
+/// container so even a 100%-hit run verifies live translator parity against the
+/// loaded manifest.
+#[inline]
+pub(crate) fn claim_canary_spot_check(container_len: usize) -> bool {
+    if container_len > CANARY_SPOT_CHECK_MAX_CONTAINER_BYTES {
+        return false;
+    }
+    let mut cur = DIGEST_CANARY_CLAIMED.load(Ordering::Relaxed);
+    while cur < CANARY_SPOT_CHECK_BUDGET {
+        match DIGEST_CANARY_CLAIMED.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn note_canary_verified() {
+    DIGEST_CANARY_VERIFIED.fetch_add(1, Ordering::Relaxed);
+}
+
 #[inline]
 pub(crate) fn note_digest_hit() {
     DIGEST_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_digest_promoted_v2() {
+    DIGEST_PROMOTED_V2.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -516,13 +883,22 @@ pub(crate) fn trip_canary(container_hash: &[u8; 32], expected: &[u8; 16], actual
             expected = %format_hex16(expected),
             actual = %format_hex16(actual),
             trips,
-            "shader cache (XIAOHU_SHADER_DIGEST_KEEP): canary digest mismatch; disabling manifest for this run and falling back to source-keyed cache"
+            "shader cache (XIAOHU_SHADER_DIGEST_KEEP): canary digest mismatch; manifest off for this run and the next ones, falling back to source-keyed cache"
         );
+        if let Some(cache) = super::CACHE.get()
+            && !super::PRELOAD_READ_ONLY.load(Ordering::Relaxed)
+        {
+            note_refused(
+                cache.root(),
+                &current_translator_sources_digest(),
+                &current_profile_settings_digest(),
+            );
+        }
     }
 }
 
 /// Logs one summary INFO line per run (when `XIAOHU_SHADER_DIGEST_KEEP=1`)
-/// reporting hit/miss/fallback/canary counts.
+/// reporting hit/promotion/miss/fallback/canary counts.
 pub(crate) fn log_summary_once() {
     if !crate::perf_flags::shader_digest_keep() {
         return;
@@ -547,9 +923,11 @@ pub(crate) fn log_summary_once() {
         source,
         entries,
         digest_hits = DIGEST_HITS.load(Ordering::Relaxed),
+        promoted_v2 = DIGEST_PROMOTED_V2.load(Ordering::Relaxed),
         digest_misses = DIGEST_MISSES.load(Ordering::Relaxed),
         fallback_source = DIGEST_FALLBACK.load(Ordering::Relaxed),
         corrupt_rejected = DIGEST_CORRUPT_REJECTED.load(Ordering::Relaxed),
+        canary_verified = DIGEST_CANARY_VERIFIED.load(Ordering::Relaxed),
         canary_trips = DIGEST_CANARY_TRIPS.load(Ordering::Relaxed),
         "shader cache (XIAOHU_SHADER_DIGEST_KEEP): digest manifest summary"
     );
@@ -565,15 +943,152 @@ fn format_hex16(bytes: &[u8; 16]) -> String {
     out
 }
 
+fn write_manifest_atomic(out_path: &Path, encoded: &[u8]) -> Result<(), String> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = out_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp-{}-{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    if let Err(e) = std::fs::write(&tmp, encoded) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, out_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            out_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Statistics returned by [`build_manifest_from_shaders_file`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestBuildStats {
+    /// The profile's leading 16 hex digits, as the game logs them.
+    pub profile: String,
+    pub facts: String,
     pub total_containers: usize,
     pub base_ok: usize,
     pub base_err: usize,
     pub quad_ok: usize,
     pub quad_err: usize,
     pub output_bytes: usize,
+}
+
+/// Statistics returned by [`merge_manifest_files`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestMergeStats {
+    pub input_files: usize,
+    pub profiles: usize,
+    pub total_entries: usize,
+    pub prev_sources: usize,
+    pub output_bytes: usize,
+}
+
+/// Merges multiple verified `XSD1` manifests from the exact same release build
+/// (matching `sources_digest`) into a single multi-profile `XSD1` manifest.
+/// Fails closed if `sources_digest` differs across inputs or if two inputs
+/// disagree on the expected output digest for the same `(profile, container)`.
+pub fn merge_manifests(inputs: &[DigestManifest]) -> Result<DigestManifest, String> {
+    let Some(first) = inputs.first() else {
+        return Err("at least one manifest is required to merge".to_owned());
+    };
+    let sources_digest = first.sources_digest;
+    let mut prev_sources: Vec<[u8; 32]> = Vec::new();
+    let mut by_settings: std::collections::BTreeMap<[u8; 32], std::collections::BTreeMap<[u8; 32], DigestEntry>> =
+        std::collections::BTreeMap::new();
+
+    for (idx, m) in inputs.iter().enumerate() {
+        if m.sources_digest != sources_digest {
+            return Err(format!(
+                "manifest #{idx} has mismatched sources_digest; all merged profiles must come from the exact same build"
+            ));
+        }
+        for &prev in &m.prev_sources {
+            if !prev_sources.contains(&prev) {
+                prev_sources.push(prev);
+            }
+        }
+        for profile in &m.profiles {
+            let entry_map = by_settings.entry(profile.settings_digest).or_default();
+            for &entry in &profile.entries {
+                match entry_map.get_mut(&entry.container_hash) {
+                    Some(existing) => {
+                        if let Some(base) = entry.base_digest {
+                            if existing.base_digest.is_some_and(|e| e != base) {
+                                return Err(format!(
+                                    "conflicting base_digest for container {} in manifest #{idx}",
+                                    blake3::Hash::from_bytes(entry.container_hash).to_hex()
+                                ));
+                            }
+                            existing.base_digest = Some(base);
+                        }
+                        if let Some(quad) = entry.quad_digest {
+                            if existing.quad_digest.is_some_and(|e| e != quad) {
+                                return Err(format!(
+                                    "conflicting quad_digest for container {} in manifest #{idx}",
+                                    blake3::Hash::from_bytes(entry.container_hash).to_hex()
+                                ));
+                            }
+                            existing.quad_digest = Some(quad);
+                        }
+                    }
+                    None => {
+                        entry_map.insert(entry.container_hash, entry);
+                    }
+                }
+            }
+        }
+    }
+    // In the order given, newest release first: a start asks only the first few.
+    prev_sources.truncate(MAX_PREV_SOURCES);
+    let profiles = by_settings
+        .into_iter()
+        .map(|(settings_digest, map)| DigestProfile {
+            settings_digest,
+            entries: map.into_values().collect(),
+        })
+        .collect();
+    Ok(DigestManifest {
+        sources_digest,
+        prev_sources,
+        profiles,
+    })
+}
+
+/// Reads, verifies, merges, and atomically writes multiple `XSD1` manifest files.
+pub fn merge_manifest_files(
+    inputs: &[PathBuf],
+    out_path: &Path,
+) -> Result<ManifestMergeStats, String> {
+    let mut decoded = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let manifest = decode_manifest(&bytes)
+            .map_err(|e| format!("invalid manifest {}: {e}", path.display()))?;
+        decoded.push(manifest);
+    }
+    let merged = merge_manifests(&decoded)?;
+    let total_entries: usize = merged.profiles.iter().map(|p| p.entries.len()).sum();
+    let encoded = encode_manifest(&merged)?;
+    write_manifest_atomic(out_path, &encoded)?;
+    Ok(ManifestMergeStats {
+        input_files: inputs.len(),
+        profiles: merged.profiles.len(),
+        total_entries,
+        prev_sources: merged.prev_sources.len(),
+        output_bytes: encoded.len(),
+    })
 }
 
 /// Translates every unique shader container in `shaders_bin` (`created-shaders.bin`)
@@ -584,6 +1099,9 @@ pub fn build_manifest_from_shaders_file(
     out_path: &Path,
     include_quad: bool,
     jobs: usize,
+    mut prev_sources: Vec<[u8; 32]>,
+    card: Option<HostCard>,
+    wide_heap: bool,
 ) -> Result<ManifestBuildStats, String> {
     if cfg!(feature = "diagnostics") {
         return Err("shader-digest-manifest is not supported on diagnostics builds".to_owned());
@@ -597,12 +1115,25 @@ pub fn build_manifest_from_shaders_file(
         );
     }
     crate::descriptor::host::probe_view_limit();
+    if let Some(card) = card {
+        card.pretend(wide_heap)?;
+    }
     let raw = std::fs::read(shaders_bin)
         .map_err(|e| format!("failed to read {}: {e}", shaders_bin.display()))?;
     let containers = crate::pipeline::created::unique_containers_from_bytes(&raw);
     let total_containers = containers.len();
     let live_settings = current_profile_settings_digest();
     let sources_digest = current_translator_sources_digest();
+    let own_shader_sources = super::sources_digest();
+    // In the order given, newest release first: a start asks only the first few.
+    let mut seen = std::collections::HashSet::new();
+    prev_sources.retain(|p| *p != own_shader_sources && seen.insert(*p));
+    if prev_sources.len() > MAX_PREV_SOURCES {
+        return Err(format!(
+            "too many --prev-sources digests ({} > {MAX_PREV_SOURCES})",
+            prev_sources.len()
+        ));
+    }
 
     let workers = jobs.max(1).min(total_containers.max(1));
     let chunk_size = total_containers.div_ceil(workers).max(1);
@@ -688,37 +1219,18 @@ pub fn build_manifest_from_shaders_file(
 
     let manifest = DigestManifest {
         sources_digest,
+        prev_sources,
         profiles: vec![DigestProfile {
             settings_digest: live_settings,
             entries: all_entries,
         }],
     };
     let encoded = encode_manifest(&manifest)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = out_path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}-{seq}", std::process::id()));
-    let tmp = PathBuf::from(tmp_os);
-    if let Err(e) = std::fs::write(&tmp, &encoded) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("failed to write {}: {e}", tmp.display()));
-    }
-    if let Err(e) = std::fs::rename(&tmp, out_path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to rename {} -> {}: {e}",
-            tmp.display(),
-            out_path.display()
-        ));
-    }
+    write_manifest_atomic(out_path, &encoded)?;
 
     Ok(ManifestBuildStats {
+        profile: short_hex(&live_settings),
+        facts: profile_facts(),
         total_containers,
         base_ok,
         base_err,
@@ -761,6 +1273,7 @@ mod tests {
         entries.sort_unstable_by_key(|e| e.container_hash);
         DigestManifest {
             sources_digest: sources,
+            prev_sources: vec![[0x33u8; 32]],
             profiles: vec![DigestProfile {
                 settings_digest: settings,
                 entries,
@@ -778,6 +1291,7 @@ mod tests {
         assert_eq!(decoded, m);
 
         let active = select_matching_profile(&bytes, &src, &cfg).unwrap();
+        assert_eq!(active.prev_sources, vec![[0x33u8; 32]]);
         let ha = *blake3::hash(b"prog-a").as_bytes();
         let hb = *blake3::hash(b"prog-b").as_bytes();
         let hc = *blake3::hash(b"prog-unlisted").as_bytes();
@@ -816,32 +1330,158 @@ mod tests {
     }
 
     #[test]
-    fn translator_sources_digest_changes_on_source_lock_or_diagnostics_change() {
+    fn manifest_corpus_digest_tracks_outputs_not_sources_and_merge_validates() {
+        let src1 = [0x11u8; 32];
+        let src2 = [0x99u8; 32];
+        let cfg_nv = [0x22u8; 32];
+        let cfg_amd = [0x44u8; 32];
+        let m1 = sample_manifest(src1, cfg_nv);
+        let mut m2 = sample_manifest(src2, cfg_nv);
+        m2.prev_sources = vec![[0x77u8; 32]];
+        // Byte-identical outputs across two different translator sources keep the
+        // exact same corpus_digest.
+        assert_eq!(m1.corpus_digest(), m2.corpus_digest());
+
+        // Changing a single entry's digest changes corpus_digest.
+        let mut m_diff = m1.clone();
+        m_diff.profiles[0].entries[0].base_digest = Some(output_digest_of(b"VSH1-changed"));
+        assert_ne!(m1.corpus_digest(), m_diff.corpus_digest());
+
+        // Merging two profiles from the same build succeeds; mismatched builds or
+        // conflicting digests fail closed.
+        let m_amd = sample_manifest(src1, cfg_amd);
+        let merged = merge_manifests(&[m1.clone(), m_amd]).unwrap();
+        assert_eq!(merged.profiles.len(), 2);
+        assert_eq!(merged.prev_sources, vec![[0x33u8; 32]]);
+        assert!(merge_manifests(&[m1.clone(), m2]).is_err());
+        assert!(merge_manifests(&[m1, m_diff]).is_err());
+    }
+
+    #[test]
+    fn previous_releases_keep_the_order_they_are_given_in() {
+        let mut a = sample_manifest([0x11; 32], [0x22; 32]);
+        a.prev_sources = vec![[0x90; 32], [0x50; 32]];
+        let mut b = sample_manifest([0x11; 32], [0x23; 32]);
+        b.prev_sources = vec![[0x90; 32], [0x50; 32], [0x10; 32]];
+        let merged = merge_manifests(&[a, b]).unwrap();
+        assert_eq!(merged.prev_sources, vec![[0x90; 32], [0x50; 32], [0x10; 32]]);
+        let read = decode_manifest(&encode_manifest(&merged).unwrap()).unwrap();
+        assert_eq!(read.prev_sources, merged.prev_sources);
+    }
+
+    #[test]
+    fn a_release_folder_gives_the_digest_its_own_program_uses() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(sources_digest_of_tree(&root).unwrap(), super::super::sources_digest());
+        assert!(sources_digest_of_tree(&root.join("crates")).is_err());
+    }
+
+    #[test]
+    fn a_refused_manifest_stays_off_for_its_build_and_profile_only() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-digest-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (build, profile) = ([1u8; 32], [2u8; 32]);
+        assert!(!refused_before(&dir, &build, &profile));
+        note_refused(&dir, &build, &profile);
+        assert!(refused_before(&dir, &build, &profile));
+        assert!(!refused_before(&dir, &[3; 32], &profile), "the next release is tried again");
+        assert!(!refused_before(&dir, &build, &[3; 32]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn card_names_and_facts() {
+        for (name, facts) in [
+            ("nvidia", (false, false, false)),
+            ("nvidia-gtx10", (false, false, true)),
+            ("amd", (true, false, false)),
+            ("amd-rdna4", (true, true, false)),
+            ("amd-rdna1", (true, false, true)),
+        ] {
+            assert_eq!(HostCard::parse(name).unwrap().facts(), facts, "{name}");
+        }
+        assert!(HostCard::parse("intel").is_err());
+    }
+
+    #[test]
+    fn translator_sources_digest_changes_on_source_lock_rustc_config_or_diagnostics_change() {
         let lock_a = [0x01u8; 32];
         let lock_b = [0x02u8; 32];
-        let d0 = compute_translator_sources_digest(&["fn a() {}", "fn b() {}"], &lock_a, false);
-        let d_src =
-            compute_translator_sources_digest(&["fn a() {}", "fn b() { /* edit */ }"], &lock_a, false);
-        let d_lock = compute_translator_sources_digest(&["fn a() {}", "fn b() {}"], &lock_b, false);
-        let d_diag = compute_translator_sources_digest(&["fn a() {}", "fn b() {}"], &lock_a, true);
+        let d0 = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() {}"],
+            &lock_a,
+            false,
+            "rustc 1.90",
+            "opt=3",
+        );
+        let d_src = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() { /* edit */ }"],
+            &lock_a,
+            false,
+            "rustc 1.90",
+            "opt=3",
+        );
+        let d_lock = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() {}"],
+            &lock_b,
+            false,
+            "rustc 1.90",
+            "opt=3",
+        );
+        let d_diag = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() {}"],
+            &lock_a,
+            true,
+            "rustc 1.90",
+            "opt=3",
+        );
+        let d_rustc = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() {}"],
+            &lock_a,
+            false,
+            "rustc 1.91",
+            "opt=3",
+        );
+        let d_cfg = compute_translator_sources_digest(
+            &["fn a() {}", "fn b() {}"],
+            &lock_a,
+            false,
+            "rustc 1.90",
+            "opt=2",
+        );
         assert_ne!(d0, d_src);
         assert_ne!(d0, d_lock);
         assert_ne!(d_src, d_lock);
         assert_ne!(d0, d_diag);
+        assert_ne!(d0, d_rustc);
+        assert_ne!(d0, d_cfg);
     }
 
     #[test]
-    fn profile_settings_digest_tracks_narrow_wave_and_per_program_switches() {
+    fn profile_settings_digest_tracks_all_host_and_per_program_inputs() {
         let base = [0x42u8; 32];
-        let d0 = compute_profile_settings_digest(&base, 32, false, None, false, false, false, false);
+        let d0 = compute_profile_settings_digest(
+            &base, 32, 32, false, None, false, false, false, false, false, false,
+        );
         assert_ne!(
             d0,
-            compute_profile_settings_digest(&base, 16, false, None, false, false, false, false),
+            compute_profile_settings_digest(
+                &base, 16, 32, false, None, false, false, false, false, false, false
+            ),
             "wave_lane_count_min must partition digest manifest profiles"
         );
         assert_ne!(
             d0,
-            compute_profile_settings_digest(&base, 32, true, None, false, false, false, false),
+            compute_profile_settings_digest(
+                &base, 32, 64, false, None, false, false, false, false, false, false
+            ),
+            "host_max_wave must partition digest manifest profiles"
+        );
+        assert_ne!(
+            d0,
+            compute_profile_settings_digest(
+                &base, 32, 32, true, None, false, false, false, false, false, false
+            ),
             "XIAOHU_WIDE_JOINS_ANY_GROUP must partition digest manifest profiles"
         );
         assert_ne!(
@@ -849,30 +1489,38 @@ mod tests {
             compute_profile_settings_digest(
                 &base,
                 32,
+                32,
                 false,
                 Some("5630e9f88a7bf24d"),
                 false,
                 false,
                 false,
-                false
+                false,
+                false,
+                false,
             ),
             "XIAOHU_NO_LIVE_QUADS_EXCEPT must partition digest manifest profiles"
         );
-        assert_ne!(
-            d0,
-            compute_profile_settings_digest(&base, 32, false, None, true, false, false, false)
-        );
-        assert_ne!(
-            d0,
-            compute_profile_settings_digest(&base, 32, false, None, false, true, false, false)
-        );
-        assert_ne!(
-            d0,
-            compute_profile_settings_digest(&base, 32, false, None, false, false, true, false)
-        );
-        assert_ne!(
-            d0,
-            compute_profile_settings_digest(&base, 32, false, None, false, false, false, true)
-        );
+        // Every vendor/platform flag must produce a distinct profile digest.
+        for bit in 0..6 {
+            let f = |i| i == bit;
+            assert_ne!(
+                d0,
+                compute_profile_settings_digest(
+                    &base,
+                    32,
+                    32,
+                    false,
+                    None,
+                    f(0),
+                    f(1),
+                    f(2),
+                    f(3),
+                    f(4),
+                    f(5),
+                ),
+                "profile flag {bit} must partition digest manifest profiles"
+            );
+        }
     }
 }

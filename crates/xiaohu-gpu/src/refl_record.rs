@@ -512,6 +512,9 @@ pub(crate) fn upscaled(list: &HostList, state: &mut crate::draw::State, frame: &
     let Some(into_format) = crate::stabilise::shader_format(&host.device, into.Format) else { return };
     let render = [frame.render[0].min(from.Width as u32), frame.render[1].min(from.Height)];
     let size = [render[0], render[1], into.Width as u32, into.Height];
+    if size.contains(&0) {
+        return;
+    }
     let Some((mut shot, to)) = take(Stream::Upscaled, size) else { return };
     let _ = write!(
         shot.more,

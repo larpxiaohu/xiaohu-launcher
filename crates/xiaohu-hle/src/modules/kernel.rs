@@ -701,7 +701,12 @@ fn refuse(file: &str) {
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        // (The title asks for this one at every start and goes on without.)
+        if file == "rpcrt4.dll" {
+            tracing::info!(dll = file, "host DLL: outside the host policy, refused");
+        } else {
+            tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        }
         refused.push(file);
     }
 }

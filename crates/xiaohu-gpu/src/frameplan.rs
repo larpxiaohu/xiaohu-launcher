@@ -5,7 +5,8 @@
 //! each step is taken once, at the first present at or after its frame.
 //! What a step can set: `stabilise` (off, notch, temporal, on, strong),
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
-//! trials of it), `reflections` (record: the menu's Record Reflections,
+//! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
+//! the same), `reflections` (record: the menu's Record Reflections,
 //! `crate::refl_record`) and `record` (on, off: the pass recorder's
 //! continuous recording, `crate::passrec`).
 
@@ -56,6 +57,11 @@ fn take(what: &str, value: &str) -> bool {
         "calm" => {
             let Ok(mode @ 0..=9) = value.parse() else { return false };
             crate::refl_calm::ask_number(mode);
+            true
+        }
+        "calm_fast" => {
+            let Ok(quick @ 0..=1) = value.parse::<u8>() else { return false };
+            crate::refl_calm::ask_quick(quick != 0);
             true
         }
         "reflections" => {

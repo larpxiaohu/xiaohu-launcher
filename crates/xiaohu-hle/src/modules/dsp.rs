@@ -15,9 +15,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -1003,7 +1004,58 @@ fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
 
 pub struct Dsp {
     max_streams: u32,
-    active: AtomicU32,
+    active: Arc<AtomicU32>,
+    /// Handle shells stay allocated until disconnect so a stale stream pointer
+    /// cannot be recycled into a different live stream.
+    handles: Mutex<Vec<Box<StreamHandle>>>,
+}
+
+/// Opaque title-owned handle. The title passes this pointer back to the DSP
+/// exports; it never dereferences it. Its small shell outlives its stream.
+pub struct StreamHandle {
+    active: Arc<AtomicU32>,
+    live: AtomicBool,
+    stream: Mutex<Option<Box<Stream>>>,
+}
+
+/// Only live handles are registered. Retired shells stay in their owning Dsp's
+/// handle vector, while this table stays bounded by the number of live streams.
+#[derive(Default)]
+struct Registry {
+    active: HashMap<usize, usize>,
+}
+
+static LIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+
+fn register(dsp: &Dsp, raw: *mut StreamHandle) -> bool {
+    let address = raw as usize;
+    let owner = dsp as *const Dsp as usize;
+    let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if registry.active.contains_key(&address) {
+        return false;
+    }
+    registry.active.insert(address, owner);
+    true
+}
+
+/// Removes one live handle before touching its shell. Disconnect removes all
+/// of its handles from LIVE before freeing any shell, so a stale or unknown
+/// pointer is rejected without being dereferenced.
+fn retire(raw: *mut StreamHandle) -> Option<Box<Stream>> {
+    let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    registry.active.remove(&(raw as usize))?;
+    // SAFETY: this address was registered by XDspActivate and its Box remains
+    // in the owning Dsp's handles vector until disconnect. LIVE is held, so
+    // disconnect cannot free the shell between the lookup and this access.
+    let handle = unsafe { &*raw };
+    handle.live.store(false, Ordering::Release);
+    let stream = handle.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if stream.is_some() {
+        handle.active.fetch_sub(1, Ordering::AcqRel);
+    } else {
+        tracing::error!("audio DSP: registered handle had no live stream");
+    }
+    stream
 }
 
 /// What activation describes.
@@ -1092,8 +1144,7 @@ impl Ahead {
     }
 }
 
-pub struct Stream {
-    dsp: *mut Dsp,
+struct Stream {
     frames: u32,
     channels: u32,
     status: std::sync::Arc<Status>,
@@ -1138,7 +1189,8 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
-        active: AtomicU32::new(0),
+        active: Arc::new(AtomicU32::new(0)),
+        handles: Mutex::new(Vec::new()),
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -1149,8 +1201,29 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
-    // once, after its streams.
+    let dsp_key = dsp as usize;
+    {
+        // SAFETY: a live connection from XDspConnectWithMaximumStreamLimit.
+        let dsp_ref = unsafe { &*dsp };
+        {
+            let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            registry.active.retain(|_, owner| *owner != dsp_key);
+        }
+        let handles = dsp_ref.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in handles.iter() {
+            handle.live.store(false, Ordering::Release);
+            let stream = handle.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut stream) = stream {
+                if let Some(ahead) = &mut stream.ahead {
+                    ahead.wait();
+                }
+                handle.active.fetch_sub(1, Ordering::AcqRel);
+                drop(stream);
+            }
+        }
+        debug_assert_eq!(dsp_ref.active.load(Ordering::Acquire), 0);
+    }
+    // SAFETY: made by XDspConnectWithMaximumStreamLimit; disconnected once.
     drop(unsafe { Box::from_raw(dsp) });
     S_OK
 }
@@ -1171,7 +1244,7 @@ pub extern "system" fn XDspActivate(
     dsp: *mut Dsp,
     desc: *const StreamDesc,
     status: *mut *const Status,
-    stream: *mut *mut Stream,
+    stream: *mut *mut StreamHandle,
 ) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
@@ -1179,8 +1252,8 @@ pub extern "system" fn XDspActivate(
     if dsp.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: checked non-null; the title passes its description.
-    let desc = unsafe { &*desc };
+    // SAFETY: checked non-null; the title passes its description and connection.
+    let (dsp, desc) = unsafe { (&*dsp, &*desc) };
     if !valid(desc) {
         return E_INVALIDARG;
     }
@@ -1192,24 +1265,15 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream: activated"
     );
+    // Reserve the live slot before allocating the impulse response and FFT state.
+    if dsp
+        .active
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < dsp.max_streams).then_some(active + 1)
+        })
+        .is_err()
     {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp = unsafe { &*dsp };
-        let mut cur = dsp.active.load(Ordering::Relaxed);
-        loop {
-            if cur >= dsp.max_streams {
-                return E_OUTOFMEMORY;
-            }
-            match dsp.active.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(next) => cur = next,
-            }
-        }
+        return E_OUTOFMEMORY;
     }
     let mut convolution = convolve_enabled()
         .then(|| ConvolutionState::from_desc(desc))
@@ -1231,7 +1295,6 @@ pub extern "system" fn XDspActivate(
         None
     };
     let new = Box::new(Stream {
-        dsp,
         frames: desc.frames,
         channels: desc.channels,
         status: std::sync::Arc::new(Status {
@@ -1243,41 +1306,67 @@ pub extern "system" fn XDspActivate(
         ahead,
         convolution,
     });
-    // SAFETY: checked non-null.
+    let status_ptr = Arc::as_ptr(&new.status);
+    let handle = Box::new(StreamHandle {
+        active: Arc::clone(&dsp.active),
+        live: AtomicBool::new(true),
+        stream: Mutex::new(Some(new)),
+    });
+    let raw = (&*handle) as *const StreamHandle as *mut StreamHandle;
+    if !register(dsp, raw) {
+        dsp.active.fetch_sub(1, Ordering::AcqRel);
+        return E_OUTOFMEMORY;
+    }
+    dsp.handles.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+    // SAFETY: both out pointers were checked; the status allocation and handle
+    // shell are stable in their Boxes until stream deactivation / disconnect.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(status_ptr);
+        stream.write(raw);
     }
     S_OK
 }
 
-pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
+pub extern "system" fn XDspDeactivate(stream: *mut StreamHandle) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
-    let mut stream = unsafe { Box::from_raw(stream) };
+    let Some(mut stream) = retire(stream) else {
+        return E_INVALIDARG;
+    };
     if let Some(ahead) = &mut stream.ahead {
         ahead.wait();
     }
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    dsp.active.fetch_sub(1, Ordering::AcqRel);
+    // Heavy convolution buffers are dropped after releasing LIVE and the handle lock.
+    drop(stream);
     S_OK
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
 /// runs on the CPU; unsupported modes write silence.
 pub extern "system" fn XDspSubmitCommand(
-    stream: *mut Stream,
+    stream: *mut StreamHandle,
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: the title passes a handle returned by XDspActivate. Its small
+    // shell remains allocated until XDspDisconnect, including after deactivate.
+    let handle = unsafe { &*stream };
+    if !handle.live.load(Ordering::Acquire) {
+        return E_INVALIDARG;
+    }
+    let mut slot = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+    if !handle.live.load(Ordering::Acquire) {
+        return E_INVALIDARG;
+    }
+    let Some(stream) = slot.as_deref_mut() else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: the title provides one command for this stream.
+    let command = unsafe { &*command };
     let status = &stream.status;
     let next = status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     if let Some(ahead) = &mut stream.ahead {
@@ -1742,11 +1831,13 @@ mod tests {
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
         // SAFETY: `stream` is live and idle immediately after activation.
-        if let Some(conv) = unsafe { (*stream).convolution.take() } {
-            let tx = spawn_block_worker().expect("spawn dsp worker");
-            let (recycle, done) = std::sync::mpsc::sync_channel(1);
-            unsafe {
-                (*stream).ahead = Some(Ahead {
+        {
+            let mut guard = unsafe { (*stream).stream.lock().unwrap_or_else(|e| e.into_inner()) };
+            let inner = guard.as_mut().expect("live stream");
+            if let Some(conv) = inner.convolution.take() {
+                let tx = spawn_block_worker().expect("spawn dsp worker");
+                let (recycle, done) = std::sync::mpsc::sync_channel(1);
+                inner.ahead = Some(Ahead {
                     tx,
                     convolution: std::sync::Arc::new(std::sync::Mutex::new(conv)),
                     input: Some(Box::new([0.0; BLOCK_SIZE])),
@@ -1804,11 +1895,13 @@ mod tests {
         let mut s_ah = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status_ah, &mut s_ah), S_OK);
         // SAFETY: `s_ah` is live and idle.
-        if let Some(conv) = unsafe { (*s_ah).convolution.take() } {
-            let tx = spawn_block_worker().expect("spawn dsp worker");
-            let (recycle, done) = std::sync::mpsc::sync_channel(1);
-            unsafe {
-                (*s_ah).ahead = Some(Ahead {
+        {
+            let mut slot = unsafe { (*s_ah).stream.lock().unwrap() };
+            let stream = slot.as_deref_mut().expect("live stream");
+            if let Some(conv) = stream.convolution.take() {
+                let tx = spawn_block_worker().expect("spawn dsp worker");
+                let (recycle, done) = std::sync::mpsc::sync_channel(1);
+                stream.ahead = Some(Ahead {
                     tx,
                     convolution: std::sync::Arc::new(std::sync::Mutex::new(conv)),
                     input: Some(Box::new([0.0; BLOCK_SIZE])),
@@ -2255,5 +2348,381 @@ mod tests {
             assert_eq!(fused_re[i].to_bits(), full_re[i].to_bits(), "re[{i}]");
             assert_eq!(fused_im[i].to_bits(), full_im[i].to_bits(), "im[{i}]");
         }
+    }
+
+    fn connect_and_activate(max_streams: u32) -> (*mut Dsp, Vec<*mut StreamHandle>) {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                max_streams,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut streams = Vec::new();
+        for _ in 0..max_streams {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            streams.push(stream);
+        }
+        (dsp, streams)
+    }
+
+    fn activate_one(dsp: *mut Dsp) -> *mut StreamHandle {
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+        stream
+    }
+
+    #[test]
+    fn single_deactivate_returns_slot_to_pool() {
+        let (dsp, streams) = connect_and_activate(1);
+        let stream = streams[0];
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        let second = activate_one(dsp);
+        assert_eq!(XDspDeactivate(second), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn second_deactivate_of_same_stream_is_rejected_and_leaves_other_stream_live() {
+        let (dsp, streams) = connect_and_activate(2);
+        let (a, b) = (streams[0], streams[1]);
+
+        assert_eq!(XDspDeactivate(a), S_OK);
+        let stale_command = Command {
+            gains: [1.0, 1.0],
+            input: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(a, &stale_command, std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+
+        assert_eq!(XDspDeactivate(b), S_OK);
+
+        let fresh = [activate_one(dsp), activate_one(dsp)];
+        for stream in fresh {
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn duplicate_deactivate_keeps_other_stream_playing_and_frees_one_slot_for_replacement() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                2,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+
+        let activate = |dsp: *mut Dsp| -> (*mut StreamHandle, *const Status) {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            (stream, status_ptr)
+        };
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let submit_and_verify =
+            |stream: *mut StreamHandle, status_ptr: *const Status, expected_ticket: u32| {
+                let mut output = vec![0.0f32; BLOCK_SIZE];
+                let cmd = Command {
+                    gains: [0.25, 0.75],
+                    input: input.as_ptr(),
+                    output: output.as_mut_ptr(),
+                    reserved: 0,
+                };
+                let mut ticket = 0u32;
+                assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+                assert_eq!(ticket, expected_ticket);
+                // SAFETY: `status_ptr` belongs to the live stream until deactivation.
+                let status = unsafe { &*status_ptr };
+                assert_eq!(
+                    (
+                        status.submitted.load(Ordering::Acquire),
+                        status.completed.load(Ordering::Acquire),
+                        status.result,
+                    ),
+                    (expected_ticket, expected_ticket, S_OK)
+                );
+                for (i, &sample) in output.iter().enumerate() {
+                    let n = (BLOCK_SIZE + i) as f32;
+                    let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+                    let expected = 2.0
+                        * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                        * IFFT_SCALE
+                        * gain;
+                    assert!(
+                        (sample - expected).abs() < 1e-5,
+                        "sample {i}: {sample} vs {expected}"
+                    );
+                }
+            };
+
+        let (a, status_a) = activate(dsp);
+        let (b, status_b) = activate(dsp);
+        submit_and_verify(a, status_a, 1);
+        submit_and_verify(b, status_b, 1);
+
+        assert_eq!(XDspDeactivate(a), S_OK);
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+
+        submit_and_verify(b, status_b, 2);
+
+        let (c, status_c) = activate(dsp);
+        assert_ne!(c as usize, a as usize, "replacement reused retired stream address");
+        let mut extra_status = std::ptr::null();
+        let mut extra_stream = std::ptr::null_mut();
+        assert_eq!(
+            XDspActivate(dsp, &desc, &mut extra_status, &mut extra_stream),
+            E_OUTOFMEMORY
+        );
+
+        submit_and_verify(c, status_c, 1);
+        submit_and_verify(b, status_b, 3);
+
+        assert_eq!(XDspDeactivate(c), S_OK);
+        assert_eq!(XDspDeactivate(b), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn stale_handle_cannot_deactivate_its_replacement() {
+        let (dsp, streams) = connect_and_activate(2);
+        let (a, b) = (streams[0], streams[1]);
+
+        assert_eq!(XDspDeactivate(a), S_OK);
+        let c = activate_one(dsp);
+        assert_ne!(c as usize, a as usize, "a deactivated stream's address was reused");
+
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+
+        assert_eq!(XDspDeactivate(c), S_OK);
+        assert_eq!(XDspDeactivate(b), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn deactivated_handle_addresses_are_never_reused() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                2,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        let mut seen: Vec<usize> = Vec::new();
+        for _ in 0..32 {
+            let stream = activate_one(dsp);
+            let address = stream as usize;
+            assert!(!seen.contains(&address), "address {address:#x} was reused");
+            seen.push(address);
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn concurrent_deactivate_of_one_stream_retires_it_exactly_once() {
+        const CALLERS: usize = 2;
+        let (dsp, streams) = connect_and_activate(1);
+        let stream = streams[0];
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(CALLERS));
+        let handles: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let address = stream as usize;
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    XDspDeactivate(address as *mut StreamHandle)
+                })
+            })
+            .collect();
+        let results: Vec<HRESULT> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        let ok = results.iter().filter(|&&hr| hr == S_OK).count();
+        let invalid = results.iter().filter(|&&hr| hr == E_INVALIDARG).count();
+        assert_eq!(
+            (ok, invalid),
+            (1, CALLERS - 1),
+            "exactly one caller may retire the stream, got {results:?}"
+        );
+
+        let fresh = activate_one(dsp);
+        assert_eq!(XDspDeactivate(fresh), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn disconnect_retires_active_streams() {
+        let (dsp, _streams) = connect_and_activate(2);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn churn_keeps_active_limit_with_small_handle_retention() {
+        const CONV_CYCLES: u32 = 2_000;
+        const HIGH_CHURN_CYCLES: u32 = 100_000;
+        const MAX_STREAMS: u32 = 4;
+        let (dsp, streams) = connect_and_activate(MAX_STREAMS);
+        let dsp_key = dsp as usize;
+        for stream in streams {
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[0] = 1.0;
+        let conv_desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(
+            XDspActivate(dsp, &conv_desc, &mut status_ptr, &mut stream),
+            S_OK
+        );
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        for _ in 1..CONV_CYCLES {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(
+                XDspActivate(dsp, &conv_desc, &mut status_ptr, &mut stream),
+                S_OK
+            );
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        let non_conv_desc = make_desc(NOT_FOR_CONVOLUTION, BLOCK_SIZE as u32, 1, &[]);
+        for _ in 0..HIGH_CHURN_CYCLES {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(
+                XDspActivate(dsp, &non_conv_desc, &mut status_ptr, &mut stream),
+                S_OK
+            );
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        let expected_handles = (CONV_CYCLES + HIGH_CHURN_CYCLES + MAX_STREAMS) as usize;
+        let (reserved, handle_capacity, live_for_owner, active, live_flags, retained_streams) = {
+            // SAFETY: the connection remains alive until the final disconnect.
+            let dsp_ref = unsafe { &*dsp };
+            let handles = dsp_ref.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let live_for_owner = registry
+                .active
+                .values()
+                .filter(|&&owner| owner == dsp_key)
+                .count();
+            let live_flags = handles
+                .iter()
+                .filter(|handle| handle.live.load(Ordering::Acquire))
+                .count();
+            let retained_streams = handles
+                .iter()
+                .filter(|handle| {
+                    handle
+                        .stream
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                })
+                .count();
+            (
+                handles.len(),
+                handles.capacity(),
+                live_for_owner,
+                dsp_ref.active.load(Ordering::Acquire),
+                live_flags,
+                retained_streams,
+            )
+        };
+        assert_eq!(live_for_owner, 0, "no handle may remain in the live registry");
+        assert_eq!(active, 0, "the per-connection active count returns to zero");
+        assert_eq!(live_flags, 0, "all retired handle shells are marked dead");
+        assert_eq!(retained_streams, 0, "stream/status/convolution allocations are freed");
+        assert_eq!(reserved, expected_handles);
+        assert!(handle_capacity >= reserved);
+        assert!(handle_capacity <= reserved * 2, "Vec capacity grew unexpectedly");
+
+        const HANDLE_STRUCT_BUDGET: usize = 32;
+        const ALLOCATOR_OVERHEAD_ESTIMATE: usize = 16;
+        let shell_bytes = std::mem::size_of::<StreamHandle>();
+        assert!(
+            shell_bytes <= HANDLE_STRUCT_BUDGET,
+            "handle shell grew: {shell_bytes} B"
+        );
+        let per_handle_bytes = shell_bytes + ALLOCATOR_OVERHEAD_ESTIMATE;
+        let retained_bytes =
+            reserved * per_handle_bytes + handle_capacity * std::mem::size_of::<usize>();
+        let budget = reserved * (HANDLE_STRUCT_BUDGET + ALLOCATOR_OVERHEAD_ESTIMATE)
+            + handle_capacity * std::mem::size_of::<usize>();
+        eprintln!(
+            "dsp churn: {reserved} handles retain ~{retained_bytes} B (budget {budget} B)"
+        );
+        assert!(
+            retained_bytes <= budget,
+            "retained handle footprint {retained_bytes} B exceeds budget {budget} B"
+        );
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let mut held_status = std::ptr::null();
+            let mut held_stream = std::ptr::null_mut();
+            assert_eq!(
+                XDspActivate(dsp, &conv_desc, &mut held_status, &mut held_stream),
+                S_OK
+            );
+            held.push(held_stream);
+        }
+        assert_eq!(
+            XDspActivate(dsp, &conv_desc, &mut status_ptr, &mut stream),
+            E_OUTOFMEMORY
+        );
+        for held_stream in held {
+            assert_eq!(XDspDeactivate(held_stream), S_OK);
+        }
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+
+        let remaining = LIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .values()
+            .filter(|&&owner| owner == dsp_key)
+            .count();
+        assert_eq!(remaining, 0, "XDspDisconnect must release all live handles");
     }
 }

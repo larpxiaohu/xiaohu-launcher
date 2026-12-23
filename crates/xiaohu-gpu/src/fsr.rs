@@ -939,47 +939,52 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         let moved: &[(usize, u32, u32)] =
             if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
-        if resolve_first {
-            for &(i, from, to) in moved.iter().rev() {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        let restore_moved = |list: &crate::host::HostList| {
+            if resolve_first {
+                for &(i, from, to) in moved.iter().rev() {
+                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+                }
+            } else {
+                for &(i, from, to) in moved {
+                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+                }
             }
-        } else {
-            for &(i, from, to) in moved {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-            }
-        }
-        let Some(result) = result else { return };
+        };
+        let Some(result) = result else {
+            restore_moved(list);
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
-        if result != ffx::OK {
+        // Before frame generation copies depth and motion vectors: the layout
+        // an input is moved to holds a shader's read, not a copy.
+        restore_moved(list);
+        if result == ffx::OK {
+            EVALUATED.fetch_add(1, Relaxed);
+            code = ffx::OK;
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: named[1],
+                    vectors: named[2],
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    jitter: title.jitter,
+                    reset: title.reset != 0 || force_reset,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        } else {
             once_failed("dispatching", result);
-            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            return;
         }
-        EVALUATED.fetch_add(1, Relaxed);
-        code = ffx::OK;
-        // The frame's depth, motion vectors and camera, for the frame
-        // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0 || force_reset,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {

@@ -498,7 +498,7 @@ fn ram_bytes() -> u64 {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `m` is initialized with `dwLength`.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { xiaohu_core::sim_pc::total_ram(m.ullTotalPhys) } else { 0 }
 }
 
 /// Bytes of physical system memory: not known off Windows (0).

@@ -154,7 +154,7 @@ fn upload_bound() -> u64 {
         // SAFETY: valid sized pointer.
         if unsafe { GlobalMemoryStatusEx(&mut m) } != 0
             && m.ullTotalPhys > 0
-            && m.ullTotalPhys < SMALL_RAM_THRESHOLD
+            && xiaohu_core::sim_pc::total_ram(m.ullTotalPhys) < SMALL_RAM_THRESHOLD
         {
             MOST_SMALL_RAM
         } else {

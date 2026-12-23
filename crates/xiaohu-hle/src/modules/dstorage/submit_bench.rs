@@ -8,6 +8,8 @@ fn benchmark_submit_capacity_with_real_commands() {
             lanes: Mutex::new(test_lanes_with_staging(32 << 20)),
             work: Condvar::new(),
             finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(0),
             workers: AtomicUsize::new(0),
         };
         scheduler.lock().lanes.insert(1, Lane::new(0, 4160));

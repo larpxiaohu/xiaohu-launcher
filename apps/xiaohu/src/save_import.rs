@@ -399,7 +399,10 @@ pub fn import_save(
 
     match discovered {
         Source::Containers(from) => {
-            if is_within(&from, &title_dir) {
+            // Reject importing from the live `saves/` directory into itself, while
+            // allowing players to restore automatic backup folders under
+            // `<title_dir>/save-backups/`.
+            if is_within(&from, &title_dir.join(SAVES)) {
                 return Err(ImportError::SelfImport);
             }
             let taken: Vec<(String, PathBuf)> = discover_containers(&from)
@@ -854,6 +857,62 @@ mod tests {
                 own.display()
             );
         }
+    }
+
+    #[test]
+    fn restores_pre_start_and_zero_id_backup_folders_inside_save_backups() {
+        let dest_home = TempDir::new("restore-backup-dir");
+        let data_dir = dest_home.path().join("data");
+        let title_dir = data_dir.join(DEFAULT_TITLE_ID);
+        let scid = target_scid(DEFAULT_TITLE_ID);
+        let our_scid_dir = title_dir.join(SAVES).join(target_user()).join(&scid);
+
+        // Live save + player settings.
+        make_container(&our_scid_dir, "Player~333dc56ddffd8ea0", 9, "current broken progress");
+        make_container(
+            &our_scid_dir,
+            "SettingsProfileSettings~0b4e25fca06268d0",
+            3,
+            "my live settings",
+        );
+
+        // Automatic pre-start backup folder inside `<title_dir>/save-backups/`.
+        let auto_backup = title_dir.join(BACKUPS).join("saves-20261222-120000");
+        let auto_scid = auto_backup.join(SAVES).join(target_user()).join(&scid);
+        make_container(&auto_scid, "Player~333dc56ddffd8ea0", 5, "auto backup progress");
+        make_container(
+            &auto_scid,
+            "SettingsProfileSettings~0b4e25fca06268d0",
+            1,
+            "old settings",
+        );
+
+        let report = import_save(&data_dir, DEFAULT_TITLE_ID, &auto_backup).unwrap();
+        assert_eq!(report.containers, Some(1));
+        assert!(report.backup.is_some());
+        assert_eq!(
+            read_file(&our_scid_dir.join("Player~333dc56ddffd8ea0/v5/0")),
+            "auto backup progress"
+        );
+        assert_eq!(
+            read_file(&our_scid_dir.join("SettingsProfileSettings~0b4e25fca06268d0/v3/0")),
+            "my live settings",
+            "live settings must survive backup folder restore"
+        );
+
+        // Zero-ID recovery backup folder inside `<title_dir>/save-backups/` (with our SCID).
+        let zero_backup = title_dir
+            .join(BACKUPS)
+            .join("zero-id-recovery-20261222-120001");
+        let zero_scid = zero_backup.join(SAVES).join(target_user()).join(&scid);
+        make_container(&zero_scid, "Player~333dc56ddffd8ea0", 2, "zero recovery progress");
+
+        let report2 = import_save(&data_dir, DEFAULT_TITLE_ID, &zero_backup).unwrap();
+        assert_eq!(report2.containers, Some(1));
+        assert_eq!(
+            read_file(&our_scid_dir.join("Player~333dc56ddffd8ea0/v2/0")),
+            "zero recovery progress"
+        );
     }
 
     #[test]

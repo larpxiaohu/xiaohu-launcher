@@ -848,7 +848,7 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         ];
         entries.sort_unstable_by_key(|e| e.container_hash);
         digest_manifest::ActiveDigestProfile {
-            settings_digest,
+            prev_sources: Vec::new(),
             profile: digest_manifest::DigestProfile {
                 settings_digest,
                 entries,
@@ -868,6 +868,8 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &rules,
         prog_same,
         Some(&active_v1),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch in v1"),
         |_| {
             calls_v1.fetch_add(1, Ordering::Relaxed);
@@ -885,6 +887,8 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &rules,
         prog_changed,
         Some(&active_v1),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch in v1"),
         |_| {
             calls_v1.fetch_add(1, Ordering::Relaxed);
@@ -896,10 +900,12 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
     assert_eq!(calls_v1.load(Ordering::Relaxed), 2);
     flush_writer();
 
-    // Build 2 (`build_v2 != build_v1`) with manifest v2:
-    // - `prog_same` keeps its digest -> 0 translations (direct disk HIT!).
+    // Build 2 (`build_v2 != build_v1`, AND changed `rules_v2 != rules` simulating a
+    // no-op edit to a `scoped_sources()` file like `counted.rs`) with manifest v2:
+    // - `prog_same` keeps its digest -> 0 translations (direct disk HIT even when `rules` changed!).
     // - `prog_changed` has a new digest -> misses cleanly and translates v2.
     // - `prog_unlisted` falls back cleanly to source-keyed v2 (`build_v2`).
+    let rules_v2 = [0x99u8; 32];
     let active_v2 = make_active(d_changed_v2);
     let same_calls_v2 = AtomicUsize::new(0);
     let got_same_v2 = cached_with_manifest(
@@ -908,9 +914,11 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &build_v2,
         true,
         false,
-        &rules,
+        &rules_v2,
         prog_same,
         Some(&active_v2),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch"),
         |_| {
             same_calls_v2.fetch_add(1, Ordering::Relaxed);
@@ -918,7 +926,11 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         },
     )
     .unwrap();
-    assert_eq!(same_calls_v2.load(Ordering::Relaxed), 0, "unchanged shader must hit disk cache across build update");
+    assert_eq!(
+        same_calls_v2.load(Ordering::Relaxed),
+        0,
+        "unchanged shader must hit disk cache across build and rules updates"
+    );
     assert_eq!(got_same_v2.dxil, b"DXIL-SAME-V1");
 
     let changed_calls_v2 = AtomicUsize::new(0);
@@ -928,9 +940,11 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &build_v2,
         true,
         false,
-        &rules,
+        &rules_v2,
         prog_changed,
         Some(&active_v2),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch"),
         |_| {
             changed_calls_v2.fetch_add(1, Ordering::Relaxed);
@@ -948,9 +962,11 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &build_v2,
         true,
         false,
-        &rules,
+        &rules_v2,
         prog_unlisted,
         Some(&active_v2),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch"),
         |_| {
             unlisted_calls.fetch_add(1, Ordering::Relaxed);
@@ -969,9 +985,11 @@ fn shader_digest_keep_reuses_unchanged_and_retranslates_changed_across_builds() 
         &build_v2,
         true,
         false,
-        &rules,
+        &rules_v2,
         prog_unlisted,
         Some(&active_v2),
+        &[],
+        |_| false,
         |_, _, _| panic!("unexpected canary mismatch"),
         |_| {
             unlisted_calls.fetch_add(1, Ordering::Relaxed);
@@ -1007,20 +1025,12 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
     let good = dummy_host_shader(b"DXIL-GOOD".to_vec());
     let bad_disk = dummy_host_shader(b"DXIL-TAMPERED".to_vec());
     let good_digest = digest_manifest::output_digest_of(&encode(&good));
-    let key = digest_cache_key(
-        "shader.dxil",
-        &settings_digest,
-        &good_digest,
-        true,
-        false,
-        &rules,
-        container,
-    );
+    let key = digest_cache_key("shader.dxil", &good_digest);
     // Pre-plant a valid VSH1 entry whose bytes do NOT match `good_digest`.
     cache.write_bytes(&key, &encode(&bad_disk)).unwrap();
 
     let active_good = digest_manifest::ActiveDigestProfile {
-        settings_digest,
+        prev_sources: Vec::new(),
         profile: digest_manifest::DigestProfile {
             settings_digest,
             entries: vec![digest_manifest::DigestEntry {
@@ -1040,6 +1050,8 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
         &rules,
         container,
         Some(&active_good),
+        &[],
+        |_| false,
         |_, _, _| panic!("good translation should match manifest"),
         |_| {
             translated.store(true, Ordering::Relaxed);
@@ -1054,12 +1066,40 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
     assert_eq!(res.dxil, b"DXIL-GOOD");
     flush_writer();
 
-    // Now simulate a manifest whose expected digest disagrees with translator output:
+    // Spot-check canary on a v3 HIT: if live translator disagrees with manifest's
+    // expected digest, must trip canary and return fresh bytes (never stale disk entry).
+    let hit_tripped = AtomicBool::new(false);
+    let res_spot = cached_with_manifest(
+        &cache,
+        "shader.dxil",
+        &build_id,
+        true,
+        false,
+        &rules,
+        container,
+        Some(&active_good),
+        &[],
+        |_| true,
+        |_, expected, actual| {
+            assert_eq!(expected, &good_digest);
+            assert_ne!(actual, expected);
+            hit_tripped.store(true, Ordering::Relaxed);
+        },
+        |_| Ok(dummy_host_shader(b"DXIL-LIVE-DIFFERENT".to_vec())),
+    )
+    .unwrap();
+    assert!(
+        hit_tripped.load(Ordering::Relaxed),
+        "spot-check canary mismatch on v3 hit must trip circuit breaker"
+    );
+    assert_eq!(res_spot.dxil, b"DXIL-LIVE-DIFFERENT");
+
+    // Now simulate a manifest whose expected digest disagrees with translator output on miss:
     // canary must trip and entry must be stored under the source-keyed v2 fallback.
     let container_canary = b"console-container-canary";
     let wrong_digest = digest_manifest::output_digest_of(b"VSH1-WRONG-EXPECTATION");
     let active_wrong = digest_manifest::ActiveDigestProfile {
-        settings_digest,
+        prev_sources: Vec::new(),
         profile: digest_manifest::DigestProfile {
             settings_digest,
             entries: vec![digest_manifest::DigestEntry {
@@ -1079,6 +1119,8 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
         &rules,
         container_canary,
         Some(&active_wrong),
+        &[],
+        |_| false,
         |_, expected, actual| {
             assert_eq!(expected, &wrong_digest);
             assert_ne!(actual, expected);
@@ -1092,15 +1134,7 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
     flush_writer();
 
     // Must NOT have poisoned the digest key, and MUST have written the fallback source key.
-    let poisoned_key = digest_cache_key(
-        "shader.dxil",
-        &settings_digest,
-        &wrong_digest,
-        true,
-        false,
-        &rules,
-        container_canary,
-    );
+    let poisoned_key = digest_cache_key("shader.dxil", &wrong_digest);
     assert!(cache.read_bytes(&poisoned_key).is_none());
     let fallback_key = CacheKey::from_parts(
         "shader.dxil",
@@ -1108,6 +1142,146 @@ fn shader_digest_keep_rejects_tampered_disk_entry_and_trips_canary_on_mismatch()
         &[&build_id[..], &[1u8], &[0u8], &rules[..], container_canary],
     );
     assert!(cache.read_bytes(&fallback_key).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shader_digest_keep_promotes_verified_v2_and_rejects_changed_v2() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xiaohu-shader-digest-v2-bridge-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+    let cache = Cache::open(&dir).unwrap();
+    let settings_digest = [0x21u8; 32];
+    let rules = [0x31u8; 32];
+    let old_build = [0xA0u8; 32];
+    let new_build = [0xB0u8; 32];
+
+    let prog_same = b"console-v2-same";
+    let prog_changed = b"console-v2-changed";
+    let v_same = dummy_host_shader(b"DXIL-V2-IDENTICAL".to_vec());
+    let v_old = dummy_host_shader(b"DXIL-V2-OLD".to_vec());
+    let v_new = dummy_host_shader(b"DXIL-V2-NEW".to_vec());
+    let d_same = digest_manifest::output_digest_of(&encode(&v_same));
+    let d_new = digest_manifest::output_digest_of(&encode(&v_new));
+
+    // Seed an existing v2 cache as written by a prior release (`old_build`).
+    let v2_same_key = CacheKey::from_parts(
+        "shader.dxil",
+        SHADER_CACHE_VERSION,
+        &[&old_build[..], &[1u8], &[0u8], &rules[..], prog_same],
+    );
+    let v2_changed_key = CacheKey::from_parts(
+        "shader.dxil",
+        SHADER_CACHE_VERSION,
+        &[&old_build[..], &[1u8], &[0u8], &rules[..], prog_changed],
+    );
+    cache.write_bytes(&v2_same_key, &encode(&v_same)).unwrap();
+    cache.write_bytes(&v2_changed_key, &encode(&v_old)).unwrap();
+
+    let mut entries = vec![
+        digest_manifest::DigestEntry {
+            container_hash: *blake3::hash(prog_same).as_bytes(),
+            base_digest: Some(d_same),
+            quad_digest: None,
+        },
+        digest_manifest::DigestEntry {
+            container_hash: *blake3::hash(prog_changed).as_bytes(),
+            base_digest: Some(d_new),
+            quad_digest: None,
+        },
+    ];
+    entries.sort_unstable_by_key(|e| e.container_hash);
+    let active = digest_manifest::ActiveDigestProfile {
+        prev_sources: Vec::new(),
+        profile: digest_manifest::DigestProfile {
+            settings_digest,
+            entries,
+        },
+    };
+
+    // Unchanged shader promotes from v2 -> v3 with 0 translations.
+    let same_calls = AtomicUsize::new(0);
+    let got_same = cached_with_manifest(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules,
+        prog_same,
+        Some(&active),
+        &[old_build],
+        |_| false,
+        |_, _, _| panic!("unexpected canary mismatch"),
+        |_| {
+            same_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_host_shader(b"SHOULD-NOT-TRANSLATE".to_vec()))
+        },
+    )
+    .unwrap();
+    assert_eq!(same_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(got_same.dxil, b"DXIL-V2-IDENTICAL");
+    flush_writer();
+
+    // Promoted v3 key now hits directly even with empty `prev_builds`.
+    let got_same_v3 = cached_with_manifest(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules,
+        prog_same,
+        Some(&active),
+        &[],
+        |_| false,
+        |_, _, _| panic!("unexpected canary mismatch"),
+        |_| {
+            same_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_host_shader(b"SHOULD-NOT-TRANSLATE".to_vec()))
+        },
+    )
+    .unwrap();
+    assert_eq!(same_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(got_same_v3.dxil, b"DXIL-V2-IDENTICAL");
+
+    // Changed shader MUST reject the stale v2 entry (`v_old != d_new`) and re-translate.
+    let changed_calls = AtomicUsize::new(0);
+    let got_changed = cached_with_manifest(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules,
+        prog_changed,
+        Some(&active),
+        &[old_build],
+        |_| false,
+        |_, _, _| panic!("unexpected canary mismatch"),
+        |_| {
+            changed_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_host_shader(b"DXIL-V2-NEW".to_vec()))
+        },
+    )
+    .unwrap();
+    assert_eq!(changed_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(got_changed.dxil, b"DXIL-V2-NEW");
+
+    // Recent-sources sidecar roundtrip + dedup.
+    record_recent_source(&dir, [0x01u8; 32]);
+    record_recent_source(&dir, [0x02u8; 32]);
+    record_recent_source(&dir, [0x01u8; 32]);
+    assert_eq!(read_recent_sources(&dir), vec![[0x01u8; 32], [0x02u8; 32]]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1199,4 +1373,118 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
             "normalized v9 nvflicker switches ({val}) must not leak into extra_switches: {got:?}"
         );
     }
+}
+
+#[test]
+fn the_launchers_default_switch_does_not_change_the_manifest_profile() {
+    let none = BTreeMap::new();
+    let bare = profile_settings_digest_from(&base_settings(&none));
+    assert_eq!(bare, settings_digest_from(&base_settings(&none)));
+
+    let with = |pairs: &[(&'static str, &str)]| {
+        let extra: BTreeMap<&str, Vec<u8>> =
+            pairs.iter().map(|&(n, v)| (n, v.as_bytes().to_vec())).collect();
+        profile_settings_digest_from(&base_settings(&extra))
+    };
+    assert_eq!(with(&[("VICTORY_NAN_SCRUB", "1")]), bare);
+    assert_eq!(with(&[("XIAOHU_NAN_SCRUB", "1"), ("VICTORY_NAN_SCRUB", "1")]), bare);
+    // Off, unknown words, and a default beside a value that wins over it: profiles of their own.
+    let off = with(&[("VICTORY_NAN_SCRUB", "0")]);
+    assert_ne!(off, bare);
+    assert_ne!(with(&[("VICTORY_NAN_SCRUB", "")]), bare);
+    let mixed = with(&[("XIAOHU_NAN_SCRUB", "0"), ("VICTORY_NAN_SCRUB", "1")]);
+    assert_ne!(mixed, bare);
+    assert_ne!(mixed, off);
+    // Every other switch counts as it is written.
+    assert_ne!(with(&[("XIAOHU_FAST_MED3", "0")]), bare);
+    assert_ne!(with(&[("XIAOHU_FAST_MED3", "0"), ("VICTORY_NAN_SCRUB", "1")]), bare);
+    // The keys on disk still see the text.
+    let extra = BTreeMap::from([("VICTORY_NAN_SCRUB", b"1".to_vec())]);
+    assert_ne!(settings_digest_from(&base_settings(&extra)), bare);
+}
+
+#[test]
+fn only_the_named_older_releases_files_are_removed() {
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-old-clean-{}", std::process::id()));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+    let cache = Cache::open(&dir).unwrap();
+    let rules = [0x31u8; 32];
+    let (older, old, beside, now) = ([0xA0u8; 32], [0xA1u8; 32], [0xA2u8; 32], [0xB0u8; 32]);
+    let program = b"console-old-clean";
+    let same = encode(&dummy_host_shader(b"DXIL-SAME".to_vec()));
+    let kept = digest_cache_key("shader.dxil", &digest_manifest::output_digest_of(&same));
+    let key_of = |build: &[u8; 32], container: &[u8]| {
+        CacheKey::from_parts(
+            "shader.dxil",
+            SHADER_CACHE_VERSION,
+            &[&build[..], &[1u8], &[0u8], &rules[..], container],
+        )
+    };
+    for build in [&older, &old, &beside, &now] {
+        cache.write_bytes(&key_of(build, program), &same).unwrap();
+    }
+    cache.write_bytes(&key_of(&old, b"another program"), &same).unwrap();
+    cache.write_bytes(&kept, &same).unwrap();
+
+    let dead: Vec<CacheKey> = [old, older].iter().map(|b| key_of(b, program)).collect();
+    let mut left = 1;
+    sweep(&cache, &dead, &mut left);
+    assert_eq!(left, 0);
+    assert!(cache.read_bytes(&key_of(&older, program)).is_some(), "the budget is kept");
+    left = 10;
+    sweep(&cache, &dead, &mut left);
+    assert_eq!(left, 9, "a file already gone does not count");
+    for (build, container, there) in [
+        (&old, &program[..], false),
+        (&older, &program[..], false),
+        (&beside, &program[..], true),
+        (&now, &program[..], true),
+        (&old, &b"another program"[..], true),
+    ] {
+        assert_eq!(cache.read_bytes(&key_of(build, container)).is_some(), there);
+    }
+    assert!(cache.read_bytes(&kept).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_kept_shader_the_translator_now_refuses_trips_the_canary() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-digest-err-{}", std::process::id()));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+    let cache = Cache::open(&dir).unwrap();
+    let program = b"console-refused-now";
+    let kept = encode(&dummy_host_shader(b"DXIL-KEPT".to_vec()));
+    let expected = digest_manifest::output_digest_of(&kept);
+    cache.write_bytes(&digest_cache_key("shader.dxil", &expected), &kept).unwrap();
+    let active = digest_manifest::ActiveDigestProfile {
+        prev_sources: Vec::new(),
+        profile: digest_manifest::DigestProfile {
+            settings_digest: [0x21u8; 32],
+            entries: vec![digest_manifest::DigestEntry {
+                container_hash: *blake3::hash(program).as_bytes(),
+                base_digest: Some(expected),
+                quad_digest: None,
+            }],
+        },
+    };
+    let tripped = AtomicBool::new(false);
+    let got = cached_with_manifest(
+        &cache,
+        "shader.dxil",
+        &[0xB0u8; 32],
+        true,
+        false,
+        &[0x31u8; 32],
+        program,
+        Some(&active),
+        &[],
+        |_| true,
+        |_, _, _| tripped.store(true, Ordering::Relaxed),
+        |_| Err("refused".to_owned()),
+    );
+    assert!(got.is_err());
+    assert!(tripped.load(Ordering::Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
 }

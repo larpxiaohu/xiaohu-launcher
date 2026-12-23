@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use xiaohu_formats::bcpack::{self, Tables};
 use xiaohu_gpu::mips::Destination;
 
+mod completion;
 mod destinations;
 mod stats;
 mod store;
@@ -186,6 +187,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
+    note_title_drive(&file);
     let state = if own_handles {
         let seeks = seek_penalty(&file);
         match seeks {
@@ -318,7 +320,7 @@ fn query_host_memory_full() -> Option<(u64, u64, u64)> {
     };
     // SAFETY: properly sized `MEMORYSTATUSEX` struct.
     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-        Some((ms.ull_total_phys, ms.ull_avail_phys, ms.ull_avail_page_file))
+        Some((xiaohu_core::sim_pc::total_ram(ms.ull_total_phys), ms.ull_avail_phys, ms.ull_avail_page_file))
     } else {
         None
     }
@@ -345,7 +347,7 @@ fn installed_ram_bytes() -> u64 {
         let mut kib: u64 = 0;
         // SAFETY: `kib` is a valid aligned `u64` out-pointer for Win32.
         if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 && kib > 0 {
-            return kib.saturating_mul(1024);
+            return xiaohu_core::sim_pc::total_ram(kib.saturating_mul(1024));
         }
         let total = total_phys_bytes();
         if total == 0 {
@@ -1062,12 +1064,34 @@ mod buffer_pool {
         touched: bool,
     }
 
+    /// Fallible allocation helper: tries `alloc` bytes first; if that fails,
+    /// releases idle warm pool buffers and retries exact `needed` bytes before
+    /// returning `Err(E_OUTOFMEMORY)` instead of aborting the process.
+    fn try_alloc_vec(needed: usize, alloc: usize, zeroed: bool) -> Result<Vec<u8>, super::HRESULT> {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(alloc).is_err() {
+            if POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = pool.release_for_pressure(&WARM_COUNTERS);
+                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+            }
+            if alloc != needed {
+                buf.try_reserve_exact(needed).map_err(|_| super::E_OUTOFMEMORY)?;
+            } else if buf.try_reserve_exact(alloc).is_err() {
+                return Err(super::E_OUTOFMEMORY);
+            }
+        }
+        if zeroed && needed > 0 {
+            buf.resize(needed, 0);
+        }
+        Ok(buf)
+    }
+
     impl PooledBuf {
-        /// Acquires a buffer of `needed` initialized bytes for callers that
-        /// immediately overwrite `[0..needed]`: reuses warm pooled buffers
-        /// without re-zeroing already-initialized bytes and avoids zero-filling
-        /// unused capacity slack `[needed..alloc]`.
-        pub(super) fn take(needed: usize) -> Self {
+        /// Fallibly acquires a buffer of `needed` initialized bytes, shedding
+        /// warm spares and returning `Err(E_OUTOFMEMORY)` under tight PC commit
+        /// rather than aborting the process.
+        pub(super) fn try_take(needed: usize) -> Result<Self, super::HRESULT> {
             let cfg = live_config();
             let pressure = if cfg.enabled {
                 current_pressure_sample()
@@ -1089,11 +1113,11 @@ mod buffer_pool {
                     if spare.buf.len() < needed {
                         spare.buf.resize(needed, 0);
                     }
-                    return Self {
+                    return Ok(Self {
                         buf: spare.buf,
                         used: needed,
                         touched: spare.touched,
-                    };
+                    });
                 }
             } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
                 let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1108,26 +1132,18 @@ mod buffer_pool {
             } else {
                 needed
             };
-            let buf = if alloc == needed {
-                // `alloc_zeroed` avoids a redundant CPU memset on large OS VirtualAlloc pages.
-                vec![0u8; needed]
-            } else {
-                // Reserve rounded capacity for reuse while initializing only `[0..needed]`.
-                let mut v = Vec::with_capacity(alloc);
-                v.resize(needed, 0);
-                v
-            };
-            Self {
+            let buf = try_alloc_vec(needed, alloc, true)?;
+            Ok(Self {
                 buf,
                 used: needed,
                 touched: false,
-            }
+            })
         }
 
-        /// Acquires a buffer with at least `needed` bytes of uninitialized capacity
-        /// (`len == 0`) so callers like `zlib_rs::Inflate::decompress_uninit` can
-        /// populate it without zero-filling freshly allocated or grown buffers.
-        pub(super) fn take_uninit(needed: usize) -> Self {
+        /// Fallibly acquires a buffer with at least `needed` bytes of
+        /// uninitialized capacity (`len == 0`), shedding warm spares and
+        /// returning `Err(E_OUTOFMEMORY)` on allocation failure.
+        pub(super) fn try_take_uninit(needed: usize) -> Result<Self, super::HRESULT> {
             let cfg = live_config();
             let pressure = if cfg.enabled {
                 current_pressure_sample()
@@ -1146,11 +1162,11 @@ mod buffer_pool {
                 drop(pool);
                 if let Some(mut spare) = found {
                     spare.buf.clear();
-                    return Self {
+                    return Ok(Self {
                         buf: spare.buf,
                         used: 0,
                         touched: spare.touched,
-                    };
+                    });
                 }
             } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
                 let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1165,11 +1181,17 @@ mod buffer_pool {
             } else {
                 needed
             };
-            Self {
-                buf: Vec::with_capacity(alloc),
+            let buf = try_alloc_vec(needed, alloc, false)?;
+            Ok(Self {
+                buf,
                 used: 0,
                 touched: false,
-            }
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn take_uninit(needed: usize) -> Self {
+            Self::try_take_uninit(needed).expect("test allocation")
         }
 
         #[inline]
@@ -1519,7 +1541,10 @@ impl CoalescedRead {
                         budget_held: self.len as u64,
                         armed: true,
                     };
-                    let mut buf = buffer_pool::PooledBuf::take(self.len);
+                    let Ok(mut buf) = buffer_pool::PooledBuf::try_take(self.len) else {
+                        drop(guard);
+                        return None;
+                    };
                     let res = stats::timed(Phase::Read, || {
                         read_file_range(file, self.offset, &mut buf)
                     });
@@ -2278,6 +2303,18 @@ impl File {
     }
 }
 
+/// [`seek_penalty`] of the first file the title opened: its files lie
+/// together.
+static TITLE_DRIVE: OnceLock<Option<bool>> = OnceLock::new();
+
+fn note_title_drive(file: &std::fs::File) {
+    TITLE_DRIVE.get_or_init(|| {
+        let seeks = seek_penalty(file);
+        xiaohu_gpu::storage_drive(seeks);
+        seeks
+    });
+}
+
 /// Whether the drive under `file` pays for seeks (a spinning disk), where
 /// reads side by side could cost more seeks than they save. `None` if the
 /// host can't tell.
@@ -2480,6 +2517,10 @@ struct Scheduler {
     finished: Condvar,
     /// Number of worker threads started in the pool.
     workers: AtomicUsize,
+    /// Requests the usual workers have no hands for ([`work_spare`]).
+    spare: Condvar,
+    /// Number of spare readers started (`XIAOHU_LOAD_BOOST=1`; else none).
+    spares: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -2663,8 +2704,9 @@ struct Lane {
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
-    /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    /// address ([`Request::address_destination`]). Reuses its queue storage
+    /// when a lane's last running read finishes.
+    running: completion::RunningReads,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -2700,7 +2742,7 @@ fn total_ram_gib() -> Option<u64> {
         ..Default::default()
     };
     // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(xiaohu_core::sim_pc::total_ram(mem.ullTotalPhys) >> 30)
 }
 
 #[cfg(not(windows))]
@@ -2739,7 +2781,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 fn configured_worker_count() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = xiaohu_core::sim_pc::logical_processors(4);
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         std::env::var("XIAOHU_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("VICTORY_DSTORAGE_WORKERS"))
@@ -2781,6 +2823,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers: AtomicUsize::new(0),
+                spare: Condvar::new(),
+                spares: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -2817,6 +2861,23 @@ fn scheduler() -> Option<&'static Scheduler> {
             land_protect,
             "dstorage: workers started"
         );
+        xiaohu_gpu::storage_readers(started);
+        let cores = xiaohu_core::sim_pc::logical_processors(4);
+        let spares = (0..spare_readers(xiaohu_gpu::load_boost(), started, cores))
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("xiaohu-dstorage-spare-{i}"))
+                    .spawn(move || work_spare(scheduler, priority))
+                    .is_ok()
+            })
+            .count();
+        scheduler.spares.store(spares, Ordering::Release);
+        if xiaohu_gpu::load_boost() {
+            tracing::info!(
+                spares,
+                "dstorage: spare readers for the time no world is on the screen (XIAOHU_LOAD_BOOST=1)"
+            );
+        }
         xiaohu_gpu::on_every_report(report_scheduling_summaries);
         #[cfg(feature = "diagnostics")]
         xiaohu_gpu::on_report(stats::report);
@@ -2835,6 +2896,14 @@ impl Scheduler {
         for _ in 0..count {
             self.work.notify_one();
         }
+        // More than the usual readers can start: the spare ones, if it is
+        // their time (none with the switch off).
+        let spares = self.spares.load(Ordering::Acquire);
+        if spares > 0 && added > count && spares_wanted_now() {
+            for _ in 0..(added - count).min(spares) {
+                self.spare.notify_one();
+            }
+        }
     }
 
     fn wait_for_work<'a>(
@@ -2844,14 +2913,14 @@ impl Scheduler {
     ) -> MutexGuard<'a, Lanes> {
         // Only a worker with large buffers needs a timer. Once trimmed,
         // it goes back to sleeping until notified.
-        lanes.idle_workers += 1;
+        lanes.one_idle();
         if !has_large_scratch() {
             let mut lanes = self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            lanes.idle_workers -= 1;
+            lanes.one_back();
             return lanes;
         }
         let (mut lanes, timeout) = self.work.wait_timeout(lanes, idle).unwrap_or_else(|e| e.into_inner());
-        lanes.idle_workers -= 1;
+        lanes.one_back();
         if !timeout.timed_out() {
             return lanes;
         }
@@ -2958,6 +3027,90 @@ impl<F: FnMut(bool)> Drop for PriorityRestoreGuard<F> {
     }
 }
 
+/// `execute`, counted for the load's line (`xiaohu_gpu::storage_ran`).
+fn counted(
+    request: &Request,
+    into: Option<&Destination>,
+    group: Option<&Arc<CoalescedRead>>,
+    spare: bool,
+) -> Result<Served, HRESULT> {
+    let began = std::time::Instant::now();
+    let served = execute(request, into, group);
+    let from_a_file = request.options & MEMORY_SOURCE == 0;
+    let file_bytes = if from_a_file { u64::from(request.source_size) } else { 0 };
+    xiaohu_gpu::storage_ran(file_bytes, u64::from(request.destination_size), began.elapsed(), spare);
+    served
+}
+
+/// The readers a load gets with `XIAOHU_LOAD_BOOST=1`, the usual ones
+/// counted in. They wait for the drive nearly nine tenths of the time (0.7
+/// of 0.85 ms a request in a world's load), so they are not tied to the
+/// processor's cores beyond this; past 12 an NVMe drive gains nothing more.
+const LOAD_READERS: usize = 12;
+const LOAD_READERS_FEW_CORES: usize = 8;
+/// Not with less memory free than this: a spare reader keeps up to 16 MiB while it works.
+const LOAD_FREE_BYTES: u64 = 768 << 20;
+
+/// How many spare readers to start beside `workers` with `cores` logical
+/// processors.
+fn spare_readers(on: bool, workers: usize, cores: usize) -> usize {
+    let most = if cores >= 8 { LOAD_READERS } else { LOAD_READERS_FEW_CORES };
+    if on { most.saturating_sub(workers) } else { 0 }
+}
+
+/// Whether the spare readers may take requests: no world is on the screen,
+/// the title's drive has no heads that more readers would only move about,
+/// and memory is not short.
+fn spares_wanted(boosting: bool, seeks: Option<bool>, free_bytes: u64) -> bool {
+    boosting && seeks != Some(true) && free_bytes >= LOAD_FREE_BYTES
+}
+
+fn spares_wanted_now() -> bool {
+    xiaohu_gpu::boosting()
+        && spares_wanted(true, TITLE_DRIVE.get().copied().flatten(), avail_phys_bytes())
+}
+
+/// A spare reader (`XIAOHU_LOAD_BOOST=1`): works like the others while no
+/// world is on the screen, sleeps else. A Submit wakes it; it is not among
+/// [`Lanes::idle_workers`], so nothing else counts on it.
+fn work_spare(scheduler: &'static Scheduler, priority: i32) {
+    xiaohu_core::threads::hint_background();
+    if priority != 0 {
+        set_current_thread_priority(priority);
+    }
+    let mut lanes = scheduler.lock();
+    loop {
+        if spares_wanted_now()
+            && let Some(job) = lanes.start()
+        {
+            drop(lanes);
+            lanes = run_job_with_priority(
+                scheduler,
+                job,
+                |request, into, group| counted(request, into, group, true),
+                xiaohu_gpu::mips::landed,
+                false,
+                dstorage_clock_us,
+                |_| {},
+            );
+            continue;
+        }
+        // Between two batches of a load the buffers stay; after it they go.
+        if has_large_scratch() {
+            let (held, timeout) =
+                scheduler.spare.wait_timeout(lanes, SCRATCH_IDLE).unwrap_or_else(|e| e.into_inner());
+            lanes = held;
+            if timeout.timed_out() {
+                drop(lanes);
+                visit_scratch(|buf| *buf = Vec::new());
+                lanes = scheduler.lock();
+            }
+        } else {
+            lanes = scheduler.spare.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
     xiaohu_core::threads::hint_background();
@@ -2974,7 +3127,7 @@ fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
         lanes = run_job_with_priority(
             scheduler,
             job,
-            execute,
+            |request, into, group| counted(request, into, group, false),
             xiaohu_gpu::mips::landed,
             protect_primary,
             dstorage_clock_us,
@@ -3349,7 +3502,7 @@ impl Lanes {
         };
         let staging = staging_bytes(&request);
         let submitted_us = request.submitted_us;
-        lane.running.insert(seq, request.address_destination());
+        lane.running.start(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -3366,6 +3519,24 @@ impl Lanes {
             queued,
             submitted_us,
         })
+    }
+
+    /// A worker goes to sleep, or wakes: with the last one awake every
+    /// reader is busy (`xiaohu_gpu::storage_full`, for the load's line).
+    fn one_idle(&mut self) {
+        self.idle_workers += 1;
+        if self.idle_workers == 1 {
+            xiaohu_gpu::storage_full(false);
+        }
+        xiaohu_gpu::storage_idle(self.idle_workers);
+    }
+
+    fn one_back(&mut self) {
+        self.idle_workers -= 1;
+        if self.idle_workers == 0 {
+            xiaohu_gpu::storage_full(true);
+        }
+        xiaohu_gpu::storage_idle(self.idle_workers);
     }
 
     /// Releases `staging` bytes back to the staging budget early (before
@@ -3385,7 +3556,7 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged = self.staged.saturating_sub(job.staging);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.finish(job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -3571,7 +3742,7 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
-            running: BTreeMap::new(),
+            running: completion::RunningReads::default(),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -3586,16 +3757,13 @@ impl Lane {
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if waiting.into_iter().chain(self.running.first()).any(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            let first = completion::take_first_failure_before(&mut self.failures, seq);
             let entry = status.entry();
             xiaohu_gpu::hitch_wait_signalled(
                 entry as *const AtomicI32 as usize,
@@ -4486,7 +4654,10 @@ fn read_unbuffered_aligned(
         }
     }
 
-    Ok(aligned.as_slice()[head_skip..head_skip + len].to_vec())
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+    out.extend_from_slice(&aligned.as_slice()[head_skip..head_skip + len]);
+    Ok(out)
 }
 
 /// Re-reads a file request's compressed bytes for zlib failure recovery: first
@@ -4507,7 +4678,9 @@ fn reread_for_zlib_retry(request: &Request) -> Result<(Vec<u8>, bool), HRESULT> 
                 "dstorage: unbuffered zlib retry unavailable; falling back to buffered reread"
             );
             validate_file_range(state, request.offset, request.source_size)?;
-            let mut bytes = vec![0u8; size];
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+            bytes.resize(size, 0);
             if size > 0 {
                 read_file_range(state, request.offset, &mut bytes)?;
             }
@@ -4595,7 +4768,8 @@ fn unpacked_source(
             return Ok(SourceBytes::Scratch(packed));
         }
         if inflate_fast_enabled() {
-            let mut packed = buffer_pool::PooledBuf::take_uninit(needed);
+            let mut packed = buffer_pool::PooledBuf::try_take_uninit(needed)
+                .map_err(|hr| fail(request, file, hr, "allocating packed scratch"))?;
             let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
                 .or_else(|hr| {
                     retry_zlib_file_inflate(request, file, hr, |fresh| {
@@ -4608,7 +4782,8 @@ fn unpacked_source(
             drop(source);
             return Ok(SourceBytes::Pooled(packed));
         }
-        let mut packed = buffer_pool::PooledBuf::take(needed);
+        let mut packed = buffer_pool::PooledBuf::try_take(needed)
+            .map_err(|hr| fail(request, file, hr, "allocating packed scratch"))?;
         let n = inflate(&source, &mut packed)
             .or_else(|hr| retry_zlib_file_inflate(request, file, hr, |fresh| inflate(fresh, &mut packed)))
             .map_err(|hr| fail(request, file, hr, "zlib"))?;
@@ -4869,7 +5044,7 @@ fn read_file_bytes(request: &Request) -> Result<SourceBytes, HRESULT> {
         return Ok(if tls_scratch_active() {
             SourceBytes::Scratch(ScratchBuf::take(ScratchSlot::Read, 0).map_err(|_| E_OUTOFMEMORY)?)
         } else {
-            SourceBytes::Pooled(buffer_pool::PooledBuf::take(0))
+            SourceBytes::Pooled(buffer_pool::PooledBuf::try_take(0)?)
         });
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -4884,7 +5059,7 @@ fn read_file_bytes(request: &Request) -> Result<SourceBytes, HRESULT> {
         read_into(request, bytes.as_mut_slice())?;
         return Ok(SourceBytes::Scratch(bytes));
     }
-    let mut bytes = buffer_pool::PooledBuf::take(size);
+    let mut bytes = buffer_pool::PooledBuf::try_take(size)?;
     // Test-only pause after allocation; the probe retains its lifetime guard
     // in worker TLS until the enclosing execute call has finished.
     #[cfg(test)]
@@ -5146,6 +5321,7 @@ fn read_file_range(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRES
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
     let file = reader.as_ref().map_or(&state.file, |r| &r.file);
+    let began = std::time::Instant::now();
     let read = read_whole(
         out,
         offset,
@@ -5159,6 +5335,7 @@ fn read_file_range(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRES
         std::thread::sleep,
         std::time::Instant::now,
     );
+    xiaohu_gpu::storage_waited(began.elapsed());
     if let Some(reader) = reader {
         state.return_reader(reader);
     }
@@ -6002,6 +6179,9 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        // It starts `a`'s read itself, as a worker would: no other test may
+        // have a read waiting in the scheduler then.
+        let _one = one_at_a_time();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -6488,6 +6668,60 @@ mod queue_tests {
     }
 
     #[test]
+    fn out_of_order_read_completions_release_exact_ranges_and_oldest_status_failure() {
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes_with_staging(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let source = [7u8; 16];
+        let mut bytes = [0u8; 48];
+        let base = bytes.as_ptr() as usize;
+        for i in 0..3 {
+            let request = Request {
+                source: source.as_ptr().cast(),
+                destination: bytes[i * 16..].as_mut_ptr().cast(),
+                ..test_req(16, MEMORY_SOURCE)
+            };
+            // Same address registration as queue(), but isolated Lane state.
+            lanes.destinations.add(request.address_destination());
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(
+                Command::Read(QueuedRequest::new(request), None),
+            );
+            if i == 1 || i == 2 {
+                lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, (i - 1) as u32));
+            }
+        }
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 2));
+        assert!(lanes.submit(1) > 0);
+        let first = lanes.start().expect("first submitted read");
+        let second = lanes.start().expect("second submitted read");
+        let later = lanes.start().expect("later submitted read");
+        assert!(lanes.start().is_none());
+        assert_eq!(lanes.lanes[&1].running.first(), Some(first.seq));
+
+        lanes.finish(&later, Err(E_FAIL));
+        assert!(!lanes.destinations.meets(base + 32, 16));
+        assert!(lanes.destinations.meets(base, 16));
+        assert!(lanes.destinations.meets(base + 16, 16));
+        assert_eq!(status_result(array, 0), E_PENDING);
+        assert_eq!(status_result(array, 1), E_PENDING);
+        lanes.finish(&second, Err(E_INVALIDARG));
+        assert!(!lanes.destinations.meets(base + 16, 16));
+        assert!(lanes.destinations.meets(base, 16));
+        assert_eq!(lanes.lanes[&1].running.first(), Some(first.seq));
+        assert_eq!(status_result(array, 0), E_PENDING);
+
+        lanes.finish(&first, Err(END_OF_FILE));
+        assert!(!lanes.destinations.meets(base, 48));
+        assert_eq!(status_result(array, 0), END_OF_FILE, "earliest submitted failure, not earliest completion");
+        assert_eq!(status_result(array, 1), E_FAIL, "later error belongs to later status");
+        assert_eq!(status_result(array, 2), S_OK, "failures were consumed once");
+        assert!(lanes.lanes[&1].running.is_empty());
+        assert!(lanes.lanes[&1].failures.is_empty());
+        assert_eq!(lanes.staged, 0);
+        release(array);
+    }
+
+    #[test]
     fn closing_unsubmitted_status_releases_ownership_without_completing_it() {
         let queue = queue_for_test();
         let array = status_array_for_test(1);
@@ -6527,6 +6761,8 @@ mod queue_tests {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
             finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(0),
             workers: AtomicUsize::new(1),
         };
         let mut lanes = scheduler.lock();
@@ -6582,6 +6818,26 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn spare_readers_fill_up_to_what_a_load_can_use() {
+        // 16 GB PCs have 4 or 6 readers, 24 GB PCs 6, 32 GB PCs 12.
+        assert_eq!(spare_readers(true, 4, 6), 4);
+        assert_eq!(spare_readers(true, 6, 12), 6);
+        assert_eq!(spare_readers(true, 12, 16), 0);
+        assert_eq!(spare_readers(true, 24, 32), 0);
+        assert_eq!(spare_readers(false, 4, 16), 0);
+    }
+
+    #[test]
+    fn spare_readers_rest_in_play_on_a_hard_disk_and_when_memory_is_short() {
+        let free = 4 << 30;
+        assert!(spares_wanted(true, Some(false), free));
+        assert!(spares_wanted(true, None, free));
+        assert!(!spares_wanted(false, Some(false), free));
+        assert!(!spares_wanted(true, Some(true), free));
+        assert!(!spares_wanted(true, Some(false), LOAD_FREE_BYTES - 1));
     }
 
     #[test]
@@ -6775,12 +7031,22 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
-    /// One at a time for the tests that hand out a mip buffer. They ask
-    /// `xiaohu_gpu::mips` what lies at their buffer's address after it is
-    /// freed, and that table is the process's: run together, one test's new
-    /// buffer can be given the address another's has just left, which then
-    /// reads as a buffer where the test expects the title's own memory.
-    fn mip_buffers() -> std::sync::MutexGuard<'static, ()> {
+    /// One at a time for the tests that use the process's own tables: the
+    /// mip buffers and the scheduler.
+    ///
+    /// The tests that hand out a mip buffer ask `xiaohu_gpu::mips` what lies
+    /// at their buffer's address after it is freed: run together, one
+    /// test's new buffer can be given the address another's has just left,
+    /// which then reads as a buffer where the test expects the title's own
+    /// memory.
+    ///
+    /// The tests that submit reads to [`scheduler`], or change its staging
+    /// count, share its lanes with each other. `Lanes::start` takes the
+    /// most deserving read of every lane, not of one queue: a test that
+    /// starts a read itself, standing in for a worker, can take another
+    /// test's read before a worker wakes for it, and that read then never
+    /// finishes and its status entry is never written.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -6809,7 +7075,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
@@ -6841,7 +7107,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -6898,7 +7164,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
-        let _one = mip_buffers();
+        let _one = one_at_a_time();
         let q = queue_for_test();
         close(q);
 
@@ -6990,6 +7256,16 @@ mod queue_tests {
                 Err(INVALID_DATA)
             );
         }
+    }
+
+    #[test]
+    fn pooled_buf_try_take_returns_oom_without_aborting() {
+        let huge = usize::MAX / 2;
+        assert_eq!(buffer_pool::PooledBuf::try_take(huge).err(), Some(E_OUTOFMEMORY));
+        assert_eq!(buffer_pool::PooledBuf::try_take_uninit(huge).err(), Some(E_OUTOFMEMORY));
+        // Normal allocation still works after an OOM refusal.
+        let ok = buffer_pool::PooledBuf::try_take(4096).expect("small alloc succeeds");
+        assert_eq!(ok.len(), 4096);
     }
 
     #[test]
@@ -7094,6 +7370,7 @@ mod queue_tests {
 
     #[test]
     fn file_read_completes_after_title_releases_file_handle() {
+        let _one = one_at_a_time();
         let path = std::env::temp_dir().join(format!("xiaohu-dstorage-file-addref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -7146,6 +7423,7 @@ mod queue_tests {
 
     #[test]
     fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let _one = one_at_a_time();
         let path = std::env::temp_dir().join(format!("xiaohu-dstorage-file-close-{}", std::process::id()));
         std::fs::write(&path, [0x5Au8; 64]).unwrap();
         let file = open_file_for_test(&path);
@@ -7600,6 +7878,8 @@ mod queue_tests {
             lanes: Mutex::new(test_lanes_with_staging(32 << 20)),
             work: Condvar::new(),
             finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(0),
             workers: AtomicUsize::new(1),
         };
         let large = 1 << 20;
@@ -9046,6 +9326,8 @@ mod barrier_and_land_protect_tests {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
             finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(0),
             workers: AtomicUsize::new(1),
         };
         let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
@@ -9092,6 +9374,8 @@ mod barrier_and_land_protect_tests {
             lanes: Mutex::new(lanes2),
             work: Condvar::new(),
             finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(0),
             workers: AtomicUsize::new(2),
         };
         let g2 = run_job_with_priority(

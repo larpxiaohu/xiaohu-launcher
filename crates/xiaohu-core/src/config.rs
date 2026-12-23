@@ -706,11 +706,25 @@ pub fn decode_settings_bytes(bytes: &[u8]) -> String {
     }
 }
 
-/// Reads `victory-settings.txt` using [`decode_settings_bytes`], returning real
-/// I/O errors (such as `NotFound` or permission errors) untouched so callers
-/// never mistake a read failure for an empty file.
+/// Reads `victory-settings.txt` using [`decode_settings_bytes`], retrying
+/// briefly on transient Windows antivirus/scanner sharing locks and returning
+/// real I/O errors (such as `NotFound` or permission errors) untouched so
+/// callers never mistake a read failure for an empty file.
 pub fn read_settings_text(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
+    const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
+    let mut delays = RETRY_MS.into_iter();
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(bytes) => break bytes,
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(ms) = delays.next() else {
+                    return Err(e);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     Ok(decode_settings_bytes(&bytes))
 }
 
@@ -851,11 +865,17 @@ pub fn resolve_settings_updates(
         || has_non_empty(process_env, "VICTORY_NO_TEARING");
     let explicit_mfg_env = has_non_empty(process_env, "XIAOHU_MFG_UNLOCKER")
         || has_non_empty(process_env, "VICTORY_MFG_UNLOCKER");
+    let explicit_skip_intro_env = has_non_empty(process_env, "XIAOHU_SKIP_INTRO")
+        || has_non_empty(process_env, "VICTORY_SKIP_INTRO");
     let mut updates: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &file_map {
         // Test-only process-env switches must never be loaded from victory-settings.txt.
         if k == "XIAOHU_TEST_FREE_RAM_MB"
             || k == "VICTORY_TEST_FREE_RAM_MB"
+            || k == "XIAOHU_SIMULATE_CPUS"
+            || k == "XIAOHU_SIMULATE_RAM_MB"
+            || k == "XIAOHU_TEST_HEAP_PASS_STALL_MS"
+            || k == "XIAOHU_TEST_FRAME_COUNT_HOLD_MS"
             || k == "XIAOHU_TEST_FEED_HANDOVER_STALL_MS"
         {
             continue;
@@ -864,6 +884,9 @@ pub fn resolve_settings_updates(
             continue;
         }
         if explicit_mfg_env && (k == "XIAOHU_MFG_UNLOCKER" || k == "VICTORY_MFG_UNLOCKER") {
+            continue;
+        }
+        if explicit_skip_intro_env && (k == "XIAOHU_SKIP_INTRO" || k == "VICTORY_SKIP_INTRO") {
             continue;
         }
         if !has_non_empty(process_env, k) {
@@ -979,6 +1002,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_DISPLAY_MODE", "XIAOHU_DISPLAY_MODE"),
         ("VICTORY_PIPELINE_WORKERS", "XIAOHU_PRELOAD_THREADS"),
         ("VICTORY_CVV", "XIAOHU_CVV"),
+        ("VICTORY_ANISO_16", "XIAOHU_ANISO_16"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
         ("VICTORY_VSYNC", "XIAOHU_VSYNC"),
         ("VICTORY_FLIP_COVER", "XIAOHU_FLIP_COVER"),
@@ -987,6 +1011,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_STREAM_BUDGET", "XIAOHU_STREAM_BUDGET"),
         ("VICTORY_RT_COUNTERS", "XIAOHU_RT_COUNTERS"),
         ("VICTORY_WEATHER", "XIAOHU_WEATHER"),
+        ("VICTORY_SKIP_INTRO", "XIAOHU_SKIP_INTRO"),
+        ("VICTORY_LOAD_TIP", "XIAOHU_LOAD_TIP"),
         ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
         ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
         ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
@@ -1003,6 +1029,12 @@ pub fn resolve_settings_updates(
         }
         if explicit_mfg_env
             && dst == "XIAOHU_MFG_UNLOCKER"
+            && !has_non_empty(process_env, src)
+        {
+            continue;
+        }
+        if explicit_skip_intro_env
+            && dst == "XIAOHU_SKIP_INTRO"
             && !has_non_empty(process_env, src)
         {
             continue;
@@ -1399,9 +1431,17 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
         .collect();
 
     let file = find_settings_file();
-    let file_text = file
-        .as_ref()
-        .and_then(|p| read_settings_text(p).ok());
+    let file_text = file.as_ref().and_then(|p| match read_settings_text(p) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            tracing::warn!(
+                path = %p.display(),
+                %error,
+                "victory-settings.txt could not be read at startup; continuing with defaults/environment"
+            );
+            None
+        }
+    });
     let entries = file_text
         .as_deref()
         .map(parse_settings_file)
@@ -2493,11 +2533,100 @@ mod pipeline_dir_tests {
         let entries = vec![
             ("XIAOHU_TEST_FREE_RAM_MB".to_owned(), "900".to_owned()),
             ("VICTORY_TEST_FREE_RAM_MB".to_owned(), "900".to_owned()),
+            ("XIAOHU_SIMULATE_CPUS".to_owned(), "12".to_owned()),
+            ("XIAOHU_SIMULATE_RAM_MB".to_owned(), "16259".to_owned()),
             ("XIAOHU_UPLOAD_HEAP_KEEP".to_owned(), "0".to_owned()),
         ];
         let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
         assert_eq!(updates.get("XIAOHU_TEST_FREE_RAM_MB"), None);
         assert_eq!(updates.get("VICTORY_TEST_FREE_RAM_MB"), None);
+        assert_eq!(updates.get("XIAOHU_SIMULATE_CPUS"), None);
+        assert_eq!(updates.get("XIAOHU_SIMULATE_RAM_MB"), None);
         assert_eq!(updates.get("XIAOHU_UPLOAD_HEAP_KEEP").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn read_settings_text_handles_empty_truncated_and_locked_files() {
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-config-read-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let empty = root.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_text = read_settings_text(&empty).unwrap();
+        assert!(parse_settings_file(&empty_text).is_empty());
+
+        let truncated = root.join("truncated.txt");
+        std::fs::write(
+            &truncated,
+            b"VICTORY_FPS_CAP=60\nVICTORY_HALF_WRITTEN_LINE_NO_EQUALS",
+        )
+        .unwrap();
+        let trunc_text = read_settings_text(&truncated).unwrap();
+        assert_eq!(
+            parse_settings_file(&trunc_text),
+            vec![("VICTORY_FPS_CAP".to_owned(), "60".to_owned())]
+        );
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // Transient AV-style exclusive lock released within the retry window.
+            let transient = root.join("transient.txt");
+            std::fs::write(&transient, b"VICTORY_FPS_CAP=120\n").unwrap();
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&transient)
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                drop(guard);
+            });
+            let recovered = read_settings_text(&transient).unwrap();
+            release.join().unwrap();
+            assert_eq!(
+                parse_settings_file(&recovered),
+                vec![("VICTORY_FPS_CAP".to_owned(), "120".to_owned())]
+            );
+
+            // Sustained exclusive lock returns Err instead of silently looking empty.
+            let locked = root.join("locked.txt");
+            std::fs::write(&locked, b"VICTORY_FPS_CAP=90\n").unwrap();
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap();
+            assert!(
+                read_settings_text(&locked).is_err(),
+                "sustained exclusive lock must return Err"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_intro_alias_maps_and_respects_explicit_process_env() {
+        let from_alias = resolve_settings_updates(
+            &BTreeMap::new(),
+            &[("VICTORY_SKIP_INTRO".to_owned(), "1".to_owned())],
+        );
+        assert_eq!(from_alias.get("XIAOHU_SKIP_INTRO").map(String::as_str), Some("1"));
+
+        // Explicit shell VICTORY_SKIP_INTRO=0 must not be shadowed by XIAOHU_SKIP_INTRO=on in file.
+        let explicit_alias = BTreeMap::from([("VICTORY_SKIP_INTRO".to_owned(), "0".to_owned())]);
+        let updates = resolve_settings_updates(
+            &explicit_alias,
+            &[("XIAOHU_SKIP_INTRO".to_owned(), "on".to_owned())],
+        );
+        assert_eq!(updates.get("XIAOHU_SKIP_INTRO"), None, "the shell's own 0 stands alone");
     }
 }

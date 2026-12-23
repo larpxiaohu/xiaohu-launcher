@@ -2892,20 +2892,41 @@ fn shown_built(
 }
 
 /// Dropped when the submission that builds a top level has finished: the slots of `dest` show it.
+/// Not one the title gave back meanwhile: [`Slots`]' `built` is let go of at a top level's end
+/// ([`ended`]), so one noted after its end stayed there until the address ended again, with its
+/// block and the buffers and ranges of every bottom level of the world it was built for.
 struct Remake {
     dest: u64,
     shown: Option<Shown>,
+}
+
+/// Whether the top level built at `dest`, on the card at `gpu`, is still there. Asked where a
+/// submission's end drops things, which may be under any lock: the map is not waited for, and one
+/// that stays taken answers yes.
+fn top_stands(dest: u64, gpu: u64) -> bool {
+    for _ in 0..200 {
+        let m = match MAP.try_read() {
+            Ok(m) => m,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::yield_now();
+                continue;
+            }
+        };
+        return m.as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| s.top && s.gpu == gpu);
+    }
+    true
 }
 
 impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        let gpu = shown.gpu;
         let old;
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
-            let gpu = shown.gpu;
             old = s.built.insert(self.dest, shown);
             s.by_handle
                 .iter()
@@ -2915,6 +2936,17 @@ impl Drop for Remake {
         };
         if let Some(old) = old {
             old.retire();
+        }
+        // Looked at after the note: an end takes the structure out of the map first and then
+        // the note, so one before this is seen here and one after it finds the note.
+        if !top_stands(self.dest, gpu) {
+            let dead = heap_slots().as_mut().and_then(|s| {
+                s.built.get(&self.dest).is_some_and(|b| b.gpu == gpu).then(|| s.built.remove(&self.dest))?
+            });
+            if let Some(dead) = dead {
+                dead.retire();
+            }
+            return;
         }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
@@ -10206,6 +10238,75 @@ mod helper_shader_gpu_tests {
                 vec![1, 2, 3, 4, 1, 2, 3, 4],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_slot_tests {
+    use super::*;
+
+    fn top(gpu: u64, holds: &Arc<Holds>) -> Structure {
+        Structure {
+            resource: crate::resource::copyback_tests::resource_interface(),
+            gpu,
+            size: 0,
+            lease: None,
+            span: None,
+            top: true,
+            updatable: false,
+            build_flags: Default::default(),
+            geom_sig: Default::default(),
+            holds: Some(holds.clone()),
+            range: None,
+            ranges: None,
+            compactable: false,
+            generation: next_generation(),
+            ready: Default::default(),
+            title_build_frame: None,
+            auto_compacted: false,
+            compacted: None,
+            updated: None,
+            indices: None,
+        }
+    }
+
+    /// The build of a top level has run: the slots may show it.
+    fn build_ran(dest: u64, gpu: u64, holds: &Arc<Holds>) {
+        let resource = crate::resource::copyback_tests::resource_interface();
+        drop(Remake { dest, shown: Some(Shown { resource, gpu, span: None, holds: Some(holds.clone()) }) });
+    }
+
+    fn noted(dest: u64) -> bool {
+        heap_slots().as_ref().is_some_and(|s| s.built.contains_key(&dest))
+    }
+
+    /// A save is loaded again within the frames the first build of a new top level takes to
+    /// run: the title gives its memory back first. Nothing of it may be kept.
+    #[test]
+    fn a_top_level_given_back_before_its_build_ran_is_not_kept() {
+        const DEST: u64 = 0x0000_7E57_0000_1000;
+        let world = Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() });
+        for _ in 0..3 {
+            // One that lives: noted, and let go of at its end.
+            drop(put(map().get_or_insert_with(BTreeMap::new), DEST, top(DEST, &world)));
+            build_ran(DEST, DEST, &world);
+            assert!(noted(DEST));
+            end_at(DEST);
+            assert!(!noted(DEST));
+            // One that ends before its build ran.
+            drop(put(map().get_or_insert_with(BTreeMap::new), DEST, top(DEST, &world)));
+            end_at(DEST);
+            build_ran(DEST, DEST, &world);
+            assert!(!noted(DEST), "noted after its end, kept for the run");
+        }
+        // Another at the same address in another buffer keeps its own note.
+        drop(put(map().get_or_insert_with(BTreeMap::new), DEST, top(DEST + 1, &world)));
+        build_ran(DEST, DEST, &world);
+        assert!(!noted(DEST));
+        build_ran(DEST, DEST + 1, &world);
+        assert!(noted(DEST));
+        end_at(DEST);
+        assert!(!noted(DEST));
     }
 }
 

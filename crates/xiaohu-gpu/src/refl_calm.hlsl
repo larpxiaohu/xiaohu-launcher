@@ -4,7 +4,17 @@
 // Colours are blended as p = rgb / sqrt(luma): the luma of p is the square root of the colour's, so a bright sample
 // weighs by its root (no exposure is needed) and p * luma(p) is the colour again.
 
+//
+// With QUICK defined the same pictures are made with less work (`XIAOHU_REFL_CALM_FAST`): the title's image is kept
+// aside first (`keep`) and `calm` and `strong` write into it themselves, so nothing has to read their result again
+// (`put`); groups of 16 x 16 share one surround, read four pixels at a time; where there is no surface almost nothing
+// is read or written. The histories are the same: either may go on with the other's.
+
+#ifdef QUICK
+#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2)), DescriptorTable(SRV(t4)), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t3)), DescriptorTable(SRV(t5)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(SRV(t6)), DescriptorTable(UAV(u6)), DescriptorTable(SRV(t7)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP), StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#else
 #define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2)), DescriptorTable(SRV(t4)), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t3)), DescriptorTable(UAV(u1)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(UAV(u5)), DescriptorTable(UAV(u6)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#endif
 
 cbuffer Constants : register(b0)
 {
@@ -29,12 +39,19 @@ Texture2D<float4> colour_in : register(t3);    // p; in w 1 where it is no longe
 Texture2D<float4> hits : register(t4);         // how far the reflected rays went, metres (x), at half size in the upper left quarter
 SamplerState bilinear : register(s0);
 RWTexture2D<uint> image : register(u0);        // R9G9B9E5 in 32 bits, as the title packs it
-RWTexture2D<uint> meta_in : register(u1);      // depth (16-bit float), frames held << 16
 RWTexture2D<float4> colour_out : register(u2);
 RWTexture2D<uint> meta_out : register(u3);
 RWTexture2D<uint> kept : register(u4);         // the title's image as it made it
-RWTexture2D<uint> noise_in : register(u5);     // `strong`: the noise of the window's mean, the evidence of a change << 16
 RWTexture2D<uint> noise_out : register(u6);
+#ifdef QUICK
+Texture2D<uint> meta_in : register(t5);        // as below
+Texture2D<uint> noise_in : register(t6);
+Texture2D<uint> title : register(t7);          // `kept`, to read
+SamplerState nearest : register(s1);
+#else
+RWTexture2D<uint> meta_in : register(u1);      // depth (16-bit float), frames held << 16
+RWTexture2D<uint> noise_in : register(u5);     // `strong`: the noise of the window's mean, the evidence of a change << 16
+#endif
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -82,13 +99,23 @@ uint pack(float3 c)
 float3 enter(float3 c) { return c / sqrt(dot(c, LUMA) + 1e-10); }
 float3 leave(float3 p) { return p * max(dot(p, LUMA), 0.0); }
 
-// The 20 x 20 around the group's 8 x 8: the title's image, the depth (0 outside), and the history where each pixel
-// was (its frames in w, 0 for none of the same surface).
+// The 20 x 20 around the group's 8 x 8 (QUICK: the 28 x 28 around its 16 x 16): the title's image, the depth (0
+// outside), and the history where each pixel was (its frames in w, 0 for none of the same surface).
 #define APRON 6
-#define WIDE 20
+#ifdef QUICK
+#define GROUP 16
+#define LOOP [unroll]
+#else
+#define GROUP 8
+#define LOOP [loop]
+#endif
+#define WIDE (GROUP + 2 * APRON)
 groupshared float3 tile[WIDE * WIDE];
 groupshared float tile_depth[WIDE * WIDE];
 groupshared float4 tile_before[WIDE * WIDE];
+#ifdef QUICK
+groupshared uint found;   // whether the group's own pixels have a surface: few have one of glass
+#endif
 
 bool same_before(uint meta, float depth)
 {
@@ -102,8 +129,41 @@ float depth_at(int2 q)
     return all(q >= 0) && all(q <= last) ? depths.Load(int3(q, 0))[channel] : 0.0;
 }
 
+#ifdef QUICK
+// The corner that the pixels q, q + (1, 0), q + (0, 1) and q + (1, 1) share: a gather there reads the four, as wzxy in
+// that order. (Outside the image it reads the edge.)
+float2 corner(int2 q) { return float2(q + 1) / float2(size); }
+
+// The depths of the four, 0 outside the image.
+float4 depths_at(int2 q)
+{
+    const int2 last = int2(size) - 1;
+    const float4 d = channel != 0 ? depths.GatherGreen(nearest, corner(q)) : depths.GatherRed(nearest, corner(q));
+    const int4 x = q.x + int4(0, 1, 0, 1), y = q.y + int4(0, 0, 1, 1);
+    return (x >= 0 && x <= last.x && y >= 0 && y <= last.y) ? d.wzxy : float4(0.0, 0.0, 0.0, 0.0);
+}
+
+// A pixel without a surface has an empty history: all zero, as the textures are made. Where `meta` is zero the colour is
+// already (nothing writes the one without the other), and the noise is not read.
+void none_at(uint2 p, bool noisy)
+{
+    if (meta_out[p] == 0u) return;
+    colour_out[p] = 0.0;
+    meta_out[p] = 0u;
+    if (noisy) noise_out[p] = 0u;
+}
+
+static const uint WATCHED = 2; // (`WATCH`: the title's image stays.)
+
+// `result` into the title's image, rounded as the history holds it: `put` reads it from there.
+void put_at(uint2 p, float3 result)
+{
+    if (mode != WATCHED) image[p] = pack(leave(f16tof32(f32tof16(result))));
+}
+#endif
+
 // The history at `at` by Catmull-Rom in five bilinear taps, held to the four pixels around it.
-float3 sharp_before(float2 at)
+float3 sharp_between(float2 at, float3 c00, float3 c10, float3 c01, float3 c11)
 {
     const float2 t1 = floor(at);
     const float2 f = at - t1;
@@ -122,19 +182,60 @@ float3 sharp_before(float2 at)
     sum += colour_in.SampleLevel(bilinear, float2(p3.x, p12.y), 0).rgb * (w3.x * w12.y);
     sum += colour_in.SampleLevel(bilinear, float2(p12.x, p3.y), 0).rgb * (w12.x * w3.y);
     sum /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    const int2 b = int2(t1);
-    const float3 c00 = colour_in.Load(int3(b, 0)).rgb, c10 = colour_in.Load(int3(b + int2(1, 0), 0)).rgb;
-    const float3 c01 = colour_in.Load(int3(b + int2(0, 1), 0)).rgb, c11 = colour_in.Load(int3(b + int2(1, 1), 0)).rgb;
     return clamp(sum, min(min(c00, c10), min(c01, c11)), max(max(c00, c10), max(c01, c11)));
 }
 
+float3 sharp_before(float2 at)
+{
+    const int2 b = int2(floor(at));
+    const float3 c00 = colour_in.Load(int3(b, 0)).rgb, c10 = colour_in.Load(int3(b + int2(1, 0), 0)).rgb;
+    const float3 c01 = colour_in.Load(int3(b + int2(0, 1), 0)).rgb, c11 = colour_in.Load(int3(b + int2(1, 1), 0)).rgb;
+    return sharp_between(at, c00, c10, c01, c11);
+}
+
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(GROUP, GROUP, 1)]
 void calm(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     const int2 last = int2(size) - 1;
-    const int2 origin = int2(group.xy) * 8 - APRON;
-    for (uint i = index; i < WIDE * WIDE; i += 64)
+    const int2 origin = int2(group.xy) * GROUP - APRON;
+#ifdef QUICK
+    if (index == 0) found = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (index < GROUP * GROUP / 4)
+    {
+        const int2 own = int2(index % (GROUP / 2), index / (GROUP / 2)) * 2;
+        if (any(depths_at(int2(group.xy) * GROUP + own) > 0.0)) InterlockedOr(found, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (found != 0u && index < WIDE * WIDE / 4)
+    {
+        const int2 quad = int2(index % (WIDE / 2), index / (WIDE / 2)) * 2;
+        const float4 d = depths_at(origin + quad);
+        uint4 c = 0;
+        if (any(d > 0.0)) c = title.GatherRed(nearest, corner(origin + quad)).wzxy;
+        [unroll] for (uint o = 0; o < 4; o++)
+        {
+            const int2 at = quad + int2(o & 1, o >> 1);
+            const int2 q = origin + at;
+            float4 b = 0.0;
+            if (d[o] > 0.0)
+            {
+                const int2 was = int2(floor(float2(q) + vectors.Load(int3(q, 0)).xy + 0.5));
+                if (follows != 0 && all(was >= 0) && all(was <= last))
+                {
+                    const uint m = meta_in[uint2(was)];
+                    if (same_before(m, d[o])) b = float4(colour_in.Load(int3(was, 0)).rgb, max(float(m >> 16), 1.0));
+                }
+            }
+            const uint i = at.y * WIDE + at.x;
+            tile[i] = d[o] > 0.0 ? enter(unpack(c[o])) : float3(0.0, 0.0, 0.0);
+            tile_depth[i] = d[o];
+            tile_before[i] = b;
+        }
+    }
+#else
+    for (uint i = index; i < WIDE * WIDE; i += GROUP * GROUP)
     {
         const int2 q = origin + int2(i % WIDE, i / WIDE);
         const float d = depth_at(q);
@@ -154,25 +255,37 @@ void calm(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
         tile_depth[i] = d;
         tile_before[i] = b;
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
-    const uint2 p = group.xy * 8 + local.xy;
+    const uint2 p = group.xy * GROUP + local.xy;
     if (any(p >= size)) return;
+#ifdef QUICK
+    if (found == 0u)
+    {
+        none_at(p, false);
+        return;
+    }
+#endif
     const int centre = int((local.y + APRON) * WIDE + local.x + APRON);
     const float depth = tile_depth[centre];
     if (!(depth > 0.0))
     {
+#ifdef QUICK
+        none_at(p, false);
+#else
         colour_out[p] = 0.0;
         meta_out[p] = 0u;
+#endif
         return;
     }
     // A lone dot (one sample, held by the title's resolve until the next) is held to the range of the pixels around it.
     float3 now = tile[centre];
     const float own = dot(now, LUMA);
     float low = 1e9, high = 0.0, around = 0.0;
-    [loop] for (int j = -1; j <= 1; j++)
+    LOOP for (int j = -1; j <= 1; j++)
     {
-        [loop] for (int k = -1; k <= 1; k++)
+        LOOP for (int k = -1; k <= 1; k++)
         {
             const int n = centre + j * WIDE + k;
             if ((j == 0 && k == 0) || abs(tile_depth[n] - depth) > SURFACE * depth) continue;
@@ -281,7 +394,10 @@ void calm(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
         frames = max(1.0, min(before.w + 1.0, most) * (1.0 - forgotten));
         result = lerp(kept, now, 1.0 / frames);
     }
-    // (The title's image is written by a dispatch of its own: other groups still read it here.)
+#ifdef QUICK
+    if (weight > 0.0) put_at(p, max(result, 0.0));
+#endif
+    // (Without QUICK the title's image is written by a dispatch of its own: other groups still read it here.)
     colour_out[p] = float4(max(result, 0.0), weight > 0.0 ? 1.0 : 0.0);
     meta_out[p] = f32tof16(depth) | (uint(frames + 0.5) << 16);
 }
@@ -388,7 +504,7 @@ float behind_of(int2 pixel, float rough)
 {
     const int2 half_last = int2(size) / 2 - 1;
     float sum = 0.0, count = 0.0;
-    [loop] for (int n = 0; n < 5; n++)
+    LOOP for (int n = 0; n < 5; n++)
     {
         const int2 step = n == 0 ? int2(0, 0) : n == 1 ? int2(-5, -2) : n == 2 ? int2(2, -5) : n == 3 ? int2(5, 2) : int2(-2, 5);
         const float h = abs(hits.Load(int3(clamp((pixel >> 1) + step, int2(0, 0), half_last), 0)).x);
@@ -404,12 +520,33 @@ float behind_of(int2 pixel, float rough)
 }
 
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(GROUP, GROUP, 1)]
 void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     const int2 last = int2(size) - 1;
-    const int2 origin = int2(group.xy) * 8 - APRON;
-    for (uint i = index; i < WIDE * WIDE; i += 64)
+    const int2 origin = int2(group.xy) * GROUP - APRON;
+#ifdef QUICK
+    if (index < WIDE * WIDE / 4)
+    {
+        const int2 quad = int2(index % (WIDE / 2), index / (WIDE / 2)) * 2;
+        const float4 d = depths_at(origin + quad);
+        uint4 c = 0;
+        float4 r = 0.0;
+        if (any(d > 0.0))
+        {
+            c = title.GatherRed(nearest, corner(origin + quad)).wzxy;
+            if ((known & ROUGHNESS) != 0) r = surfaces.GatherAlpha(nearest, corner(origin + quad)).wzxy;
+        }
+        [unroll] for (uint o = 0; o < 4; o++)
+        {
+            const uint i = (quad.y + (o >> 1)) * WIDE + quad.x + (o & 1);
+            tile[i] = d[o] > 0.0 ? enter(unpack(c[o])) : float3(0.0, 0.0, 0.0);
+            tile_depth[i] = d[o];
+            tile_rough[i] = (known & ROUGHNESS) != 0 && d[o] > 0.0 ? rough_of(r[o]) : 0.0;
+        }
+    }
+#else
+    for (uint i = index; i < WIDE * WIDE; i += GROUP * GROUP)
     {
         const int2 q = origin + int2(i % WIDE, i / WIDE);
         const float d = depth_at(q);
@@ -417,17 +554,22 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
         tile_depth[i] = d;
         tile_rough[i] = (known & ROUGHNESS) != 0 && d > 0.0 ? rough_of(surfaces.Load(int3(q, 0)).w) : 0.0;
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
-    const uint2 p = group.xy * 8 + local.xy;
+    const uint2 p = group.xy * GROUP + local.xy;
     if (any(p >= size)) return;
     const int centre = int((local.y + APRON) * WIDE + local.x + APRON);
     const float depth = tile_depth[centre];
     if (!(depth > 0.0))
     {
+#ifdef QUICK
+        none_at(p, true);
+#else
         colour_out[p] = 0.0;
         meta_out[p] = 0u;
         noise_out[p] = 0u;
+#endif
         return;
     }
     const float4 surface = (known & ROUGHNESS) != 0 ? saturate(surfaces.Load(int3(p, 0))) : float4(0.5, 0.5, 0.5, 0.0);
@@ -437,7 +579,7 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     const float2 motion = vectors.Load(int3(p, 0)).xy;
     const float apart = (known & CAMERA) != 0 ? length(float2(p) + motion - seen_before(float2(p), distance_of(depth))) : 0.0;
     const float rough = kind * (1.0 - smoothstep(MOVES.x, MOVES.y, apart));
-    [loop] for (int e = 0; e < 9; e++)
+    LOOP for (int e = 0; e < 9; e++)
     {
         const int n = centre + (int(uint(e) / 3u) - 1) * WIDE + int(uint(e) % 3u) - 1;
         if (abs(tile_depth[n] - depth) > SURFACE * depth) continue;
@@ -447,9 +589,9 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     // The window's mean and spread, and the pixel held to the range of those around it (as in `calm`).
     float3 mean = 0.0, square = 0.0;
     float taps = 0.0;
-    [loop] for (int y = -6; y <= 6; y += 3)
+    LOOP for (int y = -6; y <= 6; y += 3)
     {
-        [loop] for (int x = -6; x <= 6; x += 3)
+        LOOP for (int x = -6; x <= 6; x += 3)
         {
             const int n = centre + y * WIDE + x;
             if (abs(tile_depth[n] - depth) > SURFACE * depth || abs(tile_rough[n] - kind) > KIND) continue;
@@ -464,9 +606,9 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     float3 now = tile[centre];
     const float own = dot(now, LUMA);
     float low = 1e9, high = 0.0, around = 0.0;
-    [loop] for (int j = -1; j <= 1; j++)
+    LOOP for (int j = -1; j <= 1; j++)
     {
-        [loop] for (int k = -1; k <= 1; k++)
+        LOOP for (int k = -1; k <= 1; k++)
         {
             const int n = centre + j * WIDE + k;
             if ((j == 0 && k == 0) || abs(tile_depth[n] - depth) > SURFACE * depth || abs(tile_rough[n] - kind) > KIND) continue;
@@ -502,18 +644,34 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
         const int2 base = int2(floor(at));
         const float2 part = at - float2(base);
         uint alike = 0;
-        [loop] for (int t = 0; t < 4; t++)
+#ifdef QUICK
+        const uint4 metas = meta_in.GatherRed(nearest, corner(base)).wzxy;
+        const uint4 noises = noise_in.GatherRed(nearest, corner(base)).wzxy;
+        const float4 four[4] = { colour_in.Load(int3(base, 0)), colour_in.Load(int3(base + int2(1, 0), 0)),
+            colour_in.Load(int3(base + int2(0, 1), 0)), colour_in.Load(int3(base + int2(1, 1), 0)) };
+#endif
+        LOOP for (int t = 0; t < 4; t++)
         {
             const int2 step = int2(t & 1, t >> 1);
             const int2 q = base + step;
             if (any(q < 0) || any(q > last)) continue;
+#ifdef QUICK
+            const uint m = metas[t];
+#else
             const uint m = meta_in[uint2(q)];
+#endif
             // (The surface's depth there, if it goes on as here.)
             if (!alike_before(m, max(depth + dot(slope, float2(q) - float2(p) - motion), 0.25 * depth), kinds)) continue;
             const float2 share = lerp(1.0 - part, part, float2(step));
             const float w = share.x * share.y;
+#ifdef QUICK
+            const uint packed = noises[t];
+            const float4 had = four[t];
+#else
             const uint packed = noise_in[uint2(q)];
-            before += colour_in.Load(int3(q, 0)) * w;
+            const float4 had = colour_in.Load(int3(q, 0));
+#endif
+            before += had * w;
             held += float((m >> 16) & 255u) * w;
             noise += f16tof32(packed & 0xffffu) * w;
             change += f16tof32(packed >> 16) * w;
@@ -527,7 +685,11 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
             held *= r;
             noise *= r;
             change *= r;
+#ifdef QUICK
+            if (alike == 4) before.rgb = sharp_between(at, four[0].rgb, four[1].rgb, four[2].rgb, four[3].rgb);
+#else
             if (alike == 4) before.rgb = sharp_before(at);
+#endif
         }
         else
         {
@@ -569,6 +731,30 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
             const float3 normal = normal_of(surface.xyz);
             float3 beside = 0.0;
             float beside_weight = 0.0;
+#ifdef QUICK
+            // (All four are read side by side: one after the other they are waited for four times. Which of them count
+            // is asked in a loop as below: unrolled, the card's compiler rounds the test in another way.)
+            float3 there[4], bytes[4];
+            bool goes_on[4];
+            [loop] for (int c = 0; c < 4; c++)
+            {
+                const int2 step = int2(c == 0 ? -1 : c == 1 ? 1 : 0, c == 2 ? -1 : c == 3 ? 1 : 0) * SPREADING_REACH;
+                const int n = centre + step.y * WIDE + step.x;
+                goes_on[c] = !(abs(tile_depth[n] - depth - dot(slope, float2(step))) > SURFACE * depth || abs(tile_rough[n] - kind) > KIND);
+            }
+            [unroll] for (int a = 0; a < 4; a++)
+            {
+                const int2 step = int2(a == 0 ? -1 : a == 1 ? 1 : 0, a == 2 ? -1 : a == 3 ? 1 : 0) * SPREADING_REACH;
+                bytes[a] = saturate(surfaces.Load(int3(int2(p) + step, 0)).xyz);
+                there[a] = colour_in.SampleLevel(bilinear, (at + float2(step) + 0.5) / float2(size), 0).rgb;
+            }
+            [unroll] for (int b = 0; b < 4; b++)
+            {
+                if (!goes_on[b] || dot(normal_of(bytes[b]), normal) < ALIKE) continue;
+                beside += there[b];
+                beside_weight += 1.0;
+            }
+#else
             [loop] for (int b = 0; b < 4; b++)
             {
                 const int2 step = int2(b == 0 ? -1 : b == 1 ? 1 : 0, b == 2 ? -1 : b == 3 ? 1 : 0) * SPREADING_REACH;
@@ -578,14 +764,27 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
                 beside += colour_in.SampleLevel(bilinear, (at + float2(step) + 0.5) / float2(size), 0).rgb;
                 beside_weight += 1.0;
             }
+#endif
             if (beside_weight > 0.0) result += (beside / beside_weight - before.rgb) * (SPREADING * rough * beside_weight * 0.25);
         }
     }
+#ifdef QUICK
+    if (f32tof16(depth) != 0u) put_at(p, max(result, 0.0));
+#endif
     colour_out[p] = float4(max(result, 0.0), max(slow, 0.0));
     meta_out[p] = f32tof16(depth) | (uint(frames + 0.5) << 16) | (uint(kind * 255.0 + 0.5) << 24);
     noise_out[p] = f32tof16(kept_noise) | (f32tof16(evidence) << 16);
 }
 
+#ifdef QUICK
+// The title's image aside, ahead of `calm` or `strong`.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void keep(uint3 at : SV_DispatchThreadID)
+{
+    if (all(at.xy < size)) kept[at.xy] = image[at.xy];
+}
+#else
 // `strong`'s history into the title's image: every pixel with a surface is ours.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -606,6 +805,8 @@ void put(uint3 at : SV_DispatchThreadID)
     const float4 p = colour_out[at.xy];
     if (p.a > 0.0) image[at.xy] = pack(leave(p.rgb));
 }
+
+#endif
 
 // The title's image as it made it, ahead of its next resolve.
 [RootSignature(RS)]

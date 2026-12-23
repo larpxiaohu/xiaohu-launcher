@@ -210,7 +210,7 @@ fn query_total_ram_mb() -> Option<u64> {
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
         return None;
     }
-    Some(status.ullTotalPhys >> 20)
+    Some(xiaohu_core::sim_pc::total_ram(status.ullTotalPhys) >> 20)
 }
 
 #[cfg(windows)]

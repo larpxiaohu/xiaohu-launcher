@@ -252,6 +252,19 @@ pub fn run(
             }
         }
     }
+    let skip_intro_cleared = xiaohu_core::config::settings_file_cleared_any(&[
+        "XIAOHU_SKIP_INTRO",
+        "VICTORY_SKIP_INTRO",
+    ]);
+    let ini_skip_intro = if skip_intro_cleared {
+        None
+    } else {
+        layer_value("skip_intro")
+    };
+    xiaohu_hle::modules::bink::configure_intro(
+        ini_skip_intro.as_deref(),
+        &xiaohu_hle::runtime::title().saves(),
+    );
     let dlls = xiaohu_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         crate::outln!("title dll      {name} at {:#x}", dll.base());
@@ -424,6 +437,11 @@ pub fn run(
     }
     // Register the binary's mimalloc subprocess commit reader for the periodic memory report.
     xiaohu_gpu::on_allocator_commit(crate::mimalloc_commit);
+    // Create the diagnostics worker here (when opt-in XIAOHU_MEM_DIAG / XIAOHU_LOG_MEMORY_MAP
+    // is enabled), not lazily from the first present.
+    if !xiaohu_gpu::start_memory_diagnostics() {
+        tracing::warn!("memory diagnostics: background worker could not start");
+    }
     // Release any active DualSense adaptive triggers if `run` returns normally or unwinds.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
@@ -479,6 +497,9 @@ pub fn run(
         xiaohu_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
         crate::outln!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
     }
+    if upscaler_hooks_fit(&hash, &image) {
+        xiaohu_hle::dlss::prepare_ahead();
+    }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     {
@@ -525,6 +546,13 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::lighting_after_prepass::install(&hash, image.base());
+    crate::load_polls::install(&hash, image.base());
+    let ini_load_tip = if xiaohu_core::config::settings_file_cleared_any(&["XIAOHU_LOAD_TIP", "VICTORY_LOAD_TIP"]) {
+        None
+    } else {
+        layer_value("load_tip")
+    };
+    crate::script_natives::install(&hash, image.base(), ini_load_tip.as_deref());
     crate::hooks::render_phases_create(&hash, image.base());
     xiaohu_gpu::pipeline::start_listed_early();
     let _tick_ready = crate::hooks::reflex(&hash, image.base());
@@ -978,6 +1006,19 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// The import library the title calls its FidelityFX upscaler through, and
+/// the four functions of it that go to the layer.
+const FFX_DLL: &str = "amd_fidelityfx_loader_xbox";
+const FFX_CALLS: [&str; 4] = ["ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery"];
+
+/// Whether [`dlss`] will come to asking the upscalers: one is wanted, and the
+/// title's build has the hooks and the imports.
+fn upscaler_hooks_fit(hash: &str, image: &xiaohu_loader::LoadedImage) -> bool {
+    xiaohu_hle::dlss::wanted()
+        && xiaohu_game::hooks::hooks(hash).is_some_and(|h| h.upscaler_mode.is_some())
+        && FFX_CALLS.iter().all(|symbol| image.bound_import(FFX_DLL, symbol).is_some())
+}
+
 /// Unless `XIAOHU_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS or FSR (`xiaohu_gpu::dlss`, `xiaohu_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
@@ -986,7 +1027,7 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
     use xiaohu_hle::dlss;
-    const DLL: &str = "amd_fidelityfx_loader_xbox";
+    const DLL: &str = FFX_DLL;
     dlss::init_upscaler_reset();
     let mode = xiaohu_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     // The title's own upscaler is in use with the upscaler off and while
@@ -1014,11 +1055,12 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
+    let [create, destroy, dispatch, query] = FFX_CALLS;
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
-        ("ffxDispatch", dlss::dispatch as *const () as usize),
-        ("ffxQuery", dlss::query as *const () as usize),
+        (create, dlss::create_context as *const () as usize),
+        (destroy, dlss::destroy_context as *const () as usize),
+        (dispatch, dlss::dispatch as *const () as usize),
+        (query, dlss::query as *const () as usize),
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
@@ -1824,11 +1866,14 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Parses an orphaned `.tmp-saves-*` staging folder name, returning `Some(Some(pid))`
-/// if it ends with `-<pid>`, `Some(None)` if it starts with `.tmp-saves-` without a
-/// numeric PID suffix, or `None` for all other folder names.
+/// Parses an orphaned `.tmp-saves-*` or `.tmp-zero-id-*` staging folder name,
+/// returning `Some(Some(pid))` if it ends with `-<pid>`, `Some(None)` if it
+/// starts with one of our temp prefixes without a numeric PID suffix, or `None`
+/// for all other folder names.
 fn parse_tmp_save_backup_pid(name: &str) -> Option<Option<u32>> {
-    let rest = name.strip_prefix(".tmp-saves-")?;
+    let rest = name
+        .strip_prefix(".tmp-saves-")
+        .or_else(|| name.strip_prefix(".tmp-zero-id-"))?;
     let pid = rest
         .rsplit_once('-')
         .and_then(|(_, tail)| {
@@ -2292,7 +2337,7 @@ fn copy_file_create_new(src: &Path, dst: &Path) -> std::io::Result<bool> {
             return Err(e);
         }
     };
-    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
         drop(dst_file);
         let _ = std::fs::remove_file(dst);
         return Err(e);
@@ -2407,33 +2452,32 @@ where
         return Ok(());
     }
 
-    // `to` already existed as an empty directory: publish with tracked
-    // `File::create_new` and roll back ONLY newly created paths on any error.
-    let mut pub_files = 0u64;
-    let mut pub_scid = 0u64;
-    let mut created_files = Vec::new();
-    let mut created_dirs = Vec::new();
-    let pub_res = copy_tree_create_new_with(
-        &stage,
-        to,
-        None,
-        &mut pub_files,
-        &mut pub_scid,
-        &mut created_files,
-        &mut created_dirs,
-        copy_file,
-    );
-    let _ = std::fs::remove_dir_all(&stage);
-    if let Err(err) = pub_res {
-        for f in created_files.iter().rev() {
-            let _ = std::fs::remove_file(f);
-        }
-        for d in created_dirs.iter().rev() {
-            let _ = std::fs::remove_dir(d);
-        }
+    // `to` already existed as a verified-empty directory: swap it out of the
+    // way and publish `stage` with a single atomic directory rename so a hard
+    // kill or power cut can never leave a half-copied destination tree that
+    // permanently blocks future recovery.
+    if dest_dir_is_occupied(to) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "recovery destination became occupied before publish",
+        ));
+    }
+    let aside = stage_parent.join(format!(".tmp-zero-id-empty-{stage_prefix}-{}", std::process::id()));
+    if aside.exists() {
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+    if let Err(err) = std::fs::rename(to, &aside) {
+        let _ = std::fs::remove_dir_all(&stage);
         return Err(err);
     }
-    *files_copied += pub_files;
+    if let Err(err) = std::fs::rename(&stage, to) {
+        let _ = std::fs::rename(&aside, to);
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(&aside);
+    *files_copied += staged_files;
     *scid_remapped += staged_scid;
     Ok(())
 }
@@ -2478,10 +2522,24 @@ where
         return Ok(ZeroIdRecoveryOutcome::RealSavesPresent);
     }
 
-    // 1. Back up `00000000` into `<real_dir>/save-backups/zero-id-recovery-<stamp>`
-    //    before writing anything into `<real_dir>/saves`.
+    // 1. Sweep orphaned `.tmp-zero-id-*` staging folders from prior interrupted
+    //    attempts, then back up `00000000` into
+    //    `<real_dir>/save-backups/zero-id-recovery-<stamp>` before writing
+    //    anything into `<real_dir>/saves`.
     let backups_dir = real_dir.join("save-backups");
     std::fs::create_dir_all(&backups_dir)?;
+    let _ = cleanup_orphan_tmp_backups_with(
+        &backups_dir,
+        std::time::SystemTime::now(),
+        STALE_TMP_BACKUP_AGE,
+        is_pid_alive,
+    );
+    let _ = cleanup_orphan_tmp_backups_with(
+        &real_dir,
+        std::time::SystemTime::now(),
+        STALE_TMP_BACKUP_AGE,
+        is_pid_alive,
+    );
     let backup_parts: Vec<&str> = ["saves", "storage"]
         .into_iter()
         .filter(|part| {
@@ -2669,7 +2727,7 @@ mod save_backup_tests {
     #[test]
     fn saves_are_backed_up_before_start_and_newest_five_kept_without_pruning_user_folders() {
         let root = std::env::temp_dir().join(format!(
-            "xiaohu-save-backup-prune-{}",
+            "xiaohu-save-backup-dumps-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -3193,7 +3251,7 @@ mod save_backup_tests {
     fn zero_id_recovery_rolls_back_partial_failure_without_leaving_torn_saves() {
         use super::{
             ZERO_SCID_DIR, ZeroIdRecoveryOutcome, copy_file_create_new, dest_dir_is_occupied,
-            recover_zero_id_data, recover_zero_id_data_with,
+            recover_zero_id_data_with,
         };
 
         let root = std::env::temp_dir().join(format!("xiaohu-zero-partial-{}", std::process::id()));
@@ -3219,31 +3277,21 @@ mod save_backup_tests {
         assert_eq!(std::fs::read(scid_dir.join("slot0")).unwrap(), b"save-0");
         assert_eq!(std::fs::read(scid_dir.join("slot1")).unwrap(), b"save-1");
 
-        // Fail during publish into a pre-existing empty real_saves directory:
-        // rollback removes the 1st published file and leaves real_saves empty.
+        // Publishing into a pre-existing empty real_saves directory uses a single
+        // atomic swap (only 2 staging copies, zero file-by-file copies into real_saves),
+        // so a hard kill mid-recovery can never leave half-copied saves behind.
         let real_saves = root.join("7952987A/saves");
-        std::fs::create_dir_all(&real_saves).unwrap();
-        let mut calls2 = 0usize;
-        let err2 = recover_zero_id_data_with(&root, 0x7952_987A, "20261221-170001", |src, dst| {
-            calls2 += 1;
-            // Calls 1 & 2 stage both files; call 3 publishes 1st file; call 4 fails 2nd file.
-            if calls2 == 4 {
-                return Err(std::io::Error::other("simulated publish failure"));
-            }
+        std::fs::create_dir_all(real_saves.join("empty-sub")).unwrap();
+        let mut copy_calls = 0usize;
+        let ok = recover_zero_id_data_with(&root, 0x7952_987A, "20261221-170001", |src, dst| {
+            copy_calls += 1;
             copy_file_create_new(src, dst)
-        });
-        assert!(err2.is_err());
-        assert!(real_saves.is_dir(), "pre-existing empty real_saves dir stays intact");
-        assert!(
-            !dest_dir_is_occupied(&real_saves),
-            "rollback must leave zero partial files in real_saves"
-        );
-
-        // Subsequent clean run recovers completely.
-        let ok = recover_zero_id_data(&root, 0x7952_987A, "20261221-170002").unwrap();
+        })
+        .unwrap();
         let ZeroIdRecoveryOutcome::Recovered(rep) = ok else {
             panic!("expected Recovered, got {ok:?}");
         };
+        assert_eq!(copy_calls, 2, "must stage once and swap atomically without re-copying into real_saves");
         assert_eq!(rep.files_copied, 2);
         assert_eq!(
             std::fs::read(real_saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a/slot0")).unwrap(),
@@ -3252,6 +3300,22 @@ mod save_backup_tests {
         assert_eq!(
             std::fs::read(real_saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a/slot1")).unwrap(),
             b"save-1"
+        );
+        assert!(
+            !root.join("7952987A").read_dir().unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with(".tmp-zero-id-")
+            }),
+            "no leftover .tmp-zero-id-* staging dirs after atomic swap"
+        );
+
+        // Orphaned dead-PID `.tmp-zero-id-*` staging folders are also recognized and cleaned.
+        assert_eq!(
+            super::parse_tmp_save_backup_pid(".tmp-zero-id-recovery-20261221-170001-4242"),
+            Some(Some(4242))
+        );
+        assert_eq!(
+            super::parse_tmp_save_backup_pid(".tmp-zero-id-saves-4242"),
+            Some(Some(4242))
         );
 
         let _ = std::fs::remove_dir_all(&root);

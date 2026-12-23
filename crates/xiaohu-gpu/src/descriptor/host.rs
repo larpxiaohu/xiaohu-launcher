@@ -24,6 +24,68 @@ use crate::host::host;
 mod stripes;
 use stripes::Stripes;
 
+#[cfg(feature = "diagnostics")]
+fn sibling_slots<T>(
+    kept: &[Mutex<Option<T>>],
+    index: u32,
+    mut same: impl FnMut(&T) -> bool,
+) -> crate::host::SiblingSlots {
+    let mut first = [0u32; 8];
+    let mut count = 0;
+    for (i, slot) in kept.iter().enumerate() {
+        if i != index as usize
+            && slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|kept| same(kept))
+        {
+            if count < first.len() {
+                first[count] = i as u32;
+            }
+            count += 1;
+        }
+    }
+    crate::host::SiblingSlots {
+        count,
+        first,
+        first_len: count.min(first.len()),
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod sibling_slots_tests {
+    use super::sibling_slots;
+    use std::sync::Mutex;
+
+    #[test]
+    fn zero_siblings_reports_zero_matches() {
+        let kept = (0..5).map(|i| Mutex::new(Some(i))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 2, |value| *value == usize::MAX);
+        assert_eq!(slots.count, 0);
+        assert_eq!(slots.first_len, 0);
+        assert_eq!(slots.first, [0; 8]);
+    }
+
+    #[test]
+    fn eight_siblings_are_reported_in_slot_order() {
+        let kept = (0..9).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 8);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn nine_siblings_count_all_but_report_only_the_first_eight() {
+        let kept = (0..10).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 9);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+}
+
 /// Only live buffer slots need a shadow. Store it under the same stripe
 /// as the slot's record key, including slots first mirrored outside a pass.
 #[repr(align(64))]
@@ -326,7 +388,8 @@ impl Pending {
     }
 }
 
-/// Only issued on a list's first use of this heap, before its first indexed draw.
+/// Only issued on a list's first use of this heap, before its first indexed
+/// draw, or ahead of a submission ([`HostHeap::pass_at_submission`]).
 pub(crate) struct BufferPass<'a>(&'a HostHeap);
 
 impl BufferPass<'_> {
@@ -1351,6 +1414,12 @@ const SINGLES: u32 = 1 << 17;
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
 
+/// The views of the host view heap: the wide one where the card holds it, else
+/// the portable one ([`probe_view_limit`]).
+pub(crate) const fn views_for(wide: bool) -> u32 {
+    if wide { UNCAPPED_VIEWS } else { PORTABLE_VIEWS }
+}
+
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
 /// an index a shader computes into the heap past the title's reads
@@ -1586,7 +1655,7 @@ impl HostHeap {
             // The title's slots end where the translator was told.
             let end = title_end(size);
             if count > end {
-                tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                tracing::info!(count, end, "host view heap: title slots past {end} read a null slot");
             }
             let fitted = count.min(end);
             match make(size) {
@@ -1982,7 +2051,17 @@ pub(crate) mod drawstat {
     pub(super) const REBIND_DRAINED: usize = 79;
     pub(super) const REBIND_REFUSED: usize = 80;
     pub(super) const SWAP_REPLAYED: usize = 81;
-    const N: usize = SWAP_REPLAYED + 1;
+    pub(crate) const DIRECT_HITS: usize = 82;
+    pub(crate) const DIRECT_MISSES: usize = 83;
+    pub(crate) const SAMPLER_SKIPS: usize = 84;
+    pub(crate) const PLACED_READY: usize = 85;
+    /// Eligible owned SRV hits, followed by misses.
+    pub(crate) const OWNED_SRV: usize = PLACED_READY + 1;
+    /// Eligible texture SRV hits, followed by misses.
+    pub(crate) const TEXTURE_SRV: usize = OWNED_SRV + 2;
+    /// Direct misses whose completed use could be retained.
+    pub(crate) const DIRECT_STORED: usize = TEXTURE_SRV + 2;
+    const N: usize = DIRECT_STORED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -2078,6 +2157,18 @@ pub(crate) mod drawstat {
             v[TEXTURE_UNORDERED],
             v[OTHER],
             v[READABLE_EMPTY],
+        );
+        tracing::debug!(
+            "  readable per frame: direct hits {:.0}, misses {:.0}, sampler skips {:.0}, staged placed reads marked ready {:.0}, staged owned SRV hits {:.0}, misses {:.0}, staged texture SRV hits {:.0}, misses {:.0}, direct stored {:.0}",
+            v[DIRECT_HITS],
+            v[DIRECT_MISSES],
+            v[SAMPLER_SKIPS],
+            v[PLACED_READY],
+            v[OWNED_SRV],
+            v[OWNED_SRV + 1],
+            v[TEXTURE_SRV],
+            v[TEXTURE_SRV + 1],
+            v[DIRECT_STORED],
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \
@@ -2949,6 +3040,17 @@ impl HostHeap {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).slots.contains(&index)
     }
 
+    /// The key of the record title slot `index` was last made from (0: null,
+    /// or left for later) and that of the record at its `handle` now (0: it
+    /// names no view), for the sweep of `crate::draw`'s heap pass.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn made_and_record(&self, index: u32, handle: u64) -> (u64, u64) {
+        let made = self.made.get(index as usize).map_or(0, |m| m.load(std::sync::atomic::Ordering::Acquire));
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        let record = if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 };
+        (made, record)
+    }
+
     /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
     fn is_buffer_bit(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
@@ -3470,21 +3572,28 @@ impl HostHeap {
             self.keep(index, None);
             return None;
         };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let Some((first_element, elements)) = raw_view_elements(offset, len, None) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.null_raw_at(index);
+            if keep_in_slot {
+                self.keep(index, None);
+            }
+            return None;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
+                    FirstElement: first_element,
                     NumElements: elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 },
             },
         };
-        if srv_exceeds_element_limit(&host.device, offset / 4, elements, 4) {
+        if srv_exceeds_element_limit(&host.device, first_element, elements, 4) {
             REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.null_raw_at(index);
             if keep_in_slot {
@@ -3623,13 +3732,19 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: live D3D12 buffer resource.
+        let width = unsafe { buffer.GetDesc().Width };
+        let Some((first_element, elements)) = raw_view_elements(offset, len, Some(width)) else {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: offset / 4,
+                    FirstElement: first_element,
                     NumElements: elements,
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
@@ -3848,6 +3963,13 @@ impl HostHeap {
         list.hold(Box::new(self.kept.clone()));
         Some(BufferPass(self))
     }
+
+    /// To make written slots at a submission (`crate::draw::before_submission`),
+    /// whose lists hold the heap already ([`HostHeap::hold_buffers`]).
+    pub(crate) fn pass_at_submission(&self) -> BufferPass<'_> {
+        BufferPass(self)
+    }
+
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
@@ -4469,19 +4591,7 @@ impl HostHeap {
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
-                            let mut first = Vec::new();
-                            let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
-                                if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                                {
-                                    n += 1;
-                                    if first.len() < 8 {
-                                        first.push(i as u32);
-                                    }
-                                }
-                            }
-                            (n, first)
+                            sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                         });
                     }
                 }
@@ -5072,19 +5182,7 @@ impl HostHeap {
             if let (Some(showed), Some(texture)) = (showed, kept) {
                 crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                     use windows::core::Interface;
-                    let mut first = Vec::new();
-                    let mut n = 0;
-                    for (i, k) in self.kept.iter().enumerate() {
-                        if i != index as usize
-                            && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                        {
-                            n += 1;
-                            if first.len() < 8 {
-                                first.push(i as u32);
-                            }
-                        }
-                    }
-                    (n, first)
+                    sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                 });
             }
         }
@@ -6928,6 +7026,31 @@ const fn exceeds_element_srv_limit(
     first.saturating_add(count as u64).saturating_mul(element) > ELEMENT_SRV_LIMIT
 }
 
+/// Validates a D3D12 raw buffer SRV/UAV (`DXGI_FORMAT_R32_TYPELESS`, `FLAG_RAW`)
+/// byte range and returns `(FirstElement, NumElements)` in 4-byte dwords.
+///
+/// D3D12 requires `FirstElement` to be 16-byte aligned (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`),
+/// `NumElements >= 1`, and the range not to exceed the buffer's `Width`.
+fn raw_view_elements(offset: u64, len: u64, width: Option<u64>) -> Option<(u64, u32)> {
+    if !offset.is_multiple_of(16) {
+        return None;
+    }
+    let avail = match width {
+        Some(w) => {
+            if offset >= w {
+                return None;
+            }
+            len.min(w - offset)
+        }
+        None => len,
+    };
+    let elements = avail / 4;
+    if elements == 0 {
+        return None;
+    }
+    Some((offset / 4, elements.min(u64::from(u32::MAX)) as u32))
+}
+
 /// Returns `true` (and logs once) when a buffer SRV would end past 4 GiB on a
 /// Windows device without `D3D12_OPTIONS22` byte-offset views, so callers make
 /// a null SRV instead of removing the device.
@@ -7579,11 +7702,12 @@ fn make_with_buffer_ext(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            crate::sampler::apply_aniso_16_desc(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             (Some((None, 0)), None)
@@ -9982,6 +10106,21 @@ mod tests {
         assert_eq!(super::null_kind_buf_uav(&bare), super::NULL_KIND_BUF_UAV_RAW);
         assert_eq!(super::null_kind_buf_uav(&uav(42, 0, 0)), super::NULL_KIND_BUF_UAV);
         assert_eq!(super::null_kind_buf_uav(&uav(2, 0, 0)), super::NULL_KIND_BUF_UAV_FLOAT);
+    }
+
+    #[test]
+    fn raw_view_elements_checks_alignment_minimum_and_buffer_width() {
+        assert_eq!(super::raw_view_elements(0, 64, Some(64)), Some((0, 16)));
+        assert_eq!(super::raw_view_elements(16, 48, Some(64)), Some((4, 12)));
+        assert_eq!(super::raw_view_elements(16, 128, Some(64)), Some((4, 12)), "clamped to buffer width");
+        assert_eq!(super::raw_view_elements(4, 64, Some(128)), None, "offset not 16-byte aligned");
+        assert_eq!(super::raw_view_elements(0, 3, Some(64)), None, "sub-dword length");
+        assert_eq!(super::raw_view_elements(0, 3, None), None, "sub-dword length without width");
+        assert_eq!(super::raw_view_elements(64, 16, Some(64)), None, "offset at buffer end");
+        assert_eq!(super::raw_view_elements(80, 16, Some(64)), None, "offset past buffer end");
+        assert_eq!(super::raw_view_elements(60, 16, Some(64)), None, "unaligned offset near end");
+        assert_eq!(super::raw_view_elements(48, 16, Some(51)), None, "tail shorter than 4 bytes");
+        assert_eq!(super::raw_view_elements(0, u64::from(u32::MAX) * 8, None), Some((0, u32::MAX)));
     }
 
     /// An unordered view of the title's: format, dimension, then zeros (a

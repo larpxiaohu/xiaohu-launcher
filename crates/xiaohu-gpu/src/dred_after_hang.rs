@@ -187,6 +187,7 @@ pub(crate) fn hang_seen_before() -> Option<bool> {
 /// `XIAOHU_DRED_AFTER_HANG=0`, writes the one-shot marker so the next game
 /// start enables DRED once. No-op when `init` was not called.
 pub(crate) fn note_device_removed(reason_hr: Option<u32>) {
+    crate::indirect_batch::at_removal();
     let Some(state) = STATE.get() else {
         return;
     };

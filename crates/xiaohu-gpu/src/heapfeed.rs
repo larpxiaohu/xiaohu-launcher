@@ -354,6 +354,22 @@ impl Snapshot {
     }
 }
 
+/// RAII guard for an in-flight unlocked [`Snapshot`] copy; guarantees `finish()`
+/// and removal from `FEED.snapshots` run even if the copy unwinds. Must only be
+/// constructed after releasing the `FEED` mutex.
+struct SnapshotGuard(Option<Arc<Snapshot>>);
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            job.finish();
+            self::feed()
+                .snapshots
+                .retain(|(_, _, entry)| !Arc::ptr_eq(entry, &job));
+        }
+    }
+}
+
 /// `XIAOHU_FEED_COPY_UNLOCKED=1` (or `VICTORY_FEED_COPY_UNLOCKED=1`, default OFF):
 /// reserve >=64 KiB non-split upload cuts under `FEED`, perform the memory copy
 /// unlocked, and synchronize overlapping writes / `cards_own` / drains via `Snapshot`.
@@ -1340,7 +1356,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 };
                 if let Ok((buffer, offset, data, arena)) = cut {
                     let held = time_lock.then(std::time::Instant::now);
-                    if let Some((slot_idx, slot_gen)) = IN_FLIGHT.claim(&mut feed.active_slots, from, to) {
+                    if let Some(slot_guard) = IN_FLIGHT.claim_guard(&mut feed.active_slots, from, to) {
                         feed.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
                         feed.record_event(event, (to - from) as u64, fast);
                         drop(feed);
@@ -1349,7 +1365,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                         }
                         drop(made.take());
                         take(from, data, to - from);
-                        IN_FLIGHT.finish(slot_idx, slot_gen);
+                        drop(slot_guard);
                         try_heap_early();
                         return;
                     }
@@ -1397,17 +1413,17 @@ pub fn written(address: usize, len: usize, event: Event) {
             {
                 let held = time_lock.then(std::time::Instant::now);
                 let job = Arc::new(Snapshot::default());
-                feed.snapshots.push((from, to, job.clone()));
                 feed.push_queued(Some(piece.buffer), piece.offset, piece.arena, (from - start) as u64, (to - from) as u64);
                 feed.record_event(event, (to - from) as u64, fast);
+                feed.snapshots.push((from, to, job.clone()));
                 drop(feed);
+                let snapshot_guard = SnapshotGuard(Some(job));
                 if let Some(held) = held {
                     count(HELD_US, held.elapsed().as_micros() as u64);
                 }
                 drop(made.take());
                 take(from, piece.data, to - from);
-                job.finish();
-                self::feed().snapshots.retain(|(_, _, entry)| !Arc::ptr_eq(entry, &job));
+                drop(snapshot_guard);
                 try_heap_early();
                 return;
             }
@@ -4149,5 +4165,29 @@ mod tests {
         // Restore empty mirror for sibling tests in the same binary.
         cards_own(&[]);
         assert_eq!(lanes::cards_own_disjoint(0x2500, 0x2800), Some(true));
+    }
+
+    #[test]
+    fn snapshot_guard_finishes_and_cleans_up_on_unwind() {
+        let _warp_guard = crate::warp_test_lock();
+        let job = Arc::new(Snapshot::default());
+        {
+            feed().snapshots.push((0x4000, 0x5000, job.clone()));
+        }
+        let job_bg = Arc::clone(&job);
+        let panicker = std::thread::spawn(move || {
+            let _guard = SnapshotGuard(Some(job_bg));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panic!("simulated snapshot copy unwind");
+        });
+        job.wait();
+        assert!(panicker.join().is_err());
+        assert!(
+            !feed()
+                .snapshots
+                .iter()
+                .any(|(_, _, entry)| Arc::ptr_eq(entry, &job)),
+            "SnapshotGuard must remove snapshot entry on unwind"
+        );
     }
 }

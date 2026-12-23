@@ -5333,6 +5333,25 @@ fn refuse(why: Refusal, bytes: u64) {
 /// reader takes differences (`crate::cardmem`'s streaming pressure).
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// The hand-outs refused since the start (`crate::loadwatch`).
+pub(crate) fn refused_so_far() -> u64 {
+    REFUSED_TOTAL.load(Relaxed)
+}
+
+/// Whether the title holds the game for the streaming around a point
+/// ([`STREAMING_PAUSE`]).
+pub(crate) fn held_for_streaming() -> bool {
+    streaming_hold() == Some(true)
+}
+
+/// [`held_for_streaming`], or `None` where the pause byte is not known.
+pub(crate) fn streaming_hold() -> Option<bool> {
+    let pause = TITLE.get()?.pause;
+    // SAFETY: a byte in the title's mapped image where `pause` is known,
+    // read as in `Locked::streaming_pause`.
+    (pause != 0).then(|| unsafe { (pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0)
+}
+
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
 /// since the start, and the title's pool use and budget in bytes. `None`
 /// before the arena is open (the title's counters are not known yet).

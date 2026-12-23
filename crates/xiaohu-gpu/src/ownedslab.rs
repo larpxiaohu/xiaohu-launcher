@@ -43,19 +43,44 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
+/// Legacy heap size (also the shared/mirrored heap size).
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// The largest copy placed: a legacy heap holds at least 16 of them.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
+const SMALL_CLASSES: usize = (LARGEST / ALIGN) as usize;
+const SMALL_MAX: u64 = 2 << 20;
+
+/// One fresh-only heap per aligned size class, with 2–8 equal placements.
+fn small_layout(bytes: u64) -> (usize, u64) {
+    debug_assert!(bytes != 0 && bytes <= LARGEST && bytes % ALIGN == 0);
+    (
+        (bytes / ALIGN - 1) as usize,
+        bytes * (SMALL_MAX / bytes).min(8),
+    )
+}
+
+/// Opt-in (`XIAOHU_OWNED_SLAB_SMALL_BINS` / `VICTORY_OWNED_SLAB_SMALL_BINS`,
+/// default OFF): use exact 64 KiB device-local slab size classes (2–8 fresh
+/// placements, at most 2 MiB per slab) sharing one aggregate budget.
+fn small_bins_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        xiaohu_core::switch::on_either(
+            "XIAOHU_OWNED_SLAB_SMALL_BINS",
+            "VICTORY_OWNED_SLAB_SMALL_BINS",
+        )
+    })
+}
+
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, of the heaps that hold them (with
 /// the one placed in now), and of the heaps being made now. A heap being made
 /// has its bytes reserved under the slab mutex and counted alongside [`Self::kept`] in the budget check,
-/// so a burst of concurrent misses cannot all pass [`may_grow`] with nothing
+/// so a burst of concurrent misses cannot all pass [`may_grow_capacity`] with nothing
 /// counted as in flight and commit heaps at once past the budget.
 #[derive(Default)]
 struct Counts {
@@ -77,11 +102,11 @@ static SHARED_COUNTS: Counts = Counts {
 };
 
 /// Accounts for a heap being made outside the slab mutex, including unwinding.
-struct Reservation(&'static Counts);
+struct Reservation(&'static Counts, u64);
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.0.reserved.fetch_sub(HEAP, Relaxed);
+        self.0.reserved.fetch_sub(self.1, Relaxed);
     }
 }
 
@@ -89,11 +114,12 @@ impl Drop for Reservation {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    capacity: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.capacity, Relaxed);
     }
 }
 
@@ -113,16 +139,25 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
+#[cfg(test)]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_capacity(next, size, HEAP)
+}
+
+fn fit_capacity(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= capacity).then_some((at, end))
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+    may_grow_capacity(live, kept, size, HEAP)
+}
+
+fn may_grow_capacity(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -148,15 +183,26 @@ struct Slabs<H> {
     spare: Option<H>,
     /// True while a background spare creation is queued or running.
     refill_in_flight: bool,
+    /// Size-segregated fresh-only heaps when `XIAOHU_OWNED_SLAB_SMALL_BINS=1`.
+    bins: [Option<Now<H>>; SMALL_CLASSES],
+}
+
+impl<H> Slabs<H> {
+    fn slot(&mut self, bin: Option<usize>) -> &mut Option<Now<H>> {
+        match bin {
+            Some(i) => &mut self.bins[i],
+            None => &mut self.now,
+        }
+    }
 }
 
 impl<H: Clone> Slabs<H> {
     /// Tries to place `bytes` (already aligned to [`ALIGN`]) in the current heap without making a
     /// new one.
-    fn try_fit(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+    fn try_fit(&mut self, bytes: u64, bin: Option<usize>) -> Option<(H, u64, Placed)> {
         let counts = self.counts;
-        let n = self.now.as_mut()?;
-        let (at, end) = fit(n.next, bytes)?;
+        let n = self.slot(bin).as_mut()?;
+        let (at, end) = fit_capacity(n.next, bytes, n.book.capacity)?;
         n.next = end;
         n.drained_once = false;
         counts.live.fetch_add(bytes, Relaxed);
@@ -180,7 +226,7 @@ fn place_in<H: Clone>(
     size: u64,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
-    place_in_with_bg(slabs, size, false, || true, make, || false, || {}, || {})
+    place_in_layout_with_bg(slabs, size, false, false, || true, |_| make(), || false, || {}, || {})
 }
 
 #[cfg(test)]
@@ -190,17 +236,29 @@ fn place_in_with<H: Clone>(
     allow_grow: impl FnOnce() -> bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
-    place_in_with_bg(slabs, size, false, allow_grow, make, || false, || {}, || {})
+    place_in_layout_with_bg(slabs, size, false, false, allow_grow, |_| make(), || false, || {}, || {})
+}
+
+#[cfg(test)]
+fn place_in_layout_with<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    small: bool,
+    allow_grow: impl FnOnce() -> bool,
+    make: impl FnOnce(u64) -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    place_in_layout_with_bg(slabs, size, small, false, allow_grow, make, || false, || {}, || {})
 }
 
 /// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
 /// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
-/// 16 MiB kernel heap creation. On a miss, `allow_grow` is checked lazily outside the slab mutex
+/// kernel heap creation. On a miss, `allow_grow` is checked lazily outside the slab mutex
 /// before calling `make`: when it returns `false` (for example under card memory pressure), an
 /// existing current heap still serves fast-path hits without calling `allow_grow`, and no new
-/// 16 MiB heap is created. When `bg_on` (`XIAOHU_ALLOC_OFF_FRAME=1`) is true, takes a pre-made
-/// spare heap when one is ready and triggers background replenishment ahead of exhaustion;
-/// otherwise falls back to synchronous `make`, counted.
+/// slab heap is created. When `bg_on` (`XIAOHU_ALLOC_OFF_FRAME=1` and `!small`) is true, takes a
+/// pre-made 16 MiB spare heap when one is ready and triggers background replenishment ahead of
+/// exhaustion; otherwise falls back to synchronous `make`, counted.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn place_in_with_bg<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
@@ -212,10 +270,32 @@ fn place_in_with_bg<H: Clone>(
     on_spare_hit: impl FnOnce(),
     on_sync_fallback: impl FnOnce(),
 ) -> Option<(H, u64, Placed)> {
+    place_in_layout_with_bg(slabs, size, false, bg_on, allow_grow, |_| make(), enqueue_refill, on_spare_hit, on_sync_fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_in_layout_with_bg<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    small: bool,
+    bg_on: bool,
+    allow_grow: impl FnOnce() -> bool,
+    make: impl FnOnce(u64) -> Option<H>,
+    enqueue_refill: impl FnOnce() -> bool,
+    on_spare_hit: impl FnOnce(),
+    on_sync_fallback: impl FnOnce(),
+) -> Option<(H, u64, Placed)> {
     if size == 0 || size > LARGEST {
         return None;
     }
     let bytes = size.next_multiple_of(ALIGN);
+    let bg_on = bg_on && !small;
+    let (bin, capacity) = if small {
+        let (i, cap) = small_layout(bytes);
+        (Some(i), cap)
+    } else {
+        (None, HEAP)
+    };
     // Retired heap objects are always dropped after the slab mutex is released.
     // Both retirement sites below can fire in one call (a drained current heap
     // before `make`, then another thread's installed heap after it), so they
@@ -224,7 +304,7 @@ fn place_in_with_bg<H: Clone>(
     let mut retired: Vec<H> = Vec::new();
     let (counts, reservation) = {
         let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = s.try_fit(bytes) {
+        if let Some(hit) = s.try_fit(bytes, bin) {
             let trigger = s.should_trigger_refill(bg_on);
             if trigger {
                 s.refill_in_flight = true;
@@ -239,35 +319,35 @@ fn place_in_with_bg<H: Clone>(
         // budget before the pre-make check. Drop its Book under the lock so the
         // kept count reflects the freed heap, but defer the potentially expensive
         // heap drop until after the mutex is released.
-        if s.now
+        if s.slot(bin)
             .as_ref()
             .is_some_and(|n| Arc::strong_count(&n.book) == 1)
         {
-            if let Some(now) = s.now.take() {
+            if let Some(now) = s.slot(bin).take() {
                 let Now { heap, book, .. } = now;
                 drop(book);
                 retired.push(heap);
             }
         }
-        // When `XIAOHU_ALLOC_OFF_FRAME=1` and a pre-made spare is ready, install
-        // it directly without any synchronous `CreateHeap` on the caller thread.
+        // When `XIAOHU_ALLOC_OFF_FRAME=1` (default 16 MiB layout) and a pre-made
+        // spare is ready, install it directly without any synchronous `CreateHeap`.
         if bg_on && s.spare.is_some() {
             let pressure = s
                 .counts
                 .kept
                 .load(Relaxed)
                 .saturating_add(s.counts.reserved.load(Relaxed));
-            if may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+            if may_grow_capacity(s.counts.live.load(Relaxed), pressure, bytes, HEAP) {
                 let spare_heap = s.spare.take().unwrap();
                 let counts = s.counts;
                 counts.kept.fetch_add(HEAP, Relaxed);
                 let replaced = s.now.replace(Now {
                     heap: spare_heap,
                     next: 0,
-                    book: Arc::new(Book { counts }),
+                    book: Arc::new(Book { counts, capacity: HEAP }),
                     drained_once: false,
                 });
-                let result = s.try_fit(bytes);
+                let result = s.try_fit(bytes, None);
                 let trigger = !s.refill_in_flight;
                 if trigger {
                     s.refill_in_flight = true;
@@ -291,13 +371,13 @@ fn place_in_with_bg<H: Clone>(
             .kept
             .load(Relaxed)
             .saturating_add(s.counts.reserved.load(Relaxed));
-        if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+        if !may_grow_capacity(s.counts.live.load(Relaxed), pressure, bytes, capacity) {
             drop(s);
             drop(retired);
             return None;
         }
-        s.counts.reserved.fetch_add(HEAP, Relaxed);
-        (s.counts, Reservation(s.counts))
+        s.counts.reserved.fetch_add(capacity, Relaxed);
+        (s.counts, Reservation(s.counts, capacity))
     };
     if !allow_grow() {
         drop(reservation);
@@ -305,11 +385,16 @@ fn place_in_with_bg<H: Clone>(
         return None;
     }
     // make runs unlocked; the reservation is released even if the factory panics.
+    // In small-bin mode keep it until an unused candidate has actually dropped
+    // (reverse declaration order), or convert to kept under the mutex.
+    let mut reservation = Some(reservation);
     on_sync_fallback();
-    let heap = make();
+    let heap = make(capacity);
     let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
-    drop(reservation);
-    if let Some(hit) = s.try_fit(bytes) {
+    if !small {
+        drop(reservation.take());
+    }
+    if let Some(hit) = s.try_fit(bytes, bin) {
         let trigger = s.should_trigger_refill(bg_on);
         if trigger {
             s.refill_in_flight = true;
@@ -325,30 +410,38 @@ fn place_in_with_bg<H: Clone>(
     // goes now (an atomic, so `kept` drops at once and the budget below sees the truth, not a heap
     // pinning bytes that serve nothing); only the heap waits for the lock. It joins any heap the
     // pre-make check retired - both drop after the lock is let go, never under it.
-    if s.now
+    if s.slot(bin)
         .as_ref()
         .is_some_and(|n| Arc::strong_count(&n.book) == 1)
     {
-        if let Some(now) = s.now.take() {
+        if let Some(now) = s.slot(bin).take() {
             retired.push(now.heap);
         }
     }
-    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+    // Retain the legacy publication check on the default path. All small
+    // bins share this mutex and must include OTHER concurrent reservations.
+    let pressure = counts.kept.load(Relaxed).saturating_add(if small {
+        counts.reserved.load(Relaxed).saturating_sub(capacity)
+    } else {
+        0
+    });
+    if !may_grow_capacity(counts.live.load(Relaxed), pressure, bytes, capacity) {
         return None;
     }
     let Some(heap) = heap else {
         return None;
     };
-    counts.kept.fetch_add(HEAP, Relaxed);
+    drop(reservation.take());
+    counts.kept.fetch_add(capacity, Relaxed);
     // The replaced heap (if any) joins `retired` below: it is dropped after the lock
     // is let go, never under it.
-    let replaced = s.now.replace(Now {
+    let replaced = s.slot(bin).replace(Now {
         heap,
         next: 0,
-        book: Arc::new(Book { counts }),
+        book: Arc::new(Book { counts, capacity }),
         drained_once: false,
     });
-    let result = s.try_fit(bytes);
+    let result = s.try_fit(bytes, bin);
     let trigger = bg_on && s.spare.is_none() && !s.refill_in_flight;
     if trigger {
         s.refill_in_flight = true;
@@ -369,6 +462,7 @@ static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
     spare: None,
     refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
 });
 
 static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -376,6 +470,7 @@ static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
     spare: None,
     refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
 });
 
 fn enabled_from(raw: Option<&str>) -> bool {
@@ -420,29 +515,47 @@ fn take_drained<H>(slabs: &Mutex<Slabs<H>>) -> Option<H> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    let Some(n) = s.now.as_mut() else {
-        return None;
-    };
+    take_drained_slot(&mut s.now).map(|(heap, _)| heap)
+}
+
+fn take_drained_slot<H>(slot: &mut Option<Now<H>>) -> Option<(H, u64)> {
+    let n = slot.as_mut()?;
     if Arc::strong_count(&n.book) != 1 {
         n.drained_once = false;
         return None;
     }
-    if fit(n.next, ALIGN).is_some() && !n.drained_once {
+    if fit_capacity(n.next, ALIGN, n.book.capacity).is_some() && !n.drained_once {
         n.drained_once = true;
         return None;
     }
-    s.now.take().map(|Now { heap, book, .. }| {
+    slot.take().map(|Now { heap, book, .. }| {
+        let capacity = book.capacity;
         drop(book);
-        heap
+        (heap, capacity)
     })
+}
+
+fn take_drained_bins<H>(slabs: &Mutex<Slabs<H>>) -> Vec<(H, u64)> {
+    let mut s = match slabs.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let retired = s.bins.iter_mut().filter_map(take_drained_slot).collect();
+    drop(s);
+    retired
 }
 
 /// Releases any drained current slab heap that is either exhausted or has
 /// stayed idle across two consecutive sweeps, handing the COM heap release to
 /// the background retirement thread so `host::sweep` never blocks submission
-/// on a 16 MiB kernel heap destruction.
+/// on kernel heap destruction.
 pub(crate) fn trim_idle() {
-    if let Some(heap) = take_drained(&DEFAULT_SLABS) {
+    if small_bins_enabled() {
+        for (heap, capacity) in take_drained_bins(&DEFAULT_SLABS) {
+            crate::host::retire_release(capacity as usize, heap);
+        }
+    } else if let Some(heap) = take_drained(&DEFAULT_SLABS) {
         crate::host::retire_release(HEAP as usize, heap);
     }
     if let Some(heap) = take_drained(&SHARED_SLABS) {
@@ -454,15 +567,17 @@ pub(crate) fn trim_idle() {
 /// of `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own. Under card memory pressure (`is_over_target_cached()`),
 /// copies that fit the current slab are still placed there without touching
-/// `cardmem`, and no new 16 MiB device-local slab is created on a miss.
+/// `cardmem`, and no new device-local slab is created on a miss.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    let bg_on = crate::perf_flags::alloc_off_frame();
-    place_in_with_bg(
+    let small = small_bins_enabled();
+    let bg_on = !small && crate::perf_flags::alloc_off_frame();
+    place_in_layout_with_bg(
         &DEFAULT_SLABS,
         size,
+        small,
         bg_on,
         || !crate::cardmem::is_over_target_cached(),
         make_default,
@@ -470,7 +585,12 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         crate::alloc_bg::note_maker_spare_hit,
         || {
             if !crate::hitch::in_bg_alloc() {
-                crate::alloc_bg::note_fg_heap_grow(crate::alloc_bg::HeapGrowKind::OwnedSlab, HEAP);
+                let bytes = if small && size != 0 && size <= LARGEST {
+                    small_layout(size.next_multiple_of(ALIGN)).1
+                } else {
+                    HEAP
+                };
+                crate::alloc_bg::note_fg_heap_grow(crate::alloc_bg::HeapGrowKind::OwnedSlab, bytes);
             }
         },
     )
@@ -488,7 +608,7 @@ pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// ahead of `DEFAULT_SLABS.now` filling up. Respects the 512 MiB VRAM reserve
 /// and slab budget (`may_grow`). Holds at most `16 MiB` VRAM, `0 MiB` RAM.
 pub(crate) fn refill_from_bg() -> bool {
-    if !crate::perf_flags::alloc_off_frame() || !enabled() {
+    if !crate::perf_flags::alloc_off_frame() || !enabled() || small_bins_enabled() {
         DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
         return false;
     }
@@ -511,7 +631,7 @@ pub(crate) fn refill_from_bg() -> bool {
             return false;
         }
     }
-    let Some(heap) = make_default() else {
+    let Some(heap) = make_default(HEAP) else {
         DEFAULT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).refill_in_flight = false;
         return false;
     };
@@ -541,8 +661,9 @@ pub(crate) fn release_spare() -> u64 {
     }
 }
 
-fn make_default() -> Option<ID3D12Heap> {
+fn make_default(capacity: u64) -> Option<ID3D12Heap> {
     make_heap(
+        capacity,
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -560,6 +681,7 @@ fn make_shared() -> Option<ID3D12Heap> {
     };
     let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, HEAP)?;
     let heap = make_heap(
+        HEAP,
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -580,6 +702,7 @@ static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
 static SHARED_SAID: std::sync::Once = std::sync::Once::new();
 
 fn make_heap(
+    capacity: u64,
     properties: D3D12_HEAP_PROPERTIES,
     priority: Option<crate::residency::Priority>,
     counts: &Counts,
@@ -588,7 +711,7 @@ fn make_heap(
 ) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -611,7 +734,8 @@ fn make_heap(
     crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + capacity) >> 20,
+        heap_kib = capacity >> 10,
         "host copies: a heap made ({label})"
     );
     Some(heap)
@@ -626,6 +750,225 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    fn small_slabs(c: &'static Counts) -> Mutex<Slabs<u32>> {
+        Mutex::new(Slabs {
+            counts: c,
+            now: None,
+            spare: None,
+            refill_in_flight: false,
+            bins: [const { None }; SMALL_CLASSES],
+        })
+    }
+
+    #[test]
+    fn small_classes_fit_fresh_only_and_reclaim_exact_capacity() {
+        for k in 1..=SMALL_CLASSES {
+            let c = counts();
+            let slabs = small_slabs(c);
+            let bytes = ALIGN * k as u64;
+            let (class, capacity) = small_layout(bytes);
+            assert_eq!(class, k - 1);
+            assert!((2..=8).contains(&(capacity / bytes)));
+            assert_eq!(capacity % bytes, 0);
+            assert!(capacity <= SMALL_MAX);
+            let mut placed = Vec::new();
+            for index in 0..capacity / bytes {
+                let (heap, at, token) = place_in_layout_with(
+                    &slabs,
+                    bytes,
+                    true,
+                    || true,
+                    |cap| {
+                        assert_eq!(cap, capacity);
+                        assert_eq!(index, 0);
+                        Some(1)
+                    },
+                )
+                .unwrap();
+                assert_eq!((heap, at), (1, index * bytes));
+                placed.push(token);
+            }
+            // Even a released first slot must never be reused.
+            drop(placed.remove(0));
+            let (heap, at, token) =
+                place_in_layout_with(&slabs, bytes, true, || true, |_| Some(2)).unwrap();
+            assert_eq!((heap, at), (2, 0));
+            assert_eq!(c.kept.load(Relaxed), 2 * capacity);
+            assert_eq!(c.reserved.load(Relaxed), 0);
+            assert!(take_drained_bins(&slabs).is_empty());
+            drop(placed);
+            assert_eq!(c.kept.load(Relaxed), capacity);
+            drop(token);
+            assert_eq!(c.live.load(Relaxed), 0);
+            assert!(take_drained_bins(&slabs).is_empty());
+            assert_eq!(take_drained_bins(&slabs), vec![(2, capacity)]);
+            assert_eq!(c.kept.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn small_bins_fail_cancel_and_unwind_reservations() {
+        let c = counts();
+        let slabs = small_slabs(c);
+        let (_, cap) = small_layout(ALIGN);
+        assert!(
+            place_in_layout_with(&slabs, 0, true, || unreachable!(), |_| unreachable!()).is_none()
+        );
+        assert!(
+            place_in_layout_with(
+                &slabs,
+                LARGEST + 1,
+                true,
+                || unreachable!(),
+                |_| unreachable!()
+            )
+            .is_none()
+        );
+        assert!(place_in_layout_with(&slabs, ALIGN, true, || false, |_| unreachable!()).is_none());
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert!(
+            place_in_layout_with(
+                &slabs,
+                ALIGN,
+                true,
+                || true,
+                |n| {
+                    assert_eq!(n, cap);
+                    assert_eq!(c.reserved.load(Relaxed), cap);
+                    None
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        let panic = std::panic::catch_unwind(|| {
+            place_in_layout_with(
+                &slabs,
+                ALIGN,
+                true,
+                || true,
+                |_| panic!("injected factory failure"),
+            )
+        });
+        assert!(panic.is_err());
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn small_bins_share_one_budget_and_losing_factory_does_not_publish() {
+        let c = counts();
+        let slabs = small_slabs(c);
+        let (_, cap) = small_layout(ALIGN);
+        let other_bytes = LARGEST;
+        let (_, other_cap) = small_layout(other_bytes);
+        c.kept.store(SLACK - other_cap + 2 * ALIGN, Relaxed);
+        assert!(
+            place_in_layout_with(
+                &slabs,
+                other_bytes,
+                true,
+                || true,
+                |n| {
+                    assert_eq!(n, other_cap);
+                    assert_eq!(c.reserved.load(Relaxed), other_cap);
+                    assert_eq!(other_cap, 2 * LARGEST);
+                    assert!(
+                        place_in_layout_with(
+                            &slabs,
+                            ALIGN,
+                            true,
+                            || unreachable!(),
+                            |_| unreachable!()
+                        )
+                        .is_none()
+                    );
+                    None
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        c.kept.store(0, Relaxed);
+
+        let mut inner = None;
+        let outer = place_in_layout_with(
+            &slabs,
+            ALIGN,
+            true,
+            || true,
+            |_| {
+                inner = place_in_layout_with(
+                    &slabs,
+                    ALIGN,
+                    true,
+                    || true,
+                    |n| {
+                        assert_eq!(c.reserved.load(Relaxed), 2 * n);
+                        Some(5)
+                    },
+                );
+                assert_eq!(c.reserved.load(Relaxed), cap);
+                Some(6)
+            },
+        )
+        .unwrap();
+        let inner = inner.unwrap();
+        assert_eq!((inner.0, inner.1, outer.0, outer.1), (5, 0, 5, ALIGN));
+        assert_eq!(c.kept.load(Relaxed), cap);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        drop((inner, outer));
+        assert!(take_drained_bins(&slabs).is_empty());
+        assert_eq!(take_drained_bins(&slabs), vec![(5, cap)]);
+    }
+
+    #[test]
+    fn small_bins_pressure_keeps_existing_fresh_fit_and_separate_classes() {
+        let c = counts();
+        let slabs = small_slabs(c);
+        let a = place_in_layout_with(&slabs, ALIGN, true, || true, |_| Some(1)).unwrap();
+        let b = place_in_layout_with(&slabs, ALIGN, true, || false, |_| unreachable!()).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+        assert!(
+            place_in_layout_with(&slabs, LARGEST, true, || false, |_| unreachable!()).is_none()
+        );
+        let big = place_in_layout_with(&slabs, LARGEST, true, || true, |_| Some(2)).unwrap();
+        assert_eq!((big.0, big.1), (2, 0));
+        let (_, cap1) = small_layout(ALIGN);
+        let (_, cap2) = small_layout(LARGEST);
+        assert_eq!(c.kept.load(Relaxed), cap1 + cap2);
+        drop((a, b));
+        assert!(take_drained_bins(&slabs).is_empty());
+        assert_eq!(take_drained_bins(&slabs), vec![(1, cap1)]);
+        assert_eq!(c.kept.load(Relaxed), cap2);
+        drop(big);
+        assert!(take_drained_bins(&slabs).is_empty());
+        assert_eq!(take_drained_bins(&slabs), vec![(2, cap2)]);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn small_bins_recheck_publication_after_live_credit_disappears() {
+        let c = counts();
+        let slabs = small_slabs(c);
+        let (_, cap) = small_layout(LARGEST);
+        c.kept.store(SLACK, Relaxed);
+        c.live.store(ALIGN, Relaxed);
+        c.reserved.store(2 * ALIGN, Relaxed);
+        let result = place_in_layout_with(&slabs, LARGEST, true, || true, |n| {
+            assert_eq!(n, cap);
+            assert_eq!(c.reserved.load(Relaxed), cap + 2 * ALIGN);
+            c.live.store(0, Relaxed);
+            Some(9)
+        });
+        assert!(result.is_none());
+        assert_eq!(c.kept.load(Relaxed), SLACK);
+        assert_eq!(c.reserved.load(Relaxed), 2 * ALIGN);
+        assert!(slabs.lock().unwrap().bins.iter().all(Option::is_none));
+        c.kept.store(0, Relaxed);
+        c.reserved.store(0, Relaxed);
     }
 
     #[test]
@@ -657,6 +1000,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let a = place_in(&slabs, 1, || Some(1)).unwrap();
         let b = place_in(&slabs, ALIGN + 1, || unreachable!()).unwrap();
@@ -686,6 +1030,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
@@ -762,6 +1107,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let placed = place_in(&slabs, ALIGN, || {
             assert!(
@@ -788,6 +1134,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let second = place_in(&slabs, ALIGN, || {
             let first = place_in(&slabs, ALIGN, || Some(7)).expect("other heap");
@@ -808,6 +1155,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let mut winner_placed = None;
         let loser_placed = place_in(&slabs, ALIGN, || {
@@ -861,6 +1209,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
 
         // Install heap #0, then let its copy go: the heap is then claimed only by
@@ -917,6 +1266,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let next = AtomicUsize::new(0);
         let probe = || DropProbe {
@@ -982,6 +1332,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let probe = |id: usize| DropProbe {
             id,
@@ -1045,6 +1396,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let barrier = Arc::new(std::sync::Barrier::new(THREADS));
         let mut handles = Vec::with_capacity(THREADS);
@@ -1107,6 +1459,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let creators = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -1170,6 +1523,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let mut pinned = Vec::new();
 
@@ -1220,6 +1574,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = place_in(&slabs, ALIGN, || -> Option<u32> {
@@ -1240,6 +1595,7 @@ mod tests {
             now: None,
             spare: Some(99),
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let refill_calls = AtomicUsize::new(0);
         let spare_hits = AtomicUsize::new(0);
@@ -1341,6 +1697,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let refill_calls = AtomicUsize::new(0);
         let sync_fallbacks = AtomicUsize::new(0);
@@ -1389,12 +1746,14 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let shared_slabs = Mutex::new(Slabs::<u32> {
             counts: shared_counts,
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
 
         let default_a = place_in(&default_slabs, ALIGN, || Some(11)).unwrap();
@@ -1428,6 +1787,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let made = AtomicUsize::new(0);
         let checked = AtomicUsize::new(0);
@@ -1526,6 +1886,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let dropped = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicUsize::new(0));
@@ -1578,6 +1939,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         });
         let made = AtomicUsize::new(0);
 
@@ -1626,6 +1988,7 @@ mod tests {
             now: None,
             spare: None,
             refill_in_flight: false,
+    bins: [const { None }; SMALL_CLASSES],
         }));
         let made = AtomicUsize::new(0);
 

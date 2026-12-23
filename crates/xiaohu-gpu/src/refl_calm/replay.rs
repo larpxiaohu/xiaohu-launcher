@@ -8,7 +8,10 @@
 //! - `XIAOHU_REFL_REPLAY_OUT`: the folder the images go to
 //!   (`<number>.bin`, R9G9B9E5 in 32 bits a pixel, row after row);
 //! - `XIAOHU_REFL_REPLAY_MODE`: the mode's number (3, `strong`, unset);
-//! - `XIAOHU_REFL_REPLAY_SOURCE`: another file for the shader.
+//! - `XIAOHU_REFL_REPLAY_SOURCE`: another file for the shader;
+//! - `XIAOHU_REFL_REPLAY_FAST`: 0 for the plain set of the passes, the quick
+//!   one unset. The images of the two are the same to the bit (NVIDIA, 23 Dec
+//!   2026).
 
 use super::*;
 
@@ -157,7 +160,9 @@ fn replay() {
     // SAFETY: plain creation into an out pointer of ours.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("a device");
     let device = device.expect("a device");
-    let pass = make(&device, &source).expect("the passes");
+    let set = if std::env::var("XIAOHU_REFL_REPLAY_FAST").is_ok_and(|v| v == "0") { Set::Plain } else { Set::Quick };
+    let quick = set == Set::Quick;
+    let pass = make(&device, &source, set).expect("the passes");
     let given = PLANES.map(|format| texture(&device, size, format));
     let lengths = texture(&device, halved, DXGI_FORMAT_R32_FLOAT);
     let textures = Textures::make(&device, size, true).expect("a history");
@@ -207,12 +212,13 @@ fn replay() {
             read(&lengths, DXGI_FORMAT_R32_FLOAT, at + 3);
             write(&given[3], PACKED, at + 4);
             read(&textures.colour[old], COLOUR, at + 5);
-            write(&textures.meta[old], META, at + 6);
+            if quick { read(&textures.meta[old], META, at + 6) } else { write(&textures.meta[old], META, at + 6) }
             write(&textures.colour[new], COLOUR, at + 7);
             write(&textures.meta[new], META, at + 8);
             write(&textures.kept, PACKED, at + 9);
-            write(&noise[old], META, at + 10);
+            if quick { read(&noise[old], META, at + 10) } else { write(&noise[old], META, at + 10) }
             write(&noise[new], META, at + 11);
+            read(&textures.kept, PACKED, at + 12);
         }
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
@@ -258,9 +264,13 @@ fn replay() {
             // (The copies' targets left the common state by themselves.)
             let mut there: Vec<_> = given[..3].iter().chain([&lengths]).map(|t| barrier(t, copied, reads)).collect();
             there.push(barrier(&given[3], copied, writes));
-            there.push(barrier(&textures.colour[old], rest, reads));
-            let written = [&textures.colour[1 - old], &textures.meta[0], &textures.meta[1], &textures.kept, &noise[0], &noise[1]];
-            there.extend(written.map(|t| barrier(t, rest, writes)));
+            // What of ours a pass only reads, and what it writes: `kept` first.
+            let mut only_read = vec![&textures.colour[old]];
+            let mut written = vec![&textures.kept, &textures.colour[1 - old], &textures.meta[1 - old], &noise[1 - old]];
+            let also = if quick { &mut only_read } else { &mut written };
+            also.extend([&textures.meta[old], &noise[old]]);
+            there.extend(only_read.iter().map(|t| barrier(t, rest, reads)));
+            there.extend(written.iter().map(|t| barrier(t, rest, writes)));
             list.ResourceBarrier(&there);
             let constants = Constants {
                 size,
@@ -273,20 +283,29 @@ fn replay() {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetComputeRootSignature(&pass.root);
             list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-            for table in 0..VIEWS {
+            let tables = if quick { VIEWS } else { VIEWS - 1 };
+            for table in 0..tables {
                 list.SetComputeRootDescriptorTable(1 + table as u32, gpu(old * VIEWS + table));
             }
-            for pipeline in [&pass.calm[strong], &pass.put[strong]] {
+            let (main, copy) = ((&pass.calm[strong], set.group()), (&pass.copy[strong], 8));
+            let order = if quick { [copy, main] } else { [main, copy] };
+            for (at, (pipeline, group)) in order.into_iter().enumerate() {
                 list.SetPipelineState(pipeline);
-                list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                list.Dispatch(size[0].div_ceil(group), size[1].div_ceil(group), 1);
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                if quick && at == 0 {
+                    list.ResourceBarrier(&[barrier(&textures.kept, writes, reads)]);
+                }
             }
             let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
             list.ResourceBarrier(&[barrier(&given[3], writes, source)]);
             list.CopyTextureRegion(&part(&back, 0, size, PACKED), 0, 0, 0, &whole(&given[3]), None);
-            let mut again: Vec<_> = given[..3].iter().chain([&lengths, &textures.colour[old]]).map(|t| barrier(t, reads, rest)).collect();
+            if quick {
+                only_read.push(written.remove(0));
+            }
+            let mut again: Vec<_> = given[..3].iter().chain([&lengths]).chain(only_read).map(|t| barrier(t, reads, rest)).collect();
             again.push(barrier(&given[3], source, rest));
-            again.extend(written.map(|t| barrier(t, writes, rest)));
+            again.extend(written.iter().map(|t| barrier(t, writes, rest)));
             list.ResourceBarrier(&again);
             list.Close().expect("the list closed");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);

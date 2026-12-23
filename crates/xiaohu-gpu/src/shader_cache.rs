@@ -15,7 +15,11 @@
 
 pub mod digest_manifest;
 mod reuse;
-pub use digest_manifest::{ManifestBuildStats, build_manifest_from_shaders_file};
+pub use digest_manifest::{
+    HostCard, ManifestBuildStats, ManifestMergeStats, build_manifest_from_shaders_file,
+    current_shader_sources_digest_hex, merge_manifest_files, parse_hex32, sources_digest_of_tree,
+    verified_manifest_corpus_digest,
+};
 pub use reuse::reuse_preload_entries;
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +48,8 @@ struct WriteJob {
     key: CacheKey,
     bytes: Vec<u8>,
     replace: bool,
+    /// Files of older releases this entry replaces ([`sweep_later`]).
+    old: Vec<CacheKey>,
 }
 
 /// Scales the per-shard translated shader writer channel bound by host
@@ -83,6 +89,8 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
                             if let Err(e) = res {
                                 job.cache.note_dropped_write("background write failed", job.bytes.len());
                                 tracing::debug!(error = %e, "shader cache: background write failed");
+                            } else {
+                                sweep_later(&job.cache, job.old);
                             }
                         }
                         PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
@@ -100,6 +108,11 @@ fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRI
 }
 
 fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>, replace: bool) {
+    enqueue_write_over(cache, key, bytes, replace, Vec::new());
+}
+
+/// [`enqueue_write`], and once the entry is on disk the files of `old` go.
+fn enqueue_write_over(cache: &Cache, key: CacheKey, bytes: Vec<u8>, replace: bool, old: Vec<CacheKey>) {
     if !crate::cache_space::allow_enqueue(cache.root()) {
         cache.note_dropped_write("cache drive low on free space", bytes.len());
         return;
@@ -117,6 +130,7 @@ fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>, replace: bool) {
                 key,
                 bytes,
                 replace,
+                old,
             })
             .is_ok();
         if sent {
@@ -135,6 +149,87 @@ fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>, replace: bool) {
         if let Err(e) = res {
             cache.note_dropped_write("direct write failed", bytes.len());
             tracing::debug!(error = %e, "shader cache: direct write failed");
+        } else {
+            sweep_later(cache, old);
+        }
+    }
+}
+
+/// Files of older releases removed per start at most: about two releases' worth.
+const SWEEP_BUDGET: u64 = 60_000;
+/// Nothing is removed before this long after the first replaced entry: the
+/// start and the world's load have the disk to themselves.
+const SWEEP_DELAY: Duration = Duration::from_secs(90);
+
+/// Queues the files of `keys` for removal by an idle-priority thread. The keys
+/// are made from the older releases the manifest names, never read from the
+/// folder, so a file nothing here can name stays.
+fn sweep_later(cache: &Cache, keys: Vec<CacheKey>) {
+    type Jobs = Mutex<std::sync::mpsc::Sender<(Cache, Vec<CacheKey>)>>;
+    if keys.is_empty() {
+        return;
+    }
+    static SWEEPER: OnceLock<Option<Jobs>> = OnceLock::new();
+    let sweeper = SWEEPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Cache, Vec<CacheKey>)>();
+        std::thread::Builder::new()
+            .name("xiaohu-shader-sweep".to_owned())
+            .spawn(move || {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+                };
+                // SAFETY: the pseudo-handle of the calling thread and a documented priority.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+                }
+                std::thread::sleep(SWEEP_DELAY);
+                let (mut left, mut said) = (SWEEP_BUDGET, SWEEP_BUDGET);
+                while left > 0 {
+                    match rx.recv_timeout(Duration::from_secs(20)) {
+                        Ok((cache, keys)) => {
+                            sweep(&cache, &keys, &mut left);
+                            // At most about 2,000 names a second.
+                            std::thread::sleep(Duration::from_millis(keys.len() as u64 / 2));
+                        }
+                        Err(error) => {
+                            if left != said {
+                                tracing::info!(
+                                    removed = SWEEP_BUDGET - left,
+                                    "shader cache: files of older releases removed (XIAOHU_SHADER_OLD_CLEAN)"
+                                );
+                                said = left;
+                            }
+                            if error == std::sync::mpsc::RecvTimeoutError::Disconnected {
+                                return;
+                            }
+                        }
+                    }
+                }
+                tracing::info!(
+                    removed = SWEEP_BUDGET,
+                    "shader cache: files of older releases removed, the most for one start (XIAOHU_SHADER_OLD_CLEAN)"
+                );
+            })
+            .map_err(|e| tracing::debug!(error = %e, "shader cache: no thread to remove old files"))
+            .ok()
+            .map(|_| Mutex::new(tx))
+    });
+    if let Some(sender) = sweeper {
+        let _ = sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send((cache.clone(), keys));
+    }
+}
+
+/// Removes the files of `keys` in `cache`, `left` of them at most.
+fn sweep(cache: &Cache, keys: &[CacheKey], left: &mut u64) {
+    for key in keys {
+        if *left == 0 {
+            return;
+        }
+        if std::fs::remove_file(cache.path_for(key)).is_ok() {
+            *left -= 1;
         }
     }
 }
@@ -153,6 +248,9 @@ pub(crate) fn flush_writer() {
                 corrupt,
                 "shader cache: {dropped} entries dropped this run (expected 0), {corrupt} corrupt reads healed"
             );
+        }
+        if crate::perf_flags::shader_digest_keep() && !PRELOAD_READ_ONLY.load(Ordering::Relaxed) {
+            record_recent_source(cache.root(), sources_digest());
         }
     }
     digest_manifest::log_summary_once();
@@ -635,6 +733,37 @@ pub(crate) fn settings_digest() -> [u8; 32] {
     with_current_settings(settings_digest_from)
 }
 
+/// Whether `value` of the switch `name` asks for what the translator does with
+/// the switch unset, so both belong to one manifest profile. Only the switch the
+/// launcher always sets is listed: any other set value keeps a profile of its own.
+pub fn switch_value_is_default(name: &str, value: &[u8]) -> bool {
+    matches!(name, "XIAOHU_NAN_SCRUB" | "VICTORY_NAN_SCRUB") && value == b"1"
+}
+
+/// [`settings_digest`] for the manifest's profiles: a switch set to its own
+/// default counts as unset. The launcher sets `VICTORY_NAN_SCRUB=1` on every PC,
+/// which the keys on disk hash as text; without this no PC would match a list
+/// made without the launcher. Those keys stay as they are.
+pub(crate) fn profile_settings_digest() -> [u8; 32] {
+    with_current_settings(profile_settings_digest_from)
+}
+
+fn profile_settings_digest_from(settings: &SettingsKeyInputs<'_>) -> [u8; 32] {
+    let mut extra = settings.extra_switches.clone();
+    // `XIAOHU_` wins over `VICTORY_`: with any other value in either, both stay.
+    if extra
+        .iter()
+        .filter(|(name, _)| name.ends_with("_NAN_SCRUB"))
+        .all(|(name, value)| switch_value_is_default(name, value))
+    {
+        extra.retain(|name, _| !name.ends_with("_NAN_SCRUB"));
+    }
+    settings_digest_from(&SettingsKeyInputs {
+        extra_switches: &extra,
+        ..*settings
+    })
+}
+
 /// Public crate-internal accessor for the deterministic translator build digest
 /// (used by the pipeline warm-skip manifest).
 pub(crate) fn build_digest() -> &'static [u8; 32] {
@@ -817,31 +946,184 @@ fn translation(
 const SHADER_CACHE_VERSION: u32 = 2;
 /// Converter version for output-digest shader cache entries (`XIAOHU_SHADER_DIGEST_KEEP=1`).
 const SHADER_DIGEST_CACHE_VERSION: u32 = 3;
-const SHADER_DIGEST_KEY_DOMAIN: &[u8] = b"xiaohu-shader-digest-v1";
+/// Domain tag for pure output-content-addressed v3 keys (excludes `rules_for`
+/// source hashes and profile settings so edits to `scoped_sources()` or
+/// unrelated switches keep every byte-identical `VSH1` warm on disk).
+const SHADER_DIGEST_KEY_DOMAIN: &[u8] = b"xiaohu-shader-digest-v2";
 
-fn digest_cache_key(
-    id: &'static str,
-    settings_digest: &[u8; 32],
-    expected_digest: &[u8; 16],
-    wave32: bool,
-    diagnostics: bool,
-    rules: &[u8; 32],
-    container: &[u8],
-) -> CacheKey {
-    let wave_b = [u8::from(wave32)];
-    let diag_b = [u8::from(diagnostics)];
+/// Sidecar recording recent `sources_digest()` hashes under `<cache>/shaders/`
+/// (written only when `XIAOHU_SHADER_DIGEST_KEEP=1`) so v2 entries from prior
+/// builds can be verified and promoted into v3 in O(1) without directory scans.
+const RECENT_SOURCES_FILE: &str = "recent-sources.bin";
+const RECENT_SOURCES_MAGIC: &[u8; 8] = b"XHUSRC1\0";
+const MAX_RECENT_SOURCES: usize = 8;
+const MAX_PREV_BUILDS: usize = 4;
+/// Older releases whose files are removed when an entry is promoted
+/// ([`dead_builds_for_manifest`]).
+const MAX_DEAD_BUILDS: usize = 8;
+
+fn read_recent_sources(root: &Path) -> Vec<[u8; 32]> {
+    let Ok(bytes) = std::fs::read(root.join(RECENT_SOURCES_FILE)) else {
+        return Vec::new();
+    };
+    if bytes.len() < RECENT_SOURCES_MAGIC.len() || &bytes[..8] != RECENT_SOURCES_MAGIC {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for chunk in bytes[8..].chunks_exact(32).take(MAX_RECENT_SOURCES) {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(chunk);
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn record_recent_source(root: &Path, current: [u8; 32]) {
+    let mut list = read_recent_sources(root);
+    if list.first() == Some(&current) {
+        return;
+    }
+    list.retain(|d| *d != current);
+    list.insert(0, current);
+    list.truncate(MAX_RECENT_SOURCES);
+    let mut buf = Vec::with_capacity(RECENT_SOURCES_MAGIC.len() + list.len() * 32);
+    buf.extend_from_slice(RECENT_SOURCES_MAGIC);
+    for d in &list {
+        buf.extend_from_slice(d);
+    }
+    if !crate::cache_space::allow_write(root, buf.len() as u64) {
+        return;
+    }
+    let path = root.join(RECENT_SOURCES_FILE);
+    let tmp = root.join(format!("{RECENT_SOURCES_FILE}.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn parse_env_prev_sources() -> Vec<[u8; 32]> {
+    let raw = std::env::var("XIAOHU_SHADER_PREV_SOURCES")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_SHADER_PREV_SOURCES")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split([',', ';', ' ', '\t', '\r', '\n'])
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| digest_manifest::parse_hex32(tok).ok())
+        .collect()
+}
+
+fn collect_prev_builds(
+    manifest_prev: &[[u8; 32]],
+    env_prev: &[[u8; 32]],
+    recent_prev: &[[u8; 32]],
+    current_sources: &[u8; 32],
+    settings: &SettingsKeyInputs<'_>,
+) -> Vec<[u8; 32]> {
+    let mut unique_sources: Vec<[u8; 32]> = Vec::new();
+    for &src in manifest_prev
+        .iter()
+        .chain(env_prev.iter())
+        .chain(recent_prev.iter())
+    {
+        if &src == current_sources || unique_sources.contains(&src) {
+            continue;
+        }
+        unique_sources.push(src);
+        if unique_sources.len() >= MAX_PREV_BUILDS {
+            break;
+        }
+    }
+    unique_sources
+        .into_iter()
+        .map(|src| {
+            build_digest_from(&BuildKeyInputs {
+                sources_digest: src,
+                settings: *settings,
+            })
+        })
+        .collect()
+}
+
+fn prev_builds_for_manifest(
+    cache: &Cache,
+    active: Option<&digest_manifest::ActiveDigestProfile>,
+) -> &'static [[u8; 32]] {
+    let Some(active) = active else {
+        return &[];
+    };
+    static PREV_BUILDS: OnceLock<Vec<[u8; 32]>> = OnceLock::new();
+    PREV_BUILDS
+        .get_or_init(|| {
+            let env_prev = parse_env_prev_sources();
+            let recent_prev = read_recent_sources(cache.root());
+            let current_sources = sources_digest();
+            with_current_settings(|settings| {
+                collect_prev_builds(
+                    &active.prev_sources,
+                    &env_prev,
+                    &recent_prev,
+                    &current_sources,
+                    settings,
+                )
+            })
+        })
+        .as_slice()
+}
+
+/// The builds whose files a promoted entry replaces (`XIAOHU_SHADER_OLD_CLEAN`):
+/// only older releases the manifest itself names. Builds this PC merely ran
+/// (`recent-sources.bin`) or a variable names are not among them: they may be
+/// another version still in use beside this one.
+fn dead_builds_for_manifest(
+    active: Option<&digest_manifest::ActiveDigestProfile>,
+) -> &'static [[u8; 32]] {
+    let Some(active) = active else {
+        return &[];
+    };
+    if !crate::perf_flags::shader_old_clean() || PRELOAD_READ_ONLY.load(Ordering::Relaxed) {
+        return &[];
+    }
+    static DEAD: OnceLock<Vec<[u8; 32]>> = OnceLock::new();
+    DEAD.get_or_init(|| {
+        let current = sources_digest();
+        with_current_settings(|settings| {
+            active
+                .prev_sources
+                .iter()
+                .filter(|src| **src != current)
+                .take(MAX_DEAD_BUILDS)
+                .map(|&src| {
+                    build_digest_from(&BuildKeyInputs {
+                        sources_digest: src,
+                        settings: *settings,
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+fn digest_cache_key(id: &'static str, expected_digest: &[u8; 16]) -> CacheKey {
     CacheKey::from_parts(
         id,
         SHADER_DIGEST_CACHE_VERSION,
         &[
             SHADER_DIGEST_KEY_DOMAIN,
             SHADER_CACHE_FORMAT_TAG,
-            &settings_digest[..],
             &expected_digest[..],
-            &wave_b,
-            &diag_b,
-            &rules[..],
-            container,
         ],
     )
 }
@@ -863,7 +1145,9 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let active = digest_manifest::active_profile();
-    cached_with_manifest(
+    let prev_builds = prev_builds_for_manifest(cache, active);
+    let dead_builds = dead_builds_for_manifest(active);
+    cached_replacing(
         cache,
         id,
         build,
@@ -872,11 +1156,16 @@ fn cached(
         rules,
         container,
         active,
+        prev_builds,
+        dead_builds,
+        |len| !PRELOAD_READ_ONLY.load(Ordering::Relaxed) && digest_manifest::claim_canary_spot_check(len),
         digest_manifest::trip_canary,
         translate,
     )
 }
 
+/// [`cached_replacing`] that leaves every older file where it is.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn cached_with_manifest(
     cache: &Cache,
@@ -887,6 +1176,43 @@ fn cached_with_manifest(
     rules: &[u8; 32],
     container: &[u8],
     active: Option<&digest_manifest::ActiveDigestProfile>,
+    prev_builds: &[[u8; 32]],
+    should_spot_check: impl FnMut(usize) -> bool,
+    on_canary_mismatch: impl FnOnce(&[u8; 32], &[u8; 16], &[u8; 16]),
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    cached_replacing(
+        cache,
+        id,
+        build,
+        wave32,
+        diagnostics,
+        rules,
+        container,
+        active,
+        prev_builds,
+        &[],
+        should_spot_check,
+        on_canary_mismatch,
+        translate,
+    )
+}
+
+/// `dead_builds`: builds whose entry for this container goes once the
+/// container's output-keyed entry is on disk.
+#[allow(clippy::too_many_arguments)]
+fn cached_replacing(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    active: Option<&digest_manifest::ActiveDigestProfile>,
+    prev_builds: &[[u8; 32]],
+    dead_builds: &[[u8; 32]],
+    mut should_spot_check: impl FnMut(usize) -> bool,
     on_canary_mismatch: impl FnOnce(&[u8; 32], &[u8; 16], &[u8; 16]),
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -896,7 +1222,7 @@ fn cached_with_manifest(
         if let Some(variant) = digest_manifest::DigestVariant::from_cache_id(id) {
             let container_hash = *blake3::hash(container).as_bytes();
             match active.profile.lookup(&container_hash, variant) {
-                Some(expected) => Some((container_hash, active.settings_digest, expected)),
+                Some(expected) => Some((container_hash, expected)),
                 None => {
                     digest_manifest::note_digest_fallback();
                     None
@@ -910,31 +1236,24 @@ fn cached_with_manifest(
         None
     };
 
-    let source_key = || {
+    let source_key_for = |build_id: &[u8; 32]| {
         CacheKey::from_parts(
             id,
             SHADER_CACHE_VERSION,
-            &[&build[..], &wave_b, &diag_b, &rules[..], container],
+            &[&build_id[..], &wave_b, &diag_b, &rules[..], container],
         )
     };
+    let source_key = || source_key_for(build);
     let key = {
         let _zone = xiaohu_tracy::zone!("shader cache: key");
         match digest_lookup {
-            Some((_, settings_digest, expected)) => digest_cache_key(
-                id,
-                &settings_digest,
-                &expected,
-                wave32,
-                diagnostics,
-                rules,
-                container,
-            ),
+            Some((_, expected)) => digest_cache_key(id, &expected),
             None => source_key(),
         }
     };
     let verify_digest = |bytes: &[u8]| -> bool {
         match digest_lookup {
-            Some((_, _, expected)) => digest_manifest::output_digest_of(bytes) == expected,
+            Some((_, expected)) => digest_manifest::output_digest_of(bytes) == expected,
             None => true,
         }
     };
@@ -948,6 +1267,32 @@ fn cached_with_manifest(
         ReadResult::Hit(bytes) => {
             if verify_digest(&bytes) {
                 if let Some(shader) = decode(&bytes) {
+                    if let Some((container_hash, expected)) = digest_lookup
+                        && should_spot_check(container.len())
+                    {
+                        let fresh = match translate(container) {
+                            Ok(fresh) => fresh,
+                            Err(e) => {
+                                // The list says this program translates: refused as any other difference.
+                                on_canary_mismatch(&container_hash, &expected, &[0; 16]);
+                                return Err(e);
+                            }
+                        };
+                        let fresh_bytes = encode(&fresh);
+                        let actual = digest_manifest::output_digest_of(&fresh_bytes);
+                        if actual == expected {
+                            digest_manifest::note_canary_verified();
+                            HITS.fetch_add(1, Ordering::Relaxed);
+                            digest_manifest::note_digest_hit();
+                            return Ok(fresh);
+                        }
+                        on_canary_mismatch(&container_hash, &expected, &actual);
+                        if !PRELOAD_READ_ONLY.load(Ordering::Relaxed) {
+                            enqueue_write(cache, source_key(), fresh_bytes, true);
+                        }
+                        MISSES.fetch_add(1, Ordering::Relaxed);
+                        return Ok(fresh);
+                    }
                     HITS.fetch_add(1, Ordering::Relaxed);
                     if digest_lookup.is_some() {
                         digest_manifest::note_digest_hit();
@@ -971,7 +1316,23 @@ fn cached_with_manifest(
         ReadResult::Corrupt => Some(false),
         ReadResult::Missing => None,
     };
-    if PRELOAD_READ_ONLY.load(Ordering::Relaxed) { return translate(container); }
+    if PRELOAD_READ_ONLY.load(Ordering::Relaxed) {
+        if let Some((_, expected)) = digest_lookup {
+            for prev_build in prev_builds {
+                let v2_key = source_key_for(prev_build);
+                if let ReadResult::Hit(bytes) = cache.read_bytes_checked(&v2_key)
+                    && digest_manifest::output_digest_of(&bytes) == expected
+                    && let Some(shader) = decode(&bytes)
+                {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    digest_manifest::note_digest_hit();
+                    digest_manifest::note_digest_promoted_v2();
+                    return Ok(shader);
+                }
+            }
+        }
+        return translate(container);
+    }
     // Miss path: coalesce concurrent misses for the same shader cache path so
     // only one thread translates and enqueues the background write; waiters
     // decode the shared encoded bytes directly without blocking on NTFS writes.
@@ -1025,16 +1386,67 @@ fn cached_with_manifest(
             ReadResult::Missing => false,
         }
     };
+    // O(1) verified `v2 -> v3` promotion bridge: when a player upgrades from a
+    // prior release whose `v2` entry is already on disk, probe up to
+    // `MAX_PREV_BUILDS` exact `v2` keys and promote ONLY if `blake3(vsh1)[..16]`
+    // matches the manifest's `expected` digest bit-for-bit.
+    let old_keys = || dead_builds.iter().map(&source_key_for).collect::<Vec<_>>();
+    let mut has_old_entry = false;
+    if let Some((container_hash, expected)) = digest_lookup {
+        for prev_build in prev_builds {
+            let v2_key = source_key_for(prev_build);
+            let read = cache.read_bytes_checked(&v2_key);
+            has_old_entry |= !matches!(read, ReadResult::Missing);
+            if let ReadResult::Hit(bytes) = read
+                && digest_manifest::output_digest_of(&bytes) == expected
+                && let Some(shader) = decode(&bytes)
+            {
+                if should_spot_check(container.len()) {
+                    let fresh = match translate(container) {
+                        Ok(fresh) => fresh,
+                        Err(e) => {
+                            on_canary_mismatch(&container_hash, &expected, &[0; 16]);
+                            return Err(e);
+                        }
+                    };
+                    let fresh_bytes = encode(&fresh);
+                    let actual = digest_manifest::output_digest_of(&fresh_bytes);
+                    if actual != expected {
+                        on_canary_mismatch(&container_hash, &expected, &actual);
+                        enqueue_write(cache, source_key(), fresh_bytes, true);
+                        MISSES.fetch_add(1, Ordering::Relaxed);
+                        return Ok(fresh);
+                    }
+                    digest_manifest::note_canary_verified();
+                }
+                *slot = Some(bytes.clone());
+                enqueue_write_over(cache, key, bytes, replace, old_keys());
+                HITS.fetch_add(1, Ordering::Relaxed);
+                digest_manifest::note_digest_hit();
+                digest_manifest::note_digest_promoted_v2();
+                tracing::trace!(
+                    from = %v2_key.to_hex(),
+                    to = %key.to_hex(),
+                    "shader cache: promoted verified v2 entry to output-digest v3 key"
+                );
+                return Ok(shader);
+            }
+        }
+    }
     let shader = translate(container)?;
     let encoded = {
         let _zone = xiaohu_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
+    let mut old = Vec::new();
     let (write_key, write_replace) = match digest_lookup {
-        Some((container_hash, _, expected)) => {
+        Some((container_hash, expected)) => {
             let actual = digest_manifest::output_digest_of(&encoded);
             if actual == expected {
                 digest_manifest::note_digest_miss();
+                if has_old_entry {
+                    old = old_keys();
+                }
                 (key, replace)
             } else {
                 on_canary_mismatch(&container_hash, &expected, &actual);
@@ -1044,7 +1456,7 @@ fn cached_with_manifest(
         None => (key, replace),
     };
     *slot = Some(encoded.clone());
-    enqueue_write(cache, write_key, encoded, write_replace);
+    enqueue_write_over(cache, write_key, encoded, write_replace, old);
     MISSES.fetch_add(1, Ordering::Relaxed);
     tracing::trace!(key = %write_key.to_hex(), "shader cache: translated and cached");
     Ok(shader)

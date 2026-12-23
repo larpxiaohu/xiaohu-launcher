@@ -863,9 +863,7 @@ fn hash_shader_entries<'a>(entries: &[(u64, &'a [u8])]) -> Vec<(blake3::Hash, u6
     if entries.is_empty() {
         return Vec::new();
     }
-    let logical = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
+    let logical = xiaohu_core::sim_pc::logical_processors(1);
     let threads = (logical / 2).clamp(1, 8);
     if threads <= 1 || entries.len() < 32 {
         return entries

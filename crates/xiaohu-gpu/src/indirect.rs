@@ -398,8 +398,15 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+/// An unknown future program may use OVER or the diagnostics check. Only
+/// a permanent pipeline failure rules both out across command lists.
+pub(crate) fn may_read_arguments() -> bool {
+    !matches!(CLAMP.get(), Some(None))
+}
+
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| match make() {
             Ok(c) => Some(c),
@@ -565,6 +572,9 @@ fn validate_layout(
         return None;
     }
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
+        return None;
+    }
+    if records.div_ceil(64) > PART {
         return None;
     }
     let bytes = u64::from(stride).checked_mul(u64::from(records))?;
@@ -868,6 +878,7 @@ pub(crate) fn report_separate_count_once() {
 /// None for a program executed as made. Even a one-record prefix keeps
 /// the clamp. Output can be smaller than the scene (see `output_mode::resolve`),
 /// so the GPU decides the tail.
+#[cfg(test)]
 pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
     let no_aliased_count = crate::perf_flags::indirect_separate_count();
     let include_extra = over_extra_enabled();
@@ -884,24 +895,88 @@ pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
     Some(plan)
 }
 
+/// Immutable facts of the first *final* host stage.
+/// Neither the current output dimensions nor any dispatch/resource lifetime
+/// decision is cached here: those are still evaluated on every use.
+pub(crate) struct FirstStageFacts {
+    grid: Option<Grid>,
+    extra_hash: Option<&'static str>,
+    pub(crate) stores: bool,
+    pub(crate) after_compute: Option<crate::barriers::Wait>,
+    pub(crate) bound: Option<Bound>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl FirstStageFacts {
+    pub(crate) fn new(stage: &crate::pipeline::host::Stage) -> Self {
+        let meta = stage.meta();
+        Self::from_parts(&stage.shader.hash, meta.stores || meta.stores_images)
+    }
+
+    fn from_parts(hash: &str, stores: bool) -> Self {
+        let include_extra = over_extra_enabled();
+        let (grid, extra_hash) = if let Ok(i) = OVER.binary_search_by_key(&hash, |&(h, _)| h) {
+            (Some(OVER[i].1), None)
+        } else if include_extra
+            && let Ok(i) = OVER_EXTRA.binary_search_by_key(&hash, |&(h, _)| h)
+        {
+            (Some(OVER_EXTRA[i].1), Some(OVER_EXTRA[i].0))
+        } else {
+            (None, None)
+        };
+        Self {
+            grid,
+            extra_hash,
+            stores,
+            after_compute: crate::barriers::Wait::after_compute(hash),
+            bound: if grid.is_some() {
+                None
+            } else {
+                Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+            },
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn split_plan(&self, output: (u32, u32)) -> Option<SplitPlan> {
+        let grid = self.grid?;
+        let no_aliased_count = crate::perf_flags::indirect_separate_count();
+        let (plan, avoided) = split_mode().plan_grid_with_flags(grid, output, no_aliased_count);
+        if let Some(hash) = self.extra_hash {
+            note_over_extra_hit(hash);
+        }
+        if avoided > 0 {
+            SEPARATE_COUNT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SEPARATE_COUNT_TAILS_UNCONDITIONAL
+                .fetch_add(u64::from(avoided), std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(plan)
+    }
+
+    #[cfg(test)]
+    fn plan(&self, mode: SplitMode, output: (u32, u32), no_aliased_count: bool) -> Option<(SplitPlan, u32)> {
+        Some(mode.plan_grid_with_flags(self.grid?, output, no_aliased_count))
+    }
+}
+
 impl SplitMode {
-    fn plan_with_flags(
+    fn plan_grid_with_flags(
         self,
-        hash: &str,
+        grid: Grid,
         (width, height): (u32, u32),
         no_aliased_count: bool,
-        include_extra: bool,
-    ) -> Option<(SplitPlan, u32)> {
-        let grid = over_grid(hash, include_extra)?;
+    ) -> (SplitPlan, u32) {
         let capacity = self.capacity();
         let mut plan = SplitPlan { mode: self, unconditional: capacity };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
         // plain dispatches there and for grids we cannot estimate.
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
-            return Some((plan, 0));
+            return (plan, 0);
         }
         let groups = match grid {
-            Grid::Content => return Some((plan, 0)),
+            Grid::Content => return (plan, 0),
             Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
             Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
         };
@@ -911,10 +986,22 @@ impl SplitMode {
         // (nor a raw group count > MaxCommandCount=1): run all split parts
         // unconditionally with `pCountBuffer = None`, where empty tails have X=0.
         if no_aliased_count {
-            return Some((plan, capacity.saturating_sub(expected_unconditional)));
+            return (plan, capacity.saturating_sub(expected_unconditional));
         }
         plan.unconditional = expected_unconditional;
-        Some((plan, 0))
+        (plan, 0)
+    }
+
+    #[cfg(test)]
+    fn plan_with_flags(
+        self,
+        hash: &str,
+        output: (u32, u32),
+        no_aliased_count: bool,
+        include_extra: bool,
+    ) -> Option<(SplitPlan, u32)> {
+        let grid = over_grid(hash, include_extra)?;
+        Some(self.plan_grid_with_flags(grid, output, no_aliased_count))
     }
 
     #[cfg(test)]
@@ -1926,6 +2013,9 @@ mod tests {
             assert!(source.contains(&format!("min(groups.x - before, {PART}u)")));
             assert_eq!(validate_layout((2, PART_BYTES as u32, capacity), 0, None), Some(mode.bytes()));
         }
+        let max_records = PART * 64;
+        assert_eq!(validate_layout((2, 12, max_records), 0, None), Some(u64::from(max_records) * 12));
+        assert_eq!(validate_layout((2, 12, max_records + 1), 0, None), None);
     }
 
     #[test]
@@ -2116,6 +2206,53 @@ void main(uint3 group : SV_GroupID) {
         assert!(!parse_default_on_switch(Some("off"), Some("1")));
         assert!(!parse_default_on_switch(None, Some("false")));
         assert!(!parse_default_on_switch(None, Some("no")));
+    }
+
+    #[test]
+    fn precomputed_first_stage_facts_match_dynamic_classifier_and_resize() {
+        let include_extra = over_extra_enabled();
+        for hash in OVER
+            .iter()
+            .chain(OVER_EXTRA.iter())
+            .map(|&(h, _)| h)
+            .chain(["", "unknown", "bad", "00000000", "FFFFFFFF", "a1f6cdf8874960a9"])
+        {
+            for stores in [false, true] {
+                let facts = FirstStageFacts::from_parts(hash, stores);
+                assert_eq!(facts.stores, stores);
+                assert!(facts.after_compute == crate::barriers::Wait::after_compute(hash));
+                assert_eq!(facts.bound, bounded(hash));
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(
+                    facts.check_tag,
+                    hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX)
+                );
+                for mode in [SplitMode::Wine, SplitMode::Native, SplitMode::Extended] {
+                    for no_aliased in [false, true] {
+                        for size in [
+                            (0, 0),
+                            (1, 1),
+                            (1280, 720),
+                            (1920, 1080),
+                            (2041, 2048),
+                            (3840, 2160),
+                            (5120, 2160),
+                            (5121, 2160),
+                            (5120, 2161),
+                            (u32::MAX, u32::MAX),
+                        ] {
+                            let actual = facts
+                                .plan(mode, size, no_aliased)
+                                .map(|(p, a)| (p.mode.capacity(), p.unconditional, a));
+                            let expected = mode
+                                .plan_with_flags(hash, size, no_aliased, include_extra)
+                                .map(|(p, a)| (p.mode.capacity(), p.unconditional, a));
+                            assert_eq!(actual, expected, "{hash} {size:?} no_aliased={no_aliased}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

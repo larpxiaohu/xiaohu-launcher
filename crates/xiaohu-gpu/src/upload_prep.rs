@@ -113,25 +113,53 @@ struct QueuedItem {
 struct Pool {
     queue: Mutex<VecDeque<QueuedItem>>,
     wake: Condvar,
-    workers: usize,
+    workers: AtomicUsize,
 }
 
 impl Pool {
-    fn new(workers: usize) -> &'static Self {
+    fn try_new_with<F>(workers: usize, mut spawn: F) -> Option<&'static Self>
+    where
+        F: FnMut(usize, &'static Pool) -> std::io::Result<()>,
+    {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             queue: Mutex::new(VecDeque::with_capacity(64)),
             wake: Condvar::new(),
-            workers,
+            workers: AtomicUsize::new(0),
         }));
+        let mut started = 0usize;
         for i in 0..workers {
-            let name = format!("xiaohu-upload-prep-{i}");
-            let _ = std::thread::Builder::new().name(name.clone()).spawn(move || {
-                xiaohu_tracy::thread_name(&name);
-                crate::host::frame_thread();
-                pool.worker_loop();
-            });
+            match spawn(i, pool) {
+                Ok(()) => started += 1,
+                Err(e) => {
+                    tracing::warn!(
+                        worker = i,
+                        error = %e,
+                        "upload_prep: failed to spawn worker thread"
+                    );
+                }
+            }
         }
-        pool
+        pool.workers.store(started, Ordering::Release);
+        if started == 0 {
+            tracing::warn!("upload_prep: no worker threads started; falling back to inline execution");
+            None
+        } else {
+            Some(pool)
+        }
+    }
+
+    fn new(workers: usize) -> Option<&'static Self> {
+        Self::try_new_with(workers, |i, pool| {
+            let name = format!("xiaohu-upload-prep-{i}");
+            std::thread::Builder::new()
+                .name(name.clone())
+                .spawn(move || {
+                    xiaohu_tracy::thread_name(&name);
+                    crate::host::frame_thread();
+                    pool.worker_loop();
+                })
+                .map(|_| ())
+        })
     }
 
     fn worker_loop(&self) {
@@ -167,7 +195,7 @@ impl Pool {
                 });
             }
         }
-        if count >= self.workers {
+        if count >= self.workers.load(Ordering::Acquire) {
             self.wake.notify_all();
         } else {
             for _ in 0..count {
@@ -177,13 +205,19 @@ impl Pool {
     }
 }
 
-fn pool() -> &'static Pool {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+fn pool() -> Option<&'static Pool> {
+    static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
     *POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let logical = xiaohu_core::sim_pc::logical_processors(8);
         let count = worker_count_for(logical, xiaohu_core::threads::hybrid_fast_cores());
         Pool::new(count)
     })
+}
+
+fn run_inline(jobs: Vec<Job>) {
+    for job in jobs {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+    }
 }
 
 /// Handle to an in-flight off-thread upload-prep batch. Calling [`wait`] joins
@@ -261,7 +295,11 @@ pub(crate) fn kick(kind: Kind, jobs: Vec<Job>) {
         return;
     }
     count_dispatch(kind, jobs.len());
-    pool().enqueue(jobs, None);
+    if let Some(pool) = pool() {
+        pool.enqueue(jobs, None);
+    } else {
+        run_inline(jobs);
+    }
 }
 
 /// Dispatches `jobs` asynchronously onto `xiaohu-upload-prep-*` workers and
@@ -271,8 +309,12 @@ pub(crate) fn spawn_batch(kind: Kind, jobs: Vec<Job>) -> Option<PrepHandle> {
         return None;
     }
     count_dispatch(kind, jobs.len());
+    let Some(pool) = pool() else {
+        run_inline(jobs);
+        return None;
+    };
     let sync = BatchSync::new(jobs.len());
-    pool().enqueue(jobs, Some(sync.clone()));
+    pool.enqueue(jobs, Some(sync.clone()));
     Some(PrepHandle { sync: Some(sync) })
 }
 
@@ -308,7 +350,7 @@ pub(crate) fn status_line() {
         let saved_us = worker_us.saturating_sub(wait_us);
         let zero_wait = ZERO_WAIT_JOINS.load(Ordering::Relaxed);
         let joins = TOTAL_JOINS.load(Ordering::Relaxed);
-        let workers = pool().workers;
+        let workers = pool().map_or(0, |p| p.workers.load(Ordering::Relaxed));
         tracing::info!(
             workers,
             tex_early_kicked = tex_early,
@@ -382,5 +424,26 @@ mod tests {
             let _handle = spawn_batch(Kind::BufferRefresh, jobs).expect("non-empty batch");
         }
         assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn zero_worker_pool_returns_none_instead_of_hanging() {
+        let none = Pool::try_new_with(2, |_i, _pool| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated thread spawn failure",
+            ))
+        });
+        assert!(none.is_none());
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_c = Arc::clone(&ran);
+        run_inline(vec![
+            Box::new(|| panic!("simulated inline panic")),
+            Box::new(move || {
+                ran_c.fetch_add(1, Ordering::Relaxed);
+            }),
+        ]);
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
     }
 }

@@ -103,12 +103,50 @@ function Test-GameDir([string]$d) {
     } catch { return $false }
 }
 
+# Writes plain UTF-8 (no BOM) through a unique sibling temp file, flushed to disk and atomically renamed into place
+# (with bounded retries for antivirus sharing locks). Never falls back to a destructive in-place overwrite.
+function Write-AtomicUtf8File([string]$Path, [string]$Content) {
+    $dir = [IO.Path]::GetDirectoryName($Path)
+    if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Content)
+    $tmp = Join-Path $dir ("{0}.{1}.{2}.tmp" -f [IO.Path]::GetFileName($Path), $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
+    try {
+        $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
+        $delays = @(2, 4, 8, 16, 32)
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $Path) {
+                    [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+                } else {
+                    [IO.File]::Move($tmp, $Path)
+                }
+                break
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                if ($attempt -ge $delays.Count) { throw }
+                Start-Sleep -Milliseconds $delays[$attempt]
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 # game_dir.txt as play-gta6-framegen.ps1 writes it when it asks: the whole path, UTF-8 without a byte-order mark.
 function Save-GameDir([string]$Dir, [string]$Folder) {
     if ($script:ReadOnlyMode) { throw 'refusing to write game_dir.txt in read-only snapshot mode' }
     if (-not (Test-GameDir $Folder)) { return '' }
     $full = (Resolve-Path -LiteralPath $Folder).Path
-    [IO.File]::WriteAllText((Join-Path $Dir 'game_dir.txt'), $full, (New-Object Text.UTF8Encoding($false)))
+    Write-AtomicUtf8File (Join-Path $Dir 'game_dir.txt') $full
     return $full
 }
 
@@ -155,7 +193,7 @@ function Read-SettingsFile([string]$Path, [hashtable]$Info = @{}) {
 }
 
 # Writes the lines back: only ever a file named exactly victory-settings.txt, plain UTF-8 (no byte-order mark), CRLF.
-# Through a file beside it, so a failed write never leaves half a file.
+# Through a flushed temp file beside it, so a crash or power cut never leaves half a file.
 function Write-SettingsFile([string]$Path, $Entries) {
     if ($script:ReadOnlyMode) { throw 'refusing to write settings file in read-only snapshot mode' }
     if ([IO.Path]::GetFileName($Path) -cne $SettingsName) { throw "refusing to write '$Path': the settings file is named $SettingsName" }
@@ -164,14 +202,7 @@ function Write-SettingsFile([string]$Path, $Entries) {
         $line = if ($e.Kind -eq 'setting' -and $e.Changed) { "$($e.Name)=$($e.Value)" } else { $e.Raw }
         [void]$sb.Append($line).Append("`r`n")
     }
-    $tmp = Join-Path ([IO.Path]::GetDirectoryName($Path)) 'victory-settings.launcher-tmp.txt'
-    [IO.File]::WriteAllText($tmp, $sb.ToString(), (New-Object Text.UTF8Encoding($false)))
-    try {
-        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
-    } catch {
-        [IO.File]::Copy($tmp, $Path, $true)
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-    }
+    Write-AtomicUtf8File $Path $sb.ToString()
 }
 
 # NAME=value set: the last line of that name changed in place (where the game looks), earlier ones of it removed;
@@ -290,7 +321,7 @@ function Write-LauncherIni([string]$Dir, [hashtable]$H) {
     if ($script:ReadOnlyMode) { throw 'refusing to write launcher.ini in read-only snapshot mode' }
     $lines = @("# Xiaohu-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
     foreach ($k in ($H.Keys | Sort-Object)) { $lines += "$k=$($H[$k])" }
-    [IO.File]::WriteAllText((Join-Path $Dir $IniName), (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+    Write-AtomicUtf8File (Join-Path $Dir $IniName) (($lines -join "`r`n") + "`r`n")
 }
 
 $DriverNoticeIniKey = 'driver_notice_dismissed_version'
@@ -1463,8 +1494,8 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE",
-    "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_VSYNC"
+    "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
+    "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
   ],
   "settings": [
     {
@@ -1589,6 +1620,31 @@ function Get-SelfTestSchemaFixture {
         {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30", "aliases": ["30"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "30"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60", "aliases": ["60"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "60"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
+      ]
+    },
+    {
+      "id": "skip_intro", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.skip_intro.label", "label_fallback": "Skip intro movie",
+      "about_key": "setting.skip_intro.about", "about_fallback": "Skips the opening 4K intro movie at start (saves 11-15 s). Auto plays it on the first start and skips it once a save exists; on always skips; off never skips. Takes effect at the next start.",
+      "key": "XIAOHU_SKIP_INTRO", "read_keys": ["XIAOHU_SKIP_INTRO", "VICTORY_SKIP_INTRO"],
+      "kind": "choice", "default": "auto", "restart_needed": true,
+      "values": [
+        {"id": "auto", "value": "", "label_key": "menu.choice.auto", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Auto", "aliases": ["", "auto", "default"], "writes": [{"key": "XIAOHU_SKIP_INTRO", "value": ""}]},
+        {"id": "on", "value": "on", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["on", "1", "true", "yes"], "writes": [{"key": "XIAOHU_SKIP_INTRO", "value": "on"}]},
+        {"id": "off", "value": "off", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["off", "0", "false", "no"], "writes": [{"key": "XIAOHU_SKIP_INTRO", "value": "off"}]}
+      ]
+    },
+    {
+      "id": "load_tip", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.load_tip.label", "label_fallback": "Loading scene",
+      "about_key": "setting.load_tip.about", "about_fallback": "Every start shows a live scene with a tip for 8 s before the world. Short ends it after about 3 s if the world is ready (nothing being read from the drive, no pipeline to be made); if it is not, the scene stays for as long as it is needed, at most its usual 8 s. Takes effect at the next start.",
+      "key": "XIAOHU_LOAD_TIP", "read_keys": ["XIAOHU_LOAD_TIP", "VICTORY_LOAD_TIP"],
+      "kind": "choice", "default": "short", "restart_needed": true,
+      "values": [
+        {"id": "short", "value": "", "label_key": "menu.choice.short", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Short", "aliases": ["", "short"], "writes": [{"key": "XIAOHU_LOAD_TIP", "value": ""}]},
+        {"id": "keep", "value": "keep", "label_key": "menu.choice.full_length", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Full Length", "aliases": ["keep", "full length"], "writes": [{"key": "XIAOHU_LOAD_TIP", "value": "keep"}]}
       ]
     },
     {
@@ -3055,6 +3111,8 @@ function Invoke-SelfTestHeadless {
         & $check ($modelRtx40.ItemsById.ContainsKey('mfg_unlocker') -and ($rtx40FgIds -contains '3x') -and ($rtx40FgIds -contains '4x')) 'RTX 40 F1 model exposes mfg_unlocker and 3x/4x frame_generation choices'
         & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $model0.ItemsById['display_mode'].Choices[1].Label -eq 'Full screen') 'display_mode uses locales\en.json labels (Window mode / Full screen)'
         & $check ($model0.ItemsById['vsync'].Kind -eq 'toggle' -and $model0.ItemsById['vsync'].CurrentId -eq 'off' -and $model0.ItemsById['vsync'].RestartNeeded -and $model0.ItemsById['vsync'].Label -eq 'V-Sync (no tearing)') 'vsync: toggle, default off, restart_needed=true, localized label V-Sync (no tearing)'
+        & $check ($model0.ItemsById['skip_intro'].Kind -eq 'choice' -and $model0.ItemsById['skip_intro'].CurrentId -eq 'auto' -and $model0.ItemsById['skip_intro'].RestartNeeded -and $model0.ItemsById['skip_intro'].Label -eq 'Skip intro movie') 'skip_intro: choice, default auto, restart_needed=true, localized label Skip intro movie'
+        & $check ($model0.ItemsById['load_tip'].Kind -eq 'choice' -and $model0.ItemsById['load_tip'].CurrentId -eq 'short' -and $model0.ItemsById['load_tip'].RestartNeeded -and $model0.ItemsById['load_tip'].Label -eq 'Loading scene') 'load_tip: choice, default short, restart_needed=true, localized label Loading scene'
 
         # Verify German model mirrors German locale keys.
         $modelDe = New-F1SettingsModel $schema $emptyEntries $locDe @{}
@@ -3131,6 +3189,40 @@ function Invoke-SelfTestHeadless {
         [IO.File]::WriteAllText($spLegacyMfg, "VICTORY_MFG_UNLOCKER=1`r`n", (New-Object Text.UTF8Encoding($false)))
         $mLegacyMfg = New-F1SettingsModel $schema (Read-SettingsFile $spLegacyMfg) $locEn @{}
         & $check ($mLegacyMfg.ItemsById['mfg_unlocker'].CurrentId -eq 'on') 'hand-added VICTORY_MFG_UNLOCKER=1 reflects as mfg_unlocker=on when XIAOHU_MFG_UNLOCKER is unset'
+
+        # Verify skip_intro round-trip (on/off/auto) and legacy 1/0 + VICTORY_SKIP_INTRO aliases.
+        $introDir = Join-Path $tmp 'skip-intro'
+        New-Item -ItemType Directory -Force -Path $introDir | Out-Null
+        $spIntro = Join-Path $introDir $SettingsName
+        [IO.File]::WriteAllText($spIntro, "VICTORY_SKIP_INTRO=1`r`n", (New-Object Text.UTF8Encoding($false)))
+        $mIntroLegacy = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ($mIntroLegacy.ItemsById['skip_intro'].CurrentId -eq 'on') 'legacy VICTORY_SKIP_INTRO=1 reads as skip_intro=on'
+        $introEntries = Read-SettingsFile $spIntro
+        Apply-F1SettingToEntries $mIntroLegacy.ItemsById['skip_intro'].Spec 'off' $introEntries $mIntroLegacy.Header
+        Write-SettingsFile $spIntro $introEntries
+        $introLines = @(([IO.File]::ReadAllText($spIntro)) -split "`r`n")
+        $mIntroOff = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check (($introLines -ccontains 'XIAOHU_SKIP_INTRO=off') -and ($introLines -ccontains 'VICTORY_SKIP_INTRO=') -and $mIntroOff.ItemsById['skip_intro'].CurrentId -eq 'off') 'skip_intro=off writes XIAOHU_SKIP_INTRO=off and clears stale VICTORY_SKIP_INTRO'
+        Apply-F1SettingToEntries $mIntroOff.ItemsById['skip_intro'].Spec 'auto' $introEntries $mIntroOff.Header
+        Write-SettingsFile $spIntro $introEntries
+        $mIntroAuto = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ($mIntroAuto.ItemsById['skip_intro'].CurrentId -eq 'auto') 'skip_intro=auto round-trips via empty XIAOHU_SKIP_INTRO='
+        [IO.File]::WriteAllText($spIntro, "XIAOHU_SKIP_INTRO=0`r`n", (New-Object Text.UTF8Encoding($false)))
+        $mIntroZero = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ($mIntroZero.ItemsById['skip_intro'].CurrentId -eq 'off') 'legacy XIAOHU_SKIP_INTRO=0 reads as skip_intro=off'
+
+        # Verify load_tip round-trip: keep is written, short (the default) leaves the variable empty.
+        [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
+        $tipEntries = Read-SettingsFile $spIntro
+        $mTip = New-F1SettingsModel $schema $tipEntries $locEn @{}
+        Apply-F1SettingToEntries $mTip.ItemsById['load_tip'].Spec 'keep' $tipEntries $mTip.Header
+        Write-SettingsFile $spIntro $tipEntries
+        $mTipKeep = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_LOAD_TIP=keep') -and $mTipKeep.ItemsById['load_tip'].CurrentId -eq 'keep') 'load_tip=keep writes XIAOHU_LOAD_TIP=keep and reads back'
+        Apply-F1SettingToEntries $mTipKeep.ItemsById['load_tip'].Spec 'short' $tipEntries $mTipKeep.Header
+        Write-SettingsFile $spIntro $tipEntries
+        $mTipShort = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ($mTipShort.ItemsById['load_tip'].CurrentId -eq 'short') 'load_tip=short round-trips via empty XIAOHU_LOAD_TIP='
 
         # HDR rows: default off / auto / default paper white; on, 1000 nits, 200 nits round-trip; Auto and the
         # default write nothing; a hand-typed 150 reads as the default; an older VICTORY_HDR=1 reads as on.
@@ -3343,6 +3435,18 @@ function Invoke-SelfTestHeadless {
         & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium' -and $rsIniMed['render_scale'] -eq 'medium' -and $rsIniMed['mode'] -eq '1') 'render_scale=medium saves and reads back from launcher.ini while preserving mode'
         Write-LauncherIni $rsIniDir @{ mode = '2'; render_scale = 'ultra' }
         & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium') 'unknown saved render_scale value in launcher.ini falls back to medium'
+        $atomicDir = Join-Path $tmp 'atomic-ini-lock'
+        New-Item -ItemType Directory -Force $atomicDir | Out-Null
+        Write-LauncherIni $atomicDir @{ mode = '7'; render_scale = 'high' }
+        $lockedIni = Join-Path $atomicDir $IniName
+        $lockStream = [IO.File]::Open($lockedIni, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $lockThrew = $false
+        try { Write-LauncherIni $atomicDir @{ mode = '1' } } catch { $lockThrew = $true } finally { $lockStream.Dispose() }
+        $afterLock = Read-LauncherIni $atomicDir
+        $leftoverTmp = @(Get-ChildItem -LiteralPath $atomicDir -Filter '*.tmp' -ErrorAction SilentlyContinue).Count
+        & $check ($lockThrew -and $afterLock['mode'] -eq '7' -and $afterLock['render_scale'] -eq 'high' -and $leftoverTmp -eq 0) 'Write-LauncherIni preserves existing file and cleans temp when locked'
+        [IO.File]::WriteAllBytes($lockedIni, [byte[]]@())
+        & $check ((Read-LauncherIni $atomicDir).Count -eq 0 -and (Get-SavedRenderScale $atomicDir) -eq 'medium') 'empty launcher.ini falls back cleanly to defaults'
 
         $c3FcOn = Get-PlayCommand '3' -FlipCover 'on'
         $c3FcOff = Get-PlayCommand '3' -FlipCover 'off'
@@ -6653,7 +6757,7 @@ function Update-SavesUi {
     if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
         try {
             $zipBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -File -Filter '*.zip' -ErrorAction SilentlyContinue).Count
-            $autoBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -Directory -Filter 'saves-*' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^saves-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
+            $autoBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(?:saves|zero-id-recovery)-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
             $backups = $zipBackups + $autoBackups
         } catch { }
     }
@@ -8415,7 +8519,7 @@ function Start-PrepareShadersOverlay {
 
     $argStr = "preload `"$gameDir`" --used --cancel-file `"$($script:PbCancelFile)`""
     $pbDir = $repo
-    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled -Repo $repo } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
     if ($pbStable -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
         $viaLink = Get-StableExe $exe $repo
         if ($viaLink -and ($viaLink -ine $exe)) { $exe = $viaLink; $pbDir = Get-StableRepo $repo }
@@ -8797,7 +8901,7 @@ function Start-PrebuildOverlay([string]$Choice) {
     # XIAOHU_STABLE_PATH=1: the prebuild runs through the same fixed path the game is then started through
     # (play-foxhound.ps1), so both use one GPU driver shader cache folder instead of one each.
     $pbDir = $repo
-    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+    $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled -Repo $repo } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
     if ($pbStable -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
         $viaLink = Get-StableExe $exe $repo
         if ($viaLink -and ($viaLink -ine $exe)) { $exe = $viaLink; $pbDir = Get-StableRepo $repo }

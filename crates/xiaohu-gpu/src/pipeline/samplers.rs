@@ -60,14 +60,41 @@ const TITLE: [Words; 27] = [
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+fn title_words_for(extended: bool, aniso_16: bool) -> Vec<Words> {
+    let count = if extended { TITLE.len() } else { 25 };
+    if !aniso_16 {
+        return TITLE[..count].to_vec();
+    }
+    let mut out = Vec::with_capacity(count);
+    for &orig in &TITLE[..count] {
+        let mut w = orig;
+        if crate::sampler::is_aniso_upgrade_filter(w[0]) {
+            w[5] = 16;
+        }
+        // Upgrading distinct anisotropy levels (e.g. 4x and 8x clamp) can yield
+        // identical static samplers; keep only distinct entries in first-seen
+        // order so prime() matches the NVIDIA driver's deduplicated table.
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
 fn title() -> &'static [Words] {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    let count = COUNT.get_or_init(|| {
+    let count = *COUNT.get_or_init(|| {
         let extended = crate::perf_flags::opt_in_with_alias("XIAOHU_STATIC_SAMPLERS_27", "VICTORY_STATIC_SAMPLERS_27");
         tracing::info!(extended, "static sampler table selection");
         if extended { TITLE.len() } else { 25 }
     });
-    &TITLE[..*count]
+    if !crate::sampler::aniso_16() {
+        return &TITLE[..count];
+    }
+    static ANISO_16_TITLE: OnceLock<Vec<Words>> = OnceLock::new();
+    ANISO_16_TITLE
+        .get_or_init(|| title_words_for(count == TITLE.len(), true))
+        .as_slice()
 }
 
 /// The samplers made, by place, and their root signatures: kept, so that the
@@ -470,5 +497,32 @@ mod tests {
         let mut unlisted = title()[0];
         unlisted[4] = 0.25f32.to_bits();
         assert!(places_title_fast(&[sampler(&title()[0]), sampler(&unlisted)]).is_none());
+    }
+
+    #[test]
+    fn title_words_for_aniso_16_upgrades_only_aniso_entries_and_preserves_default_table() {
+        let default_words = title_words_for(false, false);
+        assert_eq!(default_words.as_slice(), &TITLE[..25]);
+
+        let aniso_words = title_words_for(false, true);
+        // Distinctness: upgrading 4x and 8x clamp static samplers merges their duplicate.
+        for (i, w) in aniso_words.iter().enumerate() {
+            assert!(!aniso_words[..i].contains(w), "duplicate primed static sampler at {i}");
+        }
+        assert!(aniso_words.len() < default_words.len());
+        let mut upgraded = 0usize;
+        for &orig in &default_words {
+            let mut expected = orig;
+            if crate::sampler::is_aniso_upgrade_filter(orig[0]) {
+                expected[5] = 16;
+                upgraded += 1;
+            }
+            assert!(
+                aniso_words.contains(&expected),
+                "missing expected sampler {expected:?} for {orig:?}"
+            );
+        }
+        assert!(upgraded >= 5, "TITLE holds at least 5 anisotropic static samplers");
+        assert_ne!(default_words, aniso_words);
     }
 }

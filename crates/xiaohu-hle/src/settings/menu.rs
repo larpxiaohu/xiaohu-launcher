@@ -14,7 +14,7 @@ use xiaohu_game::settings::{Page, Target, When};
 use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab};
 
 use super::{
-    Pick, QUEUED, State, apply_extra, clear_controller_bindings, file, save,
+    Pick, QUEUED, State, apply_extra, clear_controller_bindings, file,
     save_controller_binding, save_share, state, sync_victory_for_opt,
 };
 
@@ -166,6 +166,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("dlss_rr_shadows"),
     Page0Item::Opt("exposure"),
     Page0Item::Opt("texture_detail"),
+    Page0Item::Opt("aniso_16"),
     Page0Item::Extra("performance_preset"),
     Page0Item::Action(Action::RestoreLegacyPreset),
     Page0Item::Section("menu.section.framegen"),
@@ -176,6 +177,8 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("antilag2"),
     Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
+    Page0Item::Extra("skip_intro"),
+    Page0Item::Extra("load_tip"),
     Page0Item::Section("menu.section.display"),
     Page0Item::Extra("display_mode"),
     Page0Item::Opt("vsync"),
@@ -335,6 +338,9 @@ fn page_button_hints(style: MenuPromptStyle) -> (&'static str, &'static str, Opt
 pub(super) struct Menu {
     wheel_remaining: i32,
     open: bool,
+    /// Earliest instant a debounced `When::Reset` block change may be handed
+    /// over while the settings menu remains open (`None` when idle or flushed on close).
+    pub(super) reset_hold_until: Option<Instant>,
     /// The session and total minutes shown last (the menu is shown again when
     /// they change while it is open).
     playtime: Option<crate::playtime::Minutes>,
@@ -385,6 +391,12 @@ fn recorder_offered() -> bool {
     cfg!(feature = "diagnostics") || std::env::var_os("XIAOHU_REFL_RECORD_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// Whether the menu and the launcher show the setting `key`. Frame Warp is
+/// out until it is repaired (`framewarp::offered`).
+pub(super) fn opt_offered(key: &str) -> bool {
+    key != "frame_warp" || cfg!(test) || xiaohu_gpu::framewarp::offered()
+}
+
 /// Builds the flat display list (including section headers) for `page`.
 pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
     match page {
@@ -393,6 +405,7 @@ pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
             for &item in PAGE0_LAYOUT {
                 match item {
                     Page0Item::Section(key) => out.push(Entry::Section(key)),
+                    Page0Item::Opt(key) if !opt_offered(key) => {}
                     Page0Item::Opt(key) => {
                         if let Some(i) = find_opt(s, key) {
                             out.push(Entry::Opt(i));
@@ -411,7 +424,7 @@ pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
             out
         }
         1 => (0..s.opts.len())
-            .filter(|&i| s.opts[i].def.page == Page::Picture)
+            .filter(|&i| s.opts[i].def.page == Page::Picture && opt_offered(s.opts[i].def.key))
             .map(Entry::Opt)
             .collect(),
         _ => (0..s.opts.len())
@@ -758,6 +771,7 @@ fn close(s: &mut State) {
     s.menu.wheel_remaining = 0;
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
+    s.menu.reset_hold_until = None;
     OPEN.store(false, Ordering::Release);
     s.menu.on_pending_restart = [false; PAGE_COUNT];
     s.menu.confirm_action = None;
@@ -1555,6 +1569,12 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_MFG_UNLOCKER",
     "XIAOHU_FRAME_WARP",
     "VICTORY_FRAME_WARP",
+    "XIAOHU_ANISO_16",
+    "VICTORY_ANISO_16",
+    "XIAOHU_SKIP_INTRO",
+    "VICTORY_SKIP_INTRO",
+    "XIAOHU_LOAD_TIP",
+    "VICTORY_LOAD_TIP",
 ];
 
 const RESTART_WAIT_OLD_PRIMARY: &str = "XIAOHU_RESTART_WAIT_OLD";
@@ -2031,11 +2051,12 @@ fn restore_performance_preset(s: &mut State) {
     }
     staged.remove(PERFORMANCE_BACKUP_MARKER);
 
-    if let Err(e) = save(&s.path, &staged.text()) {
+    if let Err(e) = super::save_as(&s.path, &staged.text(), s.file.can_replace()) {
         performance_save_failed(s, e);
         return;
     }
 
+    staged.mark_saved();
     s.file = staged;
     for (index, value) in to_apply {
         let opt = &mut s.opts[index];
@@ -2056,14 +2077,18 @@ fn restore_performance_preset(s: &mut State) {
                 .and_then(|x| x.wanted.map(|i| x.def.choices[i].text));
             sync_victory_for_opt("upscaler_mode", mode_text);
         }
+        let menu_open = s.menu.open;
         let opt = &mut s.opts[index];
         match opt.when(s.live) {
             When::Now | When::Reset if !def.target.in_block() => {
                 opt.running = value;
                 super::ours(def.target, value.map(|i| def.choices[i].value));
             }
-            When::Now | When::Reset => {
+            w @ (When::Now | When::Reset) => {
                 opt.queued = Some(value);
+                if w == When::Reset && menu_open {
+                    s.menu.reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
+                }
                 QUEUED.store(true, std::sync::atomic::Ordering::Release);
             }
             When::Start(_) => {}
@@ -2133,7 +2158,7 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
     let pick_text = to.map(|i| def.choices[i].text);
     let text = pick_text.unwrap_or("default");
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = match super::save_file(&s.path, &mut s.file) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -2178,6 +2203,7 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         s.menu.note = Some(note.to_owned());
     }
 
+    let menu_open = s.menu.open;
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
@@ -2192,6 +2218,9 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
+            if w == When::Reset && menu_open {
+                s.menu.reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
+            }
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
                 "at once"
@@ -2242,7 +2271,7 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
         if def.live { "now" } else { "next start" }
     );
     s.file.set_in_section(def.key, ini_val, "xiaohu");
-    let _ = save(&s.path, &s.file.text());
+    let _ = super::save_file(&s.path, &mut s.file);
     match super::sync_victory_for_extra(def, victory_val) {
         Ok(p) => {
             println!(
@@ -2481,6 +2510,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "resolution" => MenuIcon::Monitor,
         "exposure" => MenuIcon::Spark,
         "texture_detail" => MenuIcon::Layers,
+        "aniso_16" => MenuIcon::Layers,
         "frame_generation" => MenuIcon::Layers,
         "mfg_unlocker" => MenuIcon::Bolt,
         "frame_generator" => MenuIcon::StarGear,
@@ -2509,6 +2539,7 @@ fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" | "dlss_rr_shadows" => MenuIcon::Sun,
+        "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,
@@ -5691,5 +5722,77 @@ mod swallow_tests {
         let on_disk = std::fs::read_to_string(&s.path).unwrap();
         assert!(on_disk.contains("upscaler_mode = quality"));
         assert!(!on_disk.contains(PERFORMANCE_BACKUP_MARKER));
+    }
+
+    #[test]
+    fn skip_intro_f1_row_round_trips_and_marks_pending_restart() {
+        let _guard = crate::settings::test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("skip-intro-f1-menu");
+        let ini_path = home.path().join("settings.ini");
+        std::fs::write(&ini_path, "[xiaohu]\n").unwrap();
+        let mut s = State {
+            path: ini_path.clone(),
+            file: crate::settings::file::File::parse("[xiaohu]\n"),
+            opts: xiaohu_game::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: crate::settings::EXTRAS
+                .iter()
+                .map(|def| crate::settings::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let ex_idx = s
+            .extras
+            .iter()
+            .position(|ex| ex.def.key == "skip_intro")
+            .expect("skip_intro extra exists");
+        assert_eq!(s.extras[ex_idx].wanted, 0);
+        assert!(s.extras[ex_idx].is_restart_only());
+        assert!(!s.extras[ex_idx].pending_restart());
+        assert!(entries_for_page(&s, 0).contains(&Entry::Extra(ex_idx)));
+        assert!(RESTART_CLEAR_ENV.contains(&"XIAOHU_SKIP_INTRO"));
+        assert!(RESTART_CLEAR_ENV.contains(&"VICTORY_SKIP_INTRO"));
+
+        // Switch auto -> on -> off -> auto and verify settings.ini + victory-settings.txt.
+        change_extra(&mut s, ex_idx, 1);
+        assert!(s.extras[ex_idx].pending_restart());
+        let ini_on = std::fs::read_to_string(&ini_path).unwrap();
+        let vic_on = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(ini_on.contains("skip_intro = on"), "{ini_on}");
+        assert!(vic_on.contains("XIAOHU_SKIP_INTRO=on"), "{vic_on}");
+
+        change_extra(&mut s, ex_idx, 2);
+        let ini_off = std::fs::read_to_string(&ini_path).unwrap();
+        let vic_off = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(ini_off.contains("skip_intro = off"), "{ini_off}");
+        assert!(vic_off.contains("XIAOHU_SKIP_INTRO=off"), "{vic_off}");
+
+        change_extra(&mut s, ex_idx, 0);
+        assert!(!s.extras[ex_idx].pending_restart());
+        let ini_auto = std::fs::read_to_string(&ini_path).unwrap();
+        let vic_auto = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(ini_auto.contains("skip_intro = auto"), "{ini_auto}");
+        assert!(vic_auto.contains("XIAOHU_SKIP_INTRO=\r\n"), "{vic_auto:?}");
     }
 }

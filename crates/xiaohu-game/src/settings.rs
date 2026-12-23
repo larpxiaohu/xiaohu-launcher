@@ -65,6 +65,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`xiaohu_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Opt-in 16x anisotropic filtering override (`xiaohu_gpu::sampler::aniso_16`,
+    /// `XIAOHU_ANISO_16`): 0 off (default), 1 on.
+    Aniso16,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -117,6 +120,7 @@ impl Target {
             Target::MfgUnlocker => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Aniso16 => Some("off"),
             Target::NvapiCvv => Some("off"),
             Target::Vsync => Some("off"),
             Target::Language => Some("auto"),
@@ -146,6 +150,7 @@ impl Target {
             | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Aniso16
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
@@ -680,6 +685,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("XIAOHU_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "aniso_16",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Forces the title's anisotropic samplers (static and heap) to filter at 16x instead of their own level, leaving point, linear and comparison samplers untouched. Off by default; takes effect at next start.",
+        target: Target::Aniso16,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("static samplers and pipelines are built with this setting at start"),
+        env: Some("XIAOHU_ANISO_16"),
     },
     Setting {
         key: "draw_scale",

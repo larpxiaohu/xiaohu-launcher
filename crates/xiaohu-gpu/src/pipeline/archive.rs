@@ -359,10 +359,11 @@ fn find_external_recipes_file() -> Option<PathBuf> {
 }
 
 /// Loads the archive pipeline recipe table when `XIAOHU_ARCHIVE_PRECOMPILE` is
-/// enabled. Returns `None` when off (zero decompression, zero allocations).
+/// (or `XIAOHU_FIRST_START`) is enabled. Returns `None` when off (zero
+/// decompression, zero allocations).
 pub(super) fn load_recipes() -> Option<ArchiveRecipes> {
     match crate::perf_flags::archive_precompile_mode() {
-        ArchivePrecompileMode::Off => None,
+        ArchivePrecompileMode::Off if !crate::perf_flags::first_start() => None,
         ArchivePrecompileMode::File(path) => match std::fs::read(path) {
             Ok(bytes) => match decode_recipes(&bytes, "file") {
                 Ok(table) => Some(table),
@@ -384,7 +385,7 @@ pub(super) fn load_recipes() -> Option<ArchiveRecipes> {
                 decode_recipes(BUILTIN_ARCHIVE_RECIPES, "builtin").ok()
             }
         },
-        ArchivePrecompileMode::Default => {
+        ArchivePrecompileMode::Default | ArchivePrecompileMode::Off => {
             if let Some(ext) = find_external_recipes_file()
                 && let Ok(bytes) = std::fs::read(&ext)
                 && let Ok(table) = decode_recipes(&bytes, "external")

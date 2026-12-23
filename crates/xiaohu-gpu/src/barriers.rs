@@ -180,14 +180,14 @@ pub(crate) const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
-/// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
+/// 0x144E3A780; the title's global barrier ORs pending ones): ALL, DRAW,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+const SYNC_IMAGE: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | ACCESS_RESOLVE_SOURCE | 0x10000;
+    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | ACCESS_STREAM_OUTPUT | 0x200 | 0x400 | 0x800 | 0x1000 | ACCESS_RESOLVE_SOURCE | 0x10000;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -221,6 +221,7 @@ struct Group {
 }
 
 /// `D3D12_BUFFER_BARRIER`.
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct BufferRecord {
     sync: [u32; 2],
@@ -1039,6 +1040,12 @@ pub(crate) fn global_compute_read() -> [Global; 2] {
     ]
 }
 
+/// Post-dispatch global barrier for a compute pass that both reads title SRVs
+/// and writes a title UAV: flushes both reads and UAV writes to later work.
+pub(crate) fn global_compute_rw_behind() -> Global {
+    Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }
+}
+
 /// One `Barrier` call of the global barrier `global` (none for a pass that
 /// reads no texture of the title's) and the texture barriers `textures` (none
 /// is fine) into `list`.
@@ -1832,11 +1839,23 @@ fn layout_name(layout: u32) -> String {
 pub(crate) struct IndirectOrder {
     pub(crate) any: bool,
     pub(crate) from_write: bool,
+    /// Any entry of a buffer or unknown group, reads before it included: the
+    /// second half of a write published in two steps (write -> shader read,
+    /// shader read -> indirect argument).
+    pub(crate) from_buffer: bool,
 }
+
+/// The number of distinct copies to scan before indexing a wide title call.
+const TEXTURE_COPY_LINEAR_LIMIT: usize = 64;
 
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
+    /// Candidate buffer entries resolved into per-resource `Buffer` barriers
+    /// after releasing diagnostic map locks (`XIAOHU_NARROW_BUFFERS`, default OFF).
+    candidates: Vec<(usize, BufferRecord)>,
+    targets: crate::host::FastMap<usize, usize>,
+    buffers: Vec<Buffer>,
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
@@ -1852,6 +1871,9 @@ pub(crate) struct Read {
     /// before execute-indirect ([`Global::orders_indirect`] and
     /// [`Global::from_buffer_write`]).
     pub(crate) orders_indirect_write: bool,
+    /// Whether a kept entry from a buffer or unknown group orders
+    /// execute-indirect after it, whatever its `AccessBefore`.
+    pub(crate) orders_indirect_buffer: bool,
     /// Kept entries given the clamp's read ([`Read::normalize_globals`]).
     #[cfg(feature = "diagnostics")]
     widened: u32,
@@ -1864,6 +1886,9 @@ pub(crate) struct Read {
     textures: Vec<Texture>,
     repairs: Vec<(usize, Texture)>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    // Only populated for a wide call. The keys are identities of Arcs in
+    // copies, which owns them and determines their first-occurrence order.
+    copy_indices: crate::host::FastMap<usize, usize>,
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
     /// later list must start a new scope before naming it again
@@ -1929,12 +1954,16 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
 }
 
 fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, keep_cp_reads: bool) {
+    read.candidates.clear();
+    read.targets.clear();
+    read.buffers.clear();
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.orders_indirect_write = false;
+    read.orders_indirect_buffer = false;
     read.textures.clear();
-    read.copies.clear();
+    read.clear_copies();
     read.repairs.clear();
     read.says.clear();
     read.twins.clear();
@@ -1989,6 +2018,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    let collect = narrow_buffers();
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -1996,7 +2026,11 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
+                        let before = read.kept.len();
                         read.take_buffer(g, covered, keep_cp_reads);
+                        if collect && read.kept.len() != before {
+                            read.candidates.push((before, *r));
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -2031,7 +2065,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
     }
     #[cfg(feature = "diagnostics")]
     {
-        stats::add(stats::PASSED, read.kept.len() as u64);
+        stats::add(stats::PASSED, (read.kept.len() - read.candidates.len()) as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
         stats::add(stats::CALLS, 1);
@@ -2045,6 +2079,7 @@ fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool, k
 
 /// The index used by both layout entries and depth-twin copies. In linear
 /// mode each barrier can transfer its own reference to the list's entries.
+#[cfg(test)]
 fn hold_texture<T>(copies: &mut Vec<std::sync::Arc<T>>, copy: &std::sync::Arc<T>, linear: bool) -> usize {
     if !linear && let Some(at) = copies.iter().position(|held| std::sync::Arc::ptr_eq(held, copy)) {
         return at;
@@ -2180,15 +2215,7 @@ impl Read {
         for g in &mut self.kept {
             #[cfg(feature = "diagnostics")]
             let before = *g;
-            if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
-            if g.access[1] != ACCESS_COMMON
-                && g.access[1] != ACCESS_NO_ACCESS
-                && g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0
-            {
-                g.access[1] |= ACCESS_SHADER_RESOURCE;
-            }
+            normalize_indirect_reads(g, crate::indirect::may_read_arguments());
             #[cfg(feature = "diagnostics")]
             {
                 self.widened += u32::from(*g != before);
@@ -2259,6 +2286,49 @@ impl Read {
         self.kept.truncate(write);
     }
 
+    #[inline]
+    fn copy_index(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> usize {
+        let next = self.copies.len();
+        if next >= TEXTURE_COPY_LINEAR_LIMIT {
+            return self.indexed_copy(copy, next);
+        }
+        if let Some(at) = self.copies.iter().position(|held| std::sync::Arc::ptr_eq(held, copy)) {
+            return at;
+        }
+        self.copies.push(copy.clone());
+        next
+    }
+
+    #[inline(never)]
+    fn indexed_copy(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>, next: usize) -> usize {
+        use std::{collections::hash_map::Entry, sync::Arc};
+
+        if self.copy_indices.is_empty() {
+            self.copy_indices.extend(
+                self.copies.iter().enumerate().map(|(at, held)| (Arc::as_ptr(held) as usize, at)),
+            );
+        }
+        match self.copy_indices.entry(Arc::as_ptr(copy) as usize) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                at.insert(next);
+                self.copies.push(copy.clone());
+                next
+            }
+        }
+    }
+
+    fn clear_copies(&mut self) {
+        use crate::host::Reuse;
+
+        // A single call can contain many groups. Release oversized tables
+        // and avoid clearing an already empty table on small calls.
+        if !self.copy_indices.is_empty() {
+            self.copy_indices.reuse();
+        }
+        self.copies.clear();
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -2282,13 +2352,7 @@ impl Read {
         if tex_narrowed && !self.verify_shadow {
             NARROW_BUF_TEX_TERMINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
-        };
+        let at = self.copy_index(&copy);
         let copy_dir = classify_twin_barrier(r.layout);
         let twin = if crate::perf_flags::lazy_depth_twins() {
             if depth_unordered {
@@ -2442,6 +2506,7 @@ impl Read {
         }
         let orders = g.orders_indirect();
         self.orders_indirect |= orders;
+        self.orders_indirect_buffer |= from_buffer && orders;
         if from_buffer && orders && g.from_buffer_write() {
             self.orders_indirect_write = true;
         }
@@ -2509,20 +2574,13 @@ impl Read {
         }
         let orders = g.orders_indirect();
         self.orders_indirect |= orders;
+        self.orders_indirect_buffer |= from_buffer && orders;
         if from_buffer && orders && g.from_buffer_write() {
             self.orders_indirect_write = true;
         }
         #[cfg(feature = "diagnostics")]
         let before = g;
-        if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-            g.sync[1] |= SYNC_COMPUTE_SHADING;
-        }
-        if g.access[1] != ACCESS_COMMON
-            && g.access[1] != ACCESS_NO_ACCESS
-            && g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0
-        {
-            g.access[1] |= ACCESS_SHADER_RESOURCE;
-        }
+        normalize_indirect_reads(&mut g, crate::indirect::may_read_arguments());
         #[cfg(feature = "diagnostics")]
         {
             self.widened += u32::from(g != before);
@@ -2610,7 +2668,13 @@ impl Read {
         if tex_narrowed && !self.verify_shadow {
             NARROW_BUF_TEX_TERMINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let at = hold_texture(&mut self.copies, copy, linear);
+        let at = if linear {
+            let at = self.copies.len();
+            self.copies.push(copy.clone());
+            at
+        } else {
+            self.copy_index(copy)
+        };
         let copy_dir = classify_twin_barrier(r.layout);
         let twin = if crate::perf_flags::lazy_depth_twins() {
             if depth_unordered {
@@ -2819,6 +2883,58 @@ pub(crate) struct Pending {
     enabled: bool,
     active: std::sync::atomic::AtomicBool,
     batch: std::sync::Mutex<RtBatch>,
+    work: Option<Box<Work>>,
+}
+
+// One recording thread, as for RT above. The relaxed flags only skip empty
+// drains. Never hold a storage lock across a driver call.
+#[derive(Default)]
+struct Work {
+    copying: std::sync::atomic::AtomicBool,
+    copies: std::sync::Mutex<Vec<CopySide>>,
+}
+
+/// A live resource of known independent storage. A texture or committed
+/// readback block is tracked whole. Buffers also carry both address ranges.
+#[derive(Clone)]
+pub(crate) struct CopySide {
+    // Runs store source/destination pairs in recording order.
+    target: Option<ID3D12Resource>,
+    texture: Option<(u32, u32)>,
+    #[cfg(feature = "diagnostics")]
+    site: CopySite,
+    resource: usize,
+    ranges: Option<[(u64, u64); 2]>,
+}
+
+impl CopySide {
+    /// The caller has ruled out aliased placements.
+    pub(crate) fn whole(resource: usize) -> Self {
+        Self {
+            target: None,
+            texture: None,
+            #[cfg(feature = "diagnostics")]
+            site: CopySite::Owned,
+            resource,
+            ranges: None,
+        }
+    }
+
+    /// Reject null, empty and wrapping spans rather than guessing disjointness.
+    pub(crate) fn buffer(resource: usize, title: u64, gpu: u64, len: u64) -> Option<Self> {
+        if resource == 0 || title == 0 || gpu == 0 || len == 0 {
+            return None;
+        }
+        let ranges = [(title, title.checked_add(len)?), (gpu, gpu.checked_add(len)?)];
+        Some(Self { ranges: Some(ranges), ..Self::whole(resource) })
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            || self.ranges.zip(other.ranges).is_some_and(|(a, b)| {
+                crate::rt::ranges_overlap(a[0], b[0]) || crate::rt::ranges_overlap(a[1], b[1])
+            })
+    }
 }
 
 #[derive(Default)]
@@ -2832,12 +2948,30 @@ impl Pending {
     /// The default path must not read an atomic in draw/dispatch/copy/wait hot paths.
     pub(crate) fn from_switch() -> Self {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::with_deferred(*ENABLED.get_or_init(|| {
+        static COPIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rt = *ENABLED.get_or_init(|| {
             xiaohu_core::switch::on_either(
                 "XIAOHU_D3D12_DEFERRED_RT_BARRIERS",
                 "VICTORY_D3D12_DEFERRED_RT_BARRIERS",
             )
-        }))
+        });
+        let copies = *COPIES.get_or_init(|| {
+            xiaohu_core::switch::on_either(
+                "XIAOHU_BATCH_COPY_BARRIERS",
+                "VICTORY_BATCH_COPY_BARRIERS",
+            )
+        });
+        Self::with_copies(rt, copies)
+    }
+
+    fn with_copies(enabled: bool, copies: bool) -> Self {
+        Self { work: copies.then(Box::default), ..Self::with_deferred(enabled) }
+    }
+
+    /// Whether to resolve copy storage for hazard checks (`XIAOHU_BATCH_COPY_BARRIERS`, default OFF).
+    #[inline]
+    pub(crate) fn batch_copies(&self) -> bool {
+        self.work.is_some()
     }
 
     pub(crate) fn with_deferred(enabled: bool) -> Self {
@@ -2853,8 +2987,11 @@ impl Pending {
         self.batch.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Discard any unemitted RT ordering before the list is reset.
+    /// Discard pending work when the recording itself is discarded.
     pub(crate) fn clear(&self) {
+        if let Some(w) = &self.work {
+            w.take_copies();
+        }
         if !self.enabled {
             return;
         }
@@ -2871,6 +3008,7 @@ impl Pending {
 /// and pool ranges can share it. When disabled, this is a no-op and callers
 /// record legacy UAV barriers directly.
 pub(crate) fn begin_rt(list: &HostList, top: bool, ranges: impl Iterator<Item = (u64, u64)> + Clone) {
+    flush_work(list);
     let pending = &list.pending_barriers;
     if !pending.enabled {
         return;
@@ -2991,9 +3129,250 @@ pub(crate) fn instance_wait(list: &HostList) {
     dirty_stages::observe_global(list, g);
 }
 
-/// Drain any pending RT ordering before graphics, compute, copies, another barrier or Close.
+const MAX_SIDES: usize = 64;
+type CopyRun = smallvec::SmallVec<[CopySide; MAX_SIDES]>;
+
+impl Work {
+    fn take_copies(&self) -> Option<CopyRun> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.copying.load(Relaxed) {
+            return None;
+        }
+        self.copying.store(false, Relaxed);
+        Some(self.copies.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect())
+    }
+}
+
+/// Attach both directional targets or neither. The list pins the handles
+/// through execution when recording the first barrier for this pair.
+pub(crate) fn owned_pair(
+    mut sides: [CopySide; 2],
+    src: &crate::shadow::Shadow,
+    dst: &crate::shadow::Shadow,
+) -> [CopySide; 2] {
+    if narrow_buffers()
+        && src.buffer != dst.buffer
+        && let Some((a, Some(b))) = copy_scopes(Wait::CopyBefore, false)
+        && copy_allows(src, a)
+        && copy_allows(dst, b)
+    {
+        sides[0].target = Some(src.buffer.clone());
+        sides[1].target = Some(dst.buffer.clone());
+    }
+    sides
+}
+
+/// Origin of an owned copy wait for diagnostic attribution.
+#[derive(Clone, Copy)]
+pub(crate) enum CopySite {
+    #[cfg(feature = "diagnostics")]
+    Owned,
+    FootprintUpload,
+    ReadBack,
+    IntoBlock,
+}
+
+/// Immediate completion for copies outside a deferred run.
+pub(crate) enum CopyEnd {
+    Deferred,
+    Global(CopySite),
+    Mixed([CopySide; 2]),
+}
+
+impl CopyEnd {
+    /// Finish immediately unless the run owns the trailing wait.
+    pub(crate) fn finish(self, list: &HostList) {
+        match self {
+            Self::Deferred => {}
+            Self::Global(_site) => {
+                #[cfg(feature = "diagnostics")]
+                stats::copy_wait(false, _site);
+                wait(list, Wait::CopyAfter);
+            }
+            Self::Mixed(pair) => finish_run(list, &pair),
+        }
+    }
+}
+
+/// Unaligned uploads pass through a temporary resource with its own transition.
+pub(crate) fn footprint_before(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    stats::copy_wait(false, CopySite::FootprintUpload);
+    wait(list, Wait::CopyBefore);
+}
+
+/// Both resources must be independent. A missing layout still permits global batching.
+pub(crate) fn mixed_copy(
+    list: &HostList,
+    site: CopySite,
+    sides: Option<[CopySide; 2]>,
+    buffer: &ID3D12Resource,
+    shadow: Option<&crate::shadow::Shadow>,
+    texture: Option<(&ID3D12Resource, u32, u32)>,
+) -> CopyEnd {
+    let upload = matches!(site, CopySite::FootprintUpload);
+    let mut sides = sides.filter(|[a, b]| !a.meets(b));
+    if let Some(pair) = &mut sides {
+        #[cfg(feature = "diagnostics")]
+        for side in &mut *pair {
+            side.site = site;
+        }
+        let i = usize::from(!upload);
+        let access = if upload { ACCESS_COPY_DEST } else { ACCESS_COPY_SOURCE };
+        if narrow_buffers()
+            && let Some((tex, sub, layout)) = texture
+            && holds(layout, access)
+            && let Some((src, Some(dst))) = copy_scopes(Wait::CopyBefore, false)
+            && shadow.map_or_else(
+                || matches!(site, CopySite::IntoBlock),
+                |copy| copy_allows(copy, if upload { src } else { dst }),
+            )
+        {
+            pair[i].target = Some(buffer.clone());
+            pair[1 - i].target = Some(tex.clone());
+            pair[1 - i].texture = Some((sub, layout));
+        }
+    }
+    if list.pending_barriers.batch_copies() && sides.is_some() {
+        if before_copy(list, sides) {
+            return CopyEnd::Deferred;
+        }
+    } else if let Some(pair) = sides.filter(|p| p[0].target.is_some()) {
+        flush(list);
+        emit_run(list, Wait::CopyBefore, &pair);
+        return CopyEnd::Mixed(pair);
+    } else {
+        wait(list, Wait::CopyBefore);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::copy_wait(false, site);
+    CopyEnd::Global(site)
+}
+
+fn finish_run(list: &HostList, sides: &[CopySide]) {
+    emit_run(list, Wait::CopyAfter, sides);
+}
+
+fn emit_run(list: &HostList, wait: Wait, sides: &[CopySide]) {
+    let narrow = sides.iter().all(|s| s.target.is_some());
+    #[cfg(feature = "diagnostics")]
+    {
+        // Charge shared waits exactly once, to the copy at that edge of the run.
+        let edge = if wait == Wait::CopyBefore { 0 } else { sides.len() - 1 };
+        stats::copy_wait(narrow, sides[edge].site);
+    }
+    if !narrow {
+        emit_wait(list, wait);
+        return;
+    }
+    let Some((src, Some(dst))) = copy_scopes(wait, false) else {
+        return;
+    };
+    let mut buffers = smallvec::SmallVec::<[Buffer; MAX_SIDES]>::new();
+    let mut textures = smallvec::SmallVec::<[Texture; MAX_SIDES]>::new();
+    for (i, side) in sides.iter().enumerate() {
+        let resource = side.target.as_ref().expect("checked every target above");
+        if wait == Wait::CopyBefore {
+            list.keep(resource);
+        }
+        let g = if i % 2 == 0 { src } else { dst };
+        if let Some((sub, layout)) = side.texture {
+            textures.push(Texture {
+                sync: g.sync,
+                access: g.access,
+                layout: [layout; 2],
+                resource: resource.as_raw(),
+                sub: [sub, 0, 0, 0, 0, 0],
+                flags: 0,
+            });
+        } else {
+            buffers.push(buffer_barrier(resource, g));
+        }
+    }
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    list.noted_barrier();
+    list.leave_mesh();
+    record_groups(&list.list7, &[], &buffers, &textures);
+    drop_covered::opaque(list);
+    if wait == Wait::CopyAfter {
+        if crate::indirect_batch::light_on() {
+            crate::indirect_batch::ordered_write(list);
+        } else {
+            crate::indirect_batch::ordered(list);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, {}): {} buffers, {} textures", wait.name(), buffers.len(), textures.len()));
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+}
+
+/// Reserve a copy in the current run. False means the caller must emit
+/// CopyAfter immediately. No transition or other GPU work may intervene.
+pub(crate) fn before_copy(list: &HostList, sides: Option<[CopySide; 2]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((w, sides)) = list
+        .pending_barriers
+        .work
+        .as_ref()
+        .zip(sides.filter(|[a, b]| !a.meets(b)))
+    else {
+        wait(list, Wait::CopyBefore);
+        return false;
+    };
+    before_buffer_copy(list);
+    // Compare both sides with every earlier side, including read/read.
+    // Bound the scan and retain the allocation across runs and resets.
+    let narrow = sides.iter().all(|s| s.target.is_some());
+    let mut run = w.copies.lock().unwrap_or_else(|e| e.into_inner());
+    let split = run.len() == MAX_SIDES
+        || run.first().is_some_and(|old| old.target.is_some() != narrow)
+        || run.iter().any(|old| sides.iter().any(|s| s.meets(old)));
+    let previous = split.then(|| run.drain(..).collect::<CopyRun>());
+    let first = run.is_empty();
+    let before = (first || narrow).then(|| sides.clone());
+    run.extend(sides);
+    drop(run);
+    list.after_full_barrier.store(false, Relaxed);
+    if let Some(previous) = previous {
+        finish_run(list, &previous);
+    }
+    // A targeted wait cannot cover a future pair. Order each new pair
+    // before its copy, then drain all independent sides together.
+    if let Some(before) = before {
+        emit_run(list, Wait::CopyBefore, &before);
+    }
+    w.copying.store(true, Relaxed);
+    true
+}
+
+/// A potential copy can extend only a copy run.
+#[inline]
+pub(crate) fn before_buffer_copy(list: &HostList) {
+    flush_rt(list);
+}
+
+/// Drain non-RT work before exposing the list to arbitrary recording hooks.
+#[inline]
+pub(crate) fn flush_work(list: &HostList) {
+    if let Some(w) = &list.pending_barriers.work {
+        if let Some(run) = w.take_copies() {
+            finish_run(list, &run);
+        }
+    }
+}
+
+/// Drain pending ordering before graphics, compute, copies, another barrier or Close.
 #[inline]
 pub(crate) fn flush(list: &HostList) {
+    flush_work(list);
+    flush_rt(list);
+}
+
+#[inline]
+fn flush_rt(list: &HostList) {
     if !list.pending_barriers.enabled {
         return;
     }
@@ -3142,6 +3521,10 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     if wait != Wait::ClampAfter {
         flush(list);
     }
+    emit_wait(list, wait);
+}
+
+fn emit_wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -3167,7 +3550,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     // clamp's own wait does not (`crate::indirect_batch`).
     if wait != Wait::ClampAfter && wait.global().orders_indirect() {
         if crate::indirect_batch::light_on() {
-            if wait.global().from_buffer_write() {
+            if crate::indirect_batch::ends_stretch(wait.global().from_buffer_write(), true, list.is_fed_dirty()) {
                 crate::indirect_batch::ordered_write(list);
             }
         } else {
@@ -3456,13 +3839,14 @@ pub(crate) fn copy_texture_between(
 /// when both are off.
 pub(crate) fn clamp_after_scoped(list: &HostList, dst: &ID3D12Resource) {
     let narrow_clamp = crate::perf_flags::indirect_clamp_narrow();
-    if !crate::perf_flags::scoped_barriers() && !narrow_clamp {
+    if !crate::perf_flags::scoped_barriers() && !narrow_clamp && !narrow_buffers() {
         wait(list, Wait::ClampAfter);
         return;
     }
     if narrow_clamp {
         INDIRECT_CLAMP_NARROW_AFTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    list.keep(dst);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -3544,12 +3928,15 @@ pub(crate) fn uav_wait_buffers(list: &HostList, buffers: &[&ID3D12Resource]) {
 }
 
 /// Whether host layout `layout` is legal for UAV access on an enhanced-barrier
-/// texture without a layout transition.
+/// ordinary texture without a layout transition.
+///
+/// Under the D3D12 Enhanced Barriers specification, `D3D12_BARRIER_LAYOUT_COMMON`
+/// allows shader reads, copies, and present, NOT unordered access on textures
+/// without `D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`.
 pub(crate) fn holds_uav(layout: u32) -> bool {
     matches!(
         layout,
-        LAYOUT_COMMON
-            | LAYOUT_DIRECT_COMMON
+        LAYOUT_DIRECT_COMMON
             | LAYOUT_COMPUTE_COMMON
             | LAYOUT_UNORDERED_ACCESS
             | LAYOUT_DIRECT_UNORDERED_ACCESS
@@ -3930,6 +4317,425 @@ fn read_fused(count: u32, groups: *const u8, read: &mut Read, linear: bool, afte
     read_fused_with(count, groups, read, linear, after_full, false);
 }
 
+/// D3D12 requires the whole buffer even for a subrange of title memory.
+fn buffer_barrier(resource: &ID3D12Resource, g: Global) -> Buffer {
+    Buffer {
+        sync: g.sync,
+        access: g.access,
+        resource: resource.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+/// Opt-in (`XIAOHU_NARROW_BUFFERS` / `VICTORY_NARROW_BUFFERS`, default OFF):
+/// narrow eligible exclusive title buffer barriers, owned copy waits, clamp
+/// waits, and card constants UAV barriers to per-resource barriers.
+#[inline]
+pub(crate) fn narrow_buffers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        xiaohu_core::switch::on_either("XIAOHU_NARROW_BUFFERS", "VICTORY_NARROW_BUFFERS")
+    })
+}
+
+/// Opt-out (`XIAOHU_NARROW_OWNEDSLAB` / `VICTORY_NARROW_OWNEDSLAB`, default ON
+/// when `XIAOHU_NARROW_BUFFERS` is enabled): exclude slab-backed shadow buffers
+/// from narrowing.
+fn narrow_ownedslab() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_NARROW_OWNEDSLAB", "VICTORY_NARROW_OWNEDSLAB")
+            .unwrap_or(true)
+    })
+}
+
+fn slab_policy(slab: bool, enabled: bool) -> Result<(), Fallback> {
+    if slab && !enabled {
+        Err(Fallback::Disabled)
+    } else {
+        Ok(())
+    }
+}
+
+// A self-copy reads first, changes direction after the intermediate
+// buffer's own transition, and ends with only a write to the original.
+fn copy_scopes(wait: Wait, same: bool) -> Option<(Global, Option<Global>)> {
+    let mut src = wait.global();
+    let mut dst = src;
+    match wait {
+        Wait::CopyBefore => {
+            src.access[1] = ACCESS_COPY_SOURCE;
+            dst.access[1] = ACCESS_COPY_DEST;
+        }
+        Wait::CopyBetween if same => return Some((src, None)),
+        Wait::CopyAfter => {
+            src.access[0] = ACCESS_COPY_SOURCE;
+            dst.access[0] = ACCESS_COPY_DEST;
+            if same {
+                return Some((dst, None));
+            }
+        }
+        _ => return None,
+    }
+    Some((src, (!same).then_some(dst)))
+}
+
+fn copy_allows(copy: &crate::shadow::Shadow, g: Global) -> bool {
+    !copy.aliased_pool()
+        && !copy.has_grids()
+        && !copy.fed()
+        && !copy.pieces_buffer()
+        && !copy.window()
+        && !copy.carded()
+        && slab_policy(copy.in_slab(), narrow_ownedslab()).is_ok()
+        && host_buffer_allows(&copy.buffer, g)
+}
+
+/// Order an owned copy with directional per-resource barriers when
+/// `XIAOHU_NARROW_BUFFERS` is enabled, retaining global ordering for alternate
+/// views of the same memory.
+pub(crate) fn copy_buffers(
+    list: &HostList,
+    wait: Wait,
+    src: &crate::shadow::Shadow,
+    dst: &crate::shadow::Shadow,
+) {
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    let scopes = copy_scopes(wait, src.buffer == dst.buffer)
+        .filter(|&(a, b)| narrow_buffers() && copy_allows(src, a) && b.is_none_or(|g| copy_allows(dst, g)));
+    #[cfg(feature = "diagnostics")]
+    stats::copy_wait(scopes.is_some(), CopySite::Owned);
+    let Some((a, b)) = scopes else {
+        self::wait(list, wait);
+        return;
+    };
+    flush(list);
+    list.noted_barrier();
+    list.leave_mesh();
+    list.keep(&src.buffer);
+    let first = buffer_barrier(&src.buffer, a);
+    if let Some(b) = b {
+        list.keep(&dst.buffer);
+        record_groups(&list.list7, &[], &[first, buffer_barrier(&dst.buffer, b)], &[]);
+    } else {
+        record_groups(&list.list7, &[], &[first], &[]);
+    }
+    drop_covered::opaque(list);
+    if wait == Wait::CopyAfter {
+        if crate::indirect_batch::light_on() {
+            crate::indirect_batch::ordered_write(list);
+        } else {
+            crate::indirect_batch::ordered(list);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, {}): copy buffers", wait.name()));
+        recorded(list, wait.site());
+        crate::passes::by(wait.site());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fallback {
+    Unknown,
+    Split,
+    Range,
+    Heapfeed,
+    Poolheap,
+    Pieces,
+    RebindCreation,
+    RebindTaken,
+    RebindBufobj,
+    RebindWindow,
+    RebindUploaded,
+    RebindSpan,
+    Carded,
+    MergeConflict,
+    Scope,
+    Disabled,
+}
+
+fn normalize_indirect_reads(g: &mut Global, possible: bool) {
+    if !possible {
+        return;
+    }
+    if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 && g.sync[1] & (SYNC_ALL | SYNC_ALL_SHADING) == 0 {
+        g.sync[1] |= SYNC_COMPUTE_SHADING;
+    }
+    if g.access[1] != ACCESS_COMMON
+        && g.access[1] != ACCESS_NO_ACCESS
+        && g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0
+    {
+        g.access[1] |= ACCESS_SHADER_RESOURCE;
+    }
+}
+
+fn buffer_scope(r: BufferRecord) -> Result<Global, Fallback> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT;
+    let mut g = Global { sync: r.sync, access: r.access };
+    if g.sync.contains(&(D3D12_BARRIER_SYNC_SPLIT.0 as u32)) {
+        return Err(Fallback::Split);
+    }
+    if !g.known() || crate::shadow::in_null_page(r.resource as u64) {
+        return Err(Fallback::Unknown);
+    }
+    for sync in &mut g.sync {
+        if *sync & SYNC_ALL != 0 {
+            *sync = SYNC_ALL;
+        }
+    }
+    if !buffer_access(g) {
+        return Err(Fallback::Scope);
+    }
+    Ok(g)
+}
+
+const BUFFER_WRITES: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_STREAM_OUTPUT;
+
+fn buffer_access(g: Global) -> bool {
+    const BUFFER: u32 = (PURE_READ_ACCESSES & !ACCESS_RESOLVE_SOURCE) | BUFFER_WRITES;
+    // NONE requires an execution-scope boundary. Keep the title reader's
+    // existing elision rather than introducing that promise on a host alias.
+    g.sync.into_iter().zip(g.access).all(|(sync, access)| {
+        if sync == SYNC_NONE || (sync & SYNC_ALL != 0 && sync != SYNC_ALL) {
+            return false;
+        }
+        if access == ACCESS_NO_ACCESS {
+            return true;
+        }
+        // DirectX-Specs, Enhanced Barriers: each access needs a matching sync.
+        const DRAW: u32 = 0x2;
+        const VERTEX: u32 = SYNC_ALL | DRAW | 0x8 | SYNC_ALL_SHADING;
+        const SHADING: u32 = VERTEX | 0x10 | SYNC_COMPUTE_SHADING;
+        let supports = |bits, stages| access & bits == 0 || sync & stages != 0;
+        access & !BUFFER == 0
+            && (access & BUFFER_WRITES == 0 || access.is_power_of_two())
+            && supports(0x1 | ACCESS_STREAM_OUTPUT, VERTEX)
+            && supports(0x2 | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, SHADING)
+            && supports(0x4, SYNC_ALL | DRAW | 0x4)
+            && supports(ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, SYNC_ALL | SYNC_COPY)
+            && supports(ACCESS_INDIRECT_ARGUMENT, SYNC_ALL | SYNC_EXECUTE_INDIRECT)
+    })
+}
+
+fn host_buffer_allows(resource: &ID3D12Resource, g: Global) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: both queries borrow a live resource and write only the supplied result.
+    let desc = unsafe {
+        if resource.GetHeapProperties(Some(&mut heap), None).is_err() {
+            return false;
+        }
+        resource.GetDesc()
+    };
+    let access = g.access[0] | g.access[1];
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && matches!(heap.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM)
+        && (access & ACCESS_UNORDERED_ACCESS == 0
+            || desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        && (access & ACCESS_SHADER_RESOURCE == 0
+            || !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+}
+
+fn merge_scope(mut a: Global, b: Global) -> Option<Global> {
+    for i in 0..2 {
+        if (a.access[i] == ACCESS_NO_ACCESS) != (b.access[i] == ACCESS_NO_ACCESS) {
+            return None;
+        }
+        a.sync[i] |= b.sync[i];
+        if a.sync[i] & SYNC_ALL != 0 {
+            a.sync[i] = SYNC_ALL;
+        }
+        // Buffers have no layout. COMMON covers all buffer accesses,
+        // including incompatible writes, but cannot express deactivation.
+        let union = a.access[i] | b.access[i];
+        if a.access[i] == ACCESS_COMMON
+            || b.access[i] == ACCESS_COMMON
+            || (union & BUFFER_WRITES != 0 && !union.is_power_of_two())
+        {
+            a.sync[i] = SYNC_ALL;
+            a.access[i] = ACCESS_COMMON;
+        } else {
+            a.access[i] = union;
+        }
+    }
+    buffer_access(a).then_some(a)
+}
+
+fn valid_buffer_range(r: BufferRecord, len: u64) -> bool {
+    r.offset < len
+        && r.size != 0
+        && if r.size == u64::MAX { r.offset == 0 } else { r.size <= len - r.offset }
+}
+
+fn exclusive_buffer(r: BufferRecord) -> Result<std::sync::Arc<crate::shadow::Shadow>, Fallback> {
+    let object = r.resource as crate::object::This;
+    if !r.resource.is_multiple_of(align_of::<usize>()) || !crate::resource::is_resource(object) {
+        return Err(Fallback::Unknown);
+    }
+    let (ptr, len) = crate::resource::buffer_bytes(object).ok_or(Fallback::Unknown)?;
+    let start = ptr as u64;
+    let end = start.checked_add(len).ok_or(Fallback::Range)?;
+    if !valid_buffer_range(r, len) {
+        return Err(Fallback::Range);
+    }
+    use crate::resource::Creation;
+    if !matches!(
+        crate::resource::creation(object),
+        Creation::Committed | Creation::Address | Creation::Heap
+    ) {
+        return Err(Fallback::RebindCreation);
+    }
+    use crate::shadow::ExclusiveMiss;
+    let copy = crate::shadow::existing_exclusive(start, end).map_err(|why| match why {
+        ExclusiveMiss::Pieces => Fallback::Pieces,
+        ExclusiveMiss::Missing => Fallback::Unknown,
+        ExclusiveMiss::Overlapping => Fallback::RebindSpan,
+    })?;
+    // A mirror or window overlapping a take can miss the GPU's writes.
+    // The taken copy itself still has to pass the backing checks below.
+    if !copy.taken() && crate::regions::touches_taken(start as usize, len as usize) {
+        return Err(Fallback::RebindTaken);
+    }
+    if crate::bufobj::meets(start as usize, len as usize) {
+        return Err(Fallback::RebindBufobj);
+    }
+    let (base, bytes) = copy.span();
+    if base > start || base.checked_add(bytes).is_none_or(|limit| end > limit) {
+        return Err(Fallback::RebindSpan);
+    }
+    // NO_ACCESS deactivates the entire host resource, including any neighbours.
+    if r.access.contains(&ACCESS_NO_ACCESS)
+        && (r.offset != 0 || bytes != len || (r.size != u64::MAX && r.size != len))
+    {
+        return Err(Fallback::Scope);
+    }
+    shadow_backing(&copy, start, len)?;
+    Ok(copy)
+}
+
+fn shadow_backing(copy: &crate::shadow::Shadow, start: u64, len: u64) -> Result<(), Fallback> {
+    check_backing(
+        copy.has_grids(),
+        copy.pieces_buffer(),
+        copy.window(),
+        copy.carded() && copy.span() != (start, len),
+        copy.aliased_pool(),
+    )?;
+    slab_policy(copy.in_slab(), narrow_ownedslab())
+}
+
+/// A constants copy may order just its source if `XIAOHU_NARROW_BUFFERS` is on
+/// and the registry still names that same exclusive backing.
+pub(crate) fn narrow_shadow_uav(shadow: &crate::shadow::Shadow, address: u64, end: u64) -> bool {
+    narrow_buffers() && eligible_shadow_uav(shadow, address, end)
+}
+
+fn eligible_shadow_uav(shadow: &crate::shadow::Shadow, address: u64, end: u64) -> bool {
+    end > address
+        && uav_backing(shadow_backing(shadow, address, end - address), shadow.uploaded())
+        && crate::shadow::existing_exclusive(address, end)
+            .is_ok_and(|c| std::ptr::eq(c.as_ref(), shadow))
+}
+
+fn uav_backing(backing: Result<(), Fallback>, uploaded: bool) -> bool {
+    backing.is_ok() && !uploaded
+}
+
+fn check_backing(
+    grids: bool,
+    pieces: bool,
+    window: bool,
+    carded: bool,
+    pooled: bool,
+) -> Result<(), Fallback> {
+    if grids {
+        Err(Fallback::Heapfeed)
+    } else if pieces {
+        Err(Fallback::Pieces)
+    } else if window {
+        Err(Fallback::RebindWindow)
+    } else if carded {
+        Err(Fallback::Carded)
+    } else if pooled {
+        Err(Fallback::Poolheap)
+    } else {
+        Ok(())
+    }
+}
+
+fn narrow_entry(
+    list: &HostList,
+    r: BufferRecord,
+    targets: &mut crate::host::FastMap<usize, usize>,
+    buffers: &mut Vec<Buffer>,
+) -> Result<(), Fallback> {
+    if !narrow_buffers() {
+        return Err(Fallback::Disabled);
+    }
+    let mut g = buffer_scope(r)?;
+    let copy = exclusive_buffer(r)?;
+    normalize_indirect_reads(
+        &mut g,
+        copy.span().1 >= crate::indirect::PART_BYTES && crate::indirect::may_read_arguments(),
+    );
+    if list.compute_list {
+        compute_scope(&mut g.sync);
+    }
+    if !buffer_access(g) {
+        return Err(Fallback::Scope);
+    }
+    if !host_buffer_allows(&copy.buffer, g) {
+        return Err(if copy.uploaded() {
+            Fallback::RebindUploaded
+        } else {
+            Fallback::Scope
+        });
+    }
+    match targets.entry(copy.buffer.as_raw() as usize) {
+        std::collections::hash_map::Entry::Occupied(slot) => {
+            let prior = &mut buffers[*slot.get()];
+            let original = Global { sync: prior.sync, access: prior.access };
+            *prior = buffer_barrier(
+                &copy.buffer,
+                merge_scope(original, g).ok_or(Fallback::MergeConflict)?,
+            );
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            list.keep(&copy.buffer);
+            slot.insert(buffers.len());
+            buffers.push(buffer_barrier(&copy.buffer, g));
+        }
+    }
+    Ok(())
+}
+
+// The candidate indices refer to the original globals, including intervening
+// explicit globals and depth twins. Compact in order after the map locks drop.
+fn prepare_buffers(list: &HostList, read: &mut Read) {
+    if read.candidates.is_empty() {
+        return;
+    }
+    let mut candidates = read.candidates.iter().peekable();
+    let mut index = 0;
+    read.kept.retain(|_| {
+        let at = index;
+        index += 1;
+        let Some(&(_, r)) = candidates.next_if(|(i, _)| *i == at) else {
+            return true;
+        };
+        let result = narrow_entry(list, r, &mut read.targets, &mut read.buffers);
+        #[cfg(feature = "diagnostics")]
+        {
+            stats::buffer(result.err(), 1);
+            stats::add(stats::PASSED, u64::from(result.is_err()));
+        }
+        result.is_err()
+    });
+}
+
 fn read_fused_with(
     count: u32,
     groups: *const u8,
@@ -3938,6 +4744,9 @@ fn read_fused_with(
     after_full: bool,
     keep_cp_reads: bool,
 ) {
+    read.candidates.clear();
+    read.targets.clear();
+    read.buffers.clear();
     read.kept.clear();
     read.dropped = [0; 2];
     #[cfg(feature = "diagnostics")]
@@ -3947,8 +4756,9 @@ fn read_fused_with(
     }
     read.orders_indirect = false;
     read.orders_indirect_write = false;
+    read.orders_indirect_buffer = false;
     read.textures.clear();
-    read.copies.clear();
+    read.clear_copies();
     read.repairs.clear();
     read.says.clear();
     read.twins.clear();
@@ -3996,6 +4806,7 @@ fn read_fused_with(
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    let collect = narrow_buffers();
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -4003,7 +4814,11 @@ fn read_fused_with(
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
+                        let before = read.kept.len();
                         read.take_buffer_fused(g, covered, keep_cp_reads);
+                        if collect && read.kept.len() != before {
+                            read.candidates.push((before, *r));
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -4039,7 +4854,7 @@ fn read_fused_with(
     #[cfg(feature = "diagnostics")]
     {
         stats::add(stats::ANY_ACCESS, u64::from(read.any_access));
-        stats::add(stats::PASSED, read.kept.len() as u64);
+        stats::add(stats::PASSED, (read.kept.len() - read.candidates.len()) as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
         stats::add(stats::CALLS, 1);
@@ -4089,6 +4904,7 @@ fn verify_reads_equal(old: &Read, fast: &Read) {
         && says_eq
         && old.orders_indirect == fast.orders_indirect
         && old.orders_indirect_write == fast.orders_indirect_write
+        && old.orders_indirect_buffer == fast.orders_indirect_buffer
         && old.dropped == fast.dropped
         && old.refused == fast.refused
         && old.zeroed == fast.zeroed
@@ -4160,8 +4976,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                     fast.verify_shadow = true;
                     read_fused_with(count, groups, fast, linear, after_full, keep_cp_reads);
                     verify_reads_equal(read, fast);
+                    fast.candidates.clear();
+                    fast.targets.clear();
+                    fast.buffers.clear();
                     fast.textures.clear();
-                    fast.copies.clear();
+                    fast.clear_copies();
                     fast.twins.clear();
                     fast.twin_uavs.clear();
                     fast.zeroed.clear();
@@ -4170,6 +4989,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                 });
             }
         }
+        prepare_buffers(list, read);
         if crate::perf_flags::rt_shadow_product() && !read.textures.is_empty() {
             crate::rt_shadow_composite::reconcile_title_barriers(
                 &read.copies,
@@ -4195,7 +5015,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
             }
         }
         #[cfg(feature = "diagnostics")]
-        let empty = read.kept.is_empty() && read.textures.is_empty();
+        let empty = read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty();
         #[cfg(feature = "diagnostics")]
         stats::elisions(read.rar, read.split_begins, empty && read.twin_uavs.is_empty());
         #[cfg(feature = "diagnostics")]
@@ -4204,8 +5024,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global, {} buffer and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
+                    read.buffers.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
                     read.twins.iter().filter(|t| !t.0).count(),
@@ -4264,17 +5085,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         } else {
             dirty_stages::prune_batch(list, &mut read.kept, &mut read.textures);
         }
-        let empty = read.kept.is_empty() && read.textures.is_empty();
+        let empty = read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty();
         if !empty {
-            if !read.kept.is_empty() {
+            if !read.kept.is_empty() || !read.buffers.is_empty() {
                 list.noted_barrier();
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             list.leave_mesh();
             if read.zeroed.is_empty() && read.copied.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
-                drop_covered::barrier(list, &read.kept, &read.textures);
+                record_groups(&list.list7, &read.kept, &read.buffers, &read.textures);
+                if read.buffers.is_empty() {
+                    drop_covered::barrier(list, &read.kept, &read.textures);
+                } else {
+                    drop_covered::opaque(list);
+                }
             } else {
                 drop_covered::work(list);
                 zero_textures(list, read);
@@ -4315,18 +5140,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         let full = after_full_state(
             after_full,
             &read.kept,
-            !read.textures.is_empty() || !read.twin_uavs.is_empty(),
+            !read.textures.is_empty() || !read.buffers.is_empty() || !read.twin_uavs.is_empty(),
             read.twins.iter().map(|t| t.0),
         );
         list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
         // (The list holds the textures from here: `HostList::stated`.)
+        read.candidates.clear();
+        read.targets.clear();
+        read.buffers.clear();
         read.textures.clear();
-        read.copies.clear();
+        read.clear_copies();
         read.twins.clear();
         read.twin_uavs.clear();
         IndirectOrder {
             any: read.orders_indirect,
             from_write: read.orders_indirect_write,
+            from_buffer: read.orders_indirect_buffer,
         }
     })
 }
@@ -4660,8 +5489,15 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
 /// is, so its discard has made the texture's metadata valid before copies
 /// that each write a part of it ([`zero_boxes`]). The first waits for
 /// everything: what used the memory last may be any member of the pool.
-fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+/// The before-copy vector is cleared and the restore vector is appended to, so
+/// the caller can reuse its per-thread scratch buffers.
+fn copied_batch(
+    textures: &[Texture],
+    copied: &[usize],
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    there.clear();
     for &i in copied {
         let Some(last) = chain_end(textures, i) else { continue };
         let t = textures[last];
@@ -4683,7 +5519,6 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             ..t
         });
     }
-    (there, back)
 }
 
 /// A picked entry that waits for nothing (the title waits for the memory's
@@ -4756,10 +5591,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         let desc = unsafe { texture.GetDesc() };
         Some(clear_view_ranges(&desc, t.sub))
     }));
-    // The batches live in this thread's scratch across calls: no call
-    // allocates for its clears, the largest a call has needed is kept
-    // ([`BatchScratch`]). A call that copies zeros makes those two batches
-    // anew ([`copied_batch`]).
+    // The batches live in this thread's scratch across calls. After the
+    // largest call has warmed it, clears and copied-zero barriers reuse
+    // their capacity.
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
@@ -4774,7 +5608,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
-        record(&list.list7, &read.kept, first);
+        record_groups(&list.list7, &read.kept, &read.buffers, first);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
@@ -4784,14 +5618,14 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         }
         // (Behind the title's batch and the clears, whose textures are others.)
         if !read.copied.is_empty() {
-            let (there, back) = copied_batch(&read.textures, &read.copied);
-            if !there.is_empty() {
-                let any_poison = !read.poisoned.is_empty();
-                let zeros = zero_texels();
-                let poison = any_poison.then(poison_texels).flatten();
-                if zeros.is_some() || poison.is_some() {
-                    record(&list.list7, &[], &there);
-                    for t in &there {
+            let any_poison = !read.poisoned.is_empty();
+            let zeros = zero_texels();
+            let poison = any_poison.then(poison_texels).flatten();
+            if zeros.is_some() || poison.is_some() {
+                copied_batch(&read.textures, &read.copied, &mut scratch.first, &mut scratch.then);
+                if !scratch.first.is_empty() {
+                    record(&list.list7, &[], &scratch.first);
+                    for t in &scratch.first {
                         // SAFETY: as above.
                         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
                         let use_poison = any_poison
@@ -4806,7 +5640,6 @@ fn zero_textures(list: &HostList, read: &mut Read) {
                             copy_texels(&list.list7, texture, t.sub, src, ZERO_TEXELS);
                         }
                     }
-                    scratch.then.extend(back);
                 }
             }
         }
@@ -4827,9 +5660,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
     });
 }
 
-// This thread's scratch for [`zeroed_batch`], kept across calls and grown
-// to the largest a call has needed: the batches are cleared and reused, so
-// a call on the recording thread's barrier path allocates nothing.
+// This thread's scratch for zeroed and copied barrier batches, kept across
+// calls and grown to the largest call; after warm-up, the recording path
+// reuses those capacities.
 thread_local! {
     static SCRATCH: std::cell::RefCell<Option<BatchScratch>> = const { std::cell::RefCell::new(None) };
 }
@@ -5678,7 +6511,25 @@ pub(crate) mod stats {
     const READS_ELIDED: usize = 39;
     const SPLIT_BEGINS_KEPT: usize = 40;
     pub(crate) const SITE_WINDOW_MASK: usize = 41;
-    const COUNTERS: usize = 42;
+    const BUFFER_NARROWED: usize = 42;
+    const FALLBACK: usize = BUFFER_NARROWED + 1;
+    const COPY_GLOBAL: usize = FALLBACK + super::Fallback::Disabled as usize + 1;
+    const COPY_NARROWED: usize = COPY_GLOBAL + 1;
+    const COPY_SITES: usize = COPY_NARROWED + 1;
+    const COUNTERS: usize = COPY_SITES + 8;
+
+    pub(super) fn copy_wait(narrowed: bool, site: super::CopySite) {
+        let slot = COPY_SITES + 2 * site as usize + usize::from(narrowed);
+        BATCH.with_borrow_mut(|b| b.buffers[slot - BUFFER_NARROWED] += 1);
+        let index = if narrowed { COPY_NARROWED } else { COPY_GLOBAL };
+        BATCH.with_borrow_mut(|b| b.buffers[index - BUFFER_NARROWED] += 1);
+    }
+
+    /// Count title buffer decisions on the recording thread.
+    pub(super) fn buffer(reason: Option<super::Fallback>, count: u64) {
+        let index = reason.map_or(0, |r| 1 + r as usize);
+        BATCH.with_borrow_mut(|b| b.buffers[index] += count);
+    }
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -5703,6 +6554,7 @@ pub(crate) mod stats {
         reads: u64,
         split_kept: u64,
         empty: u64,
+        buffers: [u64; COUNTERS - BUFFER_NARROWED],
     }
 
     impl Batch {
@@ -5718,6 +6570,11 @@ pub(crate) mod stats {
             }
             self.calls = 0;
             self.reads = 0;
+            for (i, counter) in self.buffers.iter_mut().enumerate() {
+                if *counter != 0 {
+                    add(BUFFER_NARROWED + i, std::mem::take(counter));
+                }
+            }
             self.split_kept = 0;
             self.empty = 0;
         }
@@ -5790,6 +6647,21 @@ pub(crate) mod stats {
     pub(crate) fn report(frames: f64) {
         BATCH.with_borrow_mut(Batch::flush);
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
+        use super::Fallback::*;
+        for (i, name) in ["copy_owned", "footprint_upload", "read_back", "copy_into_block"].iter().enumerate() {
+            let at = COPY_SITES + 2 * i;
+            tracing::debug!("  owned copy waits {name} per frame: targeted {:.2}, global {:.2}", c[at + 1], c[at]);
+        }
+        tracing::debug!("  owned copy waits per frame: buffer {:.2}, global {:.2}", c[COPY_NARROWED], c[COPY_GLOBAL]);
+        let fallback = |r: super::Fallback| c[FALLBACK + r as usize];
+        tracing::debug!(
+            "  title buffers per frame: buffer_narrowed {:.2}, global_fallback_by_reason unknown {:.2}, split {:.2}, \
+             range {:.2}, heapfeed {:.2}, poolheap {:.2}, pieces {:.2}, rebind_creation {:.2}, rebind_taken {:.2}, \
+             rebind_bufobj {:.2}, rebind_window {:.2}, rebind_uploaded {:.2}, rebind_span {:.2}, carded {:.2}, merge_conflict {:.2}, scope {:.2}, disabled {:.2}",
+            c[BUFFER_NARROWED], fallback(Unknown), fallback(Split), fallback(Range), fallback(Heapfeed),
+            fallback(Poolheap), fallback(Pieces), fallback(RebindCreation), fallback(RebindTaken), fallback(RebindBufobj),
+            fallback(RebindWindow), fallback(RebindUploaded), fallback(RebindSpan), fallback(Carded), fallback(MergeConflict), fallback(Scope), fallback(Disabled),
+        );
         let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
@@ -5954,6 +6826,199 @@ mod tests {
             list.pending_barriers = Pending::with_deferred(true);
             (list, log)
         }};
+    }
+
+    fn copy_side(id: usize) -> CopySide {
+        CopySide::buffer(id, id as u64 * 16, id as u64 * 32, 16).unwrap()
+    }
+
+    #[test]
+    fn narrow_buffers_and_copy_batching_default_off() {
+        assert!(!narrow_buffers());
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!list.pending_barriers.batch_copies());
+        for i in [1, 3] {
+            assert!(!before_copy(&list, Some([copy_side(i), copy_side(i + 1)])));
+            wait(&list, Wait::CopyAfter);
+        }
+        wait(&list, Wait::WindowVisibility);
+        wait(&list, Wait::WindowVisibility);
+        let before = || crate::host::pix_test_support::MockListPixOp::Global(Wait::CopyBefore.global());
+        let after = || crate::host::pix_test_support::MockListPixOp::Global(Wait::CopyAfter.global());
+        let visible = || crate::host::pix_test_support::MockListPixOp::Global(Wait::WindowVisibility.global());
+        assert_eq!(*log.ops.lock().unwrap(), [before(), after(), before(), after(), visible(), visible()]);
+        list.close();
+        log.assert_no_failures();
+    }
+
+    #[test]
+    fn copy_runs_split_on_raw_war_waw_and_aliases_of_any_earlier_copy() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        for hazard in [
+            [copy_side(2), copy_side(5)], // RAW
+            [copy_side(5), copy_side(1)], // WAR
+            [copy_side(5), copy_side(2)], // WAW
+            [copy_side(1), copy_side(5)], // repeated source
+            [CopySide::buffer(2, 1024, 2048, 8).unwrap(), copy_side(5)], // same resource
+            [CopySide::buffer(6, 47, 2048, 8).unwrap(), copy_side(5)], // title overlap
+            [copy_side(5), CopySide::buffer(6, 1024, 79, 8).unwrap()], // GPU overlap
+        ] {
+            let (mut list, log) = crate::host::pix_test_support::mock_host_list();
+            list.pending_barriers = Pending::with_copies(false, true);
+            assert!(before_copy(&list, Some([copy_side(1), copy_side(2)])));
+            assert!(before_copy(&list, Some([copy_side(3), copy_side(4)])));
+            assert_eq!(log.ops.lock().unwrap().len(), 1);
+            assert!(before_copy(&list, Some(hazard)));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), [
+                Global(Wait::CopyBefore.global()), Global(Wait::CopyAfter.global()),
+                Global(Wait::CopyBefore.global()), Global(Wait::CopyAfter.global()), Close,
+            ]);
+        }
+    }
+
+    #[test]
+    fn unknown_copy_storage_and_staging_break_the_run_immediately() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        assert!(CopySide::buffer(1, 1, 0, 4).is_none());
+        assert!(CopySide::buffer(1, u64::MAX, 1, 4).is_none());
+        assert!(CopySide::buffer(1, 1, u64::MAX, 4).is_none());
+        for sides in [None, Some([copy_side(4), copy_side(4)])] {
+            let (mut list, log) = crate::host::pix_test_support::mock_host_list();
+            list.pending_barriers = Pending::with_copies(false, true);
+            assert!(before_copy(&list, Some([copy_side(1), copy_side(2)])));
+            assert!(!before_copy(&list, sides));
+            assert_eq!(*log.ops.lock().unwrap(), [
+                Global(Wait::CopyBefore.global()), Global(Wait::CopyAfter.global()), Global(Wait::CopyBefore.global()),
+            ]);
+            wait(&list, Wait::CopyAfter);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(log.ops.lock().unwrap().len(), 5);
+        }
+    }
+
+    #[test]
+    fn card_constants_uav_requires_the_same_exclusive_shadow() {
+        use crate::shadow::{existing_exclusive, install_test_mirror, register, unregister};
+        let storage = vec![0u8; 4096];
+        let key = storage.as_ptr() as usize;
+        let start = key as u64;
+        let end = start + storage.len() as u64;
+        register(key, start, end - start);
+        install_test_mirror(start, key);
+        let old = existing_exclusive(start, end).unwrap();
+        assert!(eligible_shadow_uav(&old, start, end));
+        assert_eq!(narrow_shadow_uav(&old, start, end), narrow_buffers());
+        assert!(!eligible_shadow_uav(&old, start, start));
+        assert!(!eligible_shadow_uav(&old, end, start));
+        install_test_mirror(start, key);
+        let current = existing_exclusive(start, end).unwrap();
+        assert!(!eligible_shadow_uav(&old, start, end));
+        assert!(eligible_shadow_uav(&current, start, end));
+        register(key + 256, start + 256, 256);
+        assert!(!eligible_shadow_uav(&current, start, end));
+        unregister(key + 256, start + 256);
+        unregister(key, start);
+    }
+
+    #[test]
+    fn exclusive_buffer_scope_and_backing_checks() {
+        let mut r = BufferRecord {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        };
+        assert_eq!(buffer_scope(r), Err(Fallback::Unknown));
+        r.resource = 0x10000;
+        assert_eq!(buffer_scope(r), Ok(Global { sync: r.sync, access: r.access }));
+        assert!(valid_buffer_range(r, 64));
+        assert!(valid_buffer_range(BufferRecord { offset: 4, size: 60, ..r }, 64));
+        for (offset, size) in [(0, 0), (1, u64::MAX), (4, 61), (u64::MAX, 1)] {
+            assert!(!valid_buffer_range(BufferRecord { offset, size, ..r }, 64));
+        }
+        let committed = check_backing(false, false, false, false, false);
+        assert_eq!(committed, Ok(()));
+        assert!(uav_backing(committed, false));
+        assert!(!uav_backing(committed, true));
+        for (index, reason) in [
+            Fallback::Heapfeed,
+            Fallback::Pieces,
+            Fallback::RebindWindow,
+            Fallback::Carded,
+            Fallback::Poolheap,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cases = [false; 5];
+            cases[index] = true;
+            let [fed, pieces, dynamic, carded, pooled] = cases;
+            let backing = check_backing(fed, pieces, dynamic, carded, pooled);
+            assert_eq!(backing, Err(reason));
+            assert!(!uav_backing(backing, false));
+        }
+        let split = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+        for side in 0..2 {
+            let mut half = r;
+            half.sync[side] = split;
+            assert_eq!(buffer_scope(half), Err(Fallback::Split));
+        }
+        let all = BufferRecord { sync: [SYNC_ALL | SYNC_COPY; 2], access: [ACCESS_COMMON; 2], ..r };
+        assert_eq!(buffer_scope(all).unwrap().sync, [SYNC_ALL; 2]);
+        r.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
+        assert_eq!(buffer_scope(r), Err(Fallback::Scope));
+        r.access[0] = 0x4000_0000;
+        assert_eq!(buffer_scope(r), Err(Fallback::Unknown));
+    }
+
+    #[test]
+    fn buffer_scopes_merge_reads_but_preserve_exclusive_access() {
+        let a = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] };
+        let b = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        assert_eq!(
+            merge_scope(a, b),
+            Some(Global {
+                sync: [SYNC_ALL, SYNC_COPY | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE],
+            })
+        );
+        for access in [
+            1, 2, 4, ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT, ACCESS_COPY_SOURCE,
+            ACCESS_COPY_DEST, ACCESS_STREAM_OUTPUT, ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS,
+        ] {
+            assert!(buffer_access(Global { sync: [SYNC_ALL; 2], access: [access; 2] }));
+        }
+        assert!(!buffer_access(Global { sync: [SYNC_COPY; 2], access: [ACCESS_STREAM_OUTPUT; 2] }));
+        for access in [ACCESS_NO_ACCESS, ACCESS_COMMON, ACCESS_STREAM_OUTPUT, ACCESS_UNORDERED_ACCESS] {
+            let other = Global { sync: [SYNC_ALL; 2], access: [access, ACCESS_COPY_SOURCE] };
+            assert!(buffer_access(other));
+            if access == ACCESS_NO_ACCESS {
+                assert_eq!(merge_scope(a, other), None);
+            } else {
+                assert_eq!(merge_scope(a, other).unwrap().access, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+            }
+        }
+        assert!(!buffer_access(Global { sync: [SYNC_NONE, SYNC_ALL], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST] }));
+    }
+
+    #[test]
+    fn copy_directions_are_separate_and_self_copy_changes_direction_once() {
+        let (src, dst) = copy_scopes(Wait::CopyBefore, false).unwrap();
+        assert_eq!(src.access, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+        assert_eq!(dst.unwrap().access, [ACCESS_COMMON, ACCESS_COPY_DEST]);
+        assert_eq!(copy_scopes(Wait::CopyBefore, true), Some((src, None)));
+        assert_eq!(copy_scopes(Wait::CopyBetween, true), Some((Wait::CopyBetween.global(), None)));
+        let (src, dst) = copy_scopes(Wait::CopyAfter, false).unwrap();
+        assert_eq!(src.access, [ACCESS_COPY_SOURCE, ACCESS_COMMON]);
+        assert_eq!(dst.unwrap().access, [ACCESS_COPY_DEST, ACCESS_COMMON]);
+        assert_eq!(copy_scopes(Wait::CopyAfter, true), Some((dst.unwrap(), None)));
+        assert_eq!(slab_policy(true, false), Err(Fallback::Disabled));
+        assert_eq!(slab_policy(false, false), Ok(()));
+        assert_eq!(slab_policy(true, true), Ok(()));
     }
 
     #[test]
@@ -6677,6 +7742,56 @@ mod tests {
         assert_eq!(taken(layout, 1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared));
         assert!(!clearable_with(4, RGBA8_TYPELESS, 1, |_| true));
         assert_eq!(taken(layout, 1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied));
+    }
+
+    #[test]
+    fn texture_copy_indices_release_oversized_storage() {
+        let mut read = Read::default();
+        let entries = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1;
+        read.copy_indices.reserve(entries);
+        read.copy_indices.insert(1, 0);
+        read.clear_copies();
+        assert_eq!(read.copy_indices.capacity(), 0);
+    }
+
+    #[test]
+    fn texture_copy_indices_keep_first_occurrence_across_promotion_and_clear() {
+        use crate::resource::copyback_tests::host_texture;
+        use std::sync::Arc;
+
+        let copies: Vec<_> = (0..TEXTURE_COPY_LINEAR_LIMIT + 1).map(|_| host_texture()).collect();
+        let mut read = Read::default();
+        let (small, extra) = copies.split_at(TEXTURE_COPY_LINEAR_LIMIT);
+        for (at, copy) in small.iter().enumerate() {
+            assert_eq!(read.copy_index(copy), at);
+        }
+        assert!(read.copy_indices.is_empty());
+        let same_texture = small[3].clone();
+        assert_eq!(read.copy_index(&same_texture), 3);
+        assert_eq!(read.copy_index(&extra[0]), small.len());
+        for (at, copy) in copies.iter().enumerate().rev() {
+            assert_eq!(read.copy_index(copy), at);
+            assert!(Arc::ptr_eq(&read.copies[at], copy));
+        }
+        assert_eq!(read.copies.len(), copies.len());
+        assert_eq!(read.copy_indices.len(), copies.len());
+        let capacity = read.copy_indices.capacity();
+
+        read.clear_copies();
+        assert!(read.copy_indices.is_empty());
+        assert!(read.copies.is_empty());
+        assert_eq!(read.copy_indices.capacity(), capacity);
+        assert_eq!(read.copy_index(&extra[0]), 0);
+        assert_eq!(read.copy_index(&small[3]), 1);
+        assert!(read.copy_indices.is_empty());
+        read.clear_copies();
+
+        for (at, copy) in copies.iter().rev().enumerate() {
+            assert_eq!(read.copy_index(copy), at);
+        }
+        assert_eq!(read.copy_index(&extra[0]), 0);
+        assert_eq!(read.copy_index(&small[0]), copies.len() - 1);
+        assert_eq!(read.copy_indices.capacity(), capacity);
     }
 
     #[test]
@@ -7625,7 +8740,8 @@ mod tests {
             [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
         ]);
         assert_eq!(then.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
-        let (there, back) = copied_batch(&textures, &[0, 2]);
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        copied_batch(&textures, &[0, 2], &mut there, &mut back);
         assert_eq!(there.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
         assert_eq!(back.len(), 1);
     }
@@ -7642,7 +8758,8 @@ mod tests {
             ranged(0x2000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
         ];
-        let (there, back) = copied_batch(&textures, &[0, 2, 4]);
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        copied_batch(&textures, &[0, 2, 4], &mut there, &mut back);
         assert_eq!((there.len(), back.len()), (1, 1));
         let (there, back) = (there[0], back[0]);
         assert_eq!((there.resource as usize, back.resource as usize), (0x1000, 0x1000));
@@ -7650,6 +8767,43 @@ mod tests {
         assert_eq!((there.sync, back.sync), ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
         assert_eq!((there.access[1], back.access), (ACCESS_COPY_DEST, [ACCESS_COPY_DEST, textures[4].access[1]]));
         assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
+    }
+
+    /// The copied barriers use the per-thread buffers already warmed by the
+    /// zeroed batch: the before-copy vector is cleared, while restore barriers
+    /// append after the zeroed entries already in the second batch.
+    #[test]
+    fn copied_batches_reuse_scratch_after_warmup() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+        ];
+        let restore = tex(0x3000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 0);
+        let mut scratch = BatchScratch::new();
+
+        scratch.split(textures.len(), 1);
+        scratch.then.push(restore);
+        scratch.first.push(restore);
+        copied_batch(&textures, &[0, 1], &mut scratch.first, &mut scratch.then);
+        assert_eq!(scratch.first.len(), 2);
+        assert_ne!(scratch.first[0].resource as usize, 0x3000);
+        assert_eq!(scratch.then.len(), 3);
+        assert_eq!(scratch.then[0].resource as usize, 0x3000);
+        let first_ptr = scratch.first.as_ptr();
+        let then_ptr = scratch.then.as_ptr();
+        let first_capacity = scratch.first.capacity();
+        let then_capacity = scratch.then.capacity();
+
+        scratch.split(textures.len(), 1);
+        scratch.then.push(restore);
+        scratch.first.push(restore);
+        copied_batch(&textures, &[0, 1], &mut scratch.first, &mut scratch.then);
+        assert_eq!(scratch.then.len(), 3);
+        assert_eq!(scratch.then[0].resource as usize, 0x3000);
+        assert_eq!(scratch.first.as_ptr(), first_ptr);
+        assert_eq!(scratch.then.as_ptr(), then_ptr);
+        assert_eq!(scratch.first.capacity(), first_capacity);
+        assert_eq!(scratch.then.capacity(), then_capacity);
     }
 
     /// Zeros wait for the memory's last use where the title's entry waits
@@ -7835,6 +8989,8 @@ mod tests {
             read_fused(1, std::ptr::from_ref(&group).cast(), &mut fast, false, false);
             assert_eq!(old.orders_indirect, fast.orders_indirect);
             assert_eq!(old.orders_indirect_write, fast.orders_indirect_write);
+            assert_eq!(old.orders_indirect_buffer, fast.orders_indirect_buffer);
+            assert_eq!(old.orders_indirect_buffer, old.orders_indirect, "only buffer groups here");
             (old.orders_indirect, old.orders_indirect_write)
         };
         let buf = |sync: [u32; 2], access: [u32; 2]| BufferRecord { sync, access, resource: 0x1000, offset: 0, size: u64::MAX };
@@ -7864,7 +9020,7 @@ mod tests {
         let mut r_fast = Read::default();
         r_old.take_from(FULL, false);
         r_fast.take_fused_from(FULL, false);
-        assert!(r_old.orders_indirect && !r_old.orders_indirect_write);
+        assert!(r_old.orders_indirect && !r_old.orders_indirect_write && !r_old.orders_indirect_buffer);
         assert!(r_fast.orders_indirect && !r_fast.orders_indirect_write);
     }
 }
@@ -8147,7 +9303,6 @@ mod scoped_barrier_tests {
         assert_eq!(mid.layout, [LAYOUT_COMMON, LAYOUT_COMMON]);
 
         for ok in [
-            LAYOUT_COMMON,
             LAYOUT_DIRECT_COMMON,
             LAYOUT_COMPUTE_COMMON,
             LAYOUT_UNORDERED_ACCESS,
@@ -8158,6 +9313,7 @@ mod scoped_barrier_tests {
         }
         for bad in [
             LAYOUT_UNDEFINED,
+            LAYOUT_COMMON,
             LAYOUT_GENERIC_READ,
             LAYOUT_RENDER_TARGET,
             LAYOUT_DEPTH_STENCIL_WRITE,

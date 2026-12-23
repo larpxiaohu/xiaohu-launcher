@@ -432,12 +432,38 @@ fn pregrow_check_step(block_bytes: u64) -> u64 {
     (block_bytes / 4).max(4 << 20)
 }
 
+/// Opt-in `XIAOHU_SMALL_ALIGN_ARRAYS=1` (alias `VICTORY_SMALL_ALIGN_ARRAYS`,
+/// default OFF): broaden 4 KiB placement probing in `d3d12ma/shim.cpp` beyond
+/// the 128 KiB total-size cap to texture arrays and volumes whose mip-zero
+/// slice/volume fits the small-alignment tile rule. Pieces > 128 KiB stay in
+/// the regular non-target pool (`pool_for`) so they never fragment the small
+/// pool.
+fn small_align_arrays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either(
+            "XIAOHU_SMALL_ALIGN_ARRAYS",
+            "VICTORY_SMALL_ALIGN_ARRAYS",
+        );
+        if on {
+            tracing::info!("placed textures: small alignment for >128 KiB arrays/volumes (XIAOHU_SMALL_ALIGN_ARRAYS): on");
+        }
+        on
+    })
+}
+
+/// C++ shim query for [`small_align_arrays`].
+#[unsafe(no_mangle)]
+extern "C" fn xiaohu_small_align_arrays() -> i32 {
+    i32::from(small_align_arrays())
+}
+
 #[inline]
-fn pool_index_for(how: u32, is_target: bool) -> Option<usize> {
+fn pool_index_for(how: u32, bytes: u64, is_target: bool) -> Option<usize> {
     if how & 3 == 2 {
         return None;
     }
-    if how & 4 != 0 {
+    if how & 4 != 0 && bytes <= 128 << 10 {
         Some(2)
     } else if is_target {
         Some(1)
@@ -604,7 +630,13 @@ pub(crate) fn texture(
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+        // Only pieces of 128 KiB or less go to the pool of small textures
+        // (`shim.cpp` `pool_for`); a larger array on 4 KiB shares the other
+        // textures' heaps, where the bytes it takes less are not a saving of
+        // the small pool.
+        if bytes <= 128 << 10 {
+            crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+        }
     }
     if crate::perf_flags::alloc_off_frame() {
         // SAFETY: `desc` is a valid description pointer from the caller.
@@ -613,7 +645,7 @@ pub(crate) fn texture(
             & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
                 | windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0))
             != 0;
-        if let Some(pool_idx @ (0 | 2)) = pool_index_for(how, is_target) {
+        if let Some(pool_idx @ (0 | 2)) = pool_index_for(how, bytes, is_target) {
             let step = pregrow_check_step(allocator.block);
             let prev = POOL_BYTES_SINCE_CHECK[pool_idx]
                 .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -809,6 +841,8 @@ pub(crate) fn mip0_fits_small(desc: &D3D12_RESOURCE_DESC) -> i32 {
         || desc.SampleDesc.Count != 1
         || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
         || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+        // D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: the driver chooses that alignment.
+        || (desc.Flags & D3D12_RESOURCE_FLAGS(0x400)).0 != 0
         || desc.Width == 0
         || desc.Height == 0
         || desc.DepthOrArraySize == 0
@@ -1365,15 +1399,149 @@ mod tests {
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
 
+    /// Whether the device's answer `info` to a description asking for 4 KiB placement
+    /// grants it: on 4 KiB, and smaller than `size`, what the texture takes at the
+    /// default alignment. As `d3d12ma/shim.cpp` `on_4k`.
+    fn granted_small(
+        info: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALLOCATION_INFO,
+        size: u64,
+    ) -> bool {
+        info.SizeInBytes != u64::MAX
+            && info.Alignment
+                == u64::from(windows::Win32::Graphics::Direct3D12::D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+            && info.SizeInBytes < size
+    }
+
+    #[test]
+    fn small_alignment_counts_one_slice_not_the_array() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 100,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Width += 1;
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Width = u64::MAX;
+        assert!(mip0_fits_small(&desc) == 0);
+    }
+
+    #[test]
+    fn small_alignment_checks_volume_depth_tile_padding_and_format() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 100,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.DepthOrArraySize = 4;
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        (desc.Width, desc.Height) = (513, 1);
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Format = DXGI_FORMAT_BC1_UNORM;
+        assert!(mip0_fits_small(&desc) != 0);
+        desc.Format = DXGI_FORMAT_NV12;
+        assert!(mip0_fits_small(&desc) == 0);
+        desc.Format = DXGI_FORMAT_R1_UNORM;
+        assert!(mip0_fits_small(&desc) == 0);
+    }
+
+    #[test]
+    fn small_alignment_rejects_invalid_extents_and_tight_alignment_copy() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let valid = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 33,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        assert!(mip0_fits_small(&valid) != 0);
+        for invalid in [
+            D3D12_RESOURCE_DESC { Width: 0, ..valid },
+            D3D12_RESOURCE_DESC { Height: 0, ..valid },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 0, ..valid },
+            D3D12_RESOURCE_DESC { Width: u64::from(u32::MAX), ..valid },
+            D3D12_RESOURCE_DESC { Height: u32::MAX, ..valid },
+            D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                Width: 1 << 31,
+                Height: 1 << 31,
+                DepthOrArraySize: u16::MAX,
+                ..valid
+            },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0x400), ..valid },
+            D3D12_RESOURCE_DESC { Alignment: 4096, ..valid },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..valid },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..valid },
+            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..valid },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..valid },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..valid },
+        ] {
+            assert!(mip0_fits_small(&invalid) == 0, "unexpected candidate: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_texture_outside_d3d12mas_format_table_is_probed_and_the_answer_decides() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        assert_eq!(mip0_fits_small(&desc), 1);
+        let whole = 64 << 10;
+        let answer = |size: u64, alignment: u64| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: size,
+            Alignment: alignment,
+        };
+        assert!(granted_small(&answer(4096, 4096), whole));
+        assert!(!granted_small(&answer(whole, 64 << 10), whole));
+        assert!(!granted_small(&answer(4096, 64 << 10), whole));
+        assert!(!granted_small(&answer(whole, 4096), whole));
+        assert!(!granted_small(&answer(u64::MAX, 4096), whole));
+    }
+
     #[test]
     fn pregrow_pool_mapping_and_step_sizing() {
-        assert_eq!(pool_index_for(0, false), Some(0));
-        assert_eq!(pool_index_for(1, false), Some(0));
-        assert_eq!(pool_index_for(0, true), Some(1));
-        assert_eq!(pool_index_for(4, false), Some(2));
-        assert_eq!(pool_index_for(5, false), Some(2));
-        assert_eq!(pool_index_for(2, false), None);
-        assert_eq!(pool_index_for(2, true), None);
+        assert_eq!(pool_index_for(0, 64 << 10, false), Some(0));
+        assert_eq!(pool_index_for(1, 64 << 10, false), Some(0));
+        assert_eq!(pool_index_for(0, 64 << 10, true), Some(1));
+        assert_eq!(pool_index_for(4, 64 << 10, false), Some(2));
+        assert_eq!(pool_index_for(5, 128 << 10, false), Some(2));
+        assert_eq!(pool_index_for(4, 132 << 10, false), Some(0));
+        assert_eq!(pool_index_for(2, 64 << 10, false), None);
+        assert_eq!(pool_index_for(2, 64 << 10, true), None);
 
         assert_eq!(pregrow_check_step(BLOCK), 16 << 20);
         assert_eq!(pregrow_check_step(SMALL_CARD_BLOCK), 8 << 20);
@@ -1694,6 +1862,24 @@ mod spare_tests {
         keep_empty_in(allocator.raw, 0);
         assert_eq!(heaps_and_empty(allocator.raw), [1, 0]);
         drop((third, c, d));
+        keep_empty_in(allocator.raw, 0);
+        assert_eq!(heaps_and_empty(allocator.raw), [0, 0]);
+
+        // Identical free space. Without a preference the first block wins.
+        let (first, second, third) = (place(), place(), place());
+        let pending = Placement::of(&first).expect("retiring piece");
+        let live = Placement::of(&third).expect("surviving piece");
+        assert_ne!(pending.heap(), live.heap());
+        drop(second);
+        assert!(pending.leaving() && pending.leaving());
+        let packed = place();
+        assert_eq!(Placement::of(&packed).expect("packed").heap(), live.heap());
+        let fallback = place();
+        assert_eq!(Placement::of(&fallback).expect("fallback").heap(), pending.heap());
+        assert_eq!(heaps_and_empty(allocator.raw), [2, 0]);
+        drop((pending, first));
+        assert_eq!(pool_state(&allocator)[0][1], 0);
+        drop((live, third, packed, fallback));
         keep_empty_in(allocator.raw, 0);
         assert_eq!(heaps_and_empty(allocator.raw), [0, 0]);
     }

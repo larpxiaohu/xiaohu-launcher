@@ -122,12 +122,63 @@ function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
 }
 
 # True when XIAOHU_STABLE_PATH (or VICTORY_STABLE_PATH when XIAOHU_STABLE_PATH is unset/blank) asks for the fixed launch path.
-function Test-StablePathEnabled([string]$Primary = $env:XIAOHU_STABLE_PATH, [string]$Alias = $env:VICTORY_STABLE_PATH) {
+# `auto` decides per folder (Test-StablePathAuto) and needs -Repo; without -Repo it is off. Unset is off.
+function Test-StablePathEnabled([string]$Primary = $env:XIAOHU_STABLE_PATH, [string]$Alias = $env:VICTORY_STABLE_PATH, [string]$Repo = '') {
     $raw = if ("$Primary".Trim().Length -gt 0) { "$Primary".Trim() } else { "$Alias".Trim() }
+    if ($raw -ieq 'auto') { return [bool]($Repo -and (Test-StablePathAuto $Repo)) }
     return [bool]($raw -match '^(?i)(1|on|true|yes)$')
 }
 
-# One fixed launch path for the game (opt-in: XIAOHU_STABLE_PATH=1). Windows keeps the GPU driver's shader cache per
+# XIAOHU_STABLE_PATH=auto: use the fixed launch path unless this folder already has a warmed-up driver shader cache of
+# its own, so that nobody loses a warm cache by the change of path:
+#   the link is there already     -> yes (its cache is the shared one)
+#   something else at that path   -> no
+#   Windows holds a filled cache for a program in this folder -> no, keep the folder's own path
+#   otherwise (a newly unpacked release: its first start is cold on either path) -> yes, and the next release is warm
+# A wrong answer costs one cold start and nothing else.
+function Test-StablePathAuto([string]$Repo, [string]$Link = '', [string]$CacheRoot = '') {
+    try {
+        if (-not $Link) {
+            if (-not $env:LOCALAPPDATA) { return $false }
+            $Link = Join-Path $env:LOCALAPPDATA 'victory-run'
+        }
+        $item = Get-Item -LiteralPath $Link.TrimEnd('\') -Force -ErrorAction SilentlyContinue
+        if ($item) { return [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+        return -not (Test-DriverCacheFilled $Repo $CacheRoot)
+    } catch { return $false }
+}
+
+# Whether Windows' Direct3D shader cache (%LOCALAPPDATA%\D3DSCache\<one folder per program path>) holds a filled cache
+# for a program inside $Repo. Each cache file names its program's full path in its first pages. Read only, shared with
+# whatever has the file open, the first 64 KB of files over $MinBytes (a start fills 600 MB or more; helper runs leave
+# well under 5 MB). A layout this does not know reads as "none".
+function Test-DriverCacheFilled([string]$Repo, [string]$CacheRoot = '', [long]$MinBytes = 100MB) {
+    try {
+        if (-not $CacheRoot) {
+            if (-not $env:LOCALAPPDATA) { return $false }
+            $CacheRoot = Join-Path $env:LOCALAPPDATA 'D3DSCache'
+        }
+        $prefix = (Resolve-Path -LiteralPath $Repo -ErrorAction Stop).ProviderPath.TrimEnd('\') + '\'
+        if (-not (Test-Path -LiteralPath $CacheRoot -PathType Container)) { return $false }
+        foreach ($dir in [IO.Directory]::GetDirectories($CacheRoot)) {
+            foreach ($file in [IO.Directory]::GetFiles($dir, '*.dxcache')) {
+                try {
+                    if ([IO.FileInfo]::new($file).Length -lt $MinBytes) { continue }
+                    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+                    $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+                    try {
+                        $bytes = New-Object byte[] 65536
+                        $n = $stream.Read($bytes, 0, $bytes.Length)
+                    } finally { $stream.Dispose() }
+                    if ([Text.Encoding]::UTF8.GetString($bytes, 0, $n).IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+                } catch { }
+            }
+        }
+    } catch { }
+    return $false
+}
+
+# One fixed launch path for the game (opt-in: XIAOHU_STABLE_PATH=1 or auto). Windows keeps the GPU driver's shader cache per
 # program PATH (%LOCALAPPDATA%\D3DSCache\<one folder per exe path>). A release unpacked to a new folder therefore starts
 # that cache empty: the driver recompiles the game's shaders in the background for about a quarter of an hour of play
 # (lower frame rate, more processor use), and the old folder's cache (0.7-1 GB) stays behind on the system drive.

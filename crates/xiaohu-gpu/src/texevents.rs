@@ -126,7 +126,7 @@ fn total_physical_ram() -> u64 {
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: sized structure.
         if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            m.ullTotalPhys
+            xiaohu_core::sim_pc::total_ram(m.ullTotalPhys)
         } else {
             0
         }
@@ -2406,9 +2406,7 @@ fn send_late_legacy(late: Arc<Late>, frame: u64) {
     }
     static POOL: OnceLock<Option<Arc<LatePool>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map_or(2, |n| n.get() / 4)
-            .clamp(2, 3);
+        let workers = (xiaohu_core::sim_pc::logical_processors(8) / 4).clamp(2, 3);
         let pool = Arc::new(LatePool {
             queue: Mutex::new(std::collections::VecDeque::new()),
             ready: std::sync::Condvar::new(),
@@ -2589,9 +2587,7 @@ fn defer_shard_index(address: u64, count: usize) -> usize {
 fn defer_shards() -> &'static [Arc<DeferShard>] {
     static SHARDS: OnceLock<Vec<Arc<DeferShard>>> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        let count = std::thread::available_parallelism()
-            .map_or(2, |n| n.get() / 4)
-            .clamp(2, 3);
+        let count = (xiaohu_core::sim_pc::logical_processors(8) / 4).clamp(2, 3);
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
             let shard = Arc::new(DeferShard::default());
@@ -3378,6 +3374,19 @@ const WATCH_MOST: usize = 256;
 
 /// The starts of the entries whose last read lacked levels ([`filled_watch`]).
 static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Takes at most `most` addresses out of `set`, from the first after `after`
+/// on and round to its start: every one has its turn, however many there are.
+/// (Taken from the start of the set each time, the ones behind the first
+/// `most` that never get their levels were never looked at.)
+fn take_turns(set: &mut BTreeSet<u64>, after: u64, most: usize) -> Vec<u64> {
+    let behind = set.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded));
+    let taken: Vec<u64> = behind.chain(set.range(..=after)).copied().take(most).collect();
+    for address in &taken {
+        set.remove(address);
+    }
+    taken
+}
 /// Since the start: reads that lacked levels, slots made again for a change
 /// of the first level with bytes, reads again for levels come since.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -3447,20 +3456,26 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
-    let mut done = Vec::new();
+    // Taken out while they are looked at, and put back if they still lack
+    // levels: a texture the title loads at the same address meanwhile notes
+    // itself ([`filled_read`]), and that note must stand.
+    static LAST_ADDRESS: AtomicU64 = AtomicU64::new(0);
+    let addresses = take_turns(&mut lacking(), LAST_ADDRESS.load(Relaxed), WATCH_MOST);
+    if let Some(&last) = addresses.last() {
+        LAST_ADDRESS.store(last, Relaxed);
+    }
+    let mut still = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) =
             with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
         else {
-            done.push(address);
             continue;
         };
         let present = hosted.present.load(Relaxed);
         if present == shape.held {
-            done.push(address);
             continue;
         }
+        still.push(address);
         // (Not read yet, or a read queued: that read notes the levels.)
         if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
             continue;
@@ -3479,12 +3494,33 @@ fn filled_watch() {
             dispatch_late(late, frame, &target);
         });
     }
-    if !done.is_empty() {
-        let mut l = lacking();
-        for address in done {
-            l.remove(&address);
-        }
+    if !still.is_empty() {
+        lacking().extend(still);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn every_texture_that_lacks_levels_has_its_turn() {
+    let all: BTreeSet<u64> = (1..=10).collect();
+    let (mut set, mut after, mut seen) = (all.clone(), 0, BTreeSet::new());
+    // None of them ever gets its levels: all go back each time.
+    for _ in 0..4 {
+        let taken = take_turns(&mut set, after, 3);
+        assert_eq!(taken.len(), 3);
+        assert!(taken.iter().all(|a| !set.contains(a)), "out while they are looked at");
+        after = *taken.last().unwrap();
+        seen.extend(taken.iter().copied());
+        set.extend(taken);
+    }
+    assert_eq!(seen, all, "the last ones too");
+    assert_eq!(after, 2, "round to the start");
+    // One noted again while it was out stays noted, whatever the look found.
+    let taken = take_turns(&mut set, 4, 1);
+    assert_eq!(taken, [5]);
+    set.insert(5);
+    assert!(set.contains(&5));
+    assert_eq!(take_turns(&mut BTreeSet::new(), 7, 3), Vec::<u64>::new());
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed

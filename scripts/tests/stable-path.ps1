@@ -63,8 +63,27 @@ try {
     Check ((Get-StableExe $other $b $link4) -ieq $other) 'a program file outside the folder is left alone'
     Check ((Get-StableExe $exe $b $plain) -ieq $exe) 'no usable link: the program file is left alone'
     Check ((Get-StableExe '' $b $link4) -eq '') 'an empty program name comes back unchanged'
+
+    # 9. auto: a folder Windows holds a filled cache for keeps its own path; a new one takes the link; a link stays.
+    $cache = Join-Path $root 'D3DSCache'; $entry = Join-Path $cache '0123456789abcdef'; $null = New-Item -ItemType Directory -Force -Path $entry
+    $file = Join-Path $entry 'x.dxcache'
+    [IO.File]::WriteAllBytes($file, [byte[]](,0 * 40941) + [Text.Encoding]::UTF8.GetBytes($exe.ToUpperInvariant()) + [byte[]](,0 * 90000))
+    Check (Test-DriverCacheFilled $b $cache 1000) 'a filled cache of a program in the folder is found (any letter case)'
+    Check (-not (Test-DriverCacheFilled $a $cache 1000)) 'another folder has none'
+    Check (-not (Test-DriverCacheFilled $b $cache)) 'a small cache (a helper run) does not count'
+    Check (-not (Test-DriverCacheFilled $b (Join-Path $root 'no-cache'))) 'no cache folder: none'
+    $held = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+    try { Check (Test-DriverCacheFilled $b $cache 1000) 'a cache file in use is still read' } finally { $held.Dispose() }
+    $link5 = Join-Path $root 'run5'
+    Check (Test-StablePathAuto $a $link5 $cache) 'auto: a new folder takes the fixed path'
+    $big = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite); try { $big.SetLength(101MB) } finally { $big.Dispose() }
+    Check (-not (Test-StablePathAuto $b $link5 $cache)) 'auto: a folder with a filled cache keeps its own path'
+    $null = Get-StableRepo $a $link5
+    Check (Test-StablePathAuto $b $link5 $cache) 'auto: once the link is there every folder uses it'
+    Check (-not (Test-StablePathAuto $a $plain $cache)) 'auto: a real folder at the link path means no'
+    Check (-not (Test-StablePathEnabled 'auto' '') -and -not (Test-StablePathEnabled '' '' $a) -and (Test-StablePathEnabled '1' '' $a)) 'auto needs a folder; unset stays off; 1 is unchanged'
 } finally {
-    foreach ($l in 'run', 'run2', 'run3', 'run4') { $p = Join-Path $root $l; if (IsLink $p) { [IO.Directory]::Delete($p, $false) } }
+    foreach ($l in 'run', 'run2', 'run3', 'run4', 'run5') { $p = Join-Path $root $l; if (IsLink $p) { [IO.Directory]::Delete($p, $false) } }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($fails) { Write-Host "$fails check(s) failed"; exit 1 }

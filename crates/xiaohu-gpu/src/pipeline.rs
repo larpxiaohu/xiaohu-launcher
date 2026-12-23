@@ -843,7 +843,7 @@ impl Shader {
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     if self.stage == "pixel" {
-                        tracing::warn!(
+                        tracing::info!(
                             hash = %self.hash,
                             "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
                              mask are drawn whole"
@@ -1841,7 +1841,7 @@ pub(crate) mod spec;
 pub(crate) use make::{
     InPlaySplit, amd_leave_out_summary, host_memory_status, in_play_since_report,
     mesh_warm_summary_line, note_first_mesh_bind,
-    note_first_mesh_draw, pipelines_serialized, warm_siblings_summary_line,
+    note_first_mesh_draw, pipelines_serialized, wake_workers, warm_siblings_summary_line,
 };
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1902,6 +1902,16 @@ pub fn holding_input() -> bool {
 /// Whether startup pipeline warmup is still running (`make::warming_up`).
 pub fn warming_up() -> bool {
     make::warming_up()
+}
+
+/// Pipelines made since the start (`make::finished_so_far`).
+pub(crate) fn finished_so_far() -> u64 {
+    make::finished_so_far()
+}
+
+/// Pipelines queued and not made yet (`make::waiting`).
+pub(crate) fn waiting_now() -> u64 {
+    make::waiting()
 }
 
 /// When the title got its input, the hold above over
@@ -1972,6 +1982,7 @@ pub fn save_pipeline_cache() {
     make::log_residency_summary("exit");
     permits::summary_line("exit");
     first_use::summary_line("exit");
+    make::first_start::summary_line("exit");
     crate::mips::tex_ahead_summary_line(true);
     crate::alloc_bg::tex_obj_ahead_status_line(true);
     crate::texevents::refill_dedup_summary_line(true);
@@ -1990,6 +2001,10 @@ pub use archive::{ArchiveExportStats, export_archive_recipes, set_game_dir};
 /// Whether `XIAOHU_ARCHIVE_PRECOMPILE` (alias `VICTORY_ARCHIVE_PRECOMPILE`) is enabled.
 pub fn archive_precompile() -> bool {
     crate::perf_flags::archive_precompile()
+}
+/// Whether opt-in `XIAOHU_D16_S8_DEPTH_BIAS` (alias `VICTORY_D16_S8_DEPTH_BIAS`) is enabled.
+pub fn d16_s8_depth_bias() -> bool {
+    host::GraphicsState::d16_s8_depth_bias_enabled()
 }
 pub use blobs::{CacheProbe, count_blobs_in_cache, probe_cache};
 pub use first_use::{FirstUseExportStats, export_first_use_manifest};

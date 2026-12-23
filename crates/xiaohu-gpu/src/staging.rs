@@ -204,6 +204,24 @@ impl InFlightTable {
         }
     }
 
+    /// Claims a free slot and returns an RAII guard that always finishes the
+    /// slot on drop, preventing waiters in [`wait_slot`] from hanging if the
+    /// unlocked copy unwinds.
+    #[inline]
+    pub(crate) fn claim_guard(
+        &self,
+        active_mask: &mut u64,
+        from: usize,
+        to: usize,
+    ) -> Option<InFlightGuard<'_>> {
+        let (idx, expected_gen) = self.claim(active_mask, from, to)?;
+        Some(InFlightGuard {
+            table: self,
+            idx,
+            expected_gen,
+        })
+    }
+
     /// Waits outside the owner's mutex until slot `idx` finishes generation `expected_gen`.
     pub(crate) fn wait_slot(&self, idx: usize, expected_gen: u64) {
         let slot = &self.slots[idx];
@@ -227,6 +245,21 @@ impl InFlightTable {
             }
             guard = self.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+/// RAII guard for a claimed [`InFlightTable`] slot; guarantees [`InFlightTable::finish`]
+/// runs even if the unlocked staging copy unwinds.
+pub(crate) struct InFlightGuard<'a> {
+    table: &'a InFlightTable,
+    idx: usize,
+    expected_gen: u64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.table.finish(self.idx, self.expected_gen);
     }
 }
 
@@ -341,6 +374,40 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArenaPick {
+    Reuse(usize),
+    Tail(usize),
+}
+
+/// Choose an arena for `piece`: first a reusable arena (rewound to `used = 0`),
+/// otherwise the tightest unused tail of a busy arena (`used > 0`), preserving
+/// all outstanding waits and submission numbers.
+fn pick_arena_slot(
+    slots: impl Iterator<Item = Option<(u64, u64, bool)>>,
+    piece: u64,
+) -> Option<ArenaPick> {
+    let mut tail: Option<(u64, usize)> = None;
+    for (i, slot) in slots.enumerate() {
+        let Some((len, used, reusable)) = slot else {
+            continue;
+        };
+        if reusable && piece <= len {
+            return Some(ArenaPick::Reuse(i));
+        }
+        // No arena can restart yet. Append only to never-issued bytes,
+        // preserving all outstanding waits and submission numbers.
+        // Prefer the tightest fit to leave larger tails intact.
+        if used > 0
+            && let Some(left) = len.checked_sub(used).and_then(|rem| rem.checked_sub(piece))
+            && tail.is_none_or(|best| (left, i) < best)
+        {
+            tail = Some((left, i));
+        }
+    }
+    tail.map(|(_, i)| ArenaPick::Tail(i))
+}
+
 /// A user's arenas.
 pub(crate) struct Staging {
     // Keep indices stable while queued pieces still refer to them.
@@ -405,15 +472,9 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
-            let Some(i) = free else {
+            if self.select_arena(piece, finished).is_none() {
                 return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
+            }
         }
         Ok(self.cut_current(piece))
     }
@@ -421,15 +482,9 @@ impl Staging {
     #[cold]
     fn cut_slow(&mut self, len: u64, piece: u64, card_32mb: bool) -> Result<Piece, Want> {
         let finished = crate::host::finished();
-        let free = self
-            .arenas
-            .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
-        let Some(i) = free else {
+        if self.select_arena(piece, finished).is_none() {
             return Err(Want { len, own: false, card_32mb, name: self.name, made: self.made });
-        };
-        self.arenas[i].as_mut().unwrap().used = 0;
-        self.current = Some(i);
+        }
         Ok(self.cut_current(piece))
     }
 
@@ -522,15 +577,9 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
-            let Some(i) = free else {
+            if self.select_arena(piece, finished).is_none() {
                 return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
+            }
         }
         Ok(self.cut_current_raw(piece))
     }
@@ -538,16 +587,29 @@ impl Staging {
     #[cold]
     fn cut_raw_slow(&mut self, len: u64, piece: u64, card_32mb: bool) -> Result<RawPiece, Want> {
         let finished = crate::host::finished();
-        let free = self
-            .arenas
-            .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
-        let Some(i) = free else {
+        if self.select_arena(piece, finished).is_none() {
             return Err(Want { len, own: false, card_32mb, name: self.name, made: self.made });
-        };
-        self.arenas[i].as_mut().unwrap().used = 0;
-        self.current = Some(i);
+        }
         Ok(self.cut_current_raw(piece))
+    }
+
+    fn select_arena(&mut self, piece: u64, finished: u64) -> Option<usize> {
+        match pick_arena_slot(
+            self.arenas
+                .iter()
+                .map(|slot| slot.as_ref().map(|a| (a.len, a.used, a.usage.reusable(finished)))),
+            piece,
+        )? {
+            ArenaPick::Reuse(i) => {
+                self.arenas[i].as_mut().unwrap().used = 0;
+                self.current = Some(i);
+                Some(i)
+            }
+            ArenaPick::Tail(i) => {
+                self.current = Some(i);
+                Some(i)
+            }
+        }
     }
 
     fn cut_with_raw(&mut self, len: u64, made: Made) -> Result<RawPiece, Made> {
@@ -1380,5 +1442,56 @@ mod tests {
         assert!(panicker.join().is_err());
         assert!(parked.join().unwrap());
         assert!(gate.try_ticket("panic-arena").is_some());
+    }
+
+    #[test]
+    fn a_busy_tail_can_be_appended_but_never_rewound() {
+        // Arena 0: busy with 128 B tail (used = 896 / 1024).
+        // Arena 1: busy and full (used = 1024 / 1024).
+        let slots = [Some((1024, 896, false)), Some((1024, 1024, false))];
+        assert_eq!(pick_arena_slot(slots.into_iter(), 128), Some(ArenaPick::Tail(0)));
+        assert_eq!(pick_arena_slot(slots.into_iter(), 129), None);
+
+        // Tightest fit is chosen to leave larger tails intact; `used == 0` is skipped.
+        let multi = [
+            Some((1024, 0, false)),
+            Some((1024, 512, false)),
+            None,
+            Some((1024, 800, false)),
+        ];
+        assert_eq!(pick_arena_slot(multi.into_iter(), 200), Some(ArenaPick::Tail(3)));
+        assert_eq!(pick_arena_slot(multi.into_iter(), 300), Some(ArenaPick::Tail(1)));
+
+        // A reusable arena always wins over a busy tail and rewinds.
+        let with_reusable = [Some((1024, 896, false)), Some((1024, 1024, true))];
+        assert_eq!(pick_arena_slot(with_reusable.into_iter(), 128), Some(ArenaPick::Reuse(1)));
+    }
+
+    #[test]
+    fn in_flight_guard_finishes_slot_and_wakes_waiter_on_unwind() {
+        use std::sync::{Arc, Mutex};
+
+        let table = Arc::new(InFlightTable::new());
+        let active = Arc::new(Mutex::new(0u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t_copy = Arc::clone(&table);
+        let a_copy = Arc::clone(&active);
+        let copier = std::thread::spawn(move || {
+            let guard = {
+                let mut mask = a_copy.lock().unwrap();
+                t_copy.claim_guard(&mut mask, 0x1000, 0x2000).expect("free slot")
+            };
+            let slot = (guard.idx, guard.expected_gen);
+            tx.send(slot).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            let _keep = guard;
+            panic!("simulated copy unwind");
+        });
+        let (idx, epoch) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        table.wait_slot(idx, epoch);
+        assert!(copier.join().is_err());
+        let mut mask = active.lock().unwrap();
+        assert_eq!(table.reap_and_find_overlap(&mut mask, 0x1000, 0x2000), None);
+        assert_eq!(*mask, 0);
     }
 }

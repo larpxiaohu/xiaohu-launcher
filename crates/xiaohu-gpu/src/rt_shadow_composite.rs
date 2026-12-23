@@ -552,11 +552,13 @@ fn output_restore_layout(cur: u32) -> (u32, bool) {
     }
 }
 
+/// Whether `layout` allows unordered access on an ordinary texture without a
+/// layout transition (`LAYOUT_COMMON` does NOT allow UAV on non-simultaneous
+/// textures under D3D12 Enhanced Barriers).
 fn layout_allows_uav(layout: u32) -> bool {
     matches!(
         layout,
-        LAYOUT_COMMON
-            | LAYOUT_DIRECT_COMMON
+        LAYOUT_DIRECT_COMMON
             | LAYOUT_COMPUTE_COMMON
             | LAYOUT_UNORDERED_ACCESS
             | LAYOUT_DIRECT_UNORDERED_ACCESS
@@ -1411,7 +1413,9 @@ mod tests {
         assert!(layout_allows_ps_srv(LAYOUT_DIRECT_GENERIC_READ));
         assert!(!layout_allows_ps_srv(LAYOUT_COMPUTE_SHADER_RESOURCE));
         assert!(!layout_allows_srv(LAYOUT_UNORDERED_ACCESS));
-        assert!(layout_allows_uav(LAYOUT_COMMON));
+        assert!(!layout_allows_uav(LAYOUT_COMMON));
+        assert!(layout_allows_uav(LAYOUT_DIRECT_COMMON));
+        assert!(layout_allows_uav(LAYOUT_UNORDERED_ACCESS));
         assert!(!layout_allows_uav(LAYOUT_DIRECT_GENERIC_READ));
     }
 

@@ -484,6 +484,12 @@ impl Pass {
             ));
             return None;
         }
+        // Not given up for one moment without memory: tried again.
+        static FAILED: crate::later::Later = crate::later::Later::new();
+        let frame = crate::frame::current();
+        if FAILED.waits(frame) {
+            return None;
+        }
         let made_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Alignment: 0,
@@ -512,13 +518,19 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!(
-                    "scratch colour texture ({}x{}, format {}: {result:?})",
-                    desc.Width, desc.Height, view_format.0
-                ));
+                if FAILED.failed(frame) {
+                    tracing::warn!(
+                        "upscaler sanitize: no scratch colour texture ({}x{}, format {}: {result:?}); the upscaler reads \
+                         the raw colour until there is one",
+                        desc.Width,
+                        desc.Height,
+                        view_format.0
+                    );
+                }
                 return None;
             }
         };
+        FAILED.made();
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         MADE.fetch_add(1, Relaxed);

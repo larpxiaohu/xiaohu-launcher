@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use xiaohu_shader::emit::StaticSampler;
@@ -125,6 +126,114 @@ pub fn sec_bias_mode() -> SecBiasMode {
 /// Resolves and logs `XIAOHU_SAMPLER_SEC_BIAS` once at device startup.
 pub(crate) fn resolve_sec_bias_mode() -> SecBiasMode {
     sec_bias_mode()
+}
+
+/// Whether `aniso_16 = on` was requested via `settings.ini` / F1 before device startup.
+static ANISO_16_ASKED: AtomicBool = AtomicBool::new(false);
+static ANISO_16: OnceLock<bool> = OnceLock::new();
+
+/// Parses `XIAOHU_ANISO_16` / `VICTORY_ANISO_16` without reading the process environment.
+/// Returns `Some(bool)` when explicitly set to a recognized on/off token, else `None`.
+pub fn parse_aniso_16_opt(primary: Option<&str>, alias: Option<&str>) -> Option<bool> {
+    let parse_one = |raw: &str| -> Option<bool> {
+        let word = unquote_trimmed(raw);
+        if word.is_empty() {
+            return None;
+        }
+        if word == "1"
+            || word.eq_ignore_ascii_case("on")
+            || word.eq_ignore_ascii_case("true")
+            || word.eq_ignore_ascii_case("yes")
+        {
+            Some(true)
+        } else if word == "0"
+            || word.eq_ignore_ascii_case("off")
+            || word.eq_ignore_ascii_case("false")
+            || word.eq_ignore_ascii_case("no")
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let non_empty = |v: &&str| !v.trim().is_empty();
+    if let Some(v) = primary.filter(non_empty) {
+        parse_one(v)
+    } else if let Some(v) = alias.filter(non_empty) {
+        parse_one(v)
+    } else {
+        None
+    }
+}
+
+/// Pure parser for `XIAOHU_ANISO_16` (alias `VICTORY_ANISO_16`, default OFF),
+/// shared with `apps/xiaohu/src/preload.rs` so readiness and runtime keys agree.
+pub fn parse_aniso_16_str(primary: Option<&str>, alias: Option<&str>) -> bool {
+    parse_aniso_16_opt(primary, alias).unwrap_or(false)
+}
+
+/// Records the `aniso_16` choice from `settings.ini` / F1 before device startup.
+pub fn ask_aniso_16(on: bool) {
+    ANISO_16_ASKED.store(on, Ordering::Release);
+}
+
+/// Effective `XIAOHU_ANISO_16` switch for this process (latched once; default OFF).
+/// Explicit environment variables (`XIAOHU_ANISO_16` / `VICTORY_ANISO_16`) take
+/// precedence over `settings.ini` (`aniso_16 = on`).
+#[inline]
+pub fn aniso_16() -> bool {
+    *ANISO_16.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_ANISO_16").ok();
+        let alias = std::env::var("VICTORY_ANISO_16").ok();
+        let enabled = parse_aniso_16_opt(primary.as_deref(), alias.as_deref())
+            .unwrap_or_else(|| ANISO_16_ASKED.load(Ordering::Acquire));
+        if enabled {
+            tracing::info!("sampler 16x anisotropic override enabled (XIAOHU_ANISO_16=1)");
+        }
+        enabled
+    })
+}
+
+/// Resolves and logs `XIAOHU_ANISO_16` once at device startup.
+pub(crate) fn resolve_aniso_16() -> bool {
+    aniso_16()
+}
+
+/// Status string for the F1 settings menu.
+pub fn aniso_16_status() -> String {
+    let active = ANISO_16
+        .get()
+        .copied()
+        .unwrap_or_else(|| ANISO_16_ASKED.load(Ordering::Acquire));
+    if active {
+        "16x active".to_owned()
+    } else {
+        "off (title default)".to_owned()
+    }
+}
+
+/// Whether D3D12 filter value `filter` is a standard (non-comparison, non-min/max)
+/// anisotropic filter (`0x54` = aniso point-mip, `0x55` = aniso linear-mip).
+/// Point, linear, comparison (`0x80..=0xDF`), and min/max reduction samplers return `false`.
+#[inline]
+pub(crate) const fn is_aniso_upgrade_filter(filter: u32) -> bool {
+    matches!(filter, 0x54 | 0x55)
+}
+
+/// When `enabled` is true and `desc` uses a standard anisotropic filter,
+/// forces `MaxAnisotropy` to `16`. Point, linear, comparison, and min/max
+/// samplers are left untouched.
+#[inline]
+pub(crate) fn apply_aniso_16_desc_with(desc: &mut D3D12_SAMPLER_DESC, enabled: bool) {
+    if enabled && is_aniso_upgrade_filter(desc.Filter.0 as u32) {
+        desc.MaxAnisotropy = 16;
+    }
+}
+
+/// Applies [`aniso_16`] to a host [`D3D12_SAMPLER_DESC`] (dynamic heap sampler).
+#[inline]
+pub(crate) fn apply_aniso_16_desc(desc: &mut D3D12_SAMPLER_DESC) {
+    apply_aniso_16_desc_with(desc, aniso_16());
 }
 
 /// Recommended negative LOD bias floor `log2(render_w / output_w)` (`<= 0.0`).
@@ -390,13 +499,15 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     } else {
         0.0
     };
-    console_with_mode_and_sanitize(
+    let mut desc = console_with_mode_and_sanitize(
         words,
         mode,
         upscaler_floor,
         aniso_point_mip,
         crate::perf_flags::sampler_sanitize(),
-    )
+    );
+    apply_aniso_16_desc(&mut desc);
+    desc
 }
 
 /// Pure core of [`console`] with sanitization enabled (default): applies
@@ -483,7 +594,10 @@ pub(crate) fn effective_static_samplers<'a>(
 ) -> (Cow<'a, [StaticSampler]>, bool) {
     let sanitize = crate::perf_flags::sampler_sanitize();
     let mode = sec_bias_mode();
-    if !sanitize || mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
+    let force_aniso_16 = aniso_16();
+    if static_samplers.is_empty()
+        || (!force_aniso_16 && (!sanitize || mode == SecBiasMode::Off || raw_words.is_empty()))
+    {
         return (Cow::Borrowed(static_samplers), false);
     }
     let upscaler_floor = if mode == SecBiasMode::Upscaler {
@@ -491,12 +605,13 @@ pub(crate) fn effective_static_samplers<'a>(
     } else {
         0.0
     };
-    apply_static_samplers_sec_bias_with_sanitize(
+    apply_static_samplers_with_options(
         static_samplers,
         raw_words,
         mode,
         upscaler_floor,
         sanitize,
+        force_aniso_16,
     )
 }
 
@@ -508,17 +623,19 @@ pub(crate) fn apply_static_samplers_sec_bias<'a>(
     mode: SecBiasMode,
     upscaler_floor: f32,
 ) -> (Cow<'a, [StaticSampler]>, bool) {
-    apply_static_samplers_sec_bias_with_sanitize(
+    apply_static_samplers_with_options(
         static_samplers,
         raw_words,
         mode,
         upscaler_floor,
         true,
+        false,
     )
 }
 
 /// Pure core of [`effective_static_samplers`] parameterized over both
 /// secondary-bias mode and `sanitize` (`XIAOHU_SAMPLER_SANITIZE`).
+#[cfg(test)]
 pub(crate) fn apply_static_samplers_sec_bias_with_sanitize<'a>(
     static_samplers: &'a [StaticSampler],
     raw_words: &[[u32; 4]],
@@ -526,32 +643,69 @@ pub(crate) fn apply_static_samplers_sec_bias_with_sanitize<'a>(
     upscaler_floor: f32,
     sanitize: bool,
 ) -> (Cow<'a, [StaticSampler]>, bool) {
-    if !sanitize || mode == SecBiasMode::Off || static_samplers.is_empty() || raw_words.is_empty() {
+    apply_static_samplers_with_options(
+        static_samplers,
+        raw_words,
+        mode,
+        upscaler_floor,
+        sanitize,
+        false,
+    )
+}
+
+/// Pure core of [`effective_static_samplers`] parameterized over secondary-bias
+/// mode, sanitization (`XIAOHU_SAMPLER_SANITIZE`), and 16x anisotropic override
+/// (`XIAOHU_ANISO_16`).
+pub(crate) fn apply_static_samplers_with_options<'a>(
+    static_samplers: &'a [StaticSampler],
+    raw_words: &[[u32; 4]],
+    mode: SecBiasMode,
+    upscaler_floor: f32,
+    sanitize: bool,
+    force_aniso_16: bool,
+) -> (Cow<'a, [StaticSampler]>, bool) {
+    if static_samplers.is_empty() {
         return (Cow::Borrowed(static_samplers), false);
     }
-    let any_sec = static_samplers
-        .iter()
-        .zip(raw_words.iter())
-        .any(|(_, w)| (w[2] >> 14) & 0x3F != 0);
-    if !any_sec {
+    let any_sec = sanitize
+        && mode != SecBiasMode::Off
+        && !raw_words.is_empty()
+        && static_samplers
+            .iter()
+            .zip(raw_words.iter())
+            .any(|(_, w)| (w[2] >> 14) & 0x3F != 0);
+    let any_aniso_16 = force_aniso_16
+        && static_samplers
+            .iter()
+            .any(|s| is_aniso_upgrade_filter(s.filter) && s.max_anisotropy != 16);
+    if !any_sec && !any_aniso_16 {
         return (Cow::Borrowed(static_samplers), false);
     }
     let mut out = static_samplers.to_vec();
-    for (s, w) in out.iter_mut().zip(raw_words.iter()) {
-        let sec = immediate_secondary_bias(w[2]);
-        if sec != 0.0 {
-            s.mip_lod_bias = match mode {
-                SecBiasMode::Title => {
-                    xiaohu_shader::emit::lod_bias(immediate_primary_bias(w[2]), sec)
-                }
-                SecBiasMode::Upscaler => {
-                    combine_bias(immediate_primary_bias(w[2]), sec, mode, upscaler_floor)
-                }
-                SecBiasMode::Off => unreachable!(),
-            };
+    if any_sec {
+        for (s, w) in out.iter_mut().zip(raw_words.iter()) {
+            let sec = immediate_secondary_bias(w[2]);
+            if sec != 0.0 {
+                s.mip_lod_bias = match mode {
+                    SecBiasMode::Title => {
+                        xiaohu_shader::emit::lod_bias(immediate_primary_bias(w[2]), sec)
+                    }
+                    SecBiasMode::Upscaler => {
+                        combine_bias(immediate_primary_bias(w[2]), sec, mode, upscaler_floor)
+                    }
+                    SecBiasMode::Off => unreachable!(),
+                };
+            }
         }
     }
-    (Cow::Owned(out), true)
+    if any_aniso_16 {
+        for s in &mut out {
+            if is_aniso_upgrade_filter(s.filter) {
+                s.max_anisotropy = 16;
+            }
+        }
+    }
+    (Cow::Owned(out), any_sec)
 }
 
 /// Distinct sampler bias words logged per path (log only, 13 Dec 2026: the
@@ -1685,5 +1839,104 @@ mod tests {
             assert_eq!(d.BorderColor[0], 2.5);
             assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 1.0));
         }
+    }
+
+    #[test]
+    fn aniso_16_parser_and_defaults() {
+        assert!(!parse_aniso_16_str(None, None));
+        assert!(parse_aniso_16_str(Some("1"), None));
+        assert!(parse_aniso_16_str(Some("on"), None));
+        assert!(parse_aniso_16_str(Some("true"), None));
+        assert!(parse_aniso_16_str(None, Some("1")));
+        assert!(!parse_aniso_16_str(Some("0"), Some("1")));
+        assert!(!parse_aniso_16_str(Some("off"), Some("1")));
+        assert_eq!(parse_aniso_16_opt(Some("bogus"), None), None);
+    }
+
+    #[test]
+    fn aniso_16_upgrades_only_non_comparison_aniso_heap_and_static_samplers() {
+        let make_desc = |filter: i32, aniso: u32| D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: aniso,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+
+        // Standard anisotropic (0x54 point-mip, 0x55 linear-mip): upgraded when ON, untouched when OFF.
+        for filter in [0x54, 0x55] {
+            let mut off = make_desc(filter, 4);
+            apply_aniso_16_desc_with(&mut off, false);
+            assert_eq!(off.MaxAnisotropy, 4);
+
+            let mut on = make_desc(filter, 4);
+            apply_aniso_16_desc_with(&mut on, true);
+            assert_eq!(on.MaxAnisotropy, 16);
+        }
+
+        // Point, linear, comparison (including comparison-aniso 0xD4/0xD5), and min/max reduction: untouched.
+        for filter in [0x00, 0x01, 0x14, 0x15, 0x80, 0x95, 0xD4, 0xD5, 0x154, 0x155, 0x1D5] {
+            let mut d = make_desc(filter, 4);
+            apply_aniso_16_desc_with(&mut d, true);
+            assert_eq!(d.MaxAnisotropy, 4, "filter {filter:#x} must remain untouched");
+        }
+
+        // Console heap sampler (CreateSamplerX): aniso upgraded, comparison aniso untouched.
+        let mut w_aniso = [0u32; 27];
+        (w_aniso[1], w_aniso[2], w_aniso[3], w_aniso[13]) = (3, 3, 2, 4);
+        let mut d_aniso = console_with_mode_and_sanitize(&w_aniso, SecBiasMode::Off, 0.0, true, true);
+        assert_eq!(d_aniso.MaxAnisotropy, 4);
+        apply_aniso_16_desc_with(&mut d_aniso, true);
+        assert_eq!(d_aniso.MaxAnisotropy, 16);
+
+        let mut w_cmp = w_aniso;
+        w_cmp[16] = 4; // LESS_EQUAL -> comparison anisotropic (0xD5)
+        let mut d_cmp = console_with_mode_and_sanitize(&w_cmp, SecBiasMode::Off, 0.0, true, true);
+        assert_eq!(d_cmp.Filter.0, 0xD5);
+        assert_eq!(d_cmp.MaxAnisotropy, 4);
+        apply_aniso_16_desc_with(&mut d_cmp, true);
+        assert_eq!(d_cmp.MaxAnisotropy, 4);
+
+        // Static samplers: OFF borrows without cloning; ON upgrades only 0x54/0x55 even with empty raw_words.
+        let base_sampler = |filter: u32, max_anisotropy: u32| StaticSampler {
+            filter,
+            address: [1, 1, 1],
+            mip_lod_bias: 0.0,
+            max_anisotropy,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 12.0,
+        };
+        let list = [
+            base_sampler(0x15, 1),  // linear
+            base_sampler(0x00, 1),  // point
+            base_sampler(0x95, 1),  // comparison linear
+            base_sampler(0xD5, 4),  // comparison aniso
+            base_sampler(0x55, 4),  // standard aniso linear-mip
+            base_sampler(0x54, 2),  // standard aniso point-mip
+        ];
+        let (off_out, off_sec) =
+            apply_static_samplers_with_options(&list, &[], SecBiasMode::Off, 0.0, true, false);
+        assert!(matches!(off_out, Cow::Borrowed(_)));
+        assert!(!off_sec);
+        assert_eq!(off_out[4].max_anisotropy, 4);
+        assert_eq!(off_out[5].max_anisotropy, 2);
+
+        let (on_out, on_sec) =
+            apply_static_samplers_with_options(&list, &[], SecBiasMode::Off, 0.0, true, true);
+        assert!(matches!(on_out, Cow::Owned(_)));
+        assert!(!on_sec);
+        assert_eq!(on_out[0].max_anisotropy, 1);
+        assert_eq!(on_out[1].max_anisotropy, 1);
+        assert_eq!(on_out[2].max_anisotropy, 1);
+        assert_eq!(on_out[3].max_anisotropy, 4);
+        assert_eq!(on_out[4].max_anisotropy, 16);
+        assert_eq!(on_out[5].max_anisotropy, 16);
     }
 }

@@ -3976,6 +3976,8 @@ struct Presenting {
     refused: Option<(Made, Instant)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// MVFG's descriptor tables still named by lists of ours not yet run.
+    mvfg_tables: crate::mvfg::Ledger,
     /// The pictures still to show of the title's frames, with their times.
     waiting: VecDeque<QueuedPicture>,
     /// Monotonic batch id assigned to each frame queued into `waiting`.
@@ -4622,9 +4624,11 @@ pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
         return;
     };
     let to_present = {
-        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::MidframeLockWait);
-        let mut presenting = held(&PRESENTING);
-        drop(wait);
+        let mut presenting = match PRESENTING.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         let Some(p) = presenting.as_mut() else {
             return;
         };
@@ -5880,6 +5884,7 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            mvfg_tables: Default::default(),
             waiting: VecDeque::new(),
             next_batch_id: 1,
             anchor: None,
@@ -7364,11 +7369,18 @@ pub(crate) fn present<const MODS: bool>(
         }
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over, even_pace) else {
-        if terminal_frame_failure(p, wanted, each) {
-            give_up(
-                generator,
-                format_args!("{}", failures_in_a_row("no textures for the generated frames")),
-                || None,
+        // No card memory for them now, as a new resolution or a save that
+        // loads can leave it for a moment: tried again after the cooldown a
+        // refused feature has. (Counted as failures of the generator, eight
+        // frames of it turned frame generation off for the run.)
+        p.refused = Some((wanted, Instant::now()));
+        if let Some(times) = crate::dlss::log_repeat("dlssfg: no textures for the generated frames") {
+            tracing::warn!(
+                times,
+                size = format_args!("{}x{}", size[0], size[1]),
+                "frame generation: no textures for the generated frames; the title's frames are shown as they are, tried \
+                 again in {} s",
+                REFUSED_RETRY_AFTER.as_secs()
             );
         }
         return step_aside::<MODS>(presenting, host, swap_chain, failed);
@@ -7376,7 +7388,7 @@ pub(crate) fn present<const MODS: bool>(
     if MODS {
         pictures.title_frame.store(title_frame, Relaxed);
     }
-    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = crate::mvfg::starts_anew(p.anew, inputs.reset, p.earlier.is_some());
     let mut dlss_history = p.dlss_history;
     let decision = frame_reset(generator, &mut dlss_history, now, anew);
     let reset = decision.0;
@@ -7465,6 +7477,12 @@ pub(crate) fn present<const MODS: bool>(
     // (matches `ffx_antilag2_dx12.h` and AMD's Cauldron2 sample).
     crate::antilag2::mark_end_of_frame_rendering();
     let mut replaced_history = None;
+    // MVFG's descriptor tables free beside those lists of ours not yet run
+    // still name (`crate::mvfg::Ledger`), and those this list takes.
+    // SAFETY: our fence.
+    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    let mut tables_taken = 0u32;
+    let mut tables_full = false;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -7568,23 +7586,30 @@ pub(crate) fn present<const MODS: bool>(
                         failure = context.generate(list, &frame).err();
                     }
                     Of::Mvfg(context) => {
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: feature.made_for.render,
-                            depth_size: inputs.render,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                        };
-                        match context.generate(list, &frame) {
-                            Ok(old) => replaced_history = old,
-                            Err(why) => failure = Some(why),
+                        let pick = crate::mvfg::pick(tables_in_use, pictures.generated.len(), false);
+                        if pick == crate::mvfg::Pick::Full {
+                            tables_full = true;
+                        } else {
+                            tables_taken = pick.tables();
+                            let frame = crate::mvfg::Frame {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: &pictures.kept,
+                                outputs: &pictures.generated,
+                                size,
+                                format,
+                                render: feature.made_for.render,
+                                depth_size: inputs.render,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                                bare: pick.bare(),
+                            };
+                            match context.generate(list, &frame) {
+                                Ok(old) => replaced_history = old,
+                                Err(why) => failure = Some(why),
+                            }
                         }
                     }
                 }
@@ -7606,6 +7631,10 @@ pub(crate) fn present<const MODS: bool>(
         }
         Some(crate::reflex::FrameWork::Start(reflex))
     });
+    if ran {
+        let sent = p.sent;
+        p.mvfg_tables.hold(sent, tables_taken);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
@@ -7642,8 +7671,22 @@ pub(crate) fn present<const MODS: bool>(
         return step_aside::<MODS>(presenting, host, swap_chain, failed);
     }
     *held(&pictures.capture) = pending_capture.take();
-    let eval_ok = feature.is_some() && failure.is_none();
-    if !eval_ok {
+    let eval_ok = feature.is_some() && failure.is_none() && !tables_full;
+    if tables_full && failure.is_none() {
+        // Not a failure: the lists before this one have not run yet, and
+        // their descriptor tables are not rewritten. The title's picture
+        // is shown, and the next generation starts anew.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "MVFG frame generation: earlier lists of ours have not run; a frame is shown without generated ones (said once)"
+            );
+        }
+        // Like every other path that shows no generated frame: midframe
+        // counting does not run on across the skipped frame.
+        disable_midframe();
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
+    } else if !eval_ok {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             if eval_invalid_param {
@@ -7671,8 +7714,7 @@ pub(crate) fn present<const MODS: bool>(
             }
         }
         // The title's picture is in ours: shown from there, once.
-        p.anew = true;
-        p.earlier = None;
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
     } else {
         p.failures = 0;
         p.last_success = Some((wanted, each));
@@ -10108,44 +10150,72 @@ impl ForStreamline {
     /// include the camera's motion (`camera_motion_included`); the camera
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
-        use crate::slfg::abi;
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
-        let [right, up, forward, at] = camera.axes;
-        abi::Constants {
-            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: camera.to_clip,
-            clip_to_camera_view: camera.from_clip,
-            clip_to_lens_clip: IDENTITY,
-            clip_to_prev_clip: camera.clip_to_prev_clip,
-            prev_clip_to_clip: camera.prev_clip_to_clip,
-            jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
-            camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: at,
-            camera_up: up,
-            camera_right: right,
-            camera_fwd: forward,
-            camera_near: camera.near,
-            camera_far: camera.far,
-            camera_fov: camera.fov,
-            camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
-            depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
-            motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
-            orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
-        }
+        streamline_constants(
+            self.camera.as_ref(),
+            &self.projection,
+            self.jitter,
+            self.vectors_scale,
+            self.vectors_size,
+            self.depth_inverted,
+            self.reset || reset_history,
+            self.vectors_jittered,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streamline_constants(
+    camera_views: Option<&StreamlineCamera>,
+    projection: &StreamlineProjection,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    vectors_size: [u32; 2],
+    depth_inverted: bool,
+    reset: bool,
+    vectors_jittered: bool,
+) -> crate::slfg::abi::Constants {
+    use crate::slfg::abi;
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let camera = StreamlineCameraConstants::of(camera_views, projection);
+    let [right, up, forward, at] = camera.axes;
+    abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: camera.to_clip,
+        clip_to_camera_view: camera.from_clip,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: camera.clip_to_prev_clip,
+        prev_clip_to_clip: camera.prev_clip_to_clip,
+        jitter_offset: jitter,
+        mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: at,
+        camera_up: up,
+        camera_right: right,
+        camera_fwd: forward,
+        camera_near: camera.near,
+        camera_far: camera.far,
+        camera_fov: camera.fov,
+        camera_aspect_ratio: camera.aspect,
+        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
+        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
+        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        depth_inverted: abi::boolean(depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
     }
 }
 
 #[cfg(test)]
 mod streamline_camera_tests {
-    use super::{Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera};
+    use super::{
+        Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera,
+        streamline_constants,
+    };
 
     const NEAR: f32 = 0.2;
     const FAR: f32 = 900.0;
@@ -10222,6 +10292,30 @@ mod streamline_camera_tests {
                 assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
             }
         }
+    }
+
+    #[test]
+    fn streamline_constants_use_invalid_float_for_motion_vectors_invalid_value() {
+        let projection = StreamlineProjection {
+            to_clip: IDENTITY,
+            from_clip: IDENTITY,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        let c = streamline_constants(
+            None,
+            &projection,
+            [0.0, 0.0],
+            [-1920.0, -1080.0],
+            [1920, 1080],
+            true,
+            false,
+            false,
+        );
+        assert_eq!(c.motion_vectors_invalid_value, crate::slfg::abi::INVALID_FLOAT);
+        assert_ne!(c.motion_vectors_invalid_value, 0.0);
     }
 
     #[test]

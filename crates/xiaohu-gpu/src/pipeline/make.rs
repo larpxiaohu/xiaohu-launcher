@@ -576,6 +576,96 @@ pub(crate) fn save_early() {
 
 /// Early graphics/mesh pipelines kept resident in RAM during menu warmup.
 static KEPT_WARM_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+
+/// Who gets the places of [`warm_graphics_cap`] when the list names more
+/// graphics pipelines than there are places (`XIAOHU_WARM_DRAWN_FIRST`, on):
+/// PCs with less than 24 GiB. Without it the first ones made get them, and
+/// they are made by the size of their shaders.
+struct WarmPlaces {
+    keys: HashSet<[u8; 16]>,
+    places: u64,
+}
+
+static WARM_PLACES: OnceLock<WarmPlaces> = OnceLock::new();
+
+/// Chooses among `listed` (key, place in the order of first draws of earlier
+/// runs, whether the opening of the game draws it): those drawn before in
+/// that order, then the opening's, then the rest. `cap` places, up to `most`
+/// while more than `cap` were drawn. `None` when all fit.
+fn choose_warm_places(
+    listed: impl Iterator<Item = ([u8; 16], Option<usize>, bool)>,
+    cap: u64,
+    most: u64,
+) -> Option<WarmPlaces> {
+    let mut wanted: Vec<(u8, usize, [u8; 16])> = listed
+        .map(|(key, drawn, opening)| match drawn {
+            Some(rank) => (0, rank, key),
+            None => (if opening { 1 } else { 2 }, 0, key),
+        })
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup_by_key(|w| w.2);
+    if cap == 0 || wanted.len() as u64 <= cap {
+        return None;
+    }
+    let drawn = wanted.iter().take_while(|w| w.0 == 0).count() as u64;
+    let places = drawn.clamp(cap, most.max(cap));
+    wanted.truncate(usize::try_from(places).unwrap_or(usize::MAX));
+    Some(WarmPlaces { keys: wanted.into_iter().map(|w| w.2).collect(), places })
+}
+
+/// The most places [`choose_warm_places`] gives: half as many again as `cap`,
+/// within the ceiling for the PC's memory; `cap` itself where a player named it.
+fn warm_places_most(cap: u64, named: bool, total_phys: Option<u64>) -> u64 {
+    if named { cap } else { (cap + cap / 2).min(warm_graphics_ram_ceiling(total_phys)).max(cap) }
+}
+
+/// [`choose_warm_places`] for the startup list, before its pipelines are queued.
+fn give_warm_places(listed: &[Arc<Pending>]) {
+    if !crate::perf_flags::warm_drawn_first()
+        || lru_enabled()
+        || keep_graphics_pipelines()
+        || preload_env_enabled()
+    {
+        return;
+    }
+    let cap = warm_graphics_cap();
+    let named = ["XIAOHU_WARM_GRAPHICS_CAP", "VICTORY_WARM_GRAPHICS_CAP"]
+        .iter()
+        .any(|v| std::env::var(v).is_ok_and(|v| v.trim().parse::<u64>().is_ok()));
+    let most = warm_places_most(cap, named, host_memory_status().map(|(total, _, _)| total));
+    let ranks = drawn_order_ranks();
+    let candidates = listed
+        .iter()
+        .filter(|p| !p.computes() && p.base.is_none() && (p.early || drawn_before(&p.key)))
+        .filter_map(|p| {
+            let drawn = drawn_before(&p.key).then(|| ranks.get(&p.key).copied().unwrap_or(usize::MAX));
+            Some((super::created::parse_hex16(&p.key)?, drawn, is_builtin_early_key(&p.key)))
+        });
+    let chosen = choose_warm_places(candidates, cap, most);
+    tracing::info!(
+        cap,
+        places = chosen.as_ref().map_or(cap, |c| c.places),
+        all_fit = chosen.is_none(),
+        drawn_before = drawn_set().len(),
+        "pipelines: the ones earlier runs drew are kept ready first (XIAOHU_WARM_DRAWN_FIRST=1)"
+    );
+    if let Some(chosen) = chosen {
+        let _ = WARM_PLACES.set(chosen);
+    }
+}
+
+/// Whether an early or drawn graphics pipeline may take a warm place, and how
+/// many places there are.
+fn warm_place(key: &str, cap: u64) -> (bool, u64) {
+    match WARM_PLACES.get() {
+        None => (true, cap),
+        Some(w) => (
+            super::created::parse_hex16(key).is_some_and(|k| w.keys.contains(&k)),
+            w.places,
+        ),
+    }
+}
 /// Unasked quad-mask variants kept resident during menu warmup (bounded under LRU).
 static KEPT_WARM_QUAD: AtomicU64 = AtomicU64::new(0);
 
@@ -1520,6 +1610,7 @@ impl Pending {
             u64::MAX
         };
         let keep_drawn = !compute && !keep_all_graphics && keep_drawn_pipeline(&self.key);
+        let (placed, cap) = if compute { (false, cap) } else { warm_place(&self.key, cap) };
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit guard
@@ -1549,7 +1640,9 @@ impl Pending {
             && !world
             && !ahead
             && !sibling
-            && (self.early || keep_drawn || (ahead_on && self.lasting()) || is_carry_resident)
+            && (((self.early || keep_drawn) && placed)
+                || (ahead_on && self.lasting())
+                || is_carry_resident)
             && !commit_low
             && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
         let always_keep = keep_compute || keep_all_graphics;
@@ -3135,6 +3228,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             } else {
                 // The next start keeps it resident under `XIAOHU_KEEP_COMPUTE=dispatched` ([`keep_compute`]).
                 super::created::note_dispatched(&p.key);
+                if first_start::on() {
+                    first_start::asked(p);
+                }
             }
             if crate::perf_flags::warm_siblings() {
                 if p.sibling
@@ -3527,7 +3623,7 @@ pub(crate) fn host_memory_status() -> Option<(u64, u64, u64)> {
     };
     // SAFETY: properly sized `MEMORYSTATUSEX`.
     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-        Some((ms.ullTotalPhys, ms.ullAvailPhys, ms.ullAvailPageFile))
+        Some((xiaohu_core::sim_pc::total_ram(ms.ullTotalPhys), ms.ullAvailPhys, ms.ullAvailPageFile))
     } else {
         None
     }
@@ -4211,6 +4307,7 @@ fn make_here(p: &Arc<Pending>) {
     let elapsed = began.elapsed();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    first_start::note_time(p, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
     MAKE_TIMES.add_elapsed(finished(p), elapsed);
 }
 
@@ -4398,9 +4495,12 @@ static TITLE_CREATED_FIRST: AtomicBool = AtomicBool::new(false);
 /// semantics.
 pub(crate) fn start_listed_early() {
     let archive_on = crate::perf_flags::archive_precompile();
-    if (!crate::perf_flags::pipeline_ahead() && !archive_on)
+    // `XIAOHU_FIRST_START`: with no catalog there is nothing to wait for the
+    // title's first creation for; with one, the listing starts as ever.
+    let fresh = first_start::on() && !super::created::has_saved_catalog();
+    if (!crate::perf_flags::pipeline_ahead() && !archive_on && !fresh)
         || preload_env_enabled()
-        || (!archive_on && !super::created::has_saved_catalog())
+        || (!archive_on && !fresh && !super::created::has_saved_catalog())
     {
         return;
     }
@@ -4506,7 +4606,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         marked_ahead = true;
     }
     if marked_ahead || !two_tier() || p.is_tier1() {
-        queue(&p, world_load);
+        if !first_start::put_off(&p) {
+            queue(&p, world_load);
+        }
     } else if world_load {
         if !p.shaders.is_empty() && super::skipped_shader(&p.shaders).is_none() {
             mark_for_world_load(&p);
@@ -6228,7 +6330,7 @@ fn maybe_start_tier2_trickle() {
             // that THREAD_PRIORITY_IDLE (-15) can trigger under contention.
             xiaohu_core::threads::hint_background();
             set_current_thread_priority(-1);
-            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let logical = xiaohu_core::sim_pc::logical_processors(4);
             let total_phys = host_memory_status().map(|(total, _, _)| total);
             let yield_dur = trickle_yield_duration(total_phys, logical);
             let began = Instant::now();
@@ -6359,7 +6461,7 @@ fn listed_is_tier1_with(
     only_seen_compute: bool,
 ) -> bool {
     if matches!(item.shaders(), [(stage, _)] if *stage == "compute") {
-        return !only_seen_compute || is_early_key(key);
+        return (!only_seen_compute || is_early_key(key)) && !first_start::waits_for_nobody(key);
     }
     if has_graphics && (is_early_key(key) || keep_drawn_pipeline(key)) {
         return true;
@@ -6401,13 +6503,14 @@ fn peak_memory() -> Option<(u64, u64)> {
 /// recipes on a fresh cold cache; only missing recipes on a partial cache),
 /// extracts their needed DXBC containers from `shaders.rpf` (plus embedded
 /// title binaries), and builds ready-to-queue `Pending` pipelines linked under
-/// exact runtime keys.
+/// exact runtime keys. With `only`, just the recipes that list names.
 fn collect_archive_listed(
     existing_keys: &HashSet<[u8; 16]>,
     with_variant: &HashSet<String>,
     use_two_tier: bool,
     prewarm_quads: bool,
     scan_threads: usize,
+    only: Option<&super::first_use::FirstUseManifest>,
 ) -> (Vec<(Arc<Pending>, bool, u8)>, Option<super::archive::ArchiveRunStats>) {
     let started = Instant::now();
     let Some(table) = super::archive::load_recipes() else {
@@ -6461,9 +6564,19 @@ fn collect_archive_listed(
                         continue;
                     }
                     missing_catalog += 1;
-                    let has_quad = has_graphics && (with_variant.contains(&key) || takes_quad);
-                    let is_tier1 = listed_is_tier1(&item, has_graphics, &key);
-                    let keep_base = !use_two_tier || is_tier1;
+                    let (keep_base, has_quad) = if let Some(m) = only {
+                        // `XIAOHU_FIRST_START`: what real sessions used, and
+                        // no more; the rest comes as the title creates it.
+                        (
+                            m.draw_ranks.contains_key(&key) || m.compute_ranks.contains_key(&key),
+                            has_graphics && m.quad_ranks.contains_key(&key),
+                        )
+                    } else {
+                        (
+                            !use_two_tier || listed_is_tier1(&item, has_graphics, &key),
+                            has_graphics && (with_variant.contains(&key) || takes_quad),
+                        )
+                    };
                     if keep_base || has_quad {
                         cands.push(ArchiveCand {
                             recipe_idx,
@@ -6605,12 +6718,12 @@ fn listed() {
         } else {
             refresh_drawn_commit_guard();
         }
-        if collect_trickle && carry_hints.is_none() {
+        if (collect_trickle || first_start::on()) && carry_hints.is_none() {
             // Initialize warm-map + driver stamp once before parallel lookup.
             let _ = super::blobs::warm_map_hit("00000000000000000000000000000000");
         }
 
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = xiaohu_core::sim_pc::logical_processors(4);
         let scan_threads = pretranslate_worker_count(worker_count(), logical);
 
         struct Tier1Candidate {
@@ -6906,13 +7019,17 @@ fn listed() {
         } else {
             0
         };
-        let (archive_selected, archive_stats) = if crate::perf_flags::archive_precompile() {
+        let archive_on = crate::perf_flags::archive_precompile();
+        let (archive_selected, archive_stats) = if archive_on
+            || (use_two_tier && first_start::catalog_lacks_first_use(&all_keys))
+        {
             collect_archive_listed(
                 &all_keys,
                 &with_variant,
                 use_two_tier,
                 prewarm_quads,
                 scan_threads,
+                if archive_on { None } else { super::first_use::active() },
             )
         } else {
             (Vec::new(), None)
@@ -7167,6 +7284,7 @@ fn listed() {
                 .collect()
         };
 
+        give_warm_places(&ordered);
         let workers_active = workers();
         if workers_active {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -7350,6 +7468,7 @@ fn listed() {
             let mut early_budget = 0u64;
             let mut skip_pretranslate: HashSet<String> = HashSet::new();
             for p in &ordered {
+                let (placed, cap) = if p.computes() { (false, cap) } else { warm_place(p.key(), cap) };
                 if left_out(&p.shaders).is_some()
                     || super::skipped_shader(&p.shaders).is_some()
                     || p.shaders.is_empty()
@@ -7358,8 +7477,7 @@ fn listed() {
                     continue;
                 }
                 let keep_warm = if !p.computes()
-                    && (p.early
-                        || keep_drawn_pipeline(p.key())
+                    && (((p.early || keep_drawn_pipeline(p.key())) && placed)
                         || (ahead_on && p.lasting())
                         || p.is_carry_resident())
                     && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
@@ -7515,23 +7633,26 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
-    if waiting > 0 {
+    {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
-            URGENT_AVAILABLE.notify_all();
-        } else {
+        AT_PHASES.store(true, Ordering::Release);
+        if waiting > 0 || WAITING.load(Ordering::Acquire) > 0 {
             AVAILABLE.notify_all();
+            URGENT_AVAILABLE.notify_all();
         }
     }
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while WAITING.load(Ordering::Acquire) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     // Keep the render-phase hold and watchdog feeder active across the opt-in
     // startup NVIDIA DXCache probe / multi-file indirect-clamp warm.
     feeder();
     crate::drivercache::warm_at_startup(feeder, || crate::indirect::own_pipeline().is_some());
-    AT_PHASES.store(false, Ordering::Release);
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AT_PHASES.store(false, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
     IN_PHASES_CREATE.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Release);
     maybe_start_tier2_trickle();
@@ -7553,6 +7674,11 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 
+/// Pipelines made since the start (`crate::loadwatch`).
+pub(crate) fn finished_so_far() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
+}
+
 /// The new shaders ([`Pending::new_shaders`]) of the pipelines in
 /// [`FINISHED`], and of those queued and not made yet ([`WAITING`]).
 static FINISHED_SHADERS: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
@@ -7561,6 +7687,7 @@ static WAITING_SHADERS: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 /// One left the queue made. Returns how many new shaders it brought.
 fn finished(p: &Pending) -> u64 {
     let new_shaders = p.new_shaders.swap(0, Ordering::Relaxed);
+    first_start::note_finished(p, new_shaders);
     FINISHED_SHADERS.fetch_add(new_shaders, Ordering::Relaxed);
     WAITING_SHADERS.fetch_sub(new_shaders, Ordering::Relaxed);
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -7693,6 +7820,7 @@ fn progress() {
         let mut previous = CacheCounts::default();
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
+        let mut first_start_line = first_start::Line::default();
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
@@ -7884,6 +8012,7 @@ fn progress() {
                     cold_smooth_summary_line("hold_end");
                     super::permits::summary_line("hold_end");
                     super::first_use::summary_line("hold_end");
+                    first_start::summary_line("hold_end");
                     if !preload_env_enabled() {
                         let _ = super::evict_dxil();
                     }
@@ -7911,9 +8040,14 @@ fn progress() {
             }
             let weight = progress_shader_weight(MAKE_TIMES.read().shader_weight());
             let filled = progress_filled(made, of, shaders_made, shaders_of, weight, loading_cache);
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled)) {
-                shown = Some((made, of, counts, filled));
-                crate::overlay::show_at_top(progress_panel(made, of, counts, filled));
+            let line = first_start_line.now(waiting > 0 && (hold || AT_PHASES.load(Ordering::Relaxed)));
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled, line)) {
+                shown = Some((made, of, counts, filled, line));
+                let mut panel = progress_panel(made, of, counts, filled);
+                if let Some(told) = line {
+                    first_start::add_rows(&mut panel, told);
+                }
+                crate::overlay::show_at_top(panel);
             }
         }
     });
@@ -8383,6 +8517,10 @@ struct Queue {
     /// Every shader of a pipeline ever queued: the first pipeline queued
     /// with one counts it in its [`Pending::new_shaders`].
     known: HashSet<usize>,
+    /// Background workers currently compiling a speculative (`QUEUED` or
+    /// `SIBLING_QUEUED`) pipeline, used to cap speculative concurrency under
+    /// system commit pressure without blocking `REQUESTED` work.
+    active_bg: Vec<usize>,
 }
 
 impl Queue {
@@ -8409,11 +8547,13 @@ impl Queue {
             compiling: HashSet::new(),
             first_by_worker: Vec::new(),
             known: HashSet::new(),
+            active_bg: Vec::new(),
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
-    fn done(&mut self, worker: usize) {
+    /// Worker `worker` made what it popped last (or leaves). Returns whether
+    /// it released an active background compile slot.
+    fn done(&mut self, worker: usize) -> bool {
         // Each stage has exactly one first owner, even if an urgent job
         // bypasses the graphics scan and uses that stage concurrently.
         self.first_by_worker.retain(|&(owner, key)| {
@@ -8422,6 +8562,9 @@ impl Queue {
             }
             owner != worker
         });
+        let before = self.active_bg.len();
+        self.active_bg.retain(|&w| w != worker);
+        self.active_bg.len() != before
     }
 
     fn promote(&mut self, p: &Arc<Pending>) -> bool {
@@ -8475,6 +8618,7 @@ impl Queue {
         if prev == NOT_QUEUED {
             let new_shaders = p.stage_keys().filter(|&k| self.known.insert(k)).count();
             p.new_shaders.fetch_add(new_shaders as u64, Ordering::Relaxed);
+            first_start::note_queued(p, new_shaders as u64);
         }
         if priority == REQUESTED {
             if blocking {
@@ -8598,8 +8742,16 @@ impl Queue {
         picked
     }
 
+    #[cfg(test)]
     fn pop_queued(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_queued_capped(worker, usize::MAX)
+    }
+
+    fn pop_queued_capped(&mut self, worker: usize, bg_cap: usize) -> Option<Arc<Pending>> {
         self.done(worker);
+        if self.active_bg.len() >= bg_cap {
+            return None;
+        }
         // Pop order:
         // 1. `boot_ranked` (`XIAOHU_FIRST_USE_MANIFEST=1`, first 64 draws in exact rank order)
         // 2. `boot_queued` (`XIAOHU_COLD_SMOOTH=1`)
@@ -8625,6 +8777,7 @@ impl Queue {
             })
             .or_else(|| self.pop_graphics())?;
         self.record_compiling(worker, &p);
+        self.active_bg.push(worker);
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
@@ -8640,9 +8793,14 @@ impl Queue {
         !self.sibling_queued.is_empty()
     }
 
+    #[cfg(test)]
     fn pop_sibling(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_sibling_capped(worker, usize::MAX)
+    }
+
+    fn pop_sibling_capped(&mut self, worker: usize, bg_cap: usize) -> Option<Arc<Pending>> {
         self.done(worker);
-        if !self.has_live_siblings() {
+        if self.active_bg.len() >= bg_cap || !self.has_live_siblings() {
             return None;
         }
         let compiling = &self.compiling;
@@ -8660,6 +8818,7 @@ impl Queue {
         };
         let p = self.sibling_queued.remove(at)?;
         self.record_compiling(worker, &p);
+        self.active_bg.push(worker);
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
@@ -8807,6 +8966,11 @@ const REPLACEMENT_BG_BASE: usize = 2 << 16;
 fn next_urgent(worker: usize) -> (Arc<Pending>, bool, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if queue.done(worker)
+            && crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+        {
+            AVAILABLE.notify_one();
+        }
         if let Some(p) = queue.pop_requested_blocking(worker) {
             return (p, true, false);
         }
@@ -8829,10 +8993,17 @@ fn next_urgent(worker: usize) -> (Arc<Pending>, bool, bool) {
         } else if !queue.requested.is_empty() {
             COLD_RESERVED_URGENT_HOLDS.fetch_add(1, Ordering::Relaxed);
         }
-        if hold_or_phases
-            && let Some(p) = queue.pop_queued(worker).or_else(|| queue.pop_sibling(worker))
-        {
-            return (p, false, false);
+        if hold_or_phases {
+            let bg_cap = background_cap_for_pressure(
+                WORKERS.load(Ordering::Relaxed) as usize,
+                crate::commit_pressure::current(),
+            );
+            if let Some(p) = queue
+                .pop_queued_capped(worker, bg_cap)
+                .or_else(|| queue.pop_sibling_capped(worker, bg_cap))
+            {
+                return (p, false, false);
+            }
         }
         queue = URGENT_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -8855,16 +9026,42 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
     next_for_worker(index, steady, false)
 }
 
+/// Maximum concurrent speculative background pipeline compiles allowed under
+/// OS commit pressure. `REQUESTED` (drawn/waited) pipelines are never capped.
+fn background_cap_for_pressure(
+    steady: usize,
+    pressure: crate::commit_pressure::CommitPressure,
+) -> usize {
+    match pressure {
+        crate::commit_pressure::CommitPressure::Normal => usize::MAX,
+        crate::commit_pressure::CommitPressure::Tight => steady.max(1).div_ceil(2),
+        crate::commit_pressure::CommitPressure::Critical => 1,
+    }
+}
+
+/// Wakes background pipeline workers parked under commit-pressure throttling
+/// once pressure eases (`crate::commit_pressure::note`).
+pub(crate) fn wake_workers() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+    URGENT_AVAILABLE.notify_all();
+}
+
 fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
-        if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Relaxed)) {
-            queue.done(index);
+        if queue.done(index)
+            && crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+        {
+            AVAILABLE.notify_one();
+        }
+        let hold_or_phases = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
+        if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Acquire)) {
+            // This retiring extra worker may have consumed the only wake for a queued job.
+            AVAILABLE.notify_one();
             return None;
         }
         if warm_extra && super::blobs::uncached_creations() > WARM_SCALE_UNCACHED_LIMIT {
-            queue.done(index);
             // This retiring worker may have consumed the only wake for a queued job.
             AVAILABLE.notify_one();
             static LOGGED_COLD: AtomicBool = AtomicBool::new(false);
@@ -8877,31 +9074,32 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
             }
             return None;
         }
+        let bg_cap = background_cap_for_pressure(steady, crate::commit_pressure::current());
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
         // NORMAL-priority urgent workers (2-4 threads) so 12-24 background
         // workers do not convoy on D3D12/driver PSO creation locks.
         let use_urgent_only = URGENT_WORKERS.load(Ordering::Relaxed) > 0 && !hold_or_phases;
         let popped = if use_urgent_only {
-            queue.pop_queued(index).map(|p| (p, false))
+            queue.pop_queued_capped(index, bg_cap).map(|p| (p, false))
         } else {
             queue
                 .pop_requested_blocking(index)
                 .or_else(|| queue.pop_requested(index))
                 .map(|p| (p, true))
-                .or_else(|| queue.pop_queued(index).map(|p| (p, false)))
+                .or_else(|| queue.pop_queued_capped(index, bg_cap).map(|p| (p, false)))
         };
         if let Some((p, is_requested)) = popped {
             p.maker.store(worker_id(index), Ordering::SeqCst);
             return Some((p, is_requested));
         }
-        if queue.has_live_siblings() {
+        if queue.has_live_siblings() && queue.active_bg.len() < bg_cap {
             if may_pop_sibling(
                 hold_or_phases,
                 !queue.requested.is_empty() || !queue.requested_blocking.is_empty(),
                 URGENT_BUSY.load(Ordering::Relaxed),
                 DONE_WAITERS.load(Ordering::Relaxed),
             ) {
-                if let Some(p) = queue.pop_sibling(index) {
+                if let Some(p) = queue.pop_sibling_capped(index, bg_cap) {
                     p.maker.store(worker_id(index), Ordering::SeqCst);
                     return Some((p, false));
                 }
@@ -9019,7 +9217,7 @@ pub(crate) fn pipelines_serialized() -> bool {
     if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
         return true;
     }
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = xiaohu_core::sim_pc::logical_processors(4);
     let total_phys = host_memory_status().map(|(total, _, _)| total);
     let env_val = worker_env_val();
     let force = worker_count_forced();
@@ -9104,7 +9302,7 @@ fn resolve_worker_count_for(
 fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = xiaohu_core::sim_pc::logical_processors(4);
         let total_phys = host_memory_status().map(|(total, _, _)| total);
         let env_val = worker_env_val();
         let force = worker_count_forced();
@@ -9146,16 +9344,24 @@ fn worker_count() -> usize {
     })
 }
 
+/// Offline `preload` workers on a PC with 12 to 20 GiB: two thirds of its
+/// logical processors, 8 at most. The game is not running then, and
+/// [`pace_worker_compile`] holds all but one back when free memory gets short.
+/// Past one worker a core a build gains little (8 cores, 16 threads: 41
+/// pipelines a second with 4 workers, 74 with 8, 85 with 16).
+fn low_ram_preload_workers(logical: usize, total_phys: u64) -> usize {
+    let before = (logical / 2).clamp(1, ram_worker_cap(Some(total_phys)));
+    if total_phys < (12 << 30) { before } else { (logical * 2 / 3).min(8).max(before) }
+}
+
 /// Default worker count for offline `preload`: uses every logical CPU (up to 32)
 /// on `>= 24 GiB` RAM hosts (offline preload already runs at `BELOW_NORMAL`
 /// process and thread priority so Windows preempts it immediately for interactive
-/// apps), scales conservatively on `20..24 GiB`, and respects physical-RAM caps
-/// on `< 20 GiB` low-RAM hosts.
+/// apps), scales conservatively on `20..24 GiB`, and takes
+/// [`low_ram_preload_workers`] on `< 20 GiB` low-RAM hosts.
 fn default_preload_workers(logical: usize, total_phys: Option<u64>) -> usize {
-    let ram_cap = ram_worker_cap(total_phys);
-    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
-    if low_ram {
-        (logical / 2).clamp(1, ram_cap.max(2))
+    if let Some(total) = total_phys.filter(|&total| total > 0 && total < (20 << 30)) {
+        low_ram_preload_workers(logical, total)
     } else if total_phys.is_some_and(|total| total >= (24 << 30)) {
         logical.clamp(1, 32)
     } else {
@@ -9197,14 +9403,16 @@ fn resolve_preload_workers_for(
     force: bool,
     archive_on: bool,
 ) -> (usize, Option<usize>, usize) {
+    let default_workers = default_preload_workers(logical, total_phys);
+    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
     let ram_cap = if archive_on {
         archive_preload_worker_cap(total_phys)
+    } else if low_ram {
+        ram_worker_cap(total_phys).max(default_workers)
     } else {
         ram_worker_cap(total_phys)
     };
-    let default_workers = default_preload_workers(logical, total_phys);
     let raw = parse_worker_env(default_workers, logical, env_val);
-    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
     let should_cap = !force && (archive_on || low_ram);
     let workers = if should_cap {
         raw.min(ram_cap).max(1)
@@ -9215,15 +9423,29 @@ fn resolve_preload_workers_for(
     (workers, clamped_from, ram_cap)
 }
 
-/// Worker count for offline `preload`: honors explicit worker env vars
+/// Whether the worker count in the environment was set by the launcher
+/// (`XIAOHU_WORKERS_BY_LAUNCHER=1`) or the 16 GB profile, not by the player.
+fn worker_count_is_for_play() -> bool {
+    use xiaohu_core::config::{EnvSource, env_source_any};
+    std::env::var("XIAOHU_WORKERS_BY_LAUNCHER").is_ok_and(|v| v.trim() == "1")
+        || matches!(env_source_any(&WORKER_ENV_VARS), EnvSource::Profile)
+}
+
+/// Worker count for offline `preload`: honors a player's worker env vars
 /// identically to [`worker_count`], otherwise uses [`default_preload_workers`],
 /// caps `<20 GiB` low-RAM hosts by [`ram_worker_cap`] (and all hosts by
 /// [`archive_preload_worker_cap`] when `archive_on`) unless forced, and
 /// serializes to `1` on Intel adapters unless explicitly overridden.
 fn preload_worker_counts(archive_on: bool) -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = xiaohu_core::sim_pc::logical_processors(4);
     let total_phys = host_memory_status().map(|(total, _, _)| total);
-    let env_val = worker_env_val();
+    // The launcher's and the 16 GB profile's counts are for the running game:
+    // they keep processors free for it. Here nothing else runs.
+    let env_val = if worker_count_is_for_play() {
+        resolve_worker_value(None, configured_preload_threads())
+    } else {
+        worker_env_val()
+    };
     let force = worker_count_forced();
     let (mut workers, clamped_from, ram_cap) =
         resolve_preload_workers_for(logical, env_val.as_deref(), total_phys, force, archive_on);
@@ -9332,7 +9554,10 @@ fn desired_bg_priority(explicit: Option<i32>, urgent_item: bool) -> i32 {
     // gameplay compiles so they never contend with frame rendering.
     if urgent_item
         || (hold_priority_normal()
-            && (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)))
+            && (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
+            // `XIAOHU_FIRST_START`: minutes of compiling beside the title's
+            // own start, which then goes first (the urgent workers stay).
+            && !(first_start::on() && is_cold_session()))
     {
         0
     } else {
@@ -9507,6 +9732,7 @@ fn spawn_bg_worker(
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             let making = ns(began.elapsed());
             WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
+            first_start::note_time(&p, making);
             MAKE_TIMES.add(finished(&p), making);
         }
     });
@@ -9621,7 +9847,7 @@ fn workers() -> bool {
         } else {
             workers
         };
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = xiaohu_core::sim_pc::logical_processors(4);
         let total_phys = host_memory_status().map(|(total, _, _)| total);
         let extra_hold = if intel_serialized || amd_capped || worker_env_val().is_some() {
             0
@@ -9685,6 +9911,7 @@ fn workers() -> bool {
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         let making = ns(began.elapsed());
                         WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
+                        first_start::note_time(&p, making);
                         MAKE_TIMES.add(finished(&p), making);
                     }
                 });
@@ -11181,6 +11408,7 @@ mod amd_guard {
                     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                     let making = ns(began.elapsed());
                     WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
+                    first_start::note_time(&p, making);
                     MAKE_TIMES.add(finished(&p), making);
                 }
             } else {
@@ -11219,6 +11447,7 @@ mod amd_guard {
                     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                     let making = ns(began.elapsed());
                     WORKER_NS[1].fetch_add(making, Ordering::Relaxed);
+                    first_start::note_time(&p, making);
                     MAKE_TIMES.add(finished(&p), making);
                 }
             }
@@ -11412,6 +11641,8 @@ fn preload_early_start() -> bool {
 /// flushed to disk during `preload --all`, before Stage 2 begins.
 pub type Tier1ReadyCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
+#[path = "first_start.rs"]
+pub(super) mod first_start;
 #[path = "preload_process.rs"]
 pub(super) mod preload_process;
 pub use preload_process::run_child as run_preload_child;
@@ -13696,6 +13927,59 @@ mod tests {
     }
 
     #[test]
+    fn commit_pressure_caps_background_concurrency_without_blocking_requests() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+
+        assert_eq!(background_cap_for_pressure(6, Normal), usize::MAX);
+        assert_eq!(background_cap_for_pressure(6, Tight), 3);
+        assert_eq!(background_cap_for_pressure(5, Tight), 3);
+        assert_eq!(background_cap_for_pressure(6, Critical), 1);
+        assert_eq!(background_cap_for_pressure(0, Tight), 1);
+
+        let mut q = Queue::new();
+        let jobs = [0usize; 4].map(|_| {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            q.push(&p, QUEUED);
+            p
+        });
+        let crit = background_cap_for_pressure(4, Critical);
+        let tight = background_cap_for_pressure(4, Tight);
+
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(0, crit).unwrap(), &jobs[0]));
+        assert!(q.pop_queued_capped(1, crit).is_none());
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(1, tight).unwrap(), &jobs[1]));
+        assert!(q.pop_queued_capped(2, tight).is_none());
+
+        let urgent = Arc::new(Pending::new(Vec::new(), None));
+        q.push(&urgent, REQUESTED);
+        assert!(Arc::ptr_eq(&q.pop_requested(2).unwrap(), &urgent));
+        assert_eq!(q.active_bg.len(), 2);
+        assert!(!q.done(2));
+        assert!(q.done(0));
+        assert!(q.pop_queued_capped(0, crit).is_none());
+        assert!(q.done(1));
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(0, crit).unwrap(), &jobs[2]));
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(1, usize::MAX).unwrap(), &jobs[3]));
+        assert!(q.done(0));
+        assert!(q.done(1));
+        assert!(q.active_bg.is_empty());
+
+        // An urgent worker that helped with speculative work during hold_or_phases
+        // must release its active_bg slot before going idle, otherwise a Critical
+        // cap of 1 would stall background workers.
+        let extra = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        q.push(&extra, QUEUED);
+        q.push(&next, QUEUED);
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(URGENT_WORKER_BASE, crit).unwrap(), &extra));
+        assert!(q.pop_queued_capped(0, crit).is_none());
+        assert!(q.done(URGENT_WORKER_BASE));
+        assert!(Arc::ptr_eq(&q.pop_queued_capped(0, crit).unwrap(), &next));
+        assert!(q.done(0));
+        assert!(q.active_bg.is_empty());
+    }
+
+    #[test]
     fn headroom_counts_what_the_page_file_can_still_grow() {
         use xiaohu_core::commit::{PAGE_FILE_DRIVE_RESERVE, PageFile, usable_growth};
         const GIB: u64 = 1 << 30;
@@ -15396,7 +15680,57 @@ quad short
         assert_eq!(default_preload_workers(2, ram32), 2);
         assert_eq!(default_preload_workers(64, ram32), 32);
         assert_eq!(default_preload_workers(16, ram22), 12);
-        assert!(default_preload_workers(16, ram16) <= 8);
+        // 16 GiB: one worker a core and a third, 8 at most.
+        assert_eq!(default_preload_workers(16, ram16), 8);
+        assert_eq!(default_preload_workers(12, ram16), 8);
+        assert_eq!(default_preload_workers(8, ram16), 5);
+        assert_eq!(default_preload_workers(4, ram16), 2);
+        // Less memory than 12 GiB: as before.
+        assert_eq!(default_preload_workers(12, Some(8 << 30)), 4);
+    }
+
+    #[test]
+    fn offline_builds_on_16_gib_are_not_held_to_the_count_for_play() {
+        use super::{resolve_preload_workers_for, resolve_worker_count_for};
+        let ram16 = Some((16u64 << 30) - (100 << 20));
+        assert_eq!(resolve_preload_workers_for(12, None, ram16, false, false), (8, None, 8));
+        // A player's own count holds, up to the same limit.
+        assert_eq!(resolve_preload_workers_for(12, Some("3"), ram16, false, false), (3, None, 8));
+        assert_eq!(resolve_preload_workers_for(12, Some("12"), ram16, false, false), (8, Some(12), 8));
+        // Beside the game nothing changes.
+        assert_eq!(resolve_worker_count_for(12, None, ram16, false).0, 4);
+    }
+
+    #[test]
+    fn warm_places_go_to_drawn_ones_then_the_opening() {
+        use super::{choose_warm_places, warm_places_most};
+        let key = |n: u8| [n; 16];
+        // 3 of no known use, 2 of the opening, 2 drawn before.
+        let listed = [
+            (key(1), None, false),
+            (key(2), None, false),
+            (key(3), None, true),
+            (key(4), Some(7), true),
+            (key(5), None, true),
+            (key(6), Some(2), false),
+            (key(7), None, false),
+        ];
+        assert!(choose_warm_places(listed.into_iter(), 7, 10).is_none(), "all fit");
+        assert!(choose_warm_places(listed.into_iter(), 0, 10).is_none(), "nothing is kept");
+        let w = choose_warm_places(listed.into_iter(), 3, 4).unwrap();
+        assert_eq!((w.places, w.keys.len()), (3, 3));
+        assert!(w.keys.contains(&key(4)) && w.keys.contains(&key(6)));
+        assert!(w.keys.contains(&key(3)) || w.keys.contains(&key(5)));
+        // More drawn than places: some more places, the first drawn first.
+        let drawn = (0..9u8).map(|n| (key(n), Some(usize::from(n)), false));
+        let w = choose_warm_places(drawn, 4, 6).unwrap();
+        assert_eq!(w.places, 6);
+        assert!((0..6).all(|n| w.keys.contains(&key(n))) && !w.keys.contains(&key(6)));
+
+        let gib = 1u64 << 30;
+        assert_eq!(warm_places_most(2_000, false, Some(16 * gib)), 3_000);
+        assert_eq!(warm_places_most(5_000, false, Some(22 * gib)), 7_500);
+        assert_eq!(warm_places_most(2_500, true, Some(16 * gib)), 2_500);
     }
 
     #[test]

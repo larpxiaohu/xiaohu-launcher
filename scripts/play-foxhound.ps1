@@ -427,13 +427,13 @@ $given = @{
 # Get-LaunchReadings, Format-LaunchChecks). Without that file: no checks and no profile by itself; the start goes on.
 $checks = $false
 try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
-# XIAOHU_STABLE_PATH=1 (off by default): start the game through one fixed path, a junction to this folder, so the GPU
+# XIAOHU_STABLE_PATH=1 or auto (off by default): start the game through one fixed path, a junction to this folder, so the GPU
 # driver's per-program shader cache carries over to the next release instead of starting empty in every new folder
 # (Get-StableRepo). Everything below that is built from $repo (the exe, the settings file, the working folder) then
 # goes through the link; $repoReal stays the folder itself. Read from XIAOHU_ only: the VICTORY_ switches of a start
 # are cleared before the game, and a restart from the F1 menu must come back to the same path.
 $repoReal = $repo
-$stablePathOn = if ($checks -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue)) { Test-StablePathEnabled } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
+$stablePathOn = if ($checks -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue)) { Test-StablePathEnabled -Repo $repo } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
 if ($checks -and $stablePathOn -and (Get-Command Get-StableRepo -ErrorAction SilentlyContinue)) {
     $repo = Get-StableRepo $repo
     $viaLink = $env:LOCALAPPDATA -and ($repo.TrimEnd('\') -ieq (Join-Path $env:LOCALAPPDATA 'victory-run'))
@@ -1275,7 +1275,15 @@ if ($mnkMode -eq '1') {
                         'DpadLeft = Left',
                         'DpadRight = Right'
                     ) -join "`r`n"
-                    [IO.File]::WriteAllText($mnkFile, ($defaultBindings + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+                    $mnkTmp = "$mnkFile.$PID.tmp"
+                    try {
+                        $mnkBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($defaultBindings + "`r`n")
+                        $mnkFs = New-Object IO.FileStream($mnkTmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                        try { $mnkFs.Write($mnkBytes, 0, $mnkBytes.Length); $mnkFs.Flush($true) } finally { $mnkFs.Dispose() }
+                        [IO.File]::Move($mnkTmp, $mnkFile)
+                    } finally {
+                        if (Test-Path -LiteralPath $mnkTmp -PathType Leaf) { Remove-Item -LiteralPath $mnkTmp -Force -ErrorAction SilentlyContinue }
+                    }
                 }
             } catch { }
         }
@@ -1576,6 +1584,17 @@ if ($settings['VICTORY_TRAINER'] -eq '1' -and -not $settings['XIAOHU_TRAINER'] -
 if (-not $ArchivePrepare -and ($ram16On -or $ram16AutoOn -or $logicalThreads -le 12) -and -not $settings['XIAOHU_PRELOAD_THREADS'] -and -not $env:XIAOHU_PRELOAD_THREADS) {
     $settings['XIAOHU_PRELOAD_THREADS'] = if ($settings['VICTORY_PIPELINE_WORKERS']) { $settings['VICTORY_PIPELINE_WORKERS'] } else { '4' }
 }
+# These worker counts keep processors free for the running game. An offline shader build (preload) has the PC to
+# itself and chooses its own count, unless the player named one (22 Dec 2026: 4 workers built on every 6-core PC).
+$workerNames = 'XIAOHU_PIPELINE_WORKERS', 'VICTORY_PIPELINE_WORKERS', 'XIAOHU_PRELOAD_THREADS', 'VICTORY_PRELOAD_THREADS', 'XIAOHU_PRELOAD_CPU', 'VICTORY_PRELOAD_CPU'
+$launcherMore = $More -and "$($More['XIAOHU_WORKERS_BY_LAUNCHER'])" -eq '1'
+$launcherEnv = "$env:XIAOHU_WORKERS_BY_LAUNCHER" -eq '1'
+$workersNamed = @($workerNames | Where-Object {
+        "$($menu[$_])".Trim() -or
+        ($More -and -not $launcherMore -and "$($More[$_])".Trim()) -or
+        (-not $launcherEnv -and "$([Environment]::GetEnvironmentVariable($_))".Trim())
+    }).Count -gt 0
+$settings['XIAOHU_WORKERS_BY_LAUNCHER'] = if ($workersNamed) { '0' } else { '1' }
 if ($ArchivePrepare) {
     # Optional ahead-of-time shader preparation: compile the ~8.6k common + first-use set from shaders.rpf
     # without starting the game; never alter victory-settings.txt or default launches.
@@ -1733,7 +1752,15 @@ function Save-PreloadedShaderStamp([string]$ExePath, [string]$SettingsPath, [str
             $existing = @(Read-PreloadedShaderKeys $pk)
             if ($existing -notcontains $k.Hash) {
                 $all = @($existing + $k.Hash)
-                [IO.File]::WriteAllText($pk, (($all -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+                $pkTmp = "$pk.$PID.tmp"
+                try {
+                    $pkBytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($all -join "`r`n") + "`r`n")
+                    $pkFs = New-Object IO.FileStream($pkTmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $pkFs.Write($pkBytes, 0, $pkBytes.Length); $pkFs.Flush($true) } finally { $pkFs.Dispose() }
+                    if (Test-Path -LiteralPath $pk) { [IO.File]::Replace($pkTmp, $pk, [NullString]::Value) } else { [IO.File]::Move($pkTmp, $pk) }
+                } finally {
+                    if (Test-Path -LiteralPath $pkTmp -PathType Leaf) { Remove-Item -LiteralPath $pkTmp -Force -ErrorAction SilentlyContinue }
+                }
             }
         }
     } catch { }

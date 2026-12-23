@@ -109,6 +109,46 @@ pub fn read_prebuild_state(pipelines_dir: &Path) -> Option<PrebuildState> {
     })
 }
 
+/// Writes `body` to `path` via a unique sibling temp file flushed to disk and
+/// atomically renamed into place (with bounded Windows sharing-violation retries).
+/// Never falls back to a destructive non-atomic overwrite on rename failure.
+fn write_atomic_text(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = PathBuf::from(name);
+        match std::fs::File::create_new(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(body).and_then(|()| file.sync_data());
+    drop(file);
+    let result = written.and_then(|()| {
+        const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    let Some(ms) = delays.next() else { return Err(e) };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn write_prebuild_state(pipelines_dir: &Path, state: &PrebuildState) -> Result<()> {
     if !is_hex64(&state.shader_key) {
         return Ok(());
@@ -124,7 +164,6 @@ pub fn write_prebuild_state(pipelines_dir: &Path, state: &PrebuildState) -> Resu
     }
     std::fs::create_dir_all(pipelines_dir)?;
     let path = pipelines_dir.join(PREBUILD_STATE_FILE);
-    let tmp = pipelines_dir.join("prebuild-state.txt.tmp");
     let body = format!(
         "shader_key={}\r\ndriver_stamp={}\r\nscope={}\r\ntotal={}\r\nbuilt={}\r\nexe_version={}\r\n",
         state.shader_key,
@@ -134,9 +173,7 @@ pub fn write_prebuild_state(pipelines_dir: &Path, state: &PrebuildState) -> Resu
         state.built,
         state.exe_version
     );
-    std::fs::write(&tmp, body.as_bytes())?;
-    let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, body.as_bytes()));
-    let _ = std::fs::remove_file(&tmp);
+    write_atomic_text(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -383,31 +420,71 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
             std::env::var(key).ok().map(|v| v.trim().to_owned())
         }
     };
+    let digest_keep_on = parse_warm_map_carry(
+        get("XIAOHU_SHADER_DIGEST_KEEP").as_deref(),
+        get("VICTORY_SHADER_DIGEST_KEEP").as_deref(),
+    );
     let omit_pkg_version = parse_warm_map_carry(
         get("XIAOHU_WARM_MAP_CARRY").as_deref(),
         get("VICTORY_WARM_MAP_CARRY").as_deref(),
     ) || parse_warm_map_carry(
         get("XIAOHU_CACHE_KEY_SCOPED").as_deref(),
         get("VICTORY_CACHE_KEY_SCOPED").as_deref(),
-    );
+    ) || digest_keep_on;
+
+    let digest_corpus = if digest_keep_on {
+        // Conservatively fall back to raw translator sources whenever any
+        // non-standard translator switch is set so unprofiled debug/opt-in
+        // switches never produce a false "up to date" key.
+        let has_custom_switch = xiaohu_shader::SWITCHES.iter().any(|&sw| {
+            !matches!(
+                sw,
+                "XIAOHU_HW_RT" | "XIAOHU_NVIDIA_USER_ZERO" | "VICTORY_NVIDIA_USER_ZERO"
+            ) && get(sw).is_some_and(|v| {
+                !v.is_empty() && !xiaohu_gpu::shader_cache::switch_value_is_default(sw, v.as_bytes())
+            })
+        });
+        if has_custom_switch {
+            None
+        } else {
+            let manifest_override = get("XIAOHU_SHADER_DIGEST_MANIFEST")
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    get("VICTORY_SHADER_DIGEST_MANIFEST").filter(|s| !s.is_empty())
+                })
+                .map(PathBuf::from);
+            xiaohu_gpu::shader_cache::verified_manifest_corpus_digest(manifest_override.as_deref())
+        }
+    } else {
+        None
+    };
 
     let mut hasher = blake3::Hasher::new();
     // Package version does not enter `shaders/` translation keys or
     // content-keyed `blobs-*.pak` PSO keys; omitting it under
-    // `XIAOHU_WARM_MAP_CARRY=1` or `XIAOHU_CACHE_KEY_SCOPED=1` avoids spurious
-    // launcher "Changed" preload prompts after non-shader updates while keeping
-    // default-off v2 keys byte-for-byte identical.
-    if omit_pkg_version {
-        hasher.update(b"xiaohu-v3-shader-key-v3-noversion\n");
-    } else {
-        hasher.update(b"xiaohu-v3-shader-key-v2\n");
-        hasher.update(pkg_version.as_bytes());
+    // `XIAOHU_WARM_MAP_CARRY=1`, `XIAOHU_CACHE_KEY_SCOPED=1`, or
+    // `XIAOHU_SHADER_DIGEST_KEEP=1` avoids spurious launcher "Changed" preload
+    // prompts after non-shader updates while keeping default-off v2 keys
+    // byte-for-byte identical. When `XIAOHU_SHADER_DIGEST_KEEP=1` has a
+    // build-verified `XSD1` output-digest manifest, key on the manifest's
+    // output `corpus_digest()` instead of raw translator source text.
+    if let Some(corpus) = digest_corpus {
+        hasher.update(b"xiaohu-v3-shader-key-v4-digest\n");
+        hasher.update(&corpus);
         hasher.update(b"\n");
-    }
+    } else {
+        if omit_pkg_version {
+            hasher.update(b"xiaohu-v3-shader-key-v3-noversion\n");
+        } else {
+            hasher.update(b"xiaohu-v3-shader-key-v2\n");
+            hasher.update(pkg_version.as_bytes());
+            hasher.update(b"\n");
+        }
 
-    for src in xiaohu_shader::sources() {
-        hasher.update(src.as_bytes());
-        hasher.update(b"\0");
+        for src in xiaohu_shader::sources() {
+            hasher.update(src.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     let bool_on = |x_key: &str, v_key: &str, default_on: bool| -> &'static str {
         let raw = get(x_key)
@@ -484,6 +561,28 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         hasher.update(b"sampler_sec_bias=");
         hasher.update(mode.as_bytes());
         hasher.update(b"\n");
+    }
+
+    let aniso_16 = match inputs {
+        KeyInputs::Runtime => xiaohu_gpu::sampler::aniso_16(),
+        KeyInputs::Requested(_) => xiaohu_gpu::sampler::parse_aniso_16_str(
+            get("XIAOHU_ANISO_16").as_deref(),
+            get("VICTORY_ANISO_16").as_deref(),
+        ),
+    };
+    if aniso_16 {
+        hasher.update(b"aniso_16=1\n");
+    }
+
+    let d16_s8_depth_bias = match inputs {
+        KeyInputs::Runtime => xiaohu_gpu::pipeline::d16_s8_depth_bias(),
+        KeyInputs::Requested(_) => xiaohu_gpu::sampler::parse_aniso_16_str(
+            get("XIAOHU_D16_S8_DEPTH_BIAS").as_deref(),
+            get("VICTORY_D16_S8_DEPTH_BIAS").as_deref(),
+        ),
+    };
+    if d16_s8_depth_bias {
+        hasher.update(b"d16_s8_depth_bias=1\n");
     }
 
     let early_depth_recover = match inputs {
@@ -713,10 +812,7 @@ pub fn append_preloaded_key(pipelines_dir: &Path, key: &str) -> Result<()> {
     keys.push(low);
     let mut body = keys.join("\r\n");
     body.push_str("\r\n");
-    let tmp = pipelines_dir.join("preloaded-keys.txt.tmp");
-    std::fs::write(&tmp, body.as_bytes())?;
-    let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, body.as_bytes()));
-    let _ = std::fs::remove_file(&tmp);
+    write_atomic_text(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -1198,15 +1294,72 @@ pub fn shader_key(
     Ok(())
 }
 
-/// Runs `xiaohu shader-digest-manifest`: builds a verified `XSD1` per-program
-/// output-digest manifest from `created-shaders.bin` for use with
+/// Runs `xiaohu shader-digest-manifest`: prints `sources_digest`, merges
+/// multiple per-profile `XSD1` manifests, or builds a verified `XSD1`
+/// per-program output-digest manifest from `created-shaders.bin` for use with
 /// `XIAOHU_SHADER_DIGEST_KEEP=1`.
 pub fn build_shader_manifest(
     shaders_bin: Option<&Path>,
-    out_path: &Path,
+    out_path: Option<&Path>,
     include_quad: bool,
     jobs: Option<usize>,
+    prev_sources_hex: Vec<String>,
+    merge_inputs: Vec<PathBuf>,
+    print_sources_digest: bool,
+    sources_digest_of: Option<&Path>,
+    card: Option<&str>,
+    wide_heap: bool,
 ) -> Result<()> {
+    if let Some(folder) = sources_digest_of {
+        let digest = xiaohu_gpu::shader_cache::sources_digest_of_tree(folder).map_err(anyhow::Error::msg)?;
+        println!("{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        return Ok(());
+    }
+    if print_sources_digest {
+        println!("{}", xiaohu_gpu::shader_cache::current_shader_sources_digest_hex());
+        return Ok(());
+    }
+    let out_path = out_path.ok_or_else(|| {
+        anyhow::anyhow!("--out <FILE> is required unless --print-sources-digest is passed")
+    })?;
+    if !merge_inputs.is_empty() {
+        let stats = xiaohu_gpu::shader_cache::merge_manifest_files(&merge_inputs, out_path)
+            .map_err(anyhow::Error::msg)?;
+        println!(
+            "shader-digest-manifest: merged inputs={} profiles={} entries={} prev_sources={} out={} bytes={}",
+            stats.input_files,
+            stats.profiles,
+            stats.total_entries,
+            stats.prev_sources,
+            out_path.display(),
+            stats.output_bytes,
+        );
+        return Ok(());
+    }
+    let mut prev_sources = Vec::with_capacity(prev_sources_hex.len());
+    for raw in &prev_sources_hex {
+        for tok in raw.split([',', ';']).filter(|t| !t.trim().is_empty()) {
+            prev_sources.push(
+                xiaohu_gpu::shader_cache::parse_hex32(tok).map_err(anyhow::Error::msg)?,
+            );
+        }
+    }
+    let card = card
+        .map(xiaohu_gpu::shader_cache::HostCard::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    if card.is_none() && wide_heap {
+        anyhow::bail!("--wide-heap needs --card");
+    }
+    // A list for another card is made with the translator as it ships: a switch
+    // left over in this shell would make a list no player's PC matches.
+    if card.is_some()
+        && let Some(set) = xiaohu_shader::SWITCHES
+            .iter()
+            .find(|&&s| s != "XIAOHU_HW_RT" && std::env::var_os(s).is_some())
+    {
+        anyhow::bail!("--card needs a clean environment: {set} is set");
+    }
     // Match `victory run` and `victory preload`: resolve hardware RT policy
     // (including RTX 50 defaults) and open `shader-replace/` before
     // `probe_view_limit()` so `hw_rt()` and 1M-vs-2M `view_heap_limit()` agree.
@@ -1228,10 +1381,15 @@ pub fn build_shader_manifest(
         out_path,
         include_quad,
         workers,
+        prev_sources,
+        card,
+        wide_heap,
     )
     .map_err(anyhow::Error::msg)?;
     println!(
-        "shader-digest-manifest: source={} out={} containers={} base_ok={} base_err={} quad_ok={} quad_err={} bytes={} elapsed_s={:.2}",
+        "shader-digest-manifest: profile={} facts=[{}] source={} out={} containers={} base_ok={} base_err={} quad_ok={} quad_err={} bytes={} elapsed_s={:.2}",
+        stats.profile,
+        stats.facts,
         source.display(),
         out_path.display(),
         stats.total_containers,
@@ -1314,6 +1472,8 @@ mod tests {
             ("XIAOHU_ARCHIVE_PRECOMPILE", "0"),
             ("VICTORY_ARCHIVE_PRECOMPILE", "1"),
             ("VICTORY_ARCHIVE_PRECOMPILE", "0"),
+            ("XIAOHU_FIRST_START", "1"),
+            ("VICTORY_FIRST_START", "1"),
         ] {
             assert_eq!(key(&format!("{k}={v}")), base, "{k}={v} must not change readiness key");
         }
@@ -1521,6 +1681,24 @@ mod tests {
             effective_prebuild_scope(Some(&st_all), &key, &drv, 1000, false),
             "all"
         );
+
+        // Corrupt/truncated/empty prebuild-state.txt returns None without failing.
+        std::fs::write(dir.join(PREBUILD_STATE_FILE), b"").unwrap();
+        assert_eq!(read_prebuild_state(&dir), None);
+        std::fs::write(dir.join(PREBUILD_STATE_FILE), b"shader_key=truncated\n").unwrap();
+        assert_eq!(read_prebuild_state(&dir), None);
+
+        // Failed atomic write (destination is a directory) preserves destination
+        // and leaves zero `.tmp` siblings behind.
+        let blocked = dir.join("blocked-stamp.txt");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic_text(&blocked, b"payload").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         assert_eq!(
             effective_prebuild_scope(Some(&st_all), &"c".repeat(64), &drv, 1000, false),
             "none"
@@ -1628,6 +1806,131 @@ mod tests {
         // Real shader translation switches still invalidate the key.
         let hoist_on = key_for("XIAOHU_WARM_MAP_CARRY=1\nXIAOHU_SHADER_HOIST=1", "3.4.0");
         assert_ne!(v340, hoist_on);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shader_digest_keep_uses_verified_corpus_digest_for_shader_key() {
+        use xiaohu_gpu::shader_cache::digest_manifest::{
+            DigestEntry, DigestManifest, DigestProfile, current_translator_sources_digest,
+            encode_manifest,
+        };
+
+        let dir = test_dir("shader-digest-keep-key");
+        let file = dir.join("settings.env");
+        let manifest_path = dir.join("shader-digests.bin");
+        let manifest_changed = dir.join("shader-digests-changed.bin");
+        let manifest_stale = dir.join("shader-digests-stale.bin");
+
+        let mk_manifest = |sources_digest: [u8; 32], digest_byte: u8| {
+            let mut entries = vec![DigestEntry {
+                container_hash: [0x11u8; 32],
+                base_digest: Some([digest_byte; 16]),
+                quad_digest: None,
+            }];
+            entries.sort_unstable_by_key(|e| e.container_hash);
+            encode_manifest(&DigestManifest {
+                sources_digest,
+                prev_sources: Vec::new(),
+                profiles: vec![DigestProfile {
+                    settings_digest: [0x22u8; 32],
+                    entries,
+                }],
+            })
+            .unwrap()
+        };
+
+        let current_src = current_translator_sources_digest();
+        std::fs::write(&manifest_path, mk_manifest(current_src, 0xAA)).unwrap();
+        std::fs::write(&manifest_changed, mk_manifest(current_src, 0xBB)).unwrap();
+        std::fs::write(&manifest_stale, mk_manifest([0x99u8; 32], 0xAA)).unwrap();
+
+        let key_for = |settings: &str, pkg_ver: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint_with_version(
+                KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))),
+                pkg_ver,
+            )
+        };
+
+        // Switch OFF ignores manifest completely.
+        assert_eq!(
+            key_for("", "3.4.3"),
+            key_for(
+                &format!(
+                    "XIAOHU_SHADER_DIGEST_KEEP=0\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+                    manifest_path.display()
+                ),
+                "3.4.3"
+            )
+        );
+
+        // Verified manifest matching current build uses v4-digest key independent of pkg_version.
+        let k_v1 = key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+                manifest_path.display()
+            ),
+            "3.4.3",
+        );
+        let k_v2 = key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+                manifest_path.display()
+            ),
+            "3.4.5",
+        );
+        assert_eq!(k_v1, k_v2);
+
+        // Any output digest change in the manifest invalidates the key.
+        let k_changed = key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+                manifest_changed.display()
+            ),
+            "3.4.5",
+        );
+        assert_ne!(k_v1, k_changed);
+
+        // Stale manifest (mismatched sources_digest) falls back to source-keyed v3-noversion.
+        let k_stale = key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+                manifest_stale.display()
+            ),
+            "3.4.5",
+        );
+        let k_scoped = key_for("XIAOHU_CACHE_KEY_SCOPED=1", "3.4.5");
+        assert_eq!(k_stale, k_scoped);
+        assert_ne!(k_stale, k_v1);
+
+        // What the launcher sets on every PC is the default: still the manifest's key.
+        let digest_on = format!(
+            "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}",
+            manifest_path.display()
+        );
+        let k_launcher = key_for(&format!("{digest_on}\nVICTORY_NAN_SCRUB=1"), "3.4.5");
+        let k_launcher_next = key_for(&format!("{digest_on}\nVICTORY_NAN_SCRUB=1"), "3.4.6");
+        assert_eq!(k_launcher, k_launcher_next);
+        let k_no_manifest = key_for("XIAOHU_CACHE_KEY_SCOPED=1\nVICTORY_NAN_SCRUB=1", "3.4.5");
+        assert_ne!(k_launcher, k_no_manifest);
+        // Another value is no default: keyed by the sources.
+        assert_eq!(
+            key_for(&format!("{digest_on}\nVICTORY_NAN_SCRUB=0"), "3.4.5"),
+            key_for("XIAOHU_CACHE_KEY_SCOPED=1\nVICTORY_NAN_SCRUB=0", "3.4.5")
+        );
+
+        // Custom experimental translator switch falls back to source-keyed v3-noversion.
+        let k_custom = key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}\nXIAOHU_DERIV_LANES=1",
+                manifest_path.display()
+            ),
+            "3.4.5",
+        );
+        let k_custom_scoped = key_for("XIAOHU_CACHE_KEY_SCOPED=1\nXIAOHU_DERIV_LANES=1", "3.4.5");
+        assert_eq!(k_custom, k_custom_scoped);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

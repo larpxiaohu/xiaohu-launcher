@@ -519,7 +519,7 @@ pub(super) fn acquire(kind: &str, ir_bytes: usize) -> Option<CompilePermit<'stat
         CompileLane::Background
     };
     let req = CompileRequest::new(compile_kind, effective_ir, lane);
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = xiaohu_core::sim_pc::logical_processors(4);
     let total_workers = super::make::permit_worker_budget();
     let total_phys = read_host_memory().map(|m| m.total_phys);
     let limits = GateLimits::compute(total_workers, logical, total_phys);

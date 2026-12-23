@@ -32,6 +32,10 @@ mod header;
 mod heap_events;
 mod hooks;
 mod lighting_after_prepass;
+mod load_polls;
+mod load_tip;
+mod load_tip_trace;
+mod script_natives;
 mod host_name;
 mod in_effect;
 mod inspect;
@@ -336,21 +340,40 @@ enum Command {
         #[arg(long = "probe-cache")]
         probe_cache: bool,
     },
-    /// Generate a verified `XSD1` per-program shader output-digest manifest from
-    /// `created-shaders.bin` for `XIAOHU_SHADER_DIGEST_KEEP=1`.
+    /// Generate, merge, or inspect verified `XSD1` per-program shader
+    /// output-digest manifests for `XIAOHU_SHADER_DIGEST_KEEP=1`.
     ShaderDigestManifest {
         /// Path to `created-shaders.bin` (defaults to `<cache>\pipelines\created-shaders.bin`).
         #[arg(long, value_name = "FILE")]
         shaders: Option<PathBuf>,
         /// Destination manifest file path (e.g. `shader-digests.bin`).
         #[arg(long = "out", value_name = "FILE")]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// Also include quad-masked pixel shader output digests.
         #[arg(long)]
         quad: bool,
         /// Worker threads (default: logical cores).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Prior release 64-hex `shader_cache::sources_digest()` hash(es) for O(1) v2 -> v3 promotion.
+        #[arg(long = "prev-sources", value_name = "HEX64")]
+        prev_sources: Vec<String>,
+        /// Merge multiple single-profile `XSD1` manifests from the same build into `--out`.
+        #[arg(long = "merge", value_name = "FILE")]
+        merge: Vec<PathBuf>,
+        /// Print this build's 64-hex `shader_cache::sources_digest()` and exit.
+        #[arg(long = "print-sources-digest")]
+        print_sources_digest: bool,
+        /// Print the 64-hex `shader_cache::sources_digest()` of the release whose folder this is and exit.
+        #[arg(long = "sources-digest-of", value_name = "FOLDER")]
+        sources_digest_of: Option<PathBuf>,
+        /// Make the list as a PC with this card would: nvidia, nvidia-gtx10, amd, amd-rdna4 or amd-rdna1
+        /// (default: this PC's card).
+        #[arg(long, value_name = "CARD")]
+        card: Option<String>,
+        /// With --card nvidia: a card that holds the wide (2M) view heap.
+        #[arg(long = "wide-heap")]
+        wide_heap: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -1059,7 +1082,7 @@ unsafe fn prepare_hardware_profile(
     let info = advisor::detect_hardware();
     let ram_16gb_on = advisor::ram_16gb_active(ram_16gb, no_ram_16gb, info.ram_mb);
     let vram_tier = advisor::vram_tier(card_8gb, no_card_8gb, info.vram_mb);
-    let logical_cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical_cores = xiaohu_core::sim_pc::logical_processors(4);
     let current_env: BTreeMap<String, String> = std::env::vars().collect();
 
     let mut explicit_keys = explicit_process_env.clone();
@@ -1315,6 +1338,7 @@ fn run_cli() -> Result<()> {
         Flush
     };
     xiaohu_gpu::init_simulate_vram();
+    xiaohu_core::sim_pc::report();
     xiaohu_core::host_call::init_layout();
     xiaohu_gpu::init_ambient_gather_tile128();
     xiaohu_gpu::init_skip_unregistered_heap_snapshot();
@@ -1332,6 +1356,7 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_texevents_defer_blocked();
     xiaohu_gpu::init_dstorage_barrier_prio();
     xiaohu_gpu::init_dstorage_land_protect();
+    xiaohu_gpu::init_load_boost();
     xiaohu_gpu::init_dstorage_zlib_lru();
     xiaohu_gpu::init_fence_wake_direct();
     xiaohu_gpu::init_pipeline_ahead();
@@ -1497,7 +1522,24 @@ fn run_cli() -> Result<()> {
             out,
             quad,
             jobs,
-        } => preload::build_shader_manifest(shaders.as_deref(), &out, quad, jobs),
+            prev_sources,
+            merge,
+            print_sources_digest,
+            sources_digest_of,
+            card,
+            wide_heap,
+        } => preload::build_shader_manifest(
+            shaders.as_deref(),
+            out.as_deref(),
+            quad,
+            jobs,
+            prev_sources,
+            merge,
+            print_sources_digest,
+            sources_digest_of.as_deref(),
+            card.as_deref(),
+            wide_heap,
+        ),
         Command::Run {
             exe,
             unimplemented,

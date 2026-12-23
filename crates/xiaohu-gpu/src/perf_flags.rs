@@ -4216,6 +4216,20 @@ pub(crate) fn opt_heap_pass_claim_early() -> bool {
     )
 }
 
+/// `XIAOHU_HEAP_PASS_WAIT` (alias `VICTORY_HEAP_PASS_WAIT`, default on): a
+/// submission waits for the frame's heap pass while a recording thread still
+/// makes it (`crate::draw::wait_for_heap_pass`).
+#[inline]
+pub(crate) fn heap_pass_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_HEAP_PASS_WAIT",
+        "VICTORY_HEAP_PASS_WAIT",
+        "a submission waits for the frame's heap pass while a recording thread still makes it",
+    )
+}
+
 /// `XIAOHU_FEED_LANE_HANDOVER` (alias `VICTORY_FEED_LANE_HANDOVER`, default
 /// on): what a thread's lane hands to the feed stays visible to submissions on
 /// the way, and a copy's place in the order is taken before its bytes
@@ -4241,6 +4255,78 @@ pub(crate) fn test_feed_handover_stall() -> Option<std::time::Duration> {
         let ms = std::env::var("XIAOHU_TEST_FEED_HANDOVER_STALL_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
         (ms != 0).then(|| {
             tracing::warn!(ms, "test: every 64th hand-over of a feed lane is held up (XIAOHU_TEST_FEED_HANDOVER_STALL_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
+/// What a submission does about buffer views written since the last heap pass
+/// ([`heap_pass_catch_up`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUp {
+    /// Counts only.
+    Off,
+    /// Makes them for lists recorded before the frame count moved, unless a
+    /// recording thread has begun the frame's pass: then waits for that one.
+    Behind,
+    /// Makes them for every submission whose lists pick views by index.
+    All,
+}
+
+/// `XIAOHU_HEAP_PASS_CATCH_UP` (alias `VICTORY_HEAP_PASS_CATCH_UP`, default
+/// `1`): `0` off, `1` lists recorded before the frame count moved, `2` every
+/// submission (`crate::draw::before_submission`).
+#[inline]
+pub(crate) fn heap_pass_catch_up() -> CatchUp {
+    static MODE: OnceLock<CatchUp> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_HEAP_PASS_CATCH_UP")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_HEAP_PASS_CATCH_UP").ok());
+        let mode = parse_catch_up(raw.as_deref());
+        tracing::info!(
+            ?mode,
+            "heap pass: lists recorded before the frame count moved get the views written for them at their submission \
+             (XIAOHU_HEAP_PASS_CATCH_UP: 0 off, 1 those lists, 2 every submission)"
+        );
+        mode
+    })
+}
+
+fn parse_catch_up(raw: Option<&str>) -> CatchUp {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => CatchUp::Off,
+        Some("2" | "all") => CatchUp::All,
+        _ => CatchUp::Behind,
+    }
+}
+
+/// `XIAOHU_TEST_FRAME_COUNT_HOLD_MS` (test only, unset: none, at most 200):
+/// the title's submit thread sleeps this long before it moves the frame
+/// count, as one that is behind does, while the next frame is recorded.
+#[inline]
+pub(crate) fn test_frame_count_hold() -> Option<std::time::Duration> {
+    static HOLD: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_FRAME_COUNT_HOLD_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: the frame count is held back at every frame (XIAOHU_TEST_FRAME_COUNT_HOLD_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
+/// `XIAOHU_TEST_HEAP_PASS_STALL_MS` (test only, unset: none, at most 200): the
+/// thread that makes the frame's heap pass sleeps this long in it, as one
+/// the system takes off its processor does.
+#[inline]
+pub(crate) fn test_heap_pass_stall() -> Option<std::time::Duration> {
+    static STALL: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *STALL.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_HEAP_PASS_STALL_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: every heap pass is held up (XIAOHU_TEST_HEAP_PASS_STALL_MS)");
             std::time::Duration::from_millis(ms)
         })
     })
@@ -6163,6 +6249,27 @@ pub(crate) fn shader_digest_keep() -> bool {
     })
 }
 
+/// Whether a translated shader kept by its output (`XIAOHU_SHADER_DIGEST_KEEP`)
+/// replaces the older releases' files of the same program on disk
+/// (`XIAOHU_SHADER_OLD_CLEAN` / `VICTORY_SHADER_OLD_CLEAN`, default OFF).
+#[inline]
+pub(crate) fn shader_old_clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_SHADER_OLD_CLEAN").ok();
+        let v = std::env::var("VICTORY_SHADER_OLD_CLEAN").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_SHADER_OLD_CLEAN",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
 /// Weighted shader-compile permits (`XIAOHU_COMPILE_PERMITS` /
 /// `VICTORY_COMPILE_PERMITS`, default OFF): gates cold driver PSO compiles by
 /// DXIL IR byte size and live available physical/commit memory, caps concurrent
@@ -6358,6 +6465,14 @@ pub(crate) fn warm_workers_scale() -> bool {
     })
 }
 
+/// `XIAOHU_WARM_DRAWN_FIRST` / `VICTORY_WARM_DRAWN_FIRST` (default ON): where
+/// more early pipelines are listed than are kept ready, the ones drawn in
+/// earlier runs are kept (`pipeline::make::choose_warm_places`).
+pub(crate) fn warm_drawn_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_WARM_DRAWN_FIRST", "VICTORY_WARM_DRAWN_FIRST")
+}
+
 /// Source mode for `XIAOHU_FIRST_USE_MANIFEST` (alias `VICTORY_FIRST_USE_MANIFEST`,
 /// default OFF).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6385,6 +6500,43 @@ pub(crate) fn parse_first_use_manifest_mode(
     }
 }
 
+/// The first start of all and the start after a full rebuild
+/// (`XIAOHU_FIRST_START` / `VICTORY_FIRST_START`, default ON with NVIDIA
+/// cards, OFF with AMD and Intel ones, see [`first_start_of`]): the world waits
+/// only for the pipelines real sessions used (`pipeline/first_start.rs`).
+/// Brings the shipped first-use list with it unless
+/// `XIAOHU_FIRST_USE_MANIFEST` says otherwise.
+#[inline]
+pub(crate) fn first_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_FIRST_START").ok();
+        let v = std::env::var("VICTORY_FIRST_START").ok();
+        // The unit tests run without a card: they get the switch's off side.
+        let other_card = cfg!(test)
+            || xiaohu_shader::emit::host_is_amd()
+            || xiaohu_shader::emit::host_is_intel();
+        let on = first_start_of(x.as_deref(), v.as_deref(), other_card);
+        if on {
+            tracing::info!(
+                "pipelines (XIAOHU_FIRST_START): the world waits only for pipelines real sessions used; compute pipelines never dispatched are made later"
+            );
+        }
+        on
+    })
+}
+
+/// The pure part of [`first_start`]. With AMD and Intel cards the pipelines
+/// put off are made only when a dispatch asks (`pipeline/first_start.rs`), and
+/// no first start has been seen there: off unless asked for.
+fn first_start_of(xiaohu: Option<&str>, victory: Option<&str>, other_card: bool) -> bool {
+    if other_card {
+        parse_default_off_bool(xiaohu, victory).0
+    } else {
+        default_on_bool(xiaohu, victory, "XIAOHU_FIRST_START")
+    }
+}
+
 /// Shipped chronological first-use pipeline manifest mode
 /// (`XIAOHU_FIRST_USE_MANIFEST` / `VICTORY_FIRST_USE_MANIFEST`, default OFF).
 #[inline]
@@ -6393,7 +6545,12 @@ pub(crate) fn first_use_manifest_mode() -> &'static FirstUseManifestMode {
     MODE.get_or_init(|| {
         let x = std::env::var("XIAOHU_FIRST_USE_MANIFEST").ok();
         let v = std::env::var("VICTORY_FIRST_USE_MANIFEST").ok();
-        let mode = parse_first_use_manifest_mode(x.as_deref(), v.as_deref());
+        let said = |raw: &Option<String>| raw.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let mode = if first_start() && !said(&x) && !said(&v) {
+            FirstUseManifestMode::Default
+        } else {
+            parse_first_use_manifest_mode(x.as_deref(), v.as_deref())
+        };
         match &mode {
             FirstUseManifestMode::Off => {}
             FirstUseManifestMode::Default => {
@@ -7276,6 +7433,7 @@ mod tests {
         assert!(!super::epoch_narrow());
         assert!(!super::cold_smooth());
         assert!(!super::compile_permits());
+        assert!(!super::first_start());
         assert!(!super::first_use_manifest());
         assert_eq!(
             super::parse_first_use_manifest_mode(None, None),
@@ -7310,6 +7468,18 @@ mod tests {
             super::parse_archive_precompile_mode(Some("shaders/custom.bin"), None),
             super::ArchivePrecompileMode::File(std::path::PathBuf::from("shaders/custom.bin"))
         );
+    }
+
+    #[test]
+    fn a_first_start_waits_for_less_with_nvidia_cards_only() {
+        use super::first_start_of;
+        assert!(first_start_of(None, None, false));
+        assert!(!first_start_of(None, None, true));
+        for other_card in [false, true] {
+            assert!(!first_start_of(Some("0"), None, other_card));
+            assert!(!first_start_of(None, Some("off"), other_card));
+            assert!(first_start_of(Some("1"), None, other_card));
+        }
     }
 
     #[test]

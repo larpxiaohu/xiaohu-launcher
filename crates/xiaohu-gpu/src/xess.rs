@@ -445,31 +445,55 @@ thread_local! {
     static ON_SDK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn sdk<R: Send + 'static>(call: impl FnOnce() -> R + Send + 'static) -> R {
-    if ON_SDK_THREAD.get() {
-        return call();
-    }
-    static WORKER: OnceLock<mpsc::Sender<SdkJob>> = OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
-        let (send, receive) = mpsc::channel::<SdkJob>();
-        std::thread::Builder::new()
-            .name("xiaohu-xess-sr".into())
-            .spawn(move || {
-                ON_SDK_THREAD.set(true);
-                for job in receive {
-                    job();
-                }
-            })
-            .expect("XeSS-SR SDK worker");
-        send
-    });
+fn spawn_sdk_worker() -> std::io::Result<mpsc::Sender<SdkJob>> {
+    let (send, receive) = mpsc::channel::<SdkJob>();
+    std::thread::Builder::new()
+        .name("xiaohu-xess-sr".into())
+        .spawn(move || {
+            ON_SDK_THREAD.set(true);
+            for job in receive {
+                job();
+            }
+        })?;
+    Ok(send)
+}
+
+fn try_sdk_with<R: Send + 'static>(
+    worker_cell: &OnceLock<mpsc::Sender<SdkJob>>,
+    init_lock: &Mutex<()>,
+    spawn: impl FnOnce() -> std::io::Result<mpsc::Sender<SdkJob>>,
+    call: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, &'static str> {
+    let worker = if let Some(w) = worker_cell.get() {
+        w
+    } else {
+        let _guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = worker_cell.get() {
+            w
+        } else {
+            let sender = spawn().map_err(|_| "XeSS-SR SDK worker failed to start")?;
+            let _ = worker_cell.set(sender);
+            worker_cell
+                .get()
+                .ok_or("XeSS-SR SDK worker failed to initialize")?
+        }
+    };
     let (send, receive) = mpsc::sync_channel(1);
     worker
         .send(Box::new(move || {
             let _ = send.send(call());
         }))
-        .expect("XeSS-SR SDK worker stopped");
-    receive.recv().expect("XeSS-SR SDK call failed")
+        .map_err(|_| "XeSS-SR SDK worker stopped")?;
+    receive.recv().map_err(|_| "XeSS-SR SDK call failed")
+}
+
+fn try_sdk<R: Send + 'static>(call: impl FnOnce() -> R + Send + 'static) -> Result<R, &'static str> {
+    if ON_SDK_THREAD.get() {
+        return Ok(call());
+    }
+    static WORKER: OnceLock<mpsc::Sender<SdkJob>> = OnceLock::new();
+    static WORKER_INIT: Mutex<()> = Mutex::new(());
+    try_sdk_with(&WORKER, &WORKER_INIT, spawn_sdk_worker, call)
 }
 
 /// SDK log callback (first 50 warning/error messages).
@@ -571,7 +595,7 @@ fn load_and_probe() -> &'static Result<Loaded, String> {
         let xefx_fn = api.get_xefx_version;
         let opt_fn = api.is_optimal_driver;
         let set_log_fn = api.set_logging_callback;
-        let probe = sdk(move || {
+        let probe = try_sdk(move || {
             let mut ctx: XessContextHandle = std::ptr::null_mut();
             // SAFETY: live process-lifetime host ID3D12Device pointer and valid out-pointer.
             let res = unsafe { create_fn(device_raw as *mut c_void, &mut ctx) };
@@ -592,7 +616,8 @@ fn load_and_probe() -> &'static Result<Loaded, String> {
             // SAFETY: probe context has no recorded command lists.
             let _ = unsafe { destroy_fn(ctx) };
             Ok((xefx, opt))
-        });
+        })
+        .map_err(|why| format!("XeSS probe worker unavailable ({why})"))?;
 
         let (xefx_version, optimal_driver) = match probe {
             Ok(v) => v,
@@ -794,12 +819,13 @@ impl Drop for Generation {
     fn drop(&mut self) {
         let destroy = self.api.destroy_context;
         let ctx = self.ctx;
-        let res = sdk(move || {
+        match try_sdk(move || {
             // SAFETY: every host list holding this generation has finished running on the GPU.
             unsafe { destroy(ctx as XessContextHandle) }
-        });
-        if res != XESS_RESULT_SUCCESS {
-            tracing::warn!(result = %result_text(res), "XeSS: xessDestroyContext failed");
+        }) {
+            Ok(XESS_RESULT_SUCCESS) => {}
+            Ok(res) => tracing::warn!(result = %result_text(res), "XeSS: xessDestroyContext failed"),
+            Err(why) => tracing::warn!(why, "XeSS: could not destroy context on SDK worker"),
         }
         DESTROYED.fetch_add(1, Relaxed);
     }
@@ -821,11 +847,27 @@ impl History {
     }
 }
 
+type RefusedKey = ([u32; 2], u32, XessQualitySetting);
+
+/// Frames to wait before retrying a refused XeSS re-init for the same key (~5 s at 60 fps).
+const REINIT_RETRY_FRAMES: u64 = 300;
+
+fn should_attempt_reinit(
+    refused: Option<(RefusedKey, u64)>,
+    asked: RefusedKey,
+    frame: u64,
+) -> bool {
+    match refused {
+        Some((key, retry_at)) if key == asked && frame < retry_at => false,
+        _ => true,
+    }
+}
+
 struct Inner {
     generation: Arc<Generation>,
     last_mv_scale: Option<[f32; 2]>,
     last_exp_mult: Option<f32>,
-    refused: Option<([u32; 2], u32, XessQualitySetting)>,
+    refused: Option<(RefusedKey, u64)>,
 }
 
 /// The XeSS-SR side of a context the title made.
@@ -891,7 +933,7 @@ fn make_generation(
     let api = &loaded.api;
 
     host.log_video_memory("right before the XeSS context is made");
-    let made = sdk(move || -> Result<(usize, XessQualitySetting, Xess2d, Xess2d, Xess2d, XessProperties), String> {
+    let made = try_sdk(move || -> Result<(usize, XessQualitySetting, Xess2d, Xess2d, Xess2d, XessProperties), String> {
         let mut ctx: XessContextHandle = std::ptr::null_mut();
         // SAFETY: live process-lifetime D3D12 device and valid out-pointer.
         let res = unsafe { (api.d3d12_create_context)(device_raw as *mut c_void, &mut ctx) };
@@ -976,7 +1018,8 @@ fn make_generation(
     });
     host.log_video_memory("right after the XeSS context is made");
 
-    let (ctx, quality, opt, min, max, props) = made?;
+    let (ctx, quality, opt, min, max, props) = made
+        .map_err(|why| format!("XeSS context worker unavailable ({why})"))??;
     CREATED.fetch_add(1, Relaxed);
 
     let backend = backend_path_label(loaded.xefx_version, is_intel_gpu());
@@ -1103,27 +1146,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         static STACK_SLOTS: OnceLock<bool> = OnceLock::new();
         let stack = crate::perf_flags::env_bool_default_off(&STACK_SLOTS, "XIAOHU_XESS_STACK_SLOTS", "XeSS stack slots");
-        let candidates = (0..RESOURCE_COUNT)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .filter(|&(_, from, to)| from != to);
-        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
-        let heap_transitions;
-        let moved = if stack {
-            let mut count = 0;
-            for entry in candidates {
-                transitions[count] = entry;
-                count += 1;
-            }
-            &transitions[..count]
-        } else {
-            heap_transitions = candidates.collect::<Vec<_>>();
-            heap_transitions.as_slice()
-        };
-        for &(i, from, to) in moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
 
         let resolve = |i: usize| match i {
             OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -1139,9 +1161,30 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             heap_host.as_slice()
         };
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
+        let mut heap_transitions = Vec::new();
+        let mut transition_count = 0usize;
         let mut result: Option<(XessResult, Arc<Generation>, bool)> = None;
 
         if missing.is_empty() {
+            let candidates = (0..RESOURCE_COUNT)
+                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+                .filter(|&i| title.resources[i].state & needs(i) == 0)
+                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+                .filter(|&(_, from, to)| from != to);
+            if stack {
+                for entry in candidates {
+                    transitions[transition_count] = entry;
+                    transition_count += 1;
+                }
+            } else {
+                heap_transitions = candidates.collect::<Vec<_>>();
+            }
+            let moved: &[(usize, u32, u32)] =
+                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
+            for &(i, from, to) in moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
             let color = host[0].unwrap();
             let depth = host[1];
             let vectors = host[2].unwrap();
@@ -1170,8 +1213,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         || title.render[1] < inner.generation.min_input[1]
                         || quality_for_ratio(ratio) != inner.generation.quality));
             let asked_key = (title.upscale, desired_flags, desired_quality);
+            let now_frame = crate::frame::current();
             let mut reinitialized = false;
-            if needs_reinit && inner.refused != Some(asked_key) {
+            if needs_reinit && should_attempt_reinit(inner.refused, asked_key, now_frame) {
                 match make_generation(loaded, title.render, title.upscale, desired_flags, desired_quality) {
                     Ok(gen_new) => {
                         inner.generation = gen_new;
@@ -1182,8 +1226,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                     Err(why) => {
                         REFUSED.fetch_add(1, Relaxed);
-                        inner.refused = Some(asked_key);
-                        tracing::warn!(reason = %why, "XeSS: re-init refused; keeping previous context");
+                        inner.refused = Some((asked_key, now_frame.saturating_add(REINIT_RETRY_FRAMES).max(1)));
+                        tracing::warn!(
+                            reason = %why,
+                            retry_frames = REINIT_RETRY_FRAMES,
+                            "XeSS: re-init refused; keeping previous context until retry"
+                        );
                     }
                 }
             }
@@ -1240,7 +1288,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let api = generation.api;
             let ctx_raw = generation.ctx;
             let list_raw = list.list.as_raw() as usize;
-            let res = sdk(move || {
+            let res = try_sdk(move || {
                 let exec = exec;
                 let h = ctx_raw as XessContextHandle;
                 // SAFETY: live XeSS context on SDK thread, open host command list, live host resources.
@@ -1257,6 +1305,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                     (api.d3d12_execute)(h, list_raw as *mut c_void, &exec.0)
                 }
+            })
+            .unwrap_or_else(|why| {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(why, "XeSS: SDK worker unavailable during execute (said once)");
+                }
+                -1000
             });
             drop(sanitized_color);
             ctx.history.evaluated(dispatch_id, res == XESS_RESULT_SUCCESS);
@@ -1291,43 +1346,51 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
 
-        for &(i, from, to) in moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
+        let moved: &[(usize, u32, u32)] =
+            if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
 
         let Some((res, generation, reset)) = result else { return };
         state.after_foreign(list);
         list.hold(Box::new(generation));
+        let restore = |output: bool| {
+            for &(i, from, to) in moved.iter().rev().filter(|m| (m.0 == OUTPUT) == output) {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        };
+        // The inputs before frame generation copies depth and motion vectors:
+        // the layout they are moved to holds a shader's read, not a copy.
+        restore(false);
 
-        if res != XESS_RESULT_SUCCESS {
+        if res == XESS_RESULT_SUCCESS {
+            EVALUATED.fetch_add(1, Relaxed);
+            code = ffx::OK;
+            // (Sharpening takes the output in unordered access: put back after.)
+            if let Some(out) = host[OUTPUT] {
+                crate::sharpen::record(list, state, out.as_raw(), ctx_flags & FFX_HDR != 0);
+            }
+            restore(true);
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: named[1],
+                    vectors: named[2],
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    jitter: title.jitter,
+                    reset,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx_flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx_flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        } else {
+            restore(true);
             once_failed(res);
-            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            return;
         }
-
-        EVALUATED.fetch_add(1, Relaxed);
-        code = ffx::OK;
-        if let Some(out) = host[OUTPUT] {
-            crate::sharpen::record(list, state, out.as_raw(), ctx_flags & FFX_HDR != 0);
-        }
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & FFX_DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & FFX_MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
 
@@ -1430,5 +1493,42 @@ mod tests {
         assert_eq!(resolve_dll_in_dir(&root, XESS_DLL), Some(xess.clone()));
         assert_eq!(resolve_dll_in_dir(&xess, XESS_DLL), Some(xess));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_sdk_returns_err_instead_of_panicking_on_spawn_or_worker_failure() {
+        let cell = OnceLock::new();
+        let lock = Mutex::new(());
+        let err = try_sdk_with(
+            &cell,
+            &lock,
+            || Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "no thread")),
+            || 7u32,
+        );
+        assert!(err.is_err());
+        assert!(cell.get().is_none(), "spawn failure must stay retriable");
+
+        // Dropped receiver simulates a stopped worker without panicking.
+        let (dead_tx, dead_rx) = mpsc::channel::<SdkJob>();
+        drop(dead_rx);
+        let dead_err = try_sdk_with(&cell, &lock, || Ok(dead_tx), || 9u32);
+        assert!(dead_err.is_err());
+
+        // Healthy worker executes the closure and returns Ok.
+        let ok_cell = OnceLock::new();
+        let ok = try_sdk_with(&ok_cell, &lock, spawn_sdk_worker, || 42u32);
+        assert_eq!(ok, Ok(42));
+    }
+
+    #[test]
+    fn reinit_refusal_retries_after_cooldown_and_allows_different_keys() {
+        let key_a = ([1920, 1080], 0u32, XessQualitySetting::Balanced);
+        let key_b = ([2560, 1440], 0u32, XessQualitySetting::Balanced);
+        assert!(should_attempt_reinit(None, key_a, 10));
+        let refused = Some((key_a, 10 + REINIT_RETRY_FRAMES));
+        assert!(!should_attempt_reinit(refused, key_a, 10));
+        assert!(!should_attempt_reinit(refused, key_a, 10 + REINIT_RETRY_FRAMES - 1));
+        assert!(should_attempt_reinit(refused, key_a, 10 + REINIT_RETRY_FRAMES));
+        assert!(should_attempt_reinit(refused, key_b, 10), "different key is not blocked");
     }
 }

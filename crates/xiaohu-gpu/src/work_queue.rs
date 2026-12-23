@@ -343,7 +343,7 @@ pub(crate) fn pool_workers(parallelism: usize, max_workers: usize) -> usize {
 
 /// Logical CPU count reported by the runtime (falls back to 1).
 pub(crate) fn available_parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    xiaohu_core::sim_pc::logical_processors(1)
 }
 
 /// Lowers the calling background worker thread to `THREAD_PRIORITY_BELOW_NORMAL`

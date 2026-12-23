@@ -179,6 +179,39 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: true,
     },
     ExtraDef {
+        key: "skip_intro",
+        victory_var: "XIAOHU_SKIP_INTRO",
+        xiaohu_var: Some("VICTORY_SKIP_INTRO"),
+        label_key: "setting.skip_intro.label",
+        label_fallback: "Skip intro movie",
+        about_key: "setting.skip_intro.about",
+        about_fallback: "Skips the opening 4K intro movie at start (saves 11-15 s). Auto plays it on the first start and skips it once a save exists; on always skips; off never skips. Takes effect at the next start.",
+        choices: &[
+            ("auto", "", "auto"),
+            ("on", "on", "on"),
+            ("off", "off", "off"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "load_tip",
+        victory_var: "XIAOHU_LOAD_TIP",
+        xiaohu_var: Some("VICTORY_LOAD_TIP"),
+        label_key: "setting.load_tip.label",
+        label_fallback: "Loading scene",
+        about_key: "setting.load_tip.about",
+        about_fallback: "Every start shows a live scene with a tip for 8 s before the world. Short ends it after about 3 s if the world is ready (nothing being read from the drive, no pipeline to be made); if it is not, the scene stays for as long as it is needed, at most its usual 8 s. Takes effect at the next start.",
+        choices: &[
+            ("short", "", "short"),
+            ("keep", "keep", "full length"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
         key: "display_mode",
         victory_var: "XIAOHU_DISPLAY_MODE",
         xiaohu_var: Some("XIAOHU_DISPLAY_MODE"),
@@ -394,6 +427,8 @@ pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
         "auto" => Some("menu.choice.auto"),
+        "full length" => Some("menu.choice.full_length"),
+        "short" => Some("menu.choice.short"),
         "Window" => Some("look.display.windowed"),
         "Full screen" => Some("look.display.borderless"),
         _ => None,
@@ -592,6 +627,17 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
     if def.key == "ray_tracing" {
         return parse_ray_tracing_choice(t);
     }
+    if def.key == "skip_intro" {
+        if t.is_empty() {
+            return Some(0);
+        }
+        return match crate::modules::bink::parse_intro_setting(t) {
+            Some(crate::modules::bink::IntroSetting::Auto) => Some(0),
+            Some(crate::modules::bink::IntroSetting::On) => Some(1),
+            Some(crate::modules::bink::IntroSetting::Off) => Some(2),
+            None => None,
+        };
+    }
     if def.key == "display_mode"
         && matches!(
             t.to_ascii_lowercase().as_str(),
@@ -690,6 +736,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "frame_warp" => "XIAOHU_FRAME_WARP".to_owned(),
         "exposure" => "XIAOHU_EXPOSURE".to_owned(),
         "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
+        "aniso_16" => "XIAOHU_ANISO_16".to_owned(),
         "draw_scale" => "XIAOHU_DRAW_SCALE".to_owned(),
         "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
         "weather" => "XIAOHU_WEATHER".to_owned(),
@@ -825,6 +872,17 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
                 ("VICTORY_FRAME_WARP".to_owned(), v.to_owned()),
             ]
         }
+        "aniso_16" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![
+                ("XIAOHU_ANISO_16".to_owned(), v.to_owned()),
+                ("VICTORY_ANISO_16".to_owned(), v.to_owned()),
+            ]
+        }
         "vsync" => {
             let v = match pick_text {
                 Some("on") => "1",
@@ -922,6 +980,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
         "XIAOHU_FRAME_WARP" => Some("VICTORY_FRAME_WARP"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
+        "XIAOHU_ANISO_16" => Some("VICTORY_ANISO_16"),
         "XIAOHU_DRAW_SCALE" => Some("VICTORY_DRAW_SCALE"),
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
         "XIAOHU_VSYNC" => Some("VICTORY_VSYNC"),
@@ -1137,6 +1196,15 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// Quiet window before handing over `When::Reset` block changes while the
+/// settings menu is open, so rapid stepping through options coalesces into one
+/// frame reset.
+const RESET_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
+
+fn reset_hold_due(hold_until: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    hold_until.is_none_or(|until| now >= until)
 }
 
 struct State {
@@ -1533,7 +1601,7 @@ fn env_with(
             xiaohu_game::weather::WeatherMode::Story => 1.0,
             xiaohu_game::weather::WeatherMode::Varied => 2.0,
         }),
-        Target::NvapiCvv | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker => {
+        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -1607,7 +1675,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker | Target::Vsync => {
+        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker | Target::Vsync => {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
         Target::Language => format!("auto, system, {}", names()),
@@ -1684,6 +1752,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => xiaohu_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::Aniso16 => xiaohu_gpu::sampler::ask_aniso_16(value.is_some_and(|v| v >= 0.5)),
         Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Vsync => xiaohu_gpu::dxgi::ask_vsync(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -1762,6 +1831,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => xiaohu_gpu::planes::exposure_status(),
         Target::FrameGenerator => xiaohu_gpu::dlssfg::status(),
         Target::TextureDetail => xiaohu_gpu::cardmem::texture_drop_status(),
+        Target::Aniso16 => xiaohu_gpu::sampler::aniso_16_status(),
         Target::NvapiCvv => xiaohu_gpu::nvapi::status(),
         Target::Vsync
         | Target::Vignette | Target::FilmGrain | Target::LensFlares
@@ -1933,10 +2003,49 @@ mod layer_tests {
         assert_eq!(next.as_deref(), Some("8"));
     }
 }
+#[cfg(test)]
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    save_as(path, text, true)
+}
+
+#[cfg(windows)]
+fn publish_new_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let from = tmp.canonicalize()?;
+    let to = from.with_file_name(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(&from), wide(&to));
+    // SAFETY: both buffers are NUL-terminated and live across the call.
+    // MoveFileW without MOVEFILE_REPLACE_EXISTING refuses to overwrite an existing file.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
+fn save_as(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()> {
     #[cfg(test)]
     xiaohu_core::test_home::assert_safe_write_path(path, "settings.ini");
-    save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+    save_ini_with(path, text, |temp, destination| {
+        if can_replace {
+            std::fs::rename(temp, destination)
+        } else {
+            publish_new_file(temp, destination)
+        }
+    })
+}
+
+fn save_file(path: &Path, file: &mut file::File) -> std::io::Result<()> {
+    save_as(path, &file.text(), file.can_replace())?;
+    file.mark_saved();
+    Ok(())
 }
 
 /// Publishes a complete INI file using the caller's replacement or first-save policy.
@@ -1958,12 +2067,12 @@ pub(crate) fn save_ini_with(
             Err(error) => return Err(error),
         }
     };
-    let written = file.write_all(text.as_bytes());
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| {
-        // Bound time spent retrying on the input path. Windows scanners can
-        // briefly deny access, sharing or locking during a rename.
-        const RETRY_MS: [u64; 3] = [1, 2, 4];
+        // Bound time spent retrying on the input path (~62 ms max). Windows
+        // scanners can briefly deny access, sharing or locking during a rename.
+        const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
         let mut delays = RETRY_MS.into_iter();
         loop {
             let Err(error) = publish(&temp, path) else { return Ok(()) };
@@ -2002,28 +2111,33 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match read_text(&path) {
-        Ok(text) => text,
+    let (text, can_replace) = match read_text(&path) {
+        Ok(text) => (text, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
-                    "settings: {} not written ({e}), the defaults are used",
-                    path.display()
-                ),
+            match save_as(&path, &text, false) {
+                Ok(()) => {
+                    println!(
+                        "settings       {} written with its defaults",
+                        path.display()
+                    );
+                    (text, true)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "settings: {} not written ({e}), the defaults are used",
+                        path.display()
+                    );
+                    (text, false)
+                }
             }
-            text
         }
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used (existing file will not be overwritten)",
                 path.display()
             );
-            String::new()
+            (String::new(), false)
         }
     };
     // Read lossily: a menu change saves the file as UTF-8, and such a byte
@@ -2037,7 +2151,11 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    let file = if can_replace {
+        file::File::parse(&text)
+    } else {
+        file::File::unloaded()
+    };
     let mut rejected = Vec::new();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -2200,20 +2318,24 @@ pub fn load(path: PathBuf) {
                 ex.source = Source::VictorySettings;
             }
         }
-        let env_pair = ex
-            .def
-            .xiaohu_var
-            .and_then(|v| {
-                std::env::var(v)
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|val| (v, val))
-            })
+        let (first_var, second_var) = if ex.def.victory_var.starts_with("XIAOHU_") {
+            (ex.def.victory_var, ex.def.xiaohu_var)
+        } else if let Some(x) = ex.def.xiaohu_var {
+            (x, Some(ex.def.victory_var))
+        } else {
+            (ex.def.victory_var, None)
+        };
+        let env_pair = std::env::var(first_var)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|val| (first_var, val))
             .or_else(|| {
-                std::env::var(ex.def.victory_var)
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|val| (ex.def.victory_var, val))
+                second_var.and_then(|v| {
+                    std::env::var(v)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|val| (v, val))
+                })
             });
         if let Some((var_name, v)) = env_pair
             && let Some(idx) = parse_extra(ex.def, &v)
@@ -2421,7 +2543,7 @@ fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool)
     } else {
         s.file.set_in_section(def.key, ini_val, "xiaohu");
     }
-    let _ = save(&s.path, &s.file.text());
+    let _ = save_file(&s.path, &mut s.file);
     if sync_victory {
         let _ = file::victory_txt::update(def.victory_var, victory_val);
     }
@@ -2443,7 +2565,7 @@ fn save_controller_binding(s: &mut State, key: &str, value: Option<&str>) {
         None => s.file.remove(key),
     }
     if !s.path.as_os_str().is_empty()
-        && let Err(e) = save(&s.path, &s.file.text())
+        && let Err(e) = save_file(&s.path, &mut s.file)
     {
         tracing::warn!("settings: {} not saved ({e})", s.path.display());
     }
@@ -2454,7 +2576,7 @@ fn clear_controller_bindings(s: &mut State) {
     s.file
         .remove_where(crate::modules::gameinput::bindings::is_controller_key);
     if !s.path.as_os_str().is_empty()
-        && let Err(e) = save(&s.path, &s.file.text())
+        && let Err(e) = save_file(&s.path, &mut s.file)
     {
         tracing::warn!("settings: {} not saved ({e})", s.path.display());
     }
@@ -2721,6 +2843,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Aniso16
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
@@ -2759,6 +2882,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Aniso16
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
@@ -2998,6 +3122,9 @@ pub unsafe fn asking(manager: usize) {
     count::waiting();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    if !reset_hold_due(s.menu.reset_hold_until, std::time::Instant::now()) {
+        return;
+    }
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
@@ -3075,6 +3202,7 @@ pub unsafe fn asking(manager: usize) {
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     lod_want(lod_want_value(&s.opts));
+    s.menu.reset_hold_until = None;
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -3377,13 +3505,38 @@ pub mod save_share {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut tmp_os = dest.as_os_str().to_os_string();
-        tmp_os.push(".new");
-        let tmp = PathBuf::from(tmp_os);
-        std::fs::write(&tmp, &out)?;
-        std::fs::rename(&tmp, dest).inspect_err(|_| {
+        use std::io::Write as _;
+        let mut attempt = 0u64;
+        let (tmp, mut file) = loop {
+            let mut tmp_os = dest.as_os_str().to_os_string();
+            tmp_os.push(format!(".{}.{attempt}.new", std::process::id()));
+            let candidate = PathBuf::from(tmp_os);
+            match std::fs::File::create_new(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        let written = file.write_all(&out).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| {
+            const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
+            let mut delays = RETRY_MS.into_iter();
+            loop {
+                match std::fs::rename(&tmp, dest) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                        let Some(ms) = delays.next() else { return Err(e) };
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
-        })
+        }
+        result
     }
 
     /// Writes `(relative_path, bytes)` entries into a deflate-compressed `.zip` file atomically.
@@ -3912,6 +4065,50 @@ pub mod save_share {
         items.into_iter().map(|(_, n)| n).collect()
     }
 
+    fn stage_entries_atomically(
+        data: &Path,
+        entries: &[(PathBuf, Vec<u8>)],
+    ) -> Result<PathBuf, String> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(data).map_err(|e| format!("create title data dir: {e}"))?;
+        let work = WorkDir::new_in(data, ".tmp-import-pending-")
+            .map_err(|e| format!("create staging dir: {e}"))?;
+        for (rel, bytes) in entries {
+            let dst = work.path().join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+            let mut f = std::fs::File::create(&dst)
+                .map_err(|e| format!("create staged file failed: {e}"))?;
+            f.write_all(bytes)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("write failed: {e}"))?;
+        }
+        let pending = data.join(PENDING);
+        let prev = if pending.exists() {
+            let old = WorkDir::new_in(data, ".tmp-import-pending-old-")
+                .map_err(|e| format!("allocate old-pending dir: {e}"))?;
+            let old_path = old.into_kept_path();
+            let _ = std::fs::remove_dir(&old_path);
+            std::fs::rename(&pending, &old_path)
+                .map_err(|e| format!("replace existing import-pending: {e}"))?;
+            Some(old_path)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(work.path(), &pending) {
+            if let Some(old_path) = prev {
+                let _ = std::fs::rename(&old_path, &pending);
+            }
+            return Err(format!("publish import-pending: {e}"));
+        }
+        let _ = work.into_kept_path();
+        if let Some(old_path) = prev {
+            let _ = std::fs::remove_dir_all(&old_path);
+        }
+        Ok(pending)
+    }
+
     /// Backs up current saves, then stages `name` from `Saves` into
     /// `<data>\<title>\import-pending` to apply cleanly at the next start.
     pub(crate) fn stage_import(name: &str) -> Result<String, String> {
@@ -3961,18 +4158,7 @@ pub mod save_share {
             let _ = write_zip(&backup_path, &backup_entries);
         }
 
-        let pending = data.join(PENDING);
-        if pending.exists() {
-            let _ = std::fs::remove_dir_all(&pending);
-        }
-        std::fs::create_dir_all(&pending).map_err(|e| format!("create import-pending: {e}"))?;
-        for (rel, bytes) in &normalized {
-            let dst = pending.join(rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-            }
-            std::fs::write(&dst, bytes).map_err(|e| format!("write failed: {e}"))?;
-        }
+        let pending = stage_entries_atomically(&data, &normalized)?;
         println!("save_share     staged {} files from {} into {}", normalized.len(), name, pending.display());
         Ok(format!("Staged {name} ({} files) — applies on next start", normalized.len()))
     }
@@ -4163,6 +4349,31 @@ pub mod save_share {
                 "import-pending should be removed after applying"
             );
 
+            // Atomic staging via stage_entries_atomically replaces existing pending cleanly
+            // and leaves zero `.tmp-import-pending-*` leftovers behind.
+            let staged_v1 = vec![(PathBuf::from("saves/slot/v1/0"), b"first".to_vec())];
+            let p1 = stage_entries_atomically(&title_dir, &staged_v1).unwrap();
+            assert_eq!(std::fs::read(p1.join("saves/slot/v1/0")).unwrap(), b"first");
+            let staged_v2 = vec![(PathBuf::from("saves/slot/v2/0"), b"second".to_vec())];
+            let p2 = stage_entries_atomically(&title_dir, &staged_v2).unwrap();
+            assert!(!p2.join("saves/slot/v1/0").exists());
+            assert_eq!(std::fs::read(p2.join("saves/slot/v2/0")).unwrap(), b"second");
+            let leftover_staging = std::fs::read_dir(&title_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-import-pending-"));
+            assert!(!leftover_staging, "no leftover staging dirs allowed");
+
+            // write_zip_file fails cleanly and leaves no `.new` temp file when destination is a dir.
+            let bad_zip = title_dir.join("blocked.zip");
+            std::fs::create_dir(&bad_zip).unwrap();
+            assert!(write_zip_file(&bad_zip, &[("saves/a".to_owned(), b"x".to_vec())]).is_err());
+            let leftover_zip_tmp = std::fs::read_dir(&title_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".new"));
+            assert!(!leftover_zip_tmp, "no leftover zip .new files allowed");
+
             // A backup zip of the previous save exists in save-backups/.
             let backups: Vec<PathBuf> = std::fs::read_dir(title_dir.join(BACKUPS))
                 .unwrap()
@@ -4187,7 +4398,9 @@ pub mod save_share {
                 "backup should not include SettingsProfileSettings"
             );
 
-            // Second call is a no-op.
+            // An import is applied once: with nothing new staged (the one the
+            // staging checks above left is taken away), a start changes nothing.
+            std::fs::remove_dir_all(&p2).unwrap();
             assert_eq!(apply_pending_import(data_dir, title_id), Ok(None));
         }
     }
@@ -4303,7 +4516,7 @@ mod tests {
     #[cfg(windows)]
     fn ini_publication_retries_only_transient_locks_and_reuses_the_staged_file() {
         let path = std::env::temp_dir().join(format!("xiaohu-ini-retry-{}.ini", std::process::id()));
-        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 4), (183, 1, 1)] {
+        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 6), (183, 1, 1)] {
             let mut attempts = 0;
             let mut staged = None;
             let result = super::save_ini_with(&path, "ready", |temp, destination| {
@@ -4347,6 +4560,37 @@ mod tests {
         assert_eq!(contents, "second");
         assert!(error.is_err());
         assert_eq!(entries, 3);
+    }
+
+    #[test]
+    fn unloaded_settings_file_refuses_to_overwrite_existing_file_on_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "xiaohu-settings-unloaded-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        std::fs::write(&path, "[picture]\nresolution = 2560x1440\n; keep me\n").unwrap();
+
+        // Simulate startup when `settings.ini` existed but was locked/unreadable.
+        let mut unloaded = file::File::unloaded();
+        unloaded.set("upscaler", "dlss", xiaohu_game::settings::Page::Picture);
+        let err = super::save_file(&path, &mut unloaded);
+        assert!(err.is_err(), "unloaded file must refuse to clobber existing settings.ini");
+        assert!(!unloaded.can_replace());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[picture]\nresolution = 2560x1440\n; keep me\n"
+        );
+
+        // When no file exists on disk, publishing an unloaded file succeeds and enables replace.
+        let fresh = root.join("fresh.ini");
+        super::save_file(&fresh, &mut unloaded).unwrap();
+        assert!(unloaded.can_replace());
+        assert!(std::fs::read_to_string(&fresh).unwrap().contains("upscaler = dlss"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5746,5 +5990,22 @@ mod hdr_settings_tests {
         assert_eq!(super::effective_title_value("taa", 0.0, true, true), 1.0);
         assert_eq!(super::effective_title_value("taa", 2.0, true, true), 2.0);
         assert_eq!(super::effective_title_value("frame_rate", 1000.0, false, false), 59.0);
+    }
+
+    #[test]
+    fn reset_debounce_holds_until_quiet_or_menu_close() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let hold = Some(t0 + super::RESET_DEBOUNCE);
+        assert!(super::reset_hold_due(None, t0));
+        assert!(!super::reset_hold_due(hold, t0));
+        assert!(!super::reset_hold_due(hold, t0 + super::RESET_DEBOUNCE - Duration::from_millis(1)));
+        assert!(super::reset_hold_due(hold, t0 + super::RESET_DEBOUNCE));
+        // Rapid second click shifts the deadline forward; closing clears it to None.
+        let t1 = t0 + Duration::from_millis(200);
+        let shifted = Some(t1 + super::RESET_DEBOUNCE);
+        assert!(!super::reset_hold_due(shifted, t0 + super::RESET_DEBOUNCE));
+        assert!(super::reset_hold_due(shifted, t1 + super::RESET_DEBOUNCE));
+        assert!(super::reset_hold_due(None, t1));
     }
 }
