@@ -9685,18 +9685,19 @@ pub fn defer_empty_drops() -> bool {
 static UPLOAD_HEAP_KEEP: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_UPLOAD_HEAP_KEEP` (alias `VICTORY_UPLOAD_HEAP_KEEP`) on the
-/// startup thread (default OFF until a run shows it helps).
+/// startup thread (default ON since 23 Dec 2026: on a PC short of memory the
+/// blocks were dropped and made again on a frame thread, 20 in a burst, for
+/// stutters of 0.3 to 0.9 s; `0` restores the release rules before it).
 ///
 /// Below `alloc_bg::RAM_PREALLOC_RESERVE` (4 GiB free RAM), keeps at most two
 /// empty upload heaps until 15 s idle (then 1/s off-thread), or releases all
 /// after 1 s idle under 1 GiB free (`crate::upload_keep`). Above 4 GiB free
 /// RAM, behaviour is unchanged.
 pub fn init_upload_heap_keep() {
-    let on = env_bool_default_off_with_alias(
+    let on = env_default_on_bool(
         &UPLOAD_HEAP_KEEP,
         "XIAOHU_UPLOAD_HEAP_KEEP",
         "VICTORY_UPLOAD_HEAP_KEEP",
-        "keep empty upload heaps while PC memory is low",
     );
     tracing::info!(
         on,
@@ -9708,7 +9709,7 @@ pub fn init_upload_heap_keep() {
 
 #[inline]
 pub fn upload_heap_keep() -> bool {
-    UPLOAD_HEAP_KEEP.get().copied().unwrap_or(false)
+    UPLOAD_HEAP_KEEP.get().copied().unwrap_or(true)
 }
 
 static ALIAS_HDR_ISOLATE: OnceLock<bool> = OnceLock::new();
