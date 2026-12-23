@@ -4216,6 +4216,36 @@ pub(crate) fn opt_heap_pass_claim_early() -> bool {
     )
 }
 
+/// `XIAOHU_FEED_LANE_HANDOVER` (alias `VICTORY_FEED_LANE_HANDOVER`, default
+/// on): what a thread's lane hands to the feed stays visible to submissions on
+/// the way, and a copy's place in the order is taken before its bytes
+/// (`heapfeed_lanes.rs`, `hand_over`).
+#[inline]
+pub(crate) fn feed_lane_handover() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_FEED_LANE_HANDOVER",
+        "VICTORY_FEED_LANE_HANDOVER",
+        "a submission waits for announcements on their way from a thread's lane to the fed graphics heap",
+    )
+}
+
+/// `XIAOHU_TEST_FEED_HANDOVER_STALL_MS` (test only, unset: none, at most 200):
+/// every 64th hand-over of a lane with announcements in it takes this long, as
+/// on a thread the system takes off its processor.
+#[inline]
+pub(crate) fn test_feed_handover_stall() -> Option<std::time::Duration> {
+    static STALL: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *STALL.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_FEED_HANDOVER_STALL_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: every 64th hand-over of a feed lane is held up (XIAOHU_TEST_FEED_HANDOVER_STALL_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
 #[inline]
 pub(crate) fn opt_card_dirty_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

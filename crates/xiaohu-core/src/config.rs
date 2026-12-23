@@ -854,7 +854,10 @@ pub fn resolve_settings_updates(
     let mut updates: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &file_map {
         // Test-only process-env switches must never be loaded from victory-settings.txt.
-        if k == "XIAOHU_TEST_FREE_RAM_MB" || k == "VICTORY_TEST_FREE_RAM_MB" {
+        if k == "XIAOHU_TEST_FREE_RAM_MB"
+            || k == "VICTORY_TEST_FREE_RAM_MB"
+            || k == "XIAOHU_TEST_FEED_HANDOVER_STALL_MS"
+        {
             continue;
         }
         if explicit_tearing_env && (k == "XIAOHU_VSYNC" || k == "VICTORY_VSYNC") {

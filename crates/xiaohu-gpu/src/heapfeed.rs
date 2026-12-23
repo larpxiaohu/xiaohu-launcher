@@ -673,9 +673,24 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        self.push_queued_at(buffer, offset, arena, at, len, None);
+    }
+
+    /// [`Feed::push_queued`] with the copy's place in the order of all copies
+    /// if it was taken before the copy's bytes were read
+    /// (`lanes::seq_before_bytes`).
+    fn push_queued_at(
+        &mut self,
+        buffer: Option<ID3D12Resource>,
+        offset: u64,
+        arena: Option<usize>,
+        at: u64,
+        len: u64,
+        seq: Option<u64>,
+    ) {
         QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         let tls_on = lanes::enabled();
-        let seq = if tls_on { lanes::next_seq() } else { 0 };
+        let seq = if tls_on { seq.unwrap_or_else(lanes::next_seq) } else { 0 };
         if let Some(prev) = self.queued.last_mut()
             && (!tls_on || prev.seq.wrapping_add(1) == seq)
             && let Some(merged_len) =
@@ -758,8 +773,9 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
+        let seq = lanes::seq_before_bytes();
         take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued_at(buffer, offset, arena, (from - start) as u64, len, seq);
         Ok(())
     }
 }
@@ -1338,8 +1354,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                         return;
                     }
                     // All 64 in-flight slots busy: complete the already-cut piece under FEED.
+                    let seq = lanes::seq_before_bytes();
                     take(from, data, to - from);
-                    feed.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
+                    feed.push_queued_at(buffer, offset, arena, (from - start) as u64, (to - from) as u64, seq);
                     feed.record_event(event, (to - from) as u64, fast);
                     drop(feed);
                     if let Some(held) = held {
@@ -1680,8 +1697,9 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
                             continue;
                         }
                         // All 64 slots busy: finish inline under FEED.
+                        let seq = lanes::seq_before_bytes();
                         take(from, data, to - from);
-                        feed.push_queued(buffer, offset, arena, (from - heap_start) as u64, (to - from) as u64);
+                        feed.push_queued_at(buffer, offset, arena, (from - heap_start) as u64, (to - from) as u64, seq);
                         feed.record_event(event, (to - from) as u64, fast);
                         idx += 1;
                         refused_cur = false;
@@ -2876,7 +2894,13 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire) || lanes::any_dirty()
+    // The lanes first: a hand-over marks the feed before it clears its lane, so
+    // one that lands between the two reads is seen in the feed.
+    let some = lanes::any_dirty() || QUEUED.load(Ordering::Acquire);
+    if !some {
+        lanes::note_missed();
+    }
+    some
 }
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
@@ -2912,6 +2936,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
     };
     let (mut queued, has_tls, arenas, to, snapshots, active_n) = {
         let mut feed = feed();
+        lanes::note_missed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let has_tls = std::mem::take(&mut feed.has_tls_entries);

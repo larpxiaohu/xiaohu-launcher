@@ -192,10 +192,12 @@ impl InFlightTable {
     /// Only touches `wake_mu`/`wake_cv` if a waiter actually parked on this slot.
     #[inline]
     pub(crate) fn finish(&self, idx: usize, expected_gen: u64) {
+        // The bit first: once the slot is free it may be claimed again, and
+        // clearing the bit then would hide the new copy from the lanes.
+        self.active_bits.fetch_and(!(1u64 << idx), Ordering::Release);
         let prev = self.slots[idx]
             .state
             .swap((expected_gen << 2) | SLOT_FREE, Ordering::AcqRel);
-        self.active_bits.fetch_and(!(1u64 << idx), Ordering::Release);
         if (prev & SLOT_STATE_MASK) == SLOT_WAITERS {
             let _g = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.wake_cv.notify_all();

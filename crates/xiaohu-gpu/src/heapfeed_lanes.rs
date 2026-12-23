@@ -13,16 +13,17 @@
 //! arena piece counts 1-for-1.
 //!
 //! Lock ordering (strictly deadlock-free):
-//! `lane.state` and `FEED` are NEVER held simultaneously.
-//! `LANES_REG.read()` -> `lane.state` (never `FEED` while holding either).
+//! `lane.state` -> `FEED` (a hand-over, [`hand_over`]); no thread that holds
+//! `FEED` takes a lane. No thread holds two lanes, and `LANES_REG` is let go
+//! before the first.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use crate::staging::{Made, Want};
 
 use super::{
-    EVENTS, Event, QUEUED, Queued, RANGE, can_coalesce_span, feed, heapfeed_fast, no_upload_memory,
+    EVENTS, Event, Feed, QUEUED, Queued, RANGE, can_coalesce_span, feed, heapfeed_fast, no_upload_memory,
     take,
 };
 
@@ -203,6 +204,9 @@ impl LaneState {
 /// share a mutex or cache line.
 #[repr(align(64))]
 struct ThreadLane {
+    /// Whether the lane holds announcements `FEED` does not have yet. Cleared
+    /// under `state`, and only once `FEED` has them ([`hand_over`]): a drain
+    /// passes over a clean lane without its lock.
     dirty: AtomicBool,
     dead: AtomicBool,
     state: Mutex<LaneState>,
@@ -214,6 +218,22 @@ impl ThreadLane {
             dirty: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             state: Mutex::new(LaneState::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LaneState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_dirty(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            ANY_LANE_DIRTY.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn clear_dirty(&self) {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -237,11 +257,13 @@ impl TlsHandle {
 
 impl Drop for TlsHandle {
     fn drop(&mut self) {
-        let (entries, unused_arena, counts) = detach_lane(&self.lane, true);
+        let ((), g) = hand_over(&self.lane, self.lane.lock(), crate::perf_flags::feed_lane_handover(), |old| {
+            if !old.is_empty() {
+                old.commit(&mut feed());
+            }
+        });
         self.lane.dead.store(true, Ordering::Release);
-        if !entries.is_empty() || unused_arena.is_some() || counts.iter().any(|&c| c != 0) {
-            commit_detached_to_feed(entries, unused_arena, counts);
-        }
+        drop(g);
     }
 }
 
@@ -249,129 +271,241 @@ thread_local! {
     static MY_LANE: TlsHandle = TlsHandle::new();
 }
 
-/// Detaches queued entries (and their backing chunk) from `lane` under ONLY
-/// `lane.state`. If `release_empty_chunk` is true, also releases an unused chunk
-/// (needed on thread exit and `cards_own` / `trim`); otherwise an empty chunk
-/// stays attached to the thread for future announcements.
-///
-/// Returns `(entries, unused_arena_to_release, event_counts)`.
-/// When `entries` is non-empty, its last entry has `pieces = 1` (accounting for
-/// the chunk's 1 `Staging` waiting count) and all preceding entries have `pieces = 0`.
-fn detach_lane(lane: &ThreadLane, release_empty_chunk: bool) -> (Vec<Queued>, Option<usize>, [u64; 2 * EVENTS]) {
-    let mut g = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-    let counts = std::mem::take(&mut g.event_counts);
-    if !g.entries.is_empty() {
-        let mut entries = std::mem::replace(&mut g.entries, Vec::with_capacity(64));
-        let chunk = g.chunk.take();
-        if lane.dirty.swap(false, Ordering::AcqRel) {
-            ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-        }
-        debug_assert!(chunk.is_some(), "entries in ThreadLane must have an attached chunk");
-        // Assign the chunk's single Staging waiting count to the last entry.
-        if let Some(last) = entries.last_mut() {
-            last.pieces = 1;
-        }
-        return (entries, None, counts);
-    }
-    if lane.dirty.swap(false, Ordering::AcqRel) {
-        ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-    }
-    let unused_arena = if release_empty_chunk {
-        g.chunk.take().map(|c| c.arena)
-    } else {
-        None
-    };
-    (Vec::new(), unused_arena, counts)
-}
-
-/// Commits detached lane entries/counts/unused-arena to `FEED` under a single
-/// short `FEED` lock (zero bytes copied under `FEED`).
-fn commit_detached_to_feed(
+/// What was taken out of one lane or several, on its way to `FEED`.
+#[derive(Default)]
+struct Detached {
+    /// Of each lane, the last entry has `pieces = 1` (the chunk's one
+    /// `Staging` waiting count) and those before it `pieces = 0`.
     entries: Vec<Queued>,
-    unused_arena: Option<usize>,
+    /// Arenas of chunks given back unused.
+    unused: Vec<usize>,
     counts: [u64; 2 * EVENTS],
-) {
-    let mut f = feed();
-    if let Some(arena) = unused_arena {
-        f.staging.taken_n(Some(arena), 1, 0);
-    }
-    for i in 0..(2 * EVENTS) {
-        f.event_counts[i] += counts[i];
-    }
-    if !entries.is_empty() {
-        let was_empty = f.queued.is_empty();
-        f.queued.extend(entries);
-        f.has_tls_entries = true;
-        if was_empty {
-            QUEUED.store(true, Ordering::Release);
-        }
-    }
+    /// How many of `entries` are counted in [`UNDER_WAY`].
+    under_way: u64,
 }
 
-/// Leases a fresh 32 KiB upload chunk from `Feed::staging`, flushing any
-/// detached `old_*` from the same thread in the SAME `FEED` lock acquisition.
-/// Returns `None` if the fed heap is not yet made or upload memory allocation failed.
-fn flush_and_lease_chunk(
-    old_entries: Vec<Queued>,
-    old_unused_arena: Option<usize>,
-    old_counts: [u64; 2 * EVENTS],
-) -> Option<TlsChunk> {
-    let mut made: Option<Made> = None;
-    let mut pending_entries = old_entries;
-    let mut pending_unused = old_unused_arena;
-    let mut pending_counts = old_counts;
-    loop {
-        let mut f = feed();
-        if let Some(arena) = pending_unused.take() {
+impl Detached {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.unused.is_empty() && self.counts.iter().all(|&c| c == 0)
+    }
+
+    fn join(&mut self, other: Detached) {
+        self.entries.extend(other.entries);
+        self.unused.extend(other.unused);
+        for (sum, n) in self.counts.iter_mut().zip(other.counts) {
+            *sum += n;
+        }
+        self.under_way += other.under_way;
+    }
+
+    /// The entries are in no lane any more and not in `FEED` either (the old
+    /// order only).
+    fn set_out(&mut self) {
+        self.under_way = self.entries.len() as u64;
+        UNDER_WAY.fetch_add(self.under_way, Ordering::AcqRel);
+    }
+
+    fn arrived(&self) {
+        if self.under_way != 0 {
+            UNDER_WAY.fetch_sub(self.under_way, Ordering::AcqRel);
+        }
+    }
+
+    /// Into the feed (zero bytes copied).
+    fn commit(self, f: &mut Feed) {
+        self.arrived();
+        for arena in self.unused {
             f.staging.taken_n(Some(arena), 1, 0);
         }
-        if pending_counts.iter().any(|&c| c != 0) {
-            for i in 0..(2 * EVENTS) {
-                f.event_counts[i] += pending_counts[i];
-                pending_counts[i] = 0;
-            }
+        for (sum, n) in f.event_counts.iter_mut().zip(self.counts) {
+            *sum += n;
         }
-        if !pending_entries.is_empty() {
+        if !self.entries.is_empty() {
             let was_empty = f.queued.is_empty();
-            f.queued.extend(std::mem::take(&mut pending_entries));
+            f.queued.extend(self.entries);
             f.has_tls_entries = true;
             if was_empty {
                 QUEUED.store(true, Ordering::Release);
             }
         }
-        if f.heap.is_none() {
-            drop(f);
-            drop(made);
-            return None;
+    }
+}
+
+/// Announcements taken out of a lane that `FEED` does not have yet. Always 0
+/// but with `XIAOHU_FEED_LANE_HANDOVER=0`.
+static UNDER_WAY: AtomicU64 = AtomicU64::new(0);
+
+/// A submission has just taken what `FEED` holds, or found nothing to take:
+/// with the old order, finished announcements it could not see are counted.
+#[inline]
+pub(super) fn note_missed() {
+    let missed = UNDER_WAY.load(Ordering::Acquire);
+    if missed != 0 {
+        say_missed(missed);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn say_missed(missed: u64) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= 8 || times.is_power_of_two() {
+        tracing::warn!(
+            times,
+            missed,
+            "the fed graphics heap: a submission went to the card while finished announcements were on their way from \
+             a thread's lane to the feed: the card reads the bytes before them (XIAOHU_FEED_LANE_HANDOVER=0)"
+        );
+    }
+}
+
+/// Takes a lane's entries, with their chunk, and its counts out of it. With
+/// `release_empty_chunk` a chunk without entries too (needed at a refill, on
+/// thread exit and for `cards_own`); otherwise it stays for the thread's next
+/// announcements. The lane's `dirty` is the caller's.
+fn unhook(g: &mut LaneState, release_empty_chunk: bool) -> Detached {
+    let mut out = Detached { counts: std::mem::take(&mut g.event_counts), ..Detached::default() };
+    if !g.entries.is_empty() {
+        out.entries = std::mem::replace(&mut g.entries, Vec::with_capacity(64));
+        // Assign the chunk's single Staging waiting count to the last entry.
+        if let Some(last) = out.entries.last_mut() {
+            last.pieces = 1;
         }
-        let want: Want = match f.staging.cut_from_raw(TLS_CHUNK_BYTES as u64, &mut made) {
-            Ok(piece) => {
-                // `TLS_CHUNK_BYTES` (32 KiB) << `ARENA_PIECE_MOST` (4 MiB), so
-                // `cut_from_raw` always returns an arena piece with `arena = Some(i)`.
-                let arena = piece.arena.expect("TLS chunk cut from staging arena");
-                let chunk = TlsChunk {
-                    arena,
-                    base_offset: piece.offset,
-                    data: piece.data,
-                    used: 0,
-                    cap: TLS_CHUNK_BYTES,
-                };
-                drop(f);
-                drop(made);
-                return Some(chunk);
+        g.chunk = None;
+    } else if release_empty_chunk {
+        out.unused.extend(g.chunk.take().map(|c| c.arena));
+    }
+    out
+}
+
+/// Empties a lane into `commit`, which puts what it held into `FEED`.
+///
+/// `held` (`XIAOHU_FEED_LANE_HANDOVER`, default on): the lane keeps its lock
+/// and its `dirty` until that is done. An announcement is a promise to every
+/// submission made after it; between lane and `FEED` it is in neither, so a
+/// submission that drains then must find the lane dirty and wait for its
+/// lock. Without it (the old order) that submission passes over the lane, and
+/// its lists read what the card had there before: draw records of an earlier
+/// frame, whose offsets lead the title's culling programs to numbers that are
+/// no counts.
+fn hand_over<'a, R>(
+    lane: &'a ThreadLane,
+    mut g: MutexGuard<'a, LaneState>,
+    held: bool,
+    commit: impl FnOnce(Detached) -> R,
+) -> (R, MutexGuard<'a, LaneState>) {
+    let mut old = unhook(&mut g, true);
+    if held {
+        test_stall(&old);
+        let done = commit(old);
+        lane.clear_dirty();
+        return (done, g);
+    }
+    old.set_out();
+    lane.clear_dirty();
+    drop(g);
+    test_stall(&old);
+    let done = commit(old);
+    (done, lane.lock())
+}
+
+/// `XIAOHU_TEST_FEED_HANDOVER_STALL_MS` (test only): every 64th hand-over
+/// that has entries takes this long, as on a thread the system takes off its
+/// processor.
+fn test_stall(old: &Detached) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    if let Some(stall) = crate::perf_flags::test_feed_handover_stall()
+        && !old.entries.is_empty()
+        && TURN.fetch_add(1, Ordering::Relaxed) % 64 == 0
+    {
+        std::thread::sleep(stall);
+    }
+}
+
+/// What came of asking `Feed::staging` for a chunk.
+enum Cut {
+    Chunk(TlsChunk),
+    /// The fed heap is not made yet.
+    NoHeap,
+    /// Upload memory has to be made first, with no lock held.
+    Wants(Want),
+}
+
+/// Commits `old` and cuts a fresh 32 KiB upload chunk in the same `FEED` lock.
+fn commit_and_cut(old: Detached, made: &mut Option<Made>) -> Cut {
+    let mut f = feed();
+    old.commit(&mut f);
+    if f.heap.is_none() {
+        return Cut::NoHeap;
+    }
+    match f.staging.cut_from_raw(TLS_CHUNK_BYTES as u64, made) {
+        Ok(piece) => Cut::Chunk(TlsChunk {
+            // `TLS_CHUNK_BYTES` (32 KiB) << `ARENA_PIECE_MOST` (4 MiB), so
+            // `cut_from_raw` always returns an arena piece with `arena = Some(i)`.
+            arena: piece.arena.expect("TLS chunk cut from staging arena"),
+            base_offset: piece.offset,
+            data: piece.data,
+            used: 0,
+            cap: TLS_CHUNK_BYTES,
+        }),
+        Err(want) => Cut::Wants(want),
+    }
+}
+
+/// Hands over what the lane holds and gives it a fresh chunk. `None` if the
+/// fed heap is not made yet or upload memory could not be had.
+fn refill<'a>(lane: &'a ThreadLane, g: MutexGuard<'a, LaneState>) -> Option<MutexGuard<'a, LaneState>> {
+    let held = crate::perf_flags::feed_lane_handover();
+    let (mut cut, mut g) = hand_over(lane, g, held, |old| commit_and_cut(old, &mut None));
+    loop {
+        match cut {
+            Cut::Chunk(fresh) => {
+                if let Some(stale) = g.chunk.replace(fresh) {
+                    // Unreachable in practice because only this thread installs chunks.
+                    drop(g);
+                    Detached { unused: vec![stale.arena], ..Detached::default() }.commit(&mut feed());
+                    g = lane.lock();
+                }
+                return Some(g);
             }
-            Err(w) => w,
-        };
-        drop(f);
-        drop(made.take());
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return None;
+            Cut::NoHeap => return None,
+            Cut::Wants(want) => {
+                drop(g);
+                let Some(m) = want.make() else {
+                    no_upload_memory();
+                    return None;
+                };
+                let mut made = Some(m);
+                cut = commit_and_cut(Detached::default(), &mut made);
+                drop(made);
+                g = lane.lock();
             }
         }
     }
+}
+
+/// Reads an announcement's bytes (`read`) and gives it its place in the order
+/// of all copies. `first`: the place before the bytes. Then of two threads'
+/// announcements of the same bytes the later one has read them later too; the
+/// other way round a thread held up in between puts old bytes over new ones.
+#[inline]
+fn stamped(first: bool, read: impl FnOnce()) -> u64 {
+    if first {
+        let seq = next_seq();
+        read();
+        seq
+    } else {
+        read();
+        next_seq()
+    }
+}
+
+/// The place for a copy whose bytes are read next under `FEED`, where the
+/// order counts (`None`: it is given when the copy is queued).
+#[inline]
+pub(super) fn seq_before_bytes() -> Option<u64> {
+    (enabled() && crate::perf_flags::feed_lane_handover()).then(next_seq)
 }
 
 /// Fast path for a single `<= TLS_MAX_COPY` announcement: copies bytes into
@@ -464,34 +598,10 @@ fn write_into_lane(
         None => true,
     };
     if need_chunk {
-        let (old_entries, old_unused) = if !g.entries.is_empty() {
-            let mut entries = std::mem::replace(&mut g.entries, Vec::with_capacity(64));
-            let _ = g.chunk.take();
-            if lane.dirty.swap(false, Ordering::AcqRel) {
-                ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-            }
-            if let Some(last) = entries.last_mut() {
-                last.pieces = 1;
-            }
-            (entries, None)
-        } else {
-            if lane.dirty.swap(false, Ordering::AcqRel) {
-                ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-            }
-            (Vec::new(), g.chunk.take().map(|c| c.arena))
-        };
-        let old_counts = std::mem::take(&mut g.event_counts);
-        drop(g);
-        let Some(fresh) = flush_and_lease_chunk(old_entries, old_unused, old_counts) else {
+        let Some(filled) = refill(lane, g) else {
             return false;
         };
-        g = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(stale) = g.chunk.replace(fresh) {
-            // Unreachable in practice because only this thread installs chunks.
-            drop(g);
-            commit_detached_to_feed(Vec::new(), Some(stale.arena), [0; 2 * EVENTS]);
-            g = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-        }
+        g = filled;
     }
     // Re-check seqlock under final `lane.state` hold so `cards_own`
     // (`begin_update` -> `drain_all_into_feed`) strictly linearizes against us.
@@ -507,9 +617,7 @@ fn write_into_lane(
 
     // Copy title bytes directly into this thread's WC upload slice while
     // holding only this thread's private uncontended `lane.state`.
-    take(from, dst, copy_len);
-
-    let seq = next_seq();
+    let seq = stamped(crate::perf_flags::feed_lane_handover(), || take(from, dst, copy_len));
     let at = (from - heap_start) as u64;
     let len_u64 = copy_len as u64;
     if let Some(prev) = g.entries.last_mut()
@@ -533,9 +641,7 @@ fn write_into_lane(
     g.event_counts[2 * event as usize] += 1;
     g.event_counts[2 * event as usize + 1] += len_u64;
     super::QUEUED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
-    if !lane.dirty.swap(true, Ordering::AcqRel) {
-        ANY_LANE_DIRTY.fetch_add(1, Ordering::Release);
-    }
+    lane.mark_dirty();
     true
 }
 
@@ -553,33 +659,10 @@ fn write_batch_into_lane(
         None => true,
     };
     if need_chunk {
-        let (old_entries, old_unused) = if !g.entries.is_empty() {
-            let mut entries = std::mem::replace(&mut g.entries, Vec::with_capacity(64));
-            let _ = g.chunk.take();
-            if lane.dirty.swap(false, Ordering::AcqRel) {
-                ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-            }
-            if let Some(last) = entries.last_mut() {
-                last.pieces = 1;
-            }
-            (entries, None)
-        } else {
-            if lane.dirty.swap(false, Ordering::AcqRel) {
-                ANY_LANE_DIRTY.fetch_sub(1, Ordering::AcqRel);
-            }
-            (Vec::new(), g.chunk.take().map(|c| c.arena))
-        };
-        let old_counts = std::mem::take(&mut g.event_counts);
-        drop(g);
-        let Some(fresh) = flush_and_lease_chunk(old_entries, old_unused, old_counts) else {
+        let Some(filled) = refill(lane, g) else {
             return false;
         };
-        g = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(stale) = g.chunk.replace(fresh) {
-            drop(g);
-            commit_detached_to_feed(Vec::new(), Some(stale.arena), [0; 2 * EVENTS]);
-            g = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-        }
+        g = filled;
     }
     // Re-check seqlock under final `lane.state` hold for strict linearization with `cards_own`.
     for &(a, b) in ranges {
@@ -625,8 +708,8 @@ fn write_batch_into_lane(
     if let Some(c) = g.chunk.as_mut() {
         c.used = used;
     }
-    if !g.entries.is_empty() && !lane.dirty.swap(true, Ordering::AcqRel) {
-        ANY_LANE_DIRTY.fetch_add(1, Ordering::Release);
+    if !g.entries.is_empty() {
+        lane.mark_dirty();
     }
     true
 }
@@ -645,47 +728,8 @@ pub(super) fn drain_all_into_feed(release_empty_chunks: bool) {
         }
         reg.clone()
     };
-    let mut all_entries: Vec<Queued> = Vec::new();
-    let mut all_unused: Vec<usize> = Vec::new();
-    let mut all_counts = [0u64; 2 * EVENTS];
-    let mut any_dead = false;
-
-    for lane in &snapshot {
-        let dead = lane.dead.load(Ordering::Acquire);
-        any_dead |= dead;
-        if !release_empty_chunks && !dead && !lane.dirty.load(Ordering::Acquire) {
-            continue;
-        }
-        let (entries, unused, counts) = detach_lane(lane, release_empty_chunks || dead);
-        if !entries.is_empty() {
-            all_entries.extend(entries);
-        }
-        if let Some(a) = unused {
-            all_unused.push(a);
-        }
-        for i in 0..(2 * EVENTS) {
-            all_counts[i] += counts[i];
-        }
-    }
-
-    if !all_entries.is_empty() || !all_unused.is_empty() || all_counts.iter().any(|&c| c != 0) {
-        let mut f = feed();
-        for a in all_unused {
-            f.staging.taken_n(Some(a), 1, 0);
-        }
-        for i in 0..(2 * EVENTS) {
-            f.event_counts[i] += all_counts[i];
-        }
-        if !all_entries.is_empty() {
-            let was_empty = f.queued.is_empty();
-            f.queued.extend(all_entries);
-            f.has_tls_entries = true;
-            if was_empty {
-                QUEUED.store(true, Ordering::Release);
-            }
-        }
-    }
-
+    let held = crate::perf_flags::feed_lane_handover();
+    let any_dead = drain_lanes(&snapshot, release_empty_chunks, held, |all| all.commit(&mut feed()));
     if any_dead {
         let mut reg = LANES_REG.write().unwrap_or_else(|e| e.into_inner());
         reg.retain(|lane| {
@@ -694,9 +738,145 @@ pub(super) fn drain_all_into_feed(release_empty_chunks: bool) {
     }
 }
 
+/// Empties `lanes` into `commit`; whether one of them is a dead thread's.
+/// `held` as for [`hand_over`]: each lane stays locked and dirty until `FEED`
+/// has what it held, so that a second drain (the flip's, the frame line's)
+/// waits instead of missing what the first carries. Otherwise (the old order)
+/// all go into one `commit`.
+fn drain_lanes(
+    lanes: &[Arc<ThreadLane>],
+    release_empty_chunks: bool,
+    held: bool,
+    mut commit: impl FnMut(Detached),
+) -> bool {
+    let mut all = Detached::default();
+    let mut any_dead = false;
+    for lane in lanes {
+        let dead = lane.dead.load(Ordering::Acquire);
+        any_dead |= dead;
+        if !release_empty_chunks && !dead && !lane.dirty.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut g = lane.lock();
+        let mut one = unhook(&mut g, release_empty_chunks || dead);
+        if held {
+            // One lane at a time: a recording thread waits for its own lane only.
+            if !one.is_empty() {
+                commit(one);
+            }
+            lane.clear_dirty();
+        } else {
+            one.set_out();
+            lane.clear_dirty();
+            drop(g);
+            all.join(one);
+        }
+    }
+    if !all.is_empty() {
+        commit(all);
+    }
+    any_dead
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lane with `n` finished announcements in it, places 1 to `n`.
+    fn lane_with(n: u64) -> Arc<ThreadLane> {
+        let lane = Arc::new(ThreadLane::new());
+        lane.lock().entries.extend((1..=n).map(|seq| Queued {
+            buffer: None,
+            offset: 0,
+            arena: Some(0),
+            at: seq * 92,
+            len: 92,
+            pieces: 0,
+            seq,
+        }));
+        lane.mark_dirty();
+        lane
+    }
+
+    /// `carrier` takes a lane's three announcements out and is held up on the
+    /// way to the feed. Meanwhile a submission drains. What it finds in the
+    /// feed, and whether it had to wait for the carrier to find it.
+    fn found_by_a_submission(held: bool, carrier: impl FnOnce(&Arc<ThreadLane>, &dyn Fn(Detached)) + Send) -> (usize, bool) {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let lane = lane_with(3);
+        let fed = Mutex::new(Vec::<Queued>::new());
+        let (out_tx, out) = channel();
+        let (go, go_rx) = channel::<()>();
+        let (found_tx, found) = channel();
+        std::thread::scope(|s| {
+            let (lane, fed) = (&lane, &fed);
+            s.spawn(move || {
+                carrier(lane, &|d: Detached| {
+                    out_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    d.arrived();
+                    fed.lock().unwrap().extend(d.entries);
+                });
+            });
+            out.recv().unwrap();
+            s.spawn(move || {
+                drain_lanes(std::slice::from_ref(lane), false, held, |d| {
+                    d.arrived();
+                    fed.lock().unwrap().extend(d.entries);
+                });
+                found_tx.send(fed.lock().unwrap().len()).unwrap();
+            });
+            let early = found.recv_timeout(Duration::from_millis(if held { 200 } else { 10_000 }));
+            go.send(()).unwrap();
+            match early {
+                Ok(n) => (n, false),
+                Err(_) => (found.recv().unwrap(), true),
+            }
+        })
+    }
+
+    #[test]
+    fn lane_handover_a_submission_finds_what_a_refill_carries() {
+        let refill = |held| {
+            move |lane: &Arc<ThreadLane>, commit: &dyn Fn(Detached)| {
+                let ((), g) = hand_over(lane, lane.lock(), held, |d| commit(d));
+                assert!(g.entries.is_empty());
+            }
+        };
+        assert_eq!(found_by_a_submission(true, refill(true)), (3, true));
+        // The old order: the lane looks clean, the feed has nothing yet.
+        assert_eq!(found_by_a_submission(false, refill(false)), (0, false));
+    }
+
+    #[test]
+    fn lane_handover_a_submission_finds_what_another_drain_carries() {
+        let drain = |held| {
+            move |lane: &Arc<ThreadLane>, commit: &dyn Fn(Detached)| {
+                drain_lanes(std::slice::from_ref(lane), true, held, |d| commit(d));
+            }
+        };
+        assert_eq!(found_by_a_submission(true, drain(true)), (3, true));
+        assert_eq!(found_by_a_submission(false, drain(false)), (0, false));
+    }
+
+    #[test]
+    fn lane_handover_leaves_the_lane_clean_and_its_chunk_counted_once() {
+        let lane = lane_with(3);
+        let (pieces, g) = hand_over(&lane, lane.lock(), true, |d| d.entries.iter().map(|q| q.pieces).collect::<Vec<_>>());
+        assert_eq!(pieces, [0, 0, 1]);
+        assert!(g.chunk.is_none() && !lane.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn lane_handover_later_bytes_have_the_later_place() {
+        // While this thread reads its bytes, another announces the same ones.
+        let mut other = 0;
+        let mine = stamped(true, || other = next_seq());
+        assert!(mine < other, "bytes read before the other's go over them");
+        let mine = stamped(false, || other = next_seq());
+        assert!(mine > other, "the old order");
+    }
 
     #[test]
     fn cpug_cards_own_mirror_seqlock_matches_sorted_ranges() {
