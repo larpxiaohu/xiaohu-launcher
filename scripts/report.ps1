@@ -1256,6 +1256,7 @@ function Read-RunLog([string]$Path) {
         LogVersion = ''; LogRamMB = 0; LogCommitLimitMB = [int64]0; LogCardMB = 0; HostGpuFailure = $false
         OtherCommitPeakMB = [int64]0; OtherCommitPeakSysMB = [int64]0; OtherCommitPeakProcMB = [int64]0
         FgUploadStutterBlocks = 0; FgUploadStutterGrows = 0; FgUploadStutterMaxMs = 0.0
+        LowRamMade = 0; LowRamMadeMs = 0.0; LowRamMadeBeside = 0.0; XessInstead = ''
         CardBusyWorldCount = 0; CardBusy100Count = 0
         WorldMakingMax = 0; WorldMakingBlocks = 0; LastMakingPending = 0; InPlayCompiledCount = 0; InPlayCompiledMs = 0.0
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
@@ -1322,6 +1323,7 @@ function Read-RunLog([string]$Path) {
     # Since 3.4.7, on every card, with the free memory of that moment. The line above it is not written below 10 GB of card
     # memory, and does not say whether the PC was short of memory or the world was just being built.
     $waitedUploadRe = [regex]'heaps made on a frame thread: .*?\bupload=(\d+)\b.*?; free memory (\d+) MB'
+    $waitedMsRe = [regex]'heaps made on a frame thread: \+(\d+) \(\d+ MB\) in ([\d.]+) ms'
     $ramReserveMB = 4096  # what the game leaves free before it makes such blocks ahead
     $lastGrow = $null
     $allocBgUploadRe = [regex]'\+(\d+) fg grows\) since last line;.*?\blast=upload 131072 KiB\b'
@@ -2023,7 +2025,15 @@ function Read-RunLog([string]$Path) {
                 }
                 $lastGrow = $null
                 $grows = [int]$wu.Groups[1].Value
-                if ($grows -gt 0 -and [int64]$wu.Groups[2].Value -lt $ramReserveMB -and $null -ne $last5sAt -and $last5sInWorld -and $last5sLong -gt 150.0 -and [math]::Abs(($at - $last5sAt).TotalSeconds) -le 2.0) {
+                $beside = [int64]$wu.Groups[2].Value -lt $ramReserveMB -and $null -ne $last5sAt -and $last5sInWorld -and $last5sLong -gt 150.0 -and [math]::Abs(($at - $last5sAt).TotalSeconds) -le 2.0
+                # The blocks made in the same 5 s explain a long picture only if making them took a good part of it: a picture
+                # of 3 s beside two blocks of 5 ms had another cause.
+                $wm = $waitedMsRe.Match($msg)
+                $madeMs = if ($wm.Success) { [double]::Parse($wm.Groups[2].Value, $inv) } else { $last5sLong }
+                if ($beside -and $wm.Success -and $last5sLong -gt $r.LowRamMadeBeside) {
+                    $r.LowRamMade = [int]$wm.Groups[1].Value; $r.LowRamMadeMs = $madeMs; $r.LowRamMadeBeside = $last5sLong
+                }
+                if ($grows -gt 0 -and $beside -and $madeMs -ge $last5sLong / 4) {
                     $r.FgUploadStutterBlocks++
                     $r.FgUploadStutterGrows += $grows
                     $r.FgUploadStutterMaxMs = [math]::Max($r.FgUploadStutterMaxMs, $last5sLong)
@@ -2184,6 +2194,10 @@ function Read-RunLog([string]$Path) {
             } elseif ($msg -match 'FSR: the title''s upscaler context was not made:\s*([^;]+)') {
                 if (-not $r.FsrNote) { $r.FsrNote = $Matches[1].Trim() }
             }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::dlss' -and $msg -match 'XeSS was chosen but is not there \(.*\); in its place upscales: (.+)$') {
+            $r.XessInstead = $Matches[1].Trim()
             continue
         }
         if ($nt -eq 'victory_gpu::xess') {
@@ -3981,6 +3995,11 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
         & $add 45 'slot' "The graphics card has only $([int]$Link.Lanes) lanes to the processor. The game sends it a lot of data, so this can cost frames." 'On a desktop PC, put the card into the slot nearest the processor.'
     }
 
+    # A chosen upscaler that was not there: said only where XeSS did not start after all.
+    if ($Run.XessInstead -and "$($Run.UpscalerNote)" -notlike 'XeSS*') {
+        & $add 54 'xess file' "XeSS was chosen, but its file was not there: $($Run.XessInstead) upscaled in its place." 'Run Get-Intel-XeSS.cmd in the folder of the game layer once, or choose FSR in the F1 menu.'
+    }
+
     # Ours: nothing the player can do.
     if ($w.FlashesInLine -ge 100) {
         & $add 35 'send' "Lamps may have flickered: $(& $times $w.Flashes) some lights were missing for one to three frames." $script:sendReport
@@ -4038,6 +4057,7 @@ function Format-NewsNumbers($Run, $Link = $null) {
     if ($cpu.Count) { $out.Add("  processor: $($cpu -join '; ')") }
     if ($w.Landed) { $out.Add("  textures landed in 10 ms: $(& $f1 $w.Landed.Long) in long frames, $(& $f1 $w.Landed.All) in all") }
     if ($w.Hitches) { $out.Add("  over 100 ms: $($w.Hitches) told, the longest $(& $f1 $w.HitchMs) ms$(if ($w.FreeRamMB -ge 0) { ", least free RAM then $($w.FreeRamMB) MB" })") }
+    if ($Run.LowRamMade) { $out.Add("  short of memory: $($Run.LowRamMade) blocks made in $(& $f1 $Run.LowRamMadeMs) ms on frame threads beside a picture of $(& $f1 $Run.LowRamMadeBeside) ms") }
     if ($w.Refused -or $w.Paid -or $w.Without) { $out.Add("  upload memory: refused $($w.Refused)x; through the reserve $($w.Paid)x ($($w.PaidMB) MB, longest $(& $f1 $w.PaidMs) ms); sent without $($w.Without)x$(if ($w.RefusedBeforeReset) { '; before the reset' })") }
     if ($w.RescueStops -or $w.RescueWaits) { $out.Add("  streaming rescue: $($w.RescueStops) at its stop, $($w.RescueWaits) in a wait, budget up to $($w.RescueMB) MB") }
     $screen = @($w.ScreenSecs.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key) $([int]$_.Value) s" })
@@ -6568,6 +6588,9 @@ function Invoke-SelfTest {
                     (& $nwRow 600 'ERROR xiaohu_gpu::upload_reserve: upload memory was refused before the device removal: submissions sent without bytes their lists may read (the last one''s number), and those whose bytes went through the reserve without=1310 last_without=22300 paid=0 bytes=0 longest_us=0')
                 ); Want = @('1. The graphics card stopped answering or was reset. Before that, Windows had refused the game memory.*page file*') }
             @{ Name = 'short of memory'; Rows = $nwLowRam; Want = @('1. The PC was short of free memory: once in play a picture took over 150 ms (the longest 568 ms)*Close other programs*') }
+            @{ Name = 'a long picture beside quick blocks'; Rows = @($nwLowRam | ForEach-Object { $_ -replace 'in 349\.3 ms, the longest 255\.1 ms', 'in 9.3 ms, the longest 5.1 ms' }); Want = @()
+                Numbers = @('  short of memory: 3 blocks made in 9.3 ms on frame threads beside a picture of 568.3 ms') }
+            @{ Name = 'XeSS without its file'; Rows = @(& $nwRow 3 'WARN xiaohu_gpu::dlss: XeSS was chosen but is not there (Intel XeSS runtime not found (no libxess.dll in xess\; run Get-Intel-XeSS.cmd)); in its place upscales: FSR'); Want = @('1. XeSS was chosen, but its file was not there: FSR upscaled in its place.*Get-Intel-XeSS.cmd*') }
             @{ Name = 'nearly full'; Rows = @(& $nwRow 100 'WARN xiaohu_gpu::shadow: Low Windows commit headroom: only 1.4 GiB left'); Want = @('1. RAM and page file together were nearly full.*page file*') }
             @{ Name = 'a small card'; Rows = @($nwRescue); Want = @("1. The graphics card's memory was too small*3 times*smaller output size*"); Numbers = @('  streaming rescue: 2 at its stop, 1 in a wait, budget up to 2884 MB') }
             @{ Name = 'a full card'; Rows = @(& $nwBudget 11800 11242); Want = @("1. The graphics card's memory was full (up to 11.5 GB used, down to 11.0 GB allowed by Windows).*smaller output size*") }

@@ -86,7 +86,7 @@ fn is_battlemage_device(vendor: u32, device_id: u32) -> bool {
 }
 
 /// Whether an adapter of `vendor` and `device_id` is Alchemist (`0x56xx`) or Meteor/Arrow Lake (`0x7dxx`).
-fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+pub(crate) fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && matches!(device_id & 0xff00, 0x5600 | 0x7d00)
 }
 
@@ -153,7 +153,7 @@ pub(crate) fn host_vendor() -> u32 {
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
 /// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
 /// for an Arc card are for. One relaxed load on any other host.
-pub(crate) fn is_intel() -> bool {
+pub fn is_intel() -> bool {
     let vendor = if TEST_INTEL_VENDOR.load(Ordering::Relaxed) {
         INTEL
     } else {
@@ -7174,7 +7174,6 @@ fn create() -> windows::core::Result<Host> {
         }
         // Resolved and logged once here, read at every indirect draw.
         crate::indirect_gate::resolve();
-        crate::indirect_batch::resolve();
         crate::watch::ours_tell_before();
         crate::sampler::resolve_sec_bias_mode();
         crate::sampler::resolve_aniso_16();
@@ -7370,6 +7369,9 @@ fn create() -> windows::core::Result<Host> {
         WINDOWS_RDNA3.store(!on_wine() && is_rdna3_device(vendor_id, device_id), Ordering::Relaxed);
         INTEL_BATTLEMAGE.store(!on_wine() && is_battlemage_device(vendor_id, device_id), Ordering::Relaxed);
         TEST_INTEL_VENDOR.store(crate::intelgen::test_vendor_intel(), Ordering::Relaxed);
+        // Resolved and logged once here, read at every indirect draw: after the card's maker is
+        // known, which decides it where no switch is set, and before the first list.
+        crate::indirect_batch::resolve();
         let vendor = host_vendor();
         let is_nvidia = vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID;
         let is_intel_real = vendor_id == crate::intelgen::PCI_VENDOR_INTEL;
@@ -24023,6 +24025,14 @@ impl HostList {
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
         crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST].is_none()
+    }
+
+    /// Whether the list was opened and not closed yet: it can neither be
+    /// opened again nor give its allocator back.
+    pub(crate) fn recording(&self) -> bool {
+        crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST]
+            .as_ref()
+            .is_some_and(crate::allocators::Lease::recording)
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a

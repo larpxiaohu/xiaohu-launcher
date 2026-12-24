@@ -1,8 +1,9 @@
 //! Indirect records in the fed graphics heap, copied and checked on the card
 //! in batches (`XIAOHU_INDIRECT_BATCH_CLAMP`, alias
 //! `VICTORY_INDIRECT_BATCH_CLAMP`). Unset, it is on only on a PC that has
-//! recorded a GPU hang, on every card, and then the light form runs (last
-//! paragraph); `1` turns on the standard form, `0`/`off`/`false`/`no` none.
+//! recorded a GPU hang, and on Intel cards under Windows from the first start
+//! ([`check_wanted`]); then the light form runs (last paragraph); `1` turns on
+//! the standard form, `0`/`off`/`false`/`no` none.
 //!
 //! The four 4-processor hangs of 12-13 Dec stopped in an execution of draw or
 //! mesh records that lie in the fed graphics heap (`crate::heapfeed`): one
@@ -365,7 +366,7 @@ enum Mode {
     /// `0`/`off`/`false`/`no`.
     ExplicitOff,
     /// Unset or blank, and this PC has recorded a GPU hang
-    /// (`gpu-hang-seen.marker`, `crate::dred_after_hang`).
+    /// (`gpu-hang-seen.marker`, `crate::dred_after_hang`) or has an Intel card.
     AutoOn,
     /// Unset or blank, and no GPU hang recorded (or the data folder unknown).
     AutoOff,
@@ -486,23 +487,38 @@ fn start_text(eff: EffectiveMode, base: Mode, ask: LightAsk) -> String {
     }
 }
 
+/// Whether the check runs where no switch is set: after a recorded GPU hang, and on an Intel card
+/// (`intel`: under Windows) without waiting for one. A dispatch whose pipeline is not made yet is
+/// left out, and on Arc, where compiling is slow, that is many in the first minutes: a count it
+/// should have written is then old bytes, and a wild one stops the card.
+fn check_wanted(hang_seen: Option<bool>, intel: bool) -> Option<bool> {
+    if intel { Some(true) } else { hang_seen }
+}
+
 static MODE: OnceLock<EffectiveMode> = OnceLock::new();
 
 fn effective() -> EffectiveMode {
     *MODE.get_or_init(|| {
+        let hang_seen = crate::dred_after_hang::hang_seen_before();
+        let intel = crate::intelgen::is_intel_host();
         let (eff, base, ask) = decide_effective(
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP").as_deref(),
             std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP").as_deref(),
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
             std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
-            crate::dred_after_hang::hang_seen_before(),
+            check_wanted(hang_seen, intel),
         );
+        let why = if base == Mode::AutoOn && hang_seen != Some(true) {
+            "on (auto: an Intel card; XIAOHU_INDIRECT_BATCH_CLAMP=0 turns it off)".to_owned()
+        } else {
+            start_text(eff, base, ask)
+        };
         tracing::info!(
             on = eff != EffectiveMode::Off,
             light = eff == EffectiveMode::Light,
             "perf: indirect batch clamp: {}; fed graphics heap indirect records copied and checked on the card, \
              one dispatch per stretch of a list (XIAOHU_INDIRECT_BATCH_CLAMP, XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT)",
-            start_text(eff, base, ask)
+            why
         );
         eff
     })
@@ -1596,6 +1612,17 @@ mod tests {
             .into_owned()
         });
         assert!(res.is_ok(), "batch clamp shader: {res:?} {text:?}");
+    }
+
+    #[test]
+    fn intel_cards_do_not_wait_for_a_hang() {
+        let o = |s: &'static str| Some(OsStr::new(s));
+        for hang in [None, Some(false), Some(true)] {
+            assert_eq!(check_wanted(hang, false), hang, "other cards: as recorded");
+            let wanted = check_wanted(hang, true);
+            assert_eq!(decide_effective(None, None, None, None, wanted).0, EffectiveMode::Light);
+            assert_eq!(decide_effective(o("0"), None, None, None, wanted).0, EffectiveMode::Off);
+        }
     }
 
     #[test]

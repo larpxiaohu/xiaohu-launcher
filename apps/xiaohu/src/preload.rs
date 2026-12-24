@@ -818,6 +818,14 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     ) {
         hasher.update(part.as_bytes());
     }
+    // Mesh pipelines that only write depth, prepared with an empty pixel program: again nothing
+    // where that is off.
+    if let Some(part) = xiaohu_gpu::depth_pixel::key_part(
+        get("XIAOHU_DEPTH_ONLY_PIXELS").as_deref(),
+        get("VICTORY_DEPTH_ONLY_PIXELS").as_deref(),
+    ) {
+        hasher.update(part.as_bytes());
+    }
 
     // Mix active `shader-replace/` contents (`.dxil`, `.views`, `.interface`)
     // so any replacement shader update invalidates `shader-key` and
@@ -1159,6 +1167,18 @@ pub fn run(
         None
     };
 
+    let end = End { pipelines_dir: pipelines_dir.clone(), listed_file, used_only, again };
+    let on_leave: Arc<dyn Fn(&xiaohu_hle::modules::d3d12x::PreloadReport) -> i32 + Send + Sync> = {
+        let end = end.clone();
+        Arc::new(move |report: &xiaohu_hle::modules::d3d12x::PreloadReport| match end.conclude(report) {
+            Ok(PreloadOutcome::Completed) => 0,
+            Ok(PreloadOutcome::Cancelled) => 130,
+            Err(e) => {
+                tracing::error!("preload: {e:#}");
+                1
+            }
+        })
+    };
     let report = xiaohu_hle::modules::d3d12x::preload_pipelines(
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,
@@ -1167,59 +1187,82 @@ pub fn run(
             cancel_file,
             cancel_flag: Some(cancel_flag),
             on_tier1_ready,
+            on_leave: Some(on_leave),
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    end.conclude(&report)
+}
 
-    if report.total == 0 {
-        println!(
-            "Pipeline list {} had 0 entries to preload. Launch the game once to populate it.",
-            listed_file.display()
-        );
-        return Ok(PreloadOutcome::Completed);
-    }
+/// What the end of a preparation is told and stamped with.
+#[derive(Clone)]
+struct End {
+    pipelines_dir: PathBuf,
+    listed_file: PathBuf,
+    used_only: bool,
+    again: bool,
+}
 
-    if report.cancelled {
-        println!(
-            "[preload] cancelled after {:.1}s: kept {} cached + {} newly compiled pipelines on disk (of {} total; next start will resume).",
-            report.elapsed_s, report.cached, report.compiled, report.total
-        );
-        return Ok(PreloadOutcome::Cancelled);
-    }
+/// `println!` ends the program where nobody reads any more (the launcher was closed).
+fn say(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
 
-    println!(
-        "Preload complete in {:.1}s: {} total ({} cached, {} compiled, {} failed).",
-        report.elapsed_s, report.total, report.cached, report.compiled, report.failed
-    );
-    if report.dedup_skipped > 0 {
-        println!(
-            "[preload] skipped {} duplicate pipelines sharing an identical driver blob.",
-            report.dedup_skipped
-        );
-    }
-    if report.compiled == 0 && report.cached > 0 && !again {
-        println!(
-            "All listed pipelines are already cached on disk (pass --again after a GPU driver update to re-verify blobs)."
-        );
-    }
+impl End {
+    fn conclude(&self, report: &xiaohu_hle::modules::d3d12x::PreloadReport) -> Result<PreloadOutcome> {
+        let End { pipelines_dir, listed_file, used_only, again } = self;
+        let (used_only, again) = (*used_only, *again);
+        if report.total == 0 {
+            say(format_args!(
+                "Pipeline list {} had 0 entries to preload. Launch the game once to populate it.",
+                listed_file.display()
+            ));
+            return Ok(PreloadOutcome::Completed);
+        }
 
-    if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
-        anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
+        if report.cancelled {
+            say(format_args!(
+                "[preload] cancelled after {:.1}s: kept {} cached + {} newly compiled pipelines on disk (of {} total; next start will resume).",
+                report.elapsed_s, report.cached, report.compiled, report.total
+            ));
+            return Ok(PreloadOutcome::Cancelled);
+        }
+
+        say(format_args!(
+            "Preload complete in {:.1}s: {} total ({} cached, {} compiled, {} failed).",
+            report.elapsed_s, report.total, report.cached, report.compiled, report.failed
+        ));
+        if report.dedup_skipped > 0 {
+            say(format_args!(
+                "[preload] skipped {} duplicate pipelines sharing an identical driver blob.",
+                report.dedup_skipped
+            ));
+        }
+        if report.compiled == 0 && report.cached > 0 && !again {
+            say(format_args!(
+                "All listed pipelines are already cached on disk (pass --again after a GPU driver update to re-verify blobs)."
+            ));
+        }
+
+        if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
+            anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
+        }
+        let (key, _) = record_runtime_key(pipelines_dir);
+        let probe = xiaohu_hle::modules::d3d12x::probe_cache(pipelines_dir);
+        let _ = write_prebuild_state(
+            pipelines_dir,
+            &PrebuildState {
+                shader_key: key,
+                driver_stamp: probe.driver_stamp_hex,
+                scope: if used_only { "used" } else { "all" }.to_owned(),
+                total: report.total,
+                built: report.cached + report.compiled,
+                exe_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        );
+        Ok(PreloadOutcome::Completed)
     }
-    let (key, _) = record_runtime_key(&pipelines_dir);
-    let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
-    let _ = write_prebuild_state(
-        &pipelines_dir,
-        &PrebuildState {
-            shader_key: key,
-            driver_stamp: probe.driver_stamp_hex,
-            scope: if used_only { "used" } else { "all" }.to_owned(),
-            total: report.total,
-            built: report.cached + report.compiled,
-            exe_version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    );
-    Ok(PreloadOutcome::Completed)
 }
 
 /// Runs `xiaohu export-common`: regenerates a clean, sorted, deduplicated
@@ -1515,6 +1558,23 @@ mod tests {
         assert_eq!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=0"));
         assert_ne!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=1"));
         assert_eq!(key("XIAOHU_HW_RT=1"), key("XIAOHU_HW_RT=1\nXIAOHU_RAYLESS_HITS_SKIP=1"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_says_which_pipelines_have_the_empty_pixel_program() {
+        let dir = test_dir("depth-only-pixels");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("XIAOHU_DEPTH_ONLY_PIXELS=0");
+        let on = key("XIAOHU_DEPTH_ONLY_PIXELS=1");
+        assert_ne!(off, on);
+        assert_eq!(on, key("VICTORY_DEPTH_ONLY_PIXELS=1"));
+        // Unset is one of the two, by the card.
+        assert!([&off, &on].contains(&&key("")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

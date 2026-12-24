@@ -1534,6 +1534,59 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
     }
 }
 
+/// Which settings that make the title build its renderer's resources again wait for the next
+/// start (`XIAOHU_RESET_NEXT_START`).
+///
+/// Each such change lays the title's pool of render targets out anew, half a gigabyte to
+/// nearly one, while the old one may still be held. On an Arc B580 with 12 GB (8 Dec 2026,
+/// logs of a player) a few of them in a row took the card past its memory, and from then on
+/// the game stood at 2 fps until it was closed; a run without them never got there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetWait {
+    /// None: every change takes effect at once.
+    None,
+    /// The title's own settings. The upscaler and its mode, which are ours, stay live.
+    Title,
+    /// The upscaler and its mode too.
+    All,
+}
+
+impl ResetWait {
+    fn holds(self, target: Target) -> bool {
+        match self {
+            Self::None => false,
+            Self::Title => target.in_block(),
+            Self::All => true,
+        }
+    }
+}
+
+/// The reason shown for a setting that waits by [`ResetWait`]: the sentence the menu has for
+/// it in every language (`setting.start_reason.rt_local_shadows`).
+const RESET_AT_START: &str = "the title takes the value while it runs, but draws with it only once its renderer's resources are made again";
+
+fn reset_wait_for(raw: Option<&str>, intel: bool) -> ResetWait {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ResetWait::None,
+        Some("1" | "on" | "true" | "yes") => ResetWait::Title,
+        Some("all") => ResetWait::All,
+        _ if intel => ResetWait::Title,
+        _ => ResetWait::None,
+    }
+}
+
+/// [`reset_wait_for`] of the environment, read once, and of the card, known once the title
+/// has made its device.
+fn reset_wait() -> ResetWait {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        ["XIAOHU_RESET_NEXT_START", "VICTORY_RESET_NEXT_START"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    });
+    reset_wait_for(asked.as_deref(), xiaohu_gpu::is_intel())
+}
+
 impl Opt {
     fn written(&self) -> Option<f64> {
         self.env
@@ -1547,6 +1600,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            When::Reset if reset_wait().holds(self.def.target) => When::Start(RESET_AT_START),
             When::Reset
                 if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale)
                     && !xiaohu_gpu::dlss::live() =>
@@ -5273,6 +5327,31 @@ mod tests {
         env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_value,
         menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
     };
+
+    // Settings that rebuild the title's renderer wait for the next start on Intel cards alone,
+    // and the reason shown has its sentence in the catalogues.
+    #[test]
+    fn a_change_that_rebuilds_the_renderer_waits_for_the_next_start_on_intel() {
+        use super::{RESET_AT_START, ResetWait, reset_wait_for};
+        assert_eq!(reset_wait_for(None, false), ResetWait::None);
+        assert_eq!(reset_wait_for(None, true), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some(""), true), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some("0"), true), ResetWait::None);
+        assert_eq!(reset_wait_for(Some(" on "), false), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some("ALL"), false), ResetWait::All);
+
+        let target = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the setting exists").target;
+        for key in ["directional_shadow_quality", "sync_interval", "motion_blur"] {
+            assert!(ResetWait::Title.holds(target(key)), "{key}");
+            assert!(!ResetWait::None.holds(target(key)), "{key}");
+        }
+        for key in ["upscaler", "upscaler_mode"] {
+            assert!(!ResetWait::Title.holds(target(key)), "{key}");
+            assert!(ResetWait::All.holds(target(key)), "{key}");
+        }
+        let known = SETTINGS.iter().any(|s| s.when == super::When::Start(RESET_AT_START));
+        assert!(known, "the sentence is the one of a setting in the table");
+    }
 
     // More reflection rays: the title's low and medium become high, what is as high or higher
     // stays, and no other setting is touched.

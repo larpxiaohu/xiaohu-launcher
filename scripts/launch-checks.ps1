@@ -590,6 +590,9 @@ function Get-CardLink([string]$Name) {
         }
     }
     catch { }
+    # An Arc card says one lane of the first generation of itself, whatever it has: its real link is that of the bridge
+    # above it (Intel, article 000094587). So nothing is known here.
+    if ($Name -match 'Intel' -and $r.MaxLanes -le 1 -and $r.MaxGen -le 1) { return @{ Lanes = 0; MaxLanes = 0; MaxGen = 0 } }
     return $r
 }
 

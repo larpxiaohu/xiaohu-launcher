@@ -200,6 +200,20 @@ pub(crate) const fn map_build_flags_with(
     (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
 }
 
+/// `flags` with `PREFER_FAST_TRACE` turned into `PREFER_FAST_BUILD` for a bottom level that is
+/// updated in place (`ALLOW_UPDATE` or `PERFORM_UPDATE`), where `on`
+/// (`XIAOHU_INTEL_REFIT_FAST_BUILD`, on for Intel). The full build and every update of it carry
+/// the same preference, so both come out alike and D3D12's rule that an update keeps the flags
+/// of its build holds. Static bottom levels and top levels stay as they are.
+#[inline]
+pub(crate) const fn refit_flags(top: bool, flags: u32, on: bool) -> u32 {
+    if on && !top && flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 && flags & PREFER_FAST_TRACE != 0 {
+        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else {
+        flags
+    }
+}
+
 /// Convenience wrapper for static-BLAS `PREFER_FAST_TRACE` mapping only.
 #[inline]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -273,7 +287,11 @@ pub(crate) fn resolve_build_flags(top: bool, raw_flags: u32) -> u32 {
     let title = raw_flags & BUILD_FLAGS_MASK;
     let fast_trace = rt_fast_trace();
     let tlas_fast_build = rt_tlas_fast_build();
-    let host = map_build_flags_with(top, title, fast_trace, tlas_fast_build);
+    let host = refit_flags(
+        top,
+        map_build_flags_with(top, title, fast_trace, tlas_fast_build),
+        crate::intelgen::intel_refit_fast_build(),
+    );
     if top && tlas_fast_build && host != title {
         TLAS_FAST_REMAPPED.fetch_add(1, Ordering::Relaxed);
     }
@@ -306,6 +324,29 @@ mod tests {
     use super::*;
 
     const BOTH_PREFER: u32 = PREFER_FAST_TRACE | PREFER_FAST_BUILD;
+
+    #[test]
+    fn refits_ask_for_a_quick_build_only_where_on_and_match_their_full_build() {
+        assert_eq!(refit_flags(false, 0x07, true), 0x0b);
+        assert_eq!(refit_flags(false, 0x27, true), 0x2b);
+        for top in [false, true] {
+            for flags in 0u32..=BUILD_FLAGS_MASK {
+                assert_eq!(refit_flags(top, flags, false), flags, "off: as the title asks");
+                let out = refit_flags(top, flags, true);
+                if top || flags & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 || flags & PREFER_FAST_TRACE == 0 {
+                    assert_eq!(out, flags, "top={top} flags={flags:#x}");
+                } else {
+                    assert_eq!(out & BOTH_PREFER, PREFER_FAST_BUILD);
+                    assert_eq!(out | BOTH_PREFER, flags | BOTH_PREFER, "no other bit changes");
+                }
+                assert_eq!(refit_flags(top, out, true), out);
+                if flags & ALLOW_UPDATE != 0 {
+                    let update = refit_flags(top, flags | PERFORM_UPDATE, true);
+                    assert_eq!(update & !PERFORM_UPDATE, refit_flags(top, flags & !PERFORM_UPDATE, true));
+                }
+            }
+        }
+    }
 
     #[test]
     fn map_build_flags_exhaustive_off_and_on() {

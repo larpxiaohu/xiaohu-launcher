@@ -650,6 +650,8 @@ pub fn log_startup(
     let active_preset = xiaohu_gpu::dlss::preset_label(xiaohu_gpu::dlss::active_preset());
     let upscaler = if up_val.eq_ignore_ascii_case("off") {
         "off".to_owned()
+    } else if up_val.eq_ignore_ascii_case("xess") && xiaohu_gpu::dlss::upscaler() == xiaohu_gpu::dlss::OWN {
+        "the title's own (XeSS is not there)".to_owned()
     } else {
         let kind = if up_val.eq_ignore_ascii_case("dlss") {
             "DLSS"

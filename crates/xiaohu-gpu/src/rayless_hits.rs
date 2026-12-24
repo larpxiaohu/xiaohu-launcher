@@ -1,5 +1,5 @@
 //! With ray tracing off, the programs that shade what a ray hit are left out
-//! (`XIAOHU_RAYLESS_HITS_SKIP`, default off; alias
+//! (`XIAOHU_RAYLESS_HITS_SKIP`, on for Intel, off elsewhere; alias
 //! `VICTORY_RAYLESS_HITS_SKIP`).
 //!
 //! The title sorts the hits of its reflection and probe rays into bins, one
@@ -39,7 +39,10 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
 /// The switch, whatever the state of ray tracing.
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_RAYLESS_HITS_SKIP", "VICTORY_RAYLESS_HITS_SKIP"))
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_RAYLESS_HITS_SKIP", "VICTORY_RAYLESS_HITS_SKIP")
+            .unwrap_or_else(crate::intelgen::is_intel_host)
+    })
 }
 
 /// The rule: only with the switch on, ray tracing off, and node tests that

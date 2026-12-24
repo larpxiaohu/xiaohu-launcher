@@ -212,6 +212,33 @@ const MOST_RECORDS: u32 = 1024;
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
 
+/// How many barriers the title's call `(count, groups)` holds, for the work units of a list
+/// that is cut (`crate::list`). What cannot be read becomes one full barrier.
+pub(crate) fn records_in(count: u32, groups: *const u8) -> u32 {
+    if groups.is_null() || count > MOST_GROUPS {
+        return count.min(1);
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups
+        .iter()
+        .map(|g| if g.records.is_null() || g.count == 0 || g.count > MOST_RECORDS { 1 } else { g.count })
+        .sum()
+}
+
+#[cfg(test)]
+#[test]
+fn the_barriers_of_a_call_are_counted_over_its_groups() {
+    let record = [0u8; 8];
+    let of = |kind, count, records| Group { kind, count, records };
+    let groups = [of(GROUP_BUFFER, 3, record.as_ptr()), of(GROUP_TEXTURE, 9, record.as_ptr())];
+    assert_eq!(records_in(2, groups.as_ptr().cast()), 12);
+    let broken = [of(GROUP_BUFFER, 3, std::ptr::null()), of(GROUP_TEXTURE, MOST_RECORDS + 1, record.as_ptr())];
+    assert_eq!(records_in(2, broken.as_ptr().cast()), 2);
+    assert_eq!(records_in(0, std::ptr::null()), 0);
+    assert_eq!(records_in(5, std::ptr::null()), 1);
+}
+
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
 struct Group {

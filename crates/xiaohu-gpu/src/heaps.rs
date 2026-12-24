@@ -2392,6 +2392,30 @@ const UPLOAD_STOCK_AMPLE_RAM: u64 = 8 << 30;
 /// How many of the larger stock are made while the loading screen shows.
 const UPLOAD_STOCK_AT_ENTRY: usize = 4;
 
+/// How many are made then on a PC short of memory (`XIAOHU_UPLOAD_AHEAD_SHORT`):
+/// as many as `upload_keep` holds until they are used.
+const UPLOAD_SHORT_AT_ENTRY: usize = crate::upload_keep::MAX_KEPT;
+
+/// Whether an upload heap may still be made ahead though less than
+/// [`UPLOAD_STOCK_FREE_RAM`] is free (`XIAOHU_UPLOAD_AHEAD_SHORT`).
+fn upload_ahead_though_short(kind: Kind, free_ram: Option<u64>) -> bool {
+    kind == Kind::Upload
+        && crate::perf_flags::upload_heap_keep()
+        && crate::intelgen::upload_ahead_short()
+        && crate::upload_keep::one_ahead(
+            free_ram,
+            crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal,
+            room_ahead(kind),
+        )
+}
+
+/// [`entry_target`], and [`UPLOAD_SHORT_AT_ENTRY`] upload heaps at least where
+/// `though_short` ([`upload_ahead_though_short`]).
+fn entry_target_with(kind: Kind, entry_ahead: bool, stock: usize, though_short: bool) -> usize {
+    let target = entry_target(kind, entry_ahead, stock);
+    if though_short && stock == 0 && kind == Kind::Upload { target.max(UPLOAD_SHORT_AT_ENTRY) } else { target }
+}
+
 /// How many empty heaps of `kind` are made for a world about to appear:
 /// `entry_ahead`: `XIAOHU_ENTRY_AHEAD` is on; `stock`: [`stock_now`].
 fn entry_target(kind: Kind, entry_ahead: bool, stock: usize) -> usize {
@@ -2455,9 +2479,12 @@ pub(crate) fn stock_for_entry(device: &ID3D12Device) -> [usize; 2] {
     if entry_ahead {
         ENTRY_UNTIL_US.store(crate::host::now_us().saturating_add(ENTRY_HOLD_US), Ordering::Relaxed);
     }
-    let stock = stock_now(sampled_free_ram());
-    [Kind::Card, Kind::Upload]
-        .map(|kind| stock_kind_for_entry(device, kind, entry_target(kind, entry_ahead, stock) * parts_of(kind)))
+    let free_ram = sampled_free_ram();
+    let stock = stock_now(free_ram);
+    [Kind::Card, Kind::Upload].map(|kind| {
+        let target = entry_target_with(kind, entry_ahead, stock, upload_ahead_though_short(kind, free_ram));
+        stock_kind_for_entry(device, kind, target * parts_of(kind))
+    })
 }
 
 fn stock_kind_for_entry(device: &ID3D12Device, kind: Kind, target: usize) -> usize {
@@ -2569,7 +2596,8 @@ fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize) -> bool {
             pc_grow_ahead_allowed(free_ram, room.saturating_mul(2), tight, cp),
         )
     } else {
-        let ok = !low_physical_ram() && crate::alloc_bg::ram_headroom_allows(room);
+        let ok = (!low_physical_ram() && crate::alloc_bg::ram_headroom_allows(room))
+            || upload_ahead_though_short(kind, sampled_free_ram());
         (ok, false)
     };
     let keep_upload = kind == Kind::Upload && crate::perf_flags::upload_heap_keep();
@@ -4160,10 +4188,12 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
     {
         return;
     }
-    let memory = upload_keep_memory(refresh_free_ram());
+    let free_ram = refresh_free_ram();
+    let memory = upload_keep_memory(free_ram);
     if crate::upload_keep::uses_legacy(memory) {
         return;
     }
+    let ahead = upload_ahead_though_short(Kind::Upload, free_ram);
     let released = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
@@ -4175,7 +4205,12 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
                 h.empty_since = Some(now);
             }
         }
-        let due = crate::upload_keep::due_in_parts(&pool.empties(now), memory, parts_of(Kind::Upload));
+        let due = crate::upload_keep::due_beside_one_ahead(
+            &pool.empties(now),
+            memory,
+            parts_of(Kind::Upload),
+            ahead,
+        );
         let taken = pool.take_numbers(&due);
         sync_upload_empty_state(pool);
         taken
@@ -6066,6 +6101,12 @@ mod card12_tests {
         assert_eq!(entry_target(Kind::Card, false, UPLOAD_STOCK_AMPLE), 0, "no card memory for it");
         assert_eq!(entry_target(Kind::Card, true, UPLOAD_STOCK_AMPLE), ENTRY_SPARES);
         assert!(UPLOAD_STOCK_AT_ENTRY <= UPLOAD_STOCK_AMPLE, "they are kept");
+        // Short of memory (no stock), with XIAOHU_UPLOAD_AHEAD_SHORT.
+        assert_eq!(entry_target_with(Kind::Upload, false, 0, true), UPLOAD_SHORT_AT_ENTRY);
+        assert_eq!(entry_target_with(Kind::Upload, false, 0, false), 0);
+        assert_eq!(entry_target_with(Kind::Card, false, 0, true), 0);
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK, true), 0, "4 GB free: as before");
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK_AMPLE, true), UPLOAD_STOCK_AT_ENTRY);
     }
 
     #[test]

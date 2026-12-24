@@ -630,15 +630,24 @@ fn road_sample_grad_of(replacement: Option<bool>, translator: bool) -> bool {
 
 /// Whether the replacements that read a loop's number of turns from memory are taken as their
 /// builds with a cap on it (`XIAOHU_REPLACE_LOOP_BOUNDS`, alias `VICTORY_REPLACE_LOOP_BOUNDS`).
-/// Default OFF. A translated loop always has such a cap (the translator's iteration limit);
-/// these sources were written without: a count of four billion, read before its bytes arrived,
-/// keeps the card until the driver removes it.
+/// On for an Intel card under Windows, else off. A translated loop always has such a cap (the
+/// translator's iteration limit); these sources were written without: a count of four billion,
+/// read before its bytes arrived, keeps the card until the driver removes it. An Arc B580 stopped
+/// seconds into the world with one of them (`2561af9577c47289`) the newest dispatch. Asks the
+/// adapter itself, as [`ray_bins_translated`] does, so that the key made before the device is
+/// there comes out the same.
 pub fn loop_bounds_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        xiaohu_core::switch::asked_either("XIAOHU_REPLACE_LOOP_BOUNDS", "VICTORY_REPLACE_LOOP_BOUNDS")
-            .unwrap_or(false)
+        let asked =
+            xiaohu_core::switch::asked_either("XIAOHU_REPLACE_LOOP_BOUNDS", "VICTORY_REPLACE_LOOP_BOUNDS");
+        loop_bounds_for(asked, || native_adapter_info().map(|a| a.vendor_id), crate::host::on_wine)
     })
+}
+
+/// [`loop_bounds_enabled`] from what is asked, else from the card's maker.
+fn loop_bounds_for(asked: Option<bool>, vendor: impl FnOnce() -> Option<u32>, wine: impl FnOnce() -> bool) -> bool {
+    asked.unwrap_or_else(|| vendor() == Some(crate::intelgen::PCI_VENDOR_INTEL) && !wine())
 }
 
 /// The `loop-bounds/` build in folder `dir` of the replacement `base`, with `base`'s
@@ -1403,10 +1412,76 @@ fn has_portable(hash: &str) -> bool {
     STAGES.iter().any(|s| portable_file(hash, s.0).is_some())
 }
 
+/// Ray tracing replacements that count rays into bins of a buffer the title views as `R32_UINT`
+/// (the ray and shader binning traces, the screen probes' and the V-buffer gathers), and do it
+/// with a raw atomic through that typed view. D3D12 does not define this, and Intel's Xe2 driver
+/// drops what goes to the elements from 64 on (seen with the exposure histogram
+/// `214cae4f6e1ef745`; with one of these shaders an Arc B580 showed water and reflections with
+/// blocks missing). The translations take a typed atomic there (`xiaohu_shader::emit::
+/// table_atomics`) and trace as many ray queries as the replacements do.
+///
+/// Not here: the shadow traces' counters (elements 0, 1 and 4) and the water tiles' (0, 8, 16,
+/// 24, 32 and 40) lie below 64. Sorted.
+const RAY_BIN_COUNTERS: [&str; 20] = [
+    "08e50a381bf0a55d",
+    "0f9382de73901605",
+    "0fa0a1fcb90a8d21",
+    "306e8053bb5c7b83",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "381ef16494cc782d",
+    "3adb6fc86da11a5b",
+    "3d121c93c7f9a057",
+    "41d9434155880e8a",
+    "6d7fe7745ab9c6d8",
+    "8e5d070d8d4793ea",
+    "9ac4b1d124bf5473",
+    "a74a0746279f960d",
+    "aeb93e0888250bd3",
+    "b58eb3ca6ee46427",
+    "ca91c1392fd098a4",
+    "d5f6125b52723fc9",
+    "f22a76fcb967ee59",
+    "f76abe011ea678b3",
+];
+
+/// Whether the replacement `hash` is left out for its counters ([`RAY_BIN_COUNTERS`]), with
+/// `on` as [`ray_bins_translated`] says.
+fn left_out_for_ray_bins(hash: &str, on: bool) -> bool {
+    on && RAY_BIN_COUNTERS.binary_search(&hash).is_ok()
+}
+
+/// `XIAOHU_INTEL_RAY_BINS` (alias `VICTORY_INTEL_RAY_BINS`): the programs of
+/// [`RAY_BIN_COUNTERS`] run as translated. On for an Intel card under Windows; `0|1` decides on
+/// any card. Asks the adapter itself, as [`maker_choice`] does, so that the key made before the
+/// device is there comes out the same.
+pub(crate) fn ray_bins_translated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let intel = native_adapter_info().is_some_and(|a| a.vendor_id == crate::intelgen::PCI_VENDOR_INTEL);
+        let on = crate::intelgen::parse_intel_bool(
+            "XIAOHU_INTEL_RAY_BINS",
+            "VICTORY_INTEL_RAY_BINS",
+            intel && !crate::host::on_wine(),
+        );
+        if on {
+            tracing::info!(
+                programs = RAY_BIN_COUNTERS.len(),
+                "shader replacements: the ray tracing ones that count into bins are left out, their translations run \
+                 (XIAOHU_INTEL_RAY_BINS=0 uses them)"
+            );
+        }
+        on
+    })
+}
+
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
 /// policy, logging the decision once when `log_decision` is `true`.
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+    if left_out_for_ray_bins(hash, ray_bins_translated()) {
+        return None;
+    }
     let base = match maker_choice(hash) {
         MakerBuild::LeftOut => return None,
         MakerBuild::Ordinary => base,
@@ -1462,7 +1537,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
                 tracing::info!(
                     hash,
                     stage,
-                    "XIAOHU_REPLACE_LOOP_BOUNDS=1: replacements with an end for every loop are used"
+                    "replacements with an end for every loop are used (XIAOHU_REPLACE_LOOP_BOUNDS=0 takes the ordinary ones)"
                 );
             }
         }
@@ -3418,6 +3493,21 @@ mod tests {
         assert!(!misses_host_zero("7c649c422f6208e4", "pixel", MakerBuild::Ordinary, &tables));
     }
 
+    /// Only the listed programs, only where asked for; each has a build that needs the committed
+    /// guard, so it is a ray tracing one and never one of those proven on NVIDIA only.
+    #[test]
+    fn ray_bin_counters_are_left_out_only_where_asked() {
+        assert!(RAY_BIN_COUNTERS.is_sorted(), "searched by halves");
+        for hash in RAY_BIN_COUNTERS {
+            assert!(left_out_for_ray_bins(hash, true), "{hash}");
+            assert!(!left_out_for_ray_bins(hash, false), "{hash}");
+            assert!(needs_committed_guard(hash) && !NVIDIA_ONLY.contains(&hash), "{hash}");
+        }
+        for hash in ["191ecaed66eea3b1", "4e816e1ef600ddcf", "002e93a6cc2aa355", "1aa247ed3653b616"] {
+            assert!(!left_out_for_ray_bins(hash, true), "{hash}");
+        }
+    }
+
     #[test]
     fn nvidia_only_replacements_are_left_out_off_nvidia() {
         let none = MakerSet::default();
@@ -4579,11 +4669,25 @@ mod env_tests {
         assert_eq!(found, listed);
     }
 
-    /// Off by default: builds that only lie there change neither the folder's identity nor, with
-    /// it, the pipelines kept from the last run.
+    #[test]
+    fn capped_builds_are_the_default_on_intel_alone() {
+        use super::loop_bounds_for;
+        for vendor in [None, Some(0x10de), Some(0x1002), Some(0x8086)] {
+            let intel = vendor == Some(0x8086);
+            assert_eq!(loop_bounds_for(None, || vendor, || false), intel, "{vendor:?}");
+            assert!(!loop_bounds_for(None, || vendor, || true), "{vendor:?} under Wine");
+            assert!(loop_bounds_for(Some(true), || vendor, || true));
+            assert!(!loop_bounds_for(Some(false), || vendor, || false));
+        }
+    }
+
+    /// Where they are off, builds that only lie there change neither the folder's identity nor,
+    /// with it, the pipelines kept from the last run.
     #[test]
     fn capped_builds_are_not_taken_unasked() {
-        assert!(!super::loop_bounds_enabled(), "the switch is off unless asked for");
+        if super::loop_bounds_enabled() {
+            return; // an Intel card
+        }
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

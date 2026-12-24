@@ -428,6 +428,21 @@ function Resolve-UpscalerSettings([hashtable]$Settings, [hashtable]$More, [bool]
         $Settings['VICTORY_PC_FSR'] = '1'
     }
 }
+# What a player who chose XeSS is told when its file is not there; '' when it is, or when another upscaler is chosen.
+# $Folders: where victory.exe looks too, each itself and its xess and bin folders. $Instead: what upscales then.
+function Get-XessMissingNote([hashtable]$Settings, [string]$EnvUpscaler, [string[]]$Folders, [string]$Instead) {
+    $named = "$($Settings['XIAOHU_UPSCALER'])".Trim()
+    if (-not $named) { $named = "$EnvUpscaler".Trim() }
+    if (-not $named) { $named = "$($Settings['VICTORY_UPSCALER'])".Trim() }
+    if ($named -notin 'xess', '3') { return '' }
+    foreach ($f in $Folders) {
+        if (-not "$f".Trim()) { continue }
+        foreach ($d in $f, (Join-Path $f 'xess'), (Join-Path $f 'bin')) {
+            if (Test-Path -LiteralPath (Join-Path $d 'libxess.dll') -PathType Leaf) { return '' }
+        }
+    }
+    return "XeSS is chosen, but its file libxess.dll is not in the folder xess: $Instead upscales instead. Get-Intel-XeSS.cmd fetches the file from Intel."
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
@@ -1221,6 +1236,13 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
 $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
 Join-Settings $settings $menu $More
 Resolve-UpscalerSettings $settings $More ([bool]$pcFsr) $Dlss "$env:XIAOHU_UPSCALER"
+$xessNote = Get-XessMissingNote $settings "$env:XIAOHU_UPSCALER" @($settings['XIAOHU_XESS_PATH'], $settings['VICTORY_XESS_PATH'],
+    $env:XIAOHU_XESS_PATH, $env:VICTORY_XESS_PATH, $env:XIAOHU_XESS_DIR, $env:VICTORY_XESS_DIR,
+    $repo, (Join-Path $repo 'xess'), (Join-Path $repo 'target\release')) $(if ($pcFsr) { 'AMD FSR' } else { 'DLSS or AMD FSR' })
+if ($xessNote) {
+    Write-Host $xessNote
+    $launchReasons += $xessNote
+}
 Resolve-ReflexSettings $settings $menu $More
 Clear-ShadowedXiaohuSettings $settings $menu $More ([bool]$FixedStep) $fpsWanted
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR

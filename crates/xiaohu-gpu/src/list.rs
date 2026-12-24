@@ -161,10 +161,55 @@ impl OpenEvents {
     }
 }
 
-/// Dropped title lists' host lists, kept for the run with `XIAOHU_COMMAND_MEMORY=keep` (the
-/// default on an Intel card under Windows, [`keep_command_memory`]) so their command
-/// memory is never released while other lists run. Empty on every other host.
+/// With `XIAOHU_COMMAND_MEMORY=keep` (the default on an Intel card under Windows,
+/// [`keep_command_memory`]): the host lists of title lists dropped in the middle of a
+/// recording. An open list cannot be used again, and releasing it would release command
+/// memory while other lists run, so it stays for the run. Every other list the title gives
+/// up goes back to the idle ones ([`give_up`]). Empty on every other host.
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// Empties the host list of a recording the title gave up (it dropped the list, or reset it
+/// without submitting the parts it had been cut into): the textures and buffers it held go,
+/// and its allocator goes back. `Err` with the list as it was if it is still open.
+///
+/// Nothing on the card uses it: a submission that runs later takes the host list with it
+/// ([`Detached`]), and any other is waited for before the title goes on.
+fn emptied(host: Box<crate::host::HostList>) -> Result<Box<crate::host::HostList>, Box<crate::host::HostList>> {
+    if host.recording() {
+        return Err(host);
+    }
+    crate::cardzones::discard(&host);
+    host.clear_compute_fallback();
+    host.release();
+    Ok(host)
+}
+
+/// Where command memory is kept ([`keep_command_memory`]): the host list of a recording the
+/// title gave up is used again instead of released. Kept for the run with all it named, as
+/// before 24 Dec 2026, each took its command memory, its descriptors and every texture it
+/// held (up to a whole pool of render targets) out of use for good.
+fn give_up(host: Box<crate::host::HostList>) {
+    match emptied(host) {
+        Ok(host) => return_idle_host(host),
+        Err(open) => KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(open, 0)),
+    }
+}
+
+/// The parts of a cut recording that was never submitted go with the title's reset. On an
+/// Intel card their host lists must not be released while other lists run
+/// ([`keep_command_memory`]), so they are used again.
+fn parts_given_up(parts: &mut Vec<Part>) {
+    if parts.is_empty() {
+        return;
+    }
+    if !keep_command_memory() {
+        parts.clear();
+        return;
+    }
+    for part in parts.drain(..) {
+        give_up(part.host);
+    }
+}
 
 impl Drop for List {
     fn drop(&mut self) {
@@ -180,16 +225,10 @@ impl Drop for List {
         }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
-            let mut kept = Vec::new();
             if let Some(host) = self.host.take() {
-                kept.push(Idle(host, 0));
+                give_up(host);
             }
-            for part in std::mem::take(&mut self.earlier) {
-                kept.push(Idle(part.host, 0));
-            }
-            if !kept.is_empty() {
-                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
-            }
+            parts_given_up(&mut self.earlier);
         }
     }
 }
@@ -967,6 +1006,24 @@ fn indirect_cut_units(kind: u32, mesh_units: u32) -> u32 {
     if kind == MESH { mesh_units } else { 4 }
 }
 
+/// The most work units one barrier call is charged ([`barrier_cut_units`]): a quarter of a
+/// list of 256.
+const BARRIER_CUT_MOST: u32 = 64;
+
+/// Work units charged for a barrier call of `records` barriers: 1 whatever its size, or one a
+/// record where they are counted (`XIAOHU_INTEL_CUT_BARRIERS`).
+#[inline]
+fn barrier_cut_units(records: u32, counted: bool) -> u32 {
+    if counted { records.clamp(1, BARRIER_CUT_MOST) } else { 1 }
+}
+
+/// Work units a fresh host list starts with after a cut, for the state recorded into it again
+/// (heaps, root signature, targets, viewports), where that is counted.
+#[inline]
+fn replay_cut_units(counted: bool) -> u32 {
+    if counted { 8 } else { 0 }
+}
+
 /// Cuts title list `this` onto a fresh host list when recording `units` more
 /// work would reach [`list_cut`], keeping each host list (and its dedicated
 /// allocator under `XIAOHU_ALLOCATOR_PER_LIST`) inside the first piece of its
@@ -1031,6 +1088,9 @@ fn maybe_cut_with(
         ONCE.call_once(|| {
             tracing::warn!("command lists: no host list for cutting a long list (said once)");
         });
+        // Out of memory, most likely: asked for again after another list's worth of work,
+        // not at every call from here on.
+        list.cut_units = 0;
         return;
     };
     crate::barriers::flush_work(current);
@@ -1047,7 +1107,7 @@ fn maybe_cut_with(
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = units;
+    list.cut_units = units.saturating_add(replay_cut_units(crate::intelgen::intel_cut_barriers()));
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
@@ -2662,6 +2722,14 @@ fn new_list(
         uploads: Default::default(),
         host: if native_compute {
             None
+        } else if let Some(host) = keep_command_memory()
+            .then(|| idle_list(crate::queues::compute_list(kind)))
+            .flatten()
+        {
+            // Lists given up come back to the idle ones ([`give_up`]): without this, a title
+            // that makes and drops lists would add one to them each time.
+            host.open();
+            Some(host)
         } else {
             crate::host::host().and_then(|h| match h.new_list_of(true, crate::queues::compute_list(kind)) {
                 Ok(mut list) => {
@@ -3005,9 +3073,7 @@ fn reset_inner(this: This, pipeline: This) -> HRESULT {
         if !uploads.is_empty() {
             uploads.clear();
         }
-        if !list.earlier.is_empty() {
-            list.earlier.clear();
-        }
+        parts_given_up(&mut list.earlier);
         if !list.gate.is_empty() {
             list.gate.clear();
         }
@@ -3046,7 +3112,7 @@ fn reset_inner(this: This, pipeline: This) -> HRESULT {
             // into it nor submits it during its reset.
             let list = unsafe { &mut *this.cast_mut().cast::<List>() };
             list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-            list.earlier.clear();
+            parts_given_up(&mut list.earlier);
             list.gate.clear();
             list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
             list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3067,7 +3133,7 @@ fn reset_inner(this: This, pipeline: This) -> HRESULT {
                 // SAFETY: the title passes one of our lists, and neither records
                 // into it nor submits it during its reset.
                 let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-                list.earlier.clear();
+                parts_given_up(&mut list.earlier);
                 list.gate.clear();
                 list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
                 list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3562,7 +3628,7 @@ unsafe fn record_barrier_call(
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = xiaohu_tracy::zone_fine!("list: barrier");
-    maybe_cut(this, 1);
+    maybe_cut(this, barrier_cut_units(count, crate::intelgen::intel_cut_barriers()));
     if let Some(list) = host_list(this)
         && (count == 0 || !barriers.is_null())
     {
@@ -7022,7 +7088,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0 {
-        maybe_cut(this, 1);
+        let counted = crate::intelgen::intel_cut_barriers();
+        let records = if counted { crate::barriers::records_in(count, groups) } else { 1 };
+        maybe_cut(this, barrier_cut_units(records, counted));
     }
     if count > 0
         && let Some(list) = host_for_barriers(this)
@@ -7958,6 +8026,51 @@ mod pix_table_tests {
         assert_eq!(indirect_cut_units(2, 8), 4);
         assert_eq!(indirect_cut_units(10, 8), 8);
         assert_eq!(indirect_cut_units(10, 16), 16);
+    }
+
+    #[test]
+    fn barrier_calls_are_charged_by_their_records_only_where_counted() {
+        for records in [0, 1, 7, 1000] {
+            assert_eq!(barrier_cut_units(records, false), 1);
+        }
+        assert_eq!(barrier_cut_units(0, true), 1);
+        assert_eq!(barrier_cut_units(7, true), 7);
+        assert_eq!(barrier_cut_units(1000, true), BARRIER_CUT_MOST);
+        assert_eq!((replay_cut_units(false), replay_cut_units(true)), (0, 8));
+    }
+
+    /// A recording given up is emptied, and its host list can be used again.
+    #[test]
+    fn a_recording_given_up_leaves_its_host_list_empty() {
+        let (host, log) = mock_host_list();
+        host.note_rt_write();
+        host.defer_copy(0x1000 as *mut u8, 0x9000 as *const u8, 64, crate::host::StepFrom::CopyRegion);
+        assert!(host.has_deferred_write_to(0x1000, 16));
+        assert!(!host.recording(), "on no allocator: not open");
+        let host = emptied(Box::new(host)).unwrap_or_else(|_| panic!("a closed list is emptied"));
+        assert!(host.released());
+        assert!(!host.has_deferred_write_to(0x1000, 16));
+        log.assert_no_failures();
+    }
+
+    /// With no memory for another host list the recording goes on in the one it has, and the
+    /// next try comes after another list's worth of work.
+    #[test]
+    fn a_cut_without_a_fresh_list_is_not_tried_at_every_call() {
+        let (part0, _log) = mock_host_list();
+        let mut word: u64 = 0;
+        part0.defer_write((&raw mut word).cast::<u8>(), Written::Value(1), 4);
+        let mut list = test_list(part0);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let mut tries = 0;
+        for _ in 0..128 {
+            maybe_cut_with(this, 4, 256, false, || {
+                tries += 1;
+                None
+            });
+        }
+        assert!(list.earlier.is_empty());
+        assert_eq!(tries, 2);
     }
 
     /// A write queued before a cut still comes before what the part after it reads.

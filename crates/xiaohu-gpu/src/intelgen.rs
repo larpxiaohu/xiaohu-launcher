@@ -117,12 +117,20 @@ pub(crate) fn intel_no_background_work() -> bool {
     )
 }
 
-/// `XIAOHU_INTEL_WORKER_CAP=1` (off by default): several pipelines are compiled at a time on an
+/// `XIAOHU_INTEL_WORKER_CAP` (on for Intel; `0`: one at a time): several pipelines are compiled at a time on an
 /// Intel card, as many as the PC's memory allows (`pipeline/make.rs`, `intel_ram_worker_cap`).
 /// The one switch for it: it also takes the place of `XIAOHU_INTEL_PARALLEL_PSO=1` and leaves
 /// [`intel_igc_lock`] off, behind which the workers would wait for each other.
 pub(crate) fn intel_worker_cap() -> bool {
-    parse_intel_bool("XIAOHU_INTEL_WORKER_CAP", "VICTORY_INTEL_WORKER_CAP", false)
+    parse_intel_bool("XIAOHU_INTEL_WORKER_CAP", "VICTORY_INTEL_WORKER_CAP", is_intel_host())
+}
+
+/// `XIAOHU_UPLOAD_AHEAD_SHORT` (on for Intel, off elsewhere): on a PC with less than 4 GiB of
+/// memory free one upload heap is still made ahead, off the frame threads, down to 1 GiB free
+/// (`upload_keep.rs`, `one_ahead`).
+pub(crate) fn upload_ahead_short() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_UPLOAD_AHEAD_SHORT", "VICTORY_UPLOAD_AHEAD_SHORT", is_intel_host()))
 }
 
 /// `XIAOHU_INTEL_SHARED_ROOTS=1` (off by default, never on an AMD card): pipelines take one of
@@ -271,6 +279,17 @@ pub(crate) fn intel_indirect_cut() -> bool {
     })
 }
 
+/// Whether `XIAOHU_LIST_CUT` counts a barrier call by its barriers, and a fresh part by the
+/// state recorded into it again, instead of 1 and 0: a call of sixty barriers takes more
+/// command memory than a call of one.
+/// Default: OFF on every card (a tester's switch).
+/// Override: `XIAOHU_INTEL_CUT_BARRIERS=0|1`.
+#[inline]
+pub(crate) fn intel_cut_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_INTEL_CUT_BARRIERS", "VICTORY_INTEL_CUT_BARRIERS", false))
+}
+
 /// Whether placed-buffer slices returned in `heaps::put_back` wait for in-flight
 /// submissions (`HeapSlots::retire`) before reuse and release empty `ID3D12Heap`s
 /// outside `Piece::release` (`host::retire` / `host::drop_later`) instead of
@@ -284,6 +303,23 @@ pub(crate) fn intel_heap_retire() -> bool {
         parse_intel_bool(
             "XIAOHU_INTEL_HEAP_RETIRE",
             "VICTORY_INTEL_HEAP_RETIRE",
+            is_intel_host(),
+        )
+    })
+}
+
+/// Whether bottom-level ray tracing structures that are updated in place are built for a quick
+/// build instead of a quick trace ([`crate::rt_flags`]): with the title's flags for them
+/// (`0x07`, updated with `0x27`) an Arc B580 is said to stop (`0x887A0006`).
+/// Default: ON on Intel, OFF on NVIDIA/AMD.
+/// Override: `XIAOHU_INTEL_REFIT_FAST_BUILD=0|1`.
+#[inline]
+pub(crate) fn intel_refit_fast_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_intel_bool(
+            "XIAOHU_INTEL_REFIT_FAST_BUILD",
+            "VICTORY_INTEL_REFIT_FAST_BUILD",
             is_intel_host(),
         )
     })
@@ -523,6 +559,9 @@ pub(crate) fn log_intel_switches(is_intel: bool, device_id: u32) {
         mesh_rest = crate::mesh_rest::mode().label(),
         worker_cap = u8::from(intel_worker_cap()),
         shared_roots = u8::from(intel_shared_roots()),
+        upload_ahead_short = u8::from(upload_ahead_short()),
+        ray_bins = u8::from(crate::shader_replace::ray_bins_translated()),
+        depth_only_pixels = u8::from(crate::depth_pixel::on()),
         every_thread_waits = u8::from(xiaohu_shader::emit::every_thread_waits()),
         mesh_fold = u8::from(xiaohu_shader::emit::intel_mesh_fold()),
         "intel switches: effective settings"
@@ -568,6 +607,12 @@ pub(crate) fn active_intel_switches_summary() -> String {
     }
     if intel_shared_roots() {
         active.push("shared_roots=1".to_owned());
+    }
+    if crate::shader_replace::ray_bins_translated() {
+        active.push("ray_bins=1".to_owned());
+    }
+    if crate::depth_pixel::on() {
+        active.push("depth_only_pixels=1".to_owned());
     }
     if xiaohu_shader::emit::every_thread_waits() {
         active.push("every_thread_waits=1".to_owned());

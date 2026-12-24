@@ -2532,6 +2532,9 @@ impl HostPipeline {
         } else {
             std::borrow::Cow::Borrowed(g.describe_str())
         };
+        // As `build_once` names it.
+        let empty_pixels = mesh.is_some() && crate::depth_pixel::taken_by(stages.len(), g.depth_format);
+        let state = crate::depth_pixel::described(state, empty_pixels);
         let bk = super::blobs::finish_name_key(cached_root.blob_prefix, &state);
         Some(PreloadMeta {
             blob_key: Some(bk),
@@ -2940,6 +2943,8 @@ impl HostPipeline {
             std::borrow::Cow::Borrowed(g.describe_str())
         };
         if let Some(ms) = mesh {
+            let empty_pixels = crate::depth_pixel::taken_by(stages.len(), g.depth_format);
+            let state = crate::depth_pixel::described(state, empty_pixels);
             static ASKED: OnceLock<Option<bool>> = OnceLock::new();
             let asked = *ASKED.get_or_init(|| {
                 xiaohu_core::switch::asked_either(
@@ -2956,7 +2961,7 @@ impl HostPipeline {
                 );
             }
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let (c0, c1) = (code(0), code(1));
+            let (c0, c1) = (code(0), if empty_pixels { crate::depth_pixel::code() } else { code(1) });
             let blob_key = super::blobs::finish_name_key(blob_prefix, &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.

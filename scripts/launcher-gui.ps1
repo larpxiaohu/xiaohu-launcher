@@ -1281,6 +1281,15 @@ function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
     return ''
 }
 
+# XeSS is chosen and its file is in none of the folders the game looks in ('' where it is, or $Root is not known).
+function Get-XessFileHint([string]$UpscalerId, [string]$Root) {
+    if ($UpscalerId -ine 'xess' -or -not $Root) { return '' }
+    foreach ($d in @($env:XIAOHU_XESS_PATH, $env:VICTORY_XESS_PATH, $Root, (Join-Path $Root 'xess'), (Join-Path $Root 'xess\bin'), (Join-Path $Root 'target\release'))) {
+        if ($d -and (Test-Path -LiteralPath (Join-Path $d 'libxess.dll') -PathType Leaf)) { return '' }
+    }
+    return 'The file for XeSS (libxess.dll) is not in the folder xess, so another upscaler takes its place: AMD FSR, or DLSS on an RTX card. Get-Intel-XeSS.cmd fetches the file from Intel.'
+}
+
 # A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
 # that streamed textures could use. $CardMB 0 = not known yet (no hint).
 function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000, [int64]$Card6BelowMB = 7000) {
@@ -1309,7 +1318,7 @@ function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6B
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000) {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '') {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1415,6 +1424,9 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
     if ($itemsById.ContainsKey('frame_generation')) {
         $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB }
+    }
+    if ($itemsById.ContainsKey('upscaler')) {
+        $itemsById['upscaler'].Hint = Get-XessFileHint $upCurId $XessRoot
     }
     if ($itemsById.ContainsKey('ray_tracing')) {
         $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB
@@ -3964,6 +3976,11 @@ function Invoke-SelfTestHeadless {
             (-not $mRt12.ItemsById['ray_tracing'].Hint) -and (-not $mRtUnknown.ItemsById['ray_tracing'].Hint) -and
             ($rtEntriesBefore -ceq $rtEntriesAfter)) 'ray-tracing small-card hint on the 8 GB model row only, entries untouched'
         & $check (((Get-FgNeedsUpscalerHint 'off' '2x') -match 'frame generation needs an upscaler') -and (-not (Get-FgNeedsUpscalerHint 'off' 'off')) -and (-not (Get-FgNeedsUpscalerHint 'off' 'default')) -and (-not (Get-FgNeedsUpscalerHint 'fsr' '2x'))) 'Get-FgNeedsUpscalerHint fires only when upscaler=off and frame_generation is enabled'
+        $xhDir = Join-Path $tmp 'xess-hint'
+        New-Item -ItemType Directory -Force (Join-Path $xhDir 'full\xess'), (Join-Path $xhDir 'none') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $xhDir 'full\xess\libxess.dll'), 'x')
+        & $check (((Get-XessFileHint 'xess' (Join-Path $xhDir 'none')) -match 'Get-Intel-XeSS.cmd') -and (-not (Get-XessFileHint 'xess' (Join-Path $xhDir 'full'))) -and
+            (-not (Get-XessFileHint 'fsr' (Join-Path $xhDir 'none'))) -and (-not (Get-XessFileHint 'xess' ''))) 'Get-XessFileHint fires only when XeSS is chosen and libxess.dll is missing'
         # Dedicated 6 GB card profile (opt-in, default OFF) + better 6 GB / 8 GB advice tests.
         & $check (((Get-RtSmallCardHint 'on' 6144) -match 'turn ray tracing off first') -and ((Get-RtSmallCardHint 'on' 6144) -match 'frame generation off') -and ((Get-RtSmallCardHint 'on' 8188) -match 'Texture Detail')) 'Get-RtSmallCardHint differentiates 6 GB (RT off first + FG off) and 8 GB advice'
         & $check (((Get-FgSmallCardHint '2x' 6144) -match 'turn ray tracing off first') -and ((Get-FgSmallCardHint '2x' 6144) -match 'turn frame generation off') -and ((Get-FgSmallCardHint '4x' 8188) -match 'capped at 2x') -and ((Get-FgSmallCardHint '2x' 8188) -match 'Series S 1080p') -and (-not (Get-FgSmallCardHint 'off' 6144)) -and (-not (Get-FgSmallCardHint '2x' 12288)) -and (-not (Get-FgSmallCardHint '2x' 0))) 'Get-FgSmallCardHint warns 6 GB cards, notes 8 GB 2x cap, and leaves 12 GB+ / off / unknown empty'
@@ -4322,7 +4339,19 @@ function Invoke-SelfTestHeadless {
                     @('hand-set environment wins', '/', (& $upRun $nvBase $svXess $false 'quality' 'fsr'))
                 ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; UpscalerBad = @($upscalerBad) }
+                # XeSS chosen without its file is said, and only then.
+                $xnDir = Join-Path $tmp 'xess-note'
+                New-Item -ItemType Directory -Force (Join-Path $xnDir 'full\xess'), (Join-Path $xnDir 'none') | Out-Null
+                [IO.File]::WriteAllText((Join-Path $xnDir 'full\xess\libxess.dll'), 'x')
+                $xnFull = Join-Path $xnDir 'full'; $xnNone = Join-Path $xnDir 'none'
+                $xessNoteOk = ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'xess' } '' @($null, '', $xnNone) 'AMD FSR') -like 'XeSS is chosen*AMD FSR upscales instead*Get-Intel-XeSS.cmd*') -and
+                    ((Get-XessMissingNote @{ VICTORY_UPSCALER = 'xess' } '' @($xnNone) 'AMD FSR') -ne '') -and
+                    ((Get-XessMissingNote @{} 'xess' @($xnNone) 'AMD FSR') -ne '') -and
+                    ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'xess' } '' @($xnNone, $xnFull) 'AMD FSR') -eq '') -and
+                    ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'fsr'; VICTORY_UPSCALER = 'xess' } '' @($xnNone) 'AMD FSR') -eq '') -and
+                    ((Get-XessMissingNote @{} '' @($xnNone) 'AMD FSR') -eq '')
+
+                @{ XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; UpscalerBad = @($upscalerBad) }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
@@ -4332,6 +4361,7 @@ function Invoke-SelfTestHeadless {
             & $check ($pfTestRes.ShadowedOk) 'play-foxhound.ps1 Clear-ShadowedXiaohuSettings clears stale XIAOHU_FRAME_INTERVAL_MS/_US and XIAOHU_FRAMEGEN/_X while respecting -More'
             & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
             & $check (@($pfTestRes.UpscalerBad).Count -eq 0) "play-foxhound.ps1 Resolve-UpscalerSettings: Default keeps PC FSR, XeSS sticks, Off and hand-set XIAOHU_UPSCALER untouched $(@($pfTestRes.UpscalerBad) -join '; ')"
+            & $check ($pfTestRes.XessNoteOk) 'play-foxhound.ps1 Get-XessMissingNote tells a player who chose XeSS that its file is missing, and nobody else'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
@@ -8944,7 +8974,7 @@ function Build-F1SettingsUi($Entries) {
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
 
     # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
     if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
@@ -8952,7 +8982,7 @@ function Build-F1SettingsUi($Entries) {
             $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
             if ($moved -gt 0) {
                 $Entries = Read-SettingsFile (Get-SettingsPath)
-                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
                 $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
             }
         } catch { }
@@ -9002,7 +9032,7 @@ function Sync-F1ControlsFromEntries($Entries) {
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
     $script:F1Syncing = $true
     try {
         foreach ($shown in @(@($script:F1Controls, $script:PadControls) | ForEach-Object { $_.GetEnumerator() })) {

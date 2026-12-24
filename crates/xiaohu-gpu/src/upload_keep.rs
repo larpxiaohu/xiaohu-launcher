@@ -153,9 +153,51 @@ pub(crate) fn due_in_parts(empties: &[Empty], memory: Memory, parts: usize) -> V
     ordered.iter().rev().take(parts).filter(|e| e.idle >= IDLE).map(|e| e.number).collect()
 }
 
+/// Whether one more heap of `room` bytes may be made ahead on the background
+/// thread though less than `alloc_bg::RAM_PREALLOC_RESERVE` is free
+/// (`XIAOHU_UPLOAD_AHEAD_SHORT`): [`FLOOR`] stays free after it, and Windows
+/// has commit left. The burst that finds no room makes the same heap a moment
+/// later on a frame thread, so refusing it here saves no memory.
+pub(crate) fn one_ahead(free: Option<u64>, commit_normal: bool, room: u64) -> bool {
+    commit_normal && free.is_some_and(|free| free >= FLOOR.saturating_add(room))
+}
+
+/// [`due_in_parts`] where a heap is made ahead (`ahead`): under
+/// [`Memory::Short`] the last one stays however long it lay unused, else it
+/// would go every [`IDLE`] and be made again at once.
+pub(crate) fn due_beside_one_ahead(empties: &[Empty], memory: Memory, parts: usize, ahead: bool) -> Vec<usize> {
+    let mut due = due_in_parts(empties, memory, parts);
+    if ahead && memory == Memory::Short {
+        due.truncate(empties.len().saturating_sub(parts));
+    }
+    due
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_heap_is_made_ahead_down_to_the_floor_while_there_is_commit() {
+        assert!(one_ahead(Some(1714 * MIB), true, 64 * MIB));
+        assert!(one_ahead(Some(1088 * MIB), true, 64 * MIB));
+        assert!(!one_ahead(Some(1087 * MIB), true, 64 * MIB));
+        assert!(!one_ahead(Some(1087 * MIB), true, 128 * MIB));
+        assert!(!one_ahead(Some(1714 * MIB), false, 64 * MIB), "commit is short");
+        assert!(!one_ahead(None, true, 64 * MIB));
+    }
+
+    #[test]
+    fn the_heap_made_ahead_is_not_given_back_and_made_again() {
+        let two = [empty(0, 64, 16_000), empty(1, 64, 20_000)];
+        assert_eq!(due_beside_one_ahead(&two, Memory::Short, 1, true), [1]);
+        assert!(due_beside_one_ahead(&two[..1], Memory::Short, 1, true).is_empty());
+        assert!(due_beside_one_ahead(&[], Memory::Short, 1, true).is_empty());
+        // Without the switch, and where memory is shorter still, the rules before it.
+        assert_eq!(due_beside_one_ahead(&two[..1], Memory::Short, 1, false), [0]);
+        assert_eq!(due_beside_one_ahead(&two[..1], Memory::Floor, 1, true), [0]);
+        assert_eq!(due_beside_one_ahead(&two[..1], Memory::Critical, 1, true), [0]);
+    }
 
     const MIB: u64 = 1 << 20;
 

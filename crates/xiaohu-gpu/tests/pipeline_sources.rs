@@ -92,6 +92,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("queue", "command queue submission wrapper"),
     ("queues", "host command queue indices and helpers"),
     ("ram_back", "memory given back to Windows once at the start or when commit runs short: run time only, no PSO, root signature or blob name"),
+    ("depth_pixel", "which mesh pipelines get the empty pixel program (XIAOHU_DEPTH_ONLY_PIXELS): said by a mark in the pipeline state text that names the blob, and in warm_map_fingerprint"),
     ("rayless_hits", "which of the title's pipelines are neither made nor run with ray tracing off (XIAOHU_RAYLESS_HITS_SKIP): it leaves pipelines out, it changes no PSO, root signature or blob name"),
     ("reflect_fast", "runtime reflection cache helpers"),
     ("regions", "memory region alias tracking"),

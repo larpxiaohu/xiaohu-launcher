@@ -615,6 +615,11 @@ pub fn stub_ps() -> HostShader {
     stub(true, vec![target])
 }
 
+/// A pixel shader that reads and writes nothing.
+pub fn empty_ps() -> Vec<u8> {
+    stub(true, Vec::new()).dxil
+}
+
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
@@ -667,6 +672,19 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         packed_shifts: false,
         promoted_cbvs: Vec::new(),
         promoted_srvs: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_empty_pixel_shader_writes_nothing_and_validates() {
+    use super::validator::Validator;
+    let mut code = empty_ps();
+    assert!(sig(&code, FourCC::ISG1).unwrap().is_empty(), "no inputs");
+    assert!(sig(&code, FourCC::OSG1).unwrap().is_empty(), "no targets, no depth");
+    match Validator::load(Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut code).expect("dxil.dll accepts the empty pixel shader"),
+        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
 }
 
