@@ -54,7 +54,9 @@
 //!   `title`, `free`, or `off`/`0` (disables core binding unless overridden).
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
 //!   CCD0 (largest L3 cache, or first LLC group when VBS/HVCI reports uniform
-//!   L3 cache sizes).
+//!   L3 cache sizes). The launcher sets it on every PC, so a first group with
+//!   fewer processors than the console gives the title is left alone (`always`
+//!   takes that one too).
 //! - `XIAOHU_PRELOAD_CORES=1` / `VICTORY_PRELOAD_CORES=1` (default OFF): on
 //!   native Windows NVIDIA with two unequal L3 domains (dual-CCD X3D), pins
 //!   each startup warmup pipeline worker to one physical core (larger L3 first,
@@ -703,14 +705,54 @@ pub fn hybrid_pcore_enabled() -> bool {
     })
 }
 
-/// Opt-in dual-CCD AMD X3D switch (`XIAOHU_X3D_CCD_PIN=1` / `VICTORY_X3D_CCD_PIN=1`).
-pub fn x3d_ccd_pin_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("XIAOHU_X3D_CCD_PIN")
-            .or_else(|| std::env::var_os("VICTORY_X3D_CCD_PIN"))
-            .is_some_and(|v| v == "1")
+/// What `XIAOHU_X3D_CCD_PIN` / `VICTORY_X3D_CCD_PIN` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CcdPin {
+    /// Unset, `0` or any other value.
+    Off,
+    /// `1`, which the launcher sets on every PC: the first L3 group, where it
+    /// has the console's [`CONSOLE_PROCESSORS`].
+    On,
+    /// `always`: the first L3 group however small (3 cores of a Ryzen 5 3600).
+    Always,
+}
+
+fn parse_x3d_ccd_pin(raw: Option<&std::ffi::OsStr>) -> CcdPin {
+    match raw.and_then(std::ffi::OsStr::to_str).map(str::trim) {
+        Some("1") => CcdPin::On,
+        Some(v) if v.eq_ignore_ascii_case("always") => CcdPin::Always,
+        _ => CcdPin::Off,
+    }
+}
+
+fn x3d_ccd_pin() -> CcdPin {
+    static PIN: OnceLock<CcdPin> = OnceLock::new();
+    *PIN.get_or_init(|| {
+        parse_x3d_ccd_pin(
+            std::env::var_os("XIAOHU_X3D_CCD_PIN")
+                .or_else(|| std::env::var_os("VICTORY_X3D_CCD_PIN"))
+                .as_deref(),
+        )
     })
+}
+
+/// Dual-CCD AMD X3D switch (`XIAOHU_X3D_CCD_PIN=1` / `VICTORY_X3D_CCD_PIN=1`).
+pub fn x3d_ccd_pin_enabled() -> bool {
+    x3d_ccd_pin() != CcdPin::Off
+}
+
+/// Whether `pin` may hold the game to `ccd`'s first L3 group and send the
+/// background work to the others. Ryzens before the 5000 series have groups of
+/// three or four cores, and twelve-core ones two of six: held to one of those,
+/// the game has fewer processors than it keeps busy or than the console gave it.
+fn x3d_ccd_pin_fits(pin: CcdPin, ccd: &CcdTopology) -> bool {
+    let first = ccd.ccd0_mask.count_ones() as usize;
+    ccd.is_dual_ccd
+        && match pin {
+            CcdPin::Off => false,
+            CcdPin::On => first >= CONSOLE_PROCESSORS,
+            CcdPin::Always => first > 0,
+        }
 }
 
 fn parse_symmetric_ccd_pin_enabled(raw: Option<&str>) -> bool {
@@ -821,7 +863,7 @@ fn background_offload_sets() -> Option<&'static [u32]> {
         topology(),
         ccd_topology(),
         mode(),
-        x3d_ccd_pin_enabled(),
+        x3d_ccd_pin_fits(x3d_ccd_pin(), ccd_topology()),
         e_core_offload_enabled(),
     )
 }
@@ -3140,27 +3182,35 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+/// `best`, or the first L3 group where the X3D pin holds (`pin`) and `best`
+/// does not narrow the process's processors already.
+fn with_x3d_ccd_pin(best: Option<u64>, ccd: &CcdTopology, pin: bool, allowed: u64) -> Option<u64> {
+    let narrows = best.is_some_and(|b| {
+        let w = b & allowed;
+        w != 0 && w != allowed
+    });
+    if pin && !narrows { Some(ccd.ccd0_mask) } else { best }
+}
+
 fn chosen() -> Option<usize> {
     let Some((allowed, system)) = process_affinity_masks() else {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     };
     let placement = better(system as u64);
-    let mut best = placement.as_ref().map(|p| p.title);
     // Under VBS/HVCI or BIOS configs where dual-CCD L3 sizes read as equal,
-    // honor explicit `VICTORY_X3D_CCD_PIN=1` by targeting CCD0.
-    if x3d_ccd_pin_enabled() {
-        let ccd = ccd_topology();
-        if ccd.is_dual_ccd && ccd.ccd0_mask != 0 {
-            let current_subset = best.is_some_and(|b| {
-                let w = b & allowed as u64;
-                w != 0 && w != allowed as u64
-            });
-            if !current_subset {
-                best = Some(ccd.ccd0_mask);
-            }
-        }
+    // honor `VICTORY_X3D_CCD_PIN=1` by targeting CCD0.
+    let ccd = ccd_topology();
+    let pin = x3d_ccd_pin_fits(x3d_ccd_pin(), ccd);
+    if x3d_ccd_pin_enabled() && ccd.is_dual_ccd && !ccd.asymmetric_l3 && !pin {
+        tracing::info!(
+            first_group = listed(ccd.ccd0_mask),
+            other_groups = listed(ccd.ccd1_mask),
+            "thread placement: this processor's core groups are smaller than the console's 14 processors, so the \
+             game is not held to one of them (XIAOHU_X3D_CCD_PIN=always holds it to the first)"
+        );
     }
+    let best = with_x3d_ccd_pin(placement.as_ref().map(|p| p.title), ccd, pin, allowed as u64);
     let Some(better) = best else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
@@ -5562,6 +5612,83 @@ mod symmetric_l3_tests {
         let l3_hybrid = [(36 << 20, 0xFFFF_FFFFu64)];
         assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, true), Some(0x0000_FFFF));
         assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, false), Some(0x0000_FFFF));
+    }
+}
+
+#[cfg(test)]
+mod x3d_ccd_pin_tests {
+    use super::*;
+
+    /// How a processor with these L3 groups (cores of two threads, MiB) is
+    /// placed, as `chosen` and `background_offload_sets` do it: the mask the
+    /// game is bound to and the number of processors for background work.
+    fn placed(groups: &[(u8, u64)], pin: CcdPin) -> (Option<u64>, usize) {
+        let (mut entries, mut caches) = (Vec::new(), Vec::new());
+        let mut at = 0u8;
+        for &(cores, mib) in groups {
+            let first = at;
+            at += 2 * cores;
+            caches.push((mib << 20, (first..at).fold(0u64, |m, lp| m | (1u64 << lp))));
+            entries.extend((first..at).map(|lp| CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp & !1,
+                last_level_cache: first,
+                efficiency_class: 0,
+            }));
+        }
+        let all = caches.iter().fold(0u64, |m, c| m | c.1);
+        let ccd = classify_ccd_topology(&entries, &caches);
+        let pin = x3d_ccd_pin_fits(pin, &ccd);
+        let best = select_placement(&cores_of(&entries), &caches, Mode::Fast, true).map(|p| p.title);
+        let bound = with_x3d_ccd_pin(best, &ccd, pin, all).map(|m| m & all).filter(|&m| m != 0 && m != all);
+        let topo = classify_topology(&entries);
+        let offload = select_background_offload_sets(&topo, &ccd, Mode::Fast, pin, true);
+        (bound, offload.map_or(0, <[u32]>::len))
+    }
+
+    #[test]
+    fn the_launchers_pin_holds_the_game_only_to_a_group_of_console_size() {
+        let free = (None, 0);
+        // Processor, its groups, with the pin on every group (as before), and now.
+        type Row<'a> = (&'a str, &'a [(u8, u64)], (Option<u64>, usize), (Option<u64>, usize));
+        let rows: &[Row] = &[
+            ("1600, 2600, 3600", &[(3, 16); 2], (Some(0x3F), 6), free),
+            ("1700, 2700X, 3700X, 4800H", &[(4, 16); 2], (Some(0xFF), 8), free),
+            ("3900X", &[(3, 16); 4], (Some(0x3F), 18), free),
+            ("3950X", &[(4, 16); 4], (Some(0xFF), 24), free),
+            ("5900X, 7900X, 9900X", &[(6, 32); 2], (Some(0xFFF), 12), free),
+            ("7900X3D, sizes shown equal", &[(6, 96); 2], (Some(0xFFF), 12), free),
+            ("5950X, 7950X, 9950X", &[(8, 32); 2], (Some(0xFFFF), 16), (Some(0xFFFF), 16)),
+            ("7950X3D, sizes shown equal", &[(8, 96); 2], (Some(0xFFFF), 16), (Some(0xFFFF), 16)),
+            ("7900X3D, 9900X3D", &[(6, 96), (6, 32)], (Some(0xFFF), 12), (Some(0xFFF), 12)),
+            ("7950X3D, 9950X3D", &[(8, 96), (8, 32)], (Some(0xFFFF), 16), (Some(0xFFFF), 16)),
+            ("the same, large cache second", &[(8, 32), (8, 96)], (Some(0xFFFF_0000), 16), (Some(0xFFFF_0000), 16)),
+            ("5600X, 7600X, 9600X", &[(6, 32)], free, free),
+            ("5800X3D, 7800X3D, 9800X3D", &[(8, 96)], free, free),
+        ];
+        for &(name, groups, before, now) in rows {
+            assert_eq!(placed(groups, CcdPin::Always), before, "{name}, before");
+            assert_eq!(placed(groups, CcdPin::On), now, "{name}, now");
+        }
+        // The way round for a player before this change: no pin, and no difference to now on small groups.
+        for groups in [&[(3, 16); 2][..], &[(4, 16); 2], &[(3, 16); 4], &[(6, 32); 2]] {
+            assert_eq!(placed(groups, CcdPin::Off), free);
+        }
+        // On 16 equal cores without the pin the game stays bound, but background work is not kept away from it.
+        assert_eq!(placed(&[(8, 32); 2], CcdPin::Off), (Some(0xFFFF), 0));
+    }
+
+    #[test]
+    fn x3d_ccd_pin_words() {
+        let of = |v: &str| parse_x3d_ccd_pin(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_x3d_ccd_pin(None), CcdPin::Off);
+        for off in ["0", "", "on"] {
+            assert_eq!(of(off), CcdPin::Off, "{off}");
+        }
+        assert_eq!(of("1"), CcdPin::On);
+        assert_eq!(of("Always"), CcdPin::Always);
     }
 }
 
